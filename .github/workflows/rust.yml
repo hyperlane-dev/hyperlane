@@ -514,6 +514,7 @@ jobs:
             "hyperlane-plugin-decompression"
             "hyperlane-plugin-dedup"
             "hyperlane-plugin-deprecation"
+            "hyperlane-plugin-dns-prefetch-control"
             "hyperlane-plugin-early-data"
             "hyperlane-plugin-early-hints"
             "hyperlane-plugin-env"

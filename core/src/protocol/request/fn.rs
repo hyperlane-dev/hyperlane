@@ -213,6 +213,12 @@ pub(crate) fn finalize_reused_protocol_headers(
     if new_len == 0 {
         return;
     }
+    if new_len == 1 {
+        for (name, values) in new_stack.iter_mut().take(1).filter_map(Option::take) {
+            let _: Option<VecDeque<String>> = headers.insert(name, values);
+        }
+        return;
+    }
     for (name, values) in new_stack.iter_mut().take(new_len).filter_map(Option::take) {
         insert_staged_protocol_header(headers, name, values, local_pool);
     }
@@ -220,6 +226,35 @@ pub(crate) fn finalize_reused_protocol_headers(
         for (name, values) in extra {
             insert_staged_protocol_header(headers, name, values, local_pool);
         }
+    }
+}
+
+/// Scans a non-root HTTP/2 or HTTP/3 request target in a single pass, rejecting fragment `#`
+/// bytes and splitting `(clean_path, query_str)` at the first `?`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw non-root request target.
+///
+/// # Returns
+///
+/// - `Option<(&str, &str)>` - `Some((clean_path, query_str))` when valid, or `None` if `#` is present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn split_validated_protocol_target(target: &str) -> Option<(&str, &str)> {
+    let bytes: &[u8] = target.as_bytes();
+    let mut query_idx: Option<usize> = None;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == HASH_U8 {
+            return None;
+        }
+        if byte == QUERY_U8 && query_idx.is_none() {
+            query_idx = Some(idx);
+        }
+    }
+    match query_idx {
+        Some(q) => Some((&target[..q], &target[q + 1..])),
+        None => Some((target, EMPTY_STR)),
     }
 }
 

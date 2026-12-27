@@ -595,11 +595,13 @@ pub(crate) fn validate_h3_header_value(bytes: &[u8]) -> Result<&str, RequestErro
     let mut has_non_ascii: bool = false;
     while idx < len {
         let byte: u8 = bytes[idx];
-        if (byte < 0x20 && byte != b'\t') || byte == 0x7f {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
-        if byte >= 0x80 {
-            has_non_ascii = true;
+        if !(0x20..0x7f).contains(&byte) {
+            if (byte < 0x20 && byte != b'\t') || byte == 0x7f {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            if byte >= 0x80 {
+                has_non_ascii = true;
+            }
         }
         idx += 1;
     }
@@ -992,7 +994,9 @@ pub(crate) fn decode_qpack_request_cached_full(
     if request.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS {
         drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
     }
-    request.set_version(HttpVersion::Http3);
+    if *request.get_version() != HttpVersion::Http3 {
+        request.set_version(HttpVersion::Http3);
+    }
     let max_header_count: usize = config.get_max_header_count();
     let max_key_size: usize = config.get_max_header_key_size();
     let max_val_size: usize = config.get_max_header_value_size();
@@ -1045,6 +1049,7 @@ pub(crate) fn decode_qpack_request_cached_full(
     let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
     let mut header_seen_mask: u64 = 0;
     let cached_authority: &str = last_valid_authority.as_str();
+    let mut cached_name_buf: StackBuf<u8, H3_HUFFMAN_CACHE_DEC_CAP> = StackBuf::new();
     let loop_res: Result<(), RequestError> = (|| -> Result<(), RequestError> {
         while pos < payload.len() {
             let first: u8 = payload[pos];
@@ -1122,7 +1127,6 @@ pub(crate) fn decode_qpack_request_cached_full(
                     continue;
                 }
             }
-            let mut cached_name_buf: StackBuf<u8, H3_HUFFMAN_CACHE_DEC_CAP> = StackBuf::new();
             let (name_slice, val_slice, skip_special_check): (&str, &str, bool) =
                 if is_static_indexed {
                     if (first & 0x40) == 0 {
@@ -1420,13 +1424,20 @@ pub(crate) fn decode_qpack_request_cached_full(
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         if !is_root_path
-            && ((!target.starts_with(DEFAULT_HTTP_PATH)
-                && !(target == "*" && method == Method::Options))
-                || target.contains(HASH))
+            && !target.starts_with(DEFAULT_HTTP_PATH)
+            && !(target == "*" && method == Method::Options)
         {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
     }
+    let split_target: Option<(&str, &str)> = if is_root_path || method == Method::Connect {
+        None
+    } else {
+        let Some(parts) = split_validated_protocol_target(target.as_str()) else {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        };
+        Some(parts)
+    };
     let max_path_size: usize = config.get_max_path_size();
     if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
         return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
@@ -1481,18 +1492,7 @@ pub(crate) fn decode_qpack_request_cached_full(
         host_out.clear();
         host_out.push_str(effective_authority);
     }
-    if is_root_path {
-        let req_path: &mut String = request.get_mut_path();
-        if req_path.as_str() != DEFAULT_HTTP_PATH {
-            req_path.clear();
-            req_path.push_str(DEFAULT_HTTP_PATH);
-        }
-    } else {
-        let path_str: &str = target.as_str();
-        let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
-            Some(q) => (&path_str[..q], &path_str[q + 1..]),
-            None => (path_str, EMPTY_STR),
-        };
+    if let Some((clean_path, query_str)) = split_target {
         let req_path: &mut String = request.get_mut_path();
         if req_path.as_str() != clean_path {
             req_path.clear();
@@ -1500,6 +1500,12 @@ pub(crate) fn decode_qpack_request_cached_full(
         }
         if !query_str.is_empty() {
             fill_request_querys_from_pool(query_str, request.get_mut_querys(), local_pool);
+        }
+    } else {
+        let req_path: &mut String = request.get_mut_path();
+        if req_path.as_str() != DEFAULT_HTTP_PATH {
+            req_path.clear();
+            req_path.push_str(DEFAULT_HTTP_PATH);
         }
     }
     let is_head: bool = method.is_head();

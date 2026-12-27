@@ -1977,3 +1977,16 @@ fn qpack_static_root_path_and_cached_authority_fast_paths() {
         .is_ok()
     );
 }
+
+#[test]
+fn split_validated_protocol_target_covers_multi_query_and_fragment() {
+    assert_eq!(
+        split_validated_protocol_target("/a?b=1?c=2"),
+        Some(("/a", "b=1?c=2"))
+    );
+    assert_eq!(split_validated_protocol_target("/a?b=1#frag"), None);
+    assert_eq!(
+        split_validated_protocol_target("/plain"),
+        Some(("/plain", EMPTY_STR))
+    );
+}

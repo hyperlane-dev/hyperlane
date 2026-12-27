@@ -330,7 +330,9 @@ pub(crate) fn decode_hpack_request(
     if request.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS {
         drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
     }
-    request.set_version(HttpVersion::Http2);
+    if *request.get_version() != HttpVersion::Http2 {
+        request.set_version(HttpVersion::Http2);
+    }
     let max_header_count: usize = config.get_max_header_count();
     let max_key_size: usize = config.get_max_header_key_size();
     let max_val_size: usize = config.get_max_header_value_size();
@@ -531,15 +533,24 @@ pub(crate) fn decode_hpack_request(
             )));
         }
         if !is_root_path
-            && ((!target.starts_with(DEFAULT_HTTP_PATH)
-                && !(target == "*" && method == Method::Options))
-                || target.contains(HASH))
+            && !target.starts_with(DEFAULT_HTTP_PATH)
+            && !(target == "*" && method == Method::Options)
         {
             return Err(HpackDecodeError::Request(RequestError::HttpRead(
                 HttpStatus::BadRequest,
             )));
         }
     }
+    let split_target: Option<(&str, &str)> = if is_root_path || method == Method::Connect {
+        None
+    } else {
+        let Some(parts) = split_validated_protocol_target(target.as_str()) else {
+            return Err(HpackDecodeError::Request(RequestError::HttpRead(
+                HttpStatus::BadRequest,
+            )));
+        };
+        Some(parts)
+    };
     let max_path_size: usize = config.get_max_path_size();
     if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
         return Err(HpackDecodeError::Request(RequestError::PathTooLong(
@@ -601,18 +612,7 @@ pub(crate) fn decode_hpack_request(
         host_out.clear();
         host_out.push_str(effective_host);
     }
-    if is_root_path {
-        let req_path: &mut String = request.get_mut_path();
-        if req_path.as_str() != DEFAULT_HTTP_PATH {
-            req_path.clear();
-            req_path.push_str(DEFAULT_HTTP_PATH);
-        }
-    } else {
-        let path_str: &str = target.as_str();
-        let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
-            Some(q) => (&path_str[..q], &path_str[q + 1..]),
-            None => (path_str, EMPTY_STR),
-        };
+    if let Some((clean_path, query_str)) = split_target {
         let req_path: &mut String = request.get_mut_path();
         if req_path.as_str() != clean_path {
             req_path.clear();
@@ -620,6 +620,12 @@ pub(crate) fn decode_hpack_request(
         }
         if !query_str.is_empty() {
             fill_request_querys_from_pool(query_str, request.get_mut_querys(), local_pool);
+        }
+    } else {
+        let req_path: &mut String = request.get_mut_path();
+        if req_path.as_str() != DEFAULT_HTTP_PATH {
+            req_path.clear();
+            req_path.push_str(DEFAULT_HTTP_PATH);
         }
     }
     let is_head: bool = method.is_head();
