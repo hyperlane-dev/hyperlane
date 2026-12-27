@@ -959,7 +959,7 @@ impl I18nEngineInner {
         (best, had_invalid)
     }
 
-    /// Resolves `request` across the configured `source_order`, returning `(resolved, had_invalid_header)`.
+    /// Resolves `request` across the configured `source_order`, returning `((idx, source, match_kind, quality), had_invalid)` with zero allocations.
     ///
     /// # Arguments
     ///
@@ -967,8 +967,11 @@ impl I18nEngineInner {
     ///
     /// # Returns
     ///
-    /// - `(ResolvedLocale, bool)` - Resolved locale and whether an invalid/oversized `Accept-Language` was observed.
-    pub(crate) fn resolve_non_excluded(&self, request: &Request) -> (ResolvedLocale, bool) {
+    /// - `((usize, LocaleSource, LocaleMatchKind, u16), bool)` - Matched locale tuple and invalid-header flag.
+    pub(crate) fn resolve_non_excluded_raw(
+        &self,
+        request: &Request,
+    ) -> ((usize, LocaleSource, LocaleMatchKind, u16), bool) {
         let Self {
             default_idx,
             source_order,
@@ -987,7 +990,7 @@ impl I18nEngineInner {
                         && let Some((idx, kind)) = self.match_tag_bytes(raw_val.as_bytes())
                     {
                         return (
-                            self.build_resolved(idx, LocaleSource::Query, kind, MAX_QUALITY_VALUE),
+                            (idx, LocaleSource::Query, kind, MAX_QUALITY_VALUE),
                             had_invalid,
                         );
                     }
@@ -998,7 +1001,7 @@ impl I18nEngineInner {
                         && let Some((idx, kind)) = self.match_tag_bytes(val.as_bytes())
                     {
                         return (
-                            self.build_resolved(idx, LocaleSource::Cookie, kind, MAX_QUALITY_VALUE),
+                            (idx, LocaleSource::Cookie, kind, MAX_QUALITY_VALUE),
                             had_invalid,
                         );
                     }
@@ -1008,7 +1011,7 @@ impl I18nEngineInner {
                         && let Some((idx, kind)) = self.match_tag_bytes(val.as_bytes())
                     {
                         return (
-                            self.build_resolved(idx, LocaleSource::Header, kind, MAX_QUALITY_VALUE),
+                            (idx, LocaleSource::Header, kind, MAX_QUALITY_VALUE),
                             had_invalid,
                         );
                     }
@@ -1022,7 +1025,7 @@ impl I18nEngineInner {
                         }
                         if let Some((idx, kind, q_val)) = matched {
                             return (
-                                self.build_resolved(idx, LocaleSource::AcceptLanguage, kind, q_val),
+                                (idx, LocaleSource::AcceptLanguage, kind, q_val),
                                 had_invalid,
                             );
                         }
@@ -1030,7 +1033,7 @@ impl I18nEngineInner {
                 }
                 LocaleSource::Default => {
                     return (
-                        self.build_resolved(
+                        (
                             *default_idx,
                             LocaleSource::Default,
                             LocaleMatchKind::Fallback,
@@ -1042,7 +1045,7 @@ impl I18nEngineInner {
             }
         }
         (
-            self.build_resolved(
+            (
                 *default_idx,
                 LocaleSource::Default,
                 LocaleMatchKind::Fallback,
@@ -1050,6 +1053,23 @@ impl I18nEngineInner {
             ),
             had_invalid,
         )
+    }
+
+    /// Resolves `request` across the configured `source_order`, returning `(resolved, had_invalid_header)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `(ResolvedLocale, bool)` - Resolved locale and whether an invalid/oversized `Accept-Language` was observed.
+    pub(crate) fn resolve_non_excluded(&self, request: &Request) -> (ResolvedLocale, bool) {
+        let ((idx, source, kind, q_val), had_invalid): (
+            (usize, LocaleSource, LocaleMatchKind, u16),
+            bool,
+        ) = self.resolve_non_excluded_raw(request);
+        (self.build_resolved(idx, source, kind, q_val), had_invalid)
     }
 }
 
@@ -1132,12 +1152,34 @@ impl I18nEngine {
                 let _: &mut usize = lang_region_map.entry(lr).or_insert(idx);
             }
             let _: &mut usize = base_lang_map.entry(parsed.language.clone()).or_insert(idx);
+            let arc_al_exact: ArcAnySendSync = Arc::new(ResolvedLocale {
+                tag: parsed.canonical.clone(),
+                language: parsed.language.clone(),
+                script: parsed.script.clone(),
+                region: parsed.region.clone(),
+                direction: parsed.direction,
+                source: LocaleSource::AcceptLanguage,
+                match_kind: LocaleMatchKind::Exact,
+                quality: MAX_QUALITY_VALUE,
+            });
+            let arc_default: ArcAnySendSync = Arc::new(ResolvedLocale {
+                tag: parsed.canonical.clone(),
+                language: parsed.language.clone(),
+                script: parsed.script.clone(),
+                region: parsed.region.clone(),
+                direction: parsed.direction,
+                source: LocaleSource::Default,
+                match_kind: LocaleMatchKind::Fallback,
+                quality: MAX_QUALITY_VALUE,
+            });
             locales.push(CompiledLocale {
                 canonical: parsed.canonical,
                 language: parsed.language,
                 script: parsed.script,
                 region: parsed.region,
                 direction: parsed.direction,
+                arc_al_exact,
+                arc_default,
             });
         }
         let default_parsed: ParsedBcp47 = parse_bcp47_tag(config.get_default_locale().as_str())?;
@@ -1265,16 +1307,23 @@ impl I18nEngine {
         Some(resolved)
     }
 
-    /// Resolves locale for `ctx`, records telemetry, stores [`ResolvedLocale`] in [`Context`], and propagates headers in `Enforce` mode.
+    /// Core locale resolution implementation shared by [`Self::apply_request`] and [`I18nRequestHook`].
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request context.
+    /// - `bool` - Whether to materialize and return an owned [`ResolvedLocale`] for caller inspection.
     ///
     /// # Returns
     ///
-    /// - `Option<ResolvedLocale>` - Resolved locale, or `None` when excluded.
-    pub fn apply_request(&self, ctx: &mut Context) -> Option<ResolvedLocale> {
+    /// - `Option<ResolvedLocale>` - Owned resolved locale when `need_return` is `true` and request is not excluded.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn apply_request_core(
+        &self,
+        ctx: &mut Context,
+        need_return: bool,
+    ) -> Option<ResolvedLocale> {
         let Self { inner } = self;
         let stripe: &I18nTelemetryStripe = current_telemetry_stripe(&inner.telemetry);
         let _: u64 = stripe.evaluated.fetch_add(1, Ordering::Relaxed);
@@ -1283,11 +1332,14 @@ impl I18nEngine {
             let _: u64 = stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let (resolved, had_invalid): (ResolvedLocale, bool) = inner.resolve_non_excluded(request);
+        let ((idx, source, kind, q_val), had_invalid): (
+            (usize, LocaleSource, LocaleMatchKind, u16),
+            bool,
+        ) = inner.resolve_non_excluded_raw(request);
         if had_invalid {
             let _: u64 = stripe.invalid_headers.fetch_add(1, Ordering::Relaxed);
         }
-        match resolved.get_source() {
+        match source {
             LocaleSource::Query => {
                 let _: u64 = stripe.resolved_query.fetch_add(1, Ordering::Relaxed);
             }
@@ -1306,21 +1358,49 @@ impl I18nEngine {
                 let _: u64 = stripe.resolved_default.fetch_add(1, Ordering::Relaxed);
             }
         }
+        let entry: &CompiledLocale = &inner.locales[idx];
         if inner.mode == I18nMode::Enforce && inner.propagate_request_headers {
             let req_mut: &mut Request = ctx.get_mut_request();
             set_request_header(
                 req_mut,
                 inner.request_locale_header.as_str(),
-                resolved.get_tag().as_str(),
+                entry.canonical.as_str(),
             );
             set_request_header(
                 req_mut,
                 inner.request_direction_header.as_str(),
-                resolved.get_direction().as_label(),
+                entry.direction.as_label(),
             );
         }
-        store_resolved_locale(ctx, resolved.clone());
-        Some(resolved)
+        let cached: ArcAnySendSync = match (source, kind, q_val) {
+            (LocaleSource::AcceptLanguage, LocaleMatchKind::Exact, MAX_QUALITY_VALUE) => {
+                Arc::clone(&entry.arc_al_exact)
+            }
+            (LocaleSource::Default, LocaleMatchKind::Fallback, MAX_QUALITY_VALUE) => {
+                Arc::clone(&entry.arc_default)
+            }
+            _ => Arc::new(inner.build_resolved(idx, source, kind, q_val)),
+        };
+        let returned: Option<ResolvedLocale> = if need_return {
+            cached.downcast_ref::<ResolvedLocale>().cloned()
+        } else {
+            None
+        };
+        store_resolved_locale_arc(ctx, cached);
+        returned
+    }
+
+    /// Resolves locale for `ctx`, records telemetry, stores [`ResolvedLocale`] in [`Context`], and propagates headers in `Enforce` mode.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<ResolvedLocale>` - Resolved locale, or `None` when excluded.
+    pub fn apply_request(&self, ctx: &mut Context) -> Option<ResolvedLocale> {
+        self.apply_request_core(ctx, true)
     }
 
     /// Emits `Content-Language` (if absent) and merges `Vary: Accept-Language` onto the response in `Enforce` mode.
@@ -1337,7 +1417,11 @@ impl I18nEngine {
         if inner.mode != I18nMode::Enforce || (!inner.set_content_language && !inner.inject_vary) {
             return false;
         }
-        let Some(resolved) = read_resolved_locale(ctx) else {
+        let attr: Option<ArcAnySendSync> = ctx.get_attributes().get(ATTR_I18N_LOCALE).cloned();
+        let Some(resolved) = attr
+            .as_ref()
+            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<ResolvedLocale>())
+        else {
             return false;
         };
         let mut modified: bool = false;
@@ -1493,7 +1577,7 @@ impl ServerHook for I18nRequestHook {
     #[inline(always)]
     fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         if let Some(engine) = I18nPlugin::get() {
-            let _: Option<ResolvedLocale> = engine.apply_request(ctx);
+            let _: Option<ResolvedLocale> = engine.apply_request_core(ctx, false);
         }
         Some(Status::Continue)
     }
@@ -1511,7 +1595,7 @@ impl ServerHook for I18nRequestHook {
     /// - `Status` - Always `Status::Continue`.
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
         if let Some(engine) = I18nPlugin::get() {
-            let _: Option<ResolvedLocale> = engine.apply_request(ctx);
+            let _: Option<ResolvedLocale> = engine.apply_request_core(ctx, false);
         }
         Status::Continue
     }

@@ -48,5 +48,6 @@ pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 /// Root slash constant.
 pub(crate) const ROOT_SLASH: &str = "/";
 
-/// Context attribute key marking a synchronous `If-Match` precondition rejection.
-pub(crate) const ATTR_ETAG_IF_MATCH_REJECT: &str = "hyperlane_plugin_etag_if_match_reject";
+/// Preformatted context attribute map key marking a synchronous `If-Match` precondition rejection.
+pub(crate) const ATTR_MAP_KEY_IF_MATCH_REJECT: &str =
+    "External(\"hyperlane_plugin_etag_if_match_reject\")";

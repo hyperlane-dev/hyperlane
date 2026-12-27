@@ -70,6 +70,9 @@ pub(crate) const EXCLUDE_HASH_THRESHOLD: usize = 8;
 /// Maximum BCP-47 tag byte length accepted onto stack normalization buffers (`64`).
 pub(crate) const MAX_BCP47_TAG_BYTES: usize = 64;
 
+/// Stack buffer capacity for zero-allocation `Vary` header merging (`256`).
+pub(crate) const VARY_STACK_MERGE_CAP: usize = 256;
+
 /// Canonical `Vary` token emitted when `Accept-Language` participates in locale negotiation.
 pub(crate) const VARY_ACCEPT_LANGUAGE_TOKEN: &str = "Accept-Language";
 

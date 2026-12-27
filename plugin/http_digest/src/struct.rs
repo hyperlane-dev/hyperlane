@@ -159,6 +159,8 @@ pub(crate) struct HttpDigestEngineInner {
     pub(crate) exclude_prefixes: Box<[String]>,
     /// Excluded HTTP methods.
     pub(crate) exclude_methods: Box<[Method]>,
+    /// Precomputed bitmask of excluded standard HTTP methods for `O(1)` checks.
+    pub(crate) exclude_methods_mask: u16,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[HttpDigestTelemetryStripe; TELEMETRY_STRIPES]>,
 }

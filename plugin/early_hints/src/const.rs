@@ -174,6 +174,27 @@ pub(crate) const BYTE_BACKSLASH: u8 = b'\\';
 /// Path segment separator byte `/`.
 pub(crate) const BYTE_SLASH: u8 = b'/';
 
+/// Stack lowercase scratch capacity in bytes for single-pass SIMD bot User-Agent scanning.
+pub(crate) const BOT_UA_STACK_CAP: usize = 512;
+
+/// Preformatted `Context` attributes map key for [`EARLY_HINTS_EMITTED_ATTR`].
+pub(crate) const ATTR_MAP_KEY_EMITTED: &str = "External(\"early_hints.emitted_mask\")";
+
+/// Preformatted `Context` attributes map key for [`EARLY_HINTS_MATCHED_RULE_ATTR`].
+pub(crate) const ATTR_MAP_KEY_MATCHED: &str = "External(\"early_hints.matched_rule\")";
+
+/// Preformatted `Context` attributes map key stashing a pending HTTP/1.1 `103` wire rule index.
+pub(crate) const ATTR_MAP_KEY_PENDING_WIRE: &str = "External(\"early_hints.pending_wire\")";
+
+/// ASCII uppercase `A` byte.
+pub(crate) const BYTE_UPPER_A: u8 = b'A';
+
+/// ASCII uppercase `Z` byte.
+pub(crate) const BYTE_UPPER_Z: u8 = b'Z';
+
+/// ASCII case-folding bit (`0x20`).
+pub(crate) const BYTE_CASE_BIT: u8 = 0x20;
+
 /// SWAR broadcast constant of `0x01` across all 8 lanes.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;

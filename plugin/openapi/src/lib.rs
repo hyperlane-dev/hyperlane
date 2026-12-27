@@ -18,10 +18,22 @@ pub use {r#const::*, r#struct::*};
 
 pub(crate) use {r#fn::*, r#static::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    uint8x16_t, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+    vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+};
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+};
+
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     hash::Hasher,
-    str::from_utf8,
+    ptr::copy_nonoverlapping,
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
 };
 

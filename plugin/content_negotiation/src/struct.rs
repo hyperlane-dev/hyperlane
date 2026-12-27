@@ -132,6 +132,8 @@ pub(crate) struct CompiledTokenOffer {
     pub(crate) canonical: String,
     /// Lowercase ASCII representation used for zero-allocation comparison.
     pub(crate) lower: String,
+    /// Precomputed BCP-47 subtag count (`1 + count('-')`, capped at `120`) for specificity scoring.
+    pub(crate) subtag_count: u8,
 }
 
 /// Pre-compiled route negotiation profile with frozen HTTP/1.1 `406` wire bytes.
@@ -155,9 +157,11 @@ pub(crate) struct CompiledProfile {
     /// Whether response hook sets `Content-Language` if absent.
     pub(crate) set_content_language: bool,
     /// Pre-serialized frozen HTTP/1.1 `406 Not Acceptable` response wire bytes (with body).
-    pub(crate) wire_406_full: Vec<u8>,
+    pub(crate) wire_406_full: Arc<[u8]>,
     /// Pre-serialized frozen HTTP/1.1 `406 Not Acceptable` wire bytes for `HEAD` (no body).
-    pub(crate) wire_406_head: Vec<u8>,
+    pub(crate) wire_406_head: Arc<[u8]>,
+    /// Pre-allocated [`NegotiationResult`] `Arc` when every configured dimension matches offer `[0]` at `q = 1000`.
+    pub(crate) default_matched_arc: ArcAnySendSync,
 }
 
 /// Segment-bounded prefix trie node mapping path segments to compiled profile indices.
@@ -229,7 +233,7 @@ pub struct ContentNegotiationPlugin;
 #[request_middleware(-73)]
 pub struct ContentNegotiationRequestHook {
     /// Pre-serialized frozen HTTP/1.1 `406` bytes deferred to async `handle` when `Enforce` rejects.
-    pub(crate) reject_wire: Option<Vec<u8>>,
+    pub(crate) reject_wire: Option<Arc<[u8]>>,
 }
 
 /// Auto-registered response middleware (`order = -57`) merging `Vary` and optional representation headers.

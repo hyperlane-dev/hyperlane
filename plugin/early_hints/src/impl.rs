@@ -682,7 +682,7 @@ impl EarlyHintsEngine {
     pub fn wire_103_for_path(&self, path: &str) -> Option<&[u8]> {
         let Self { inner } = self;
         let idx: usize = self.match_route(path)?;
-        Some(inner.rules[idx].wire_103.as_slice())
+        Some(&inner.rules[idx].wire_103)
     }
 
     /// Returns the pre-serialized RFC 8288 `Link` header values for a matched path.
@@ -753,16 +753,27 @@ impl EarlyHintsEngine {
         }
         let rule: &CompiledHintRule = &inner.rules[rule_idx];
         let existing_mask: u64 = ctx
-            .try_get_attribute_ref::<u64, &str>(EARLY_HINTS_EMITTED_ATTR)
+            .get_attributes()
+            .get(ATTR_MAP_KEY_EMITTED)
+            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<u64>())
             .copied()
             .unwrap_or(0);
         if (existing_mask & rule.rule_bit) != 0 {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
-        ctx.set_attribute(EARLY_HINTS_EMITTED_ATTR, existing_mask | rule.rule_bit);
+        let next_mask_arc: ArcAnySendSync = if existing_mask == 0 {
+            Arc::clone(&rule.emitted_bit_arc)
+        } else {
+            Arc::new(existing_mask | rule.rule_bit)
+        };
+        set_attr_reusing_slot(ctx, ATTR_MAP_KEY_EMITTED, next_mask_arc);
         if inner.inject_response_link && inner.mode == EarlyHintsMode::Enabled {
-            ctx.set_attribute(EARLY_HINTS_MATCHED_RULE_ATTR, rule_idx);
+            set_attr_reusing_slot(
+                ctx,
+                ATTR_MAP_KEY_MATCHED,
+                Arc::clone(&rule.matched_rule_arc),
+            );
         }
         stripe.emitted.fetch_add(1, Ordering::Relaxed);
         stripe
@@ -821,7 +832,7 @@ impl EarlyHintsEngine {
         if let Some(rule_idx) = matched
             && self.needs_async_wire_send(ctx)
         {
-            let wire: &[u8] = inner.rules[rule_idx].wire_103.as_slice();
+            let wire: &[u8] = &inner.rules[rule_idx].wire_103;
             let _: Result<(), ResponseError> = stream.try_send(wire).await;
             let _: Result<(), ResponseError> = stream.try_flush().await;
         }
@@ -969,10 +980,18 @@ impl ServerHook for EarlyHintsRequestHook {
         let Some(engine) = GLOBAL_EARLY_HINTS.get() else {
             return Some(Status::Continue);
         };
-        if engine.needs_async_wire_send(ctx) {
+        let (_, matched): (EarlyHintsOutcome, Option<usize>) = engine.evaluate_and_record(ctx);
+        if let Some(rule_idx) = matched
+            && engine.needs_async_wire_send(ctx)
+        {
+            let EarlyHintsEngine { inner } = engine;
+            set_attr_reusing_slot(
+                ctx,
+                ATTR_MAP_KEY_PENDING_WIRE,
+                Arc::clone(&inner.rules[rule_idx].matched_rule_arc),
+            );
             return None;
         }
-        let _: (EarlyHintsOutcome, Option<usize>) = engine.evaluate_and_record(ctx);
         Some(Status::Continue)
     }
 
@@ -994,6 +1013,7 @@ impl ServerHook for EarlyHintsRequestHook {
     ///
     /// # Arguments
     ///
+    /// - `Self` - Hook instance.
     /// - `&mut Stream` - Active client transport stream.
     /// - `&mut Context` - Active request context.
     ///
@@ -1002,7 +1022,21 @@ impl ServerHook for EarlyHintsRequestHook {
     /// - `Status` - Always [`Status::Continue`] so normal request handling proceeds.
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         if let Some(engine) = GLOBAL_EARLY_HINTS.get() {
-            let _: EarlyHintsOutcome = engine.handle_request(stream, ctx).await;
+            let pending_idx: Option<usize> = if ctx.get_attributes().is_empty() {
+                None
+            } else {
+                ctx.get_mut_attributes()
+                    .remove(ATTR_MAP_KEY_PENDING_WIRE)
+                    .and_then(|any: ArcAnySendSync| any.downcast_ref::<usize>().copied())
+            };
+            if let Some(rule_idx) = pending_idx {
+                let EarlyHintsEngine { inner } = engine;
+                let wire: &[u8] = &inner.rules[rule_idx].wire_103;
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                let _: Result<(), ResponseError> = stream.try_flush().await;
+            } else {
+                let _: EarlyHintsOutcome = engine.handle_request(stream, ctx).await;
+            }
         }
         Status::Continue
     }

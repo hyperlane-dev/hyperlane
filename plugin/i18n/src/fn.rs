@@ -17,7 +17,7 @@ pub(crate) fn current_telemetry_stripe(
     &stripes[idx]
 }
 
-/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR scanning.
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -27,60 +27,75 @@ pub(crate) fn current_telemetry_stripe(
 /// # Returns
 ///
 /// - `Option<usize>` - Byte offset of the first match, or `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vneedle: uint8x16_t = vdupq_n_u8(needle);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
-                if vmaxvq_u8(eq) != 0 {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq_tail: uint8x16_t = vceqq_u8(tail, vneedle);
+                if vmaxvq_u8(eq_tail) != 0 {
                     let nibbles: u64 = vget_lane_u64(
-                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_tail), 4)),
                         0,
                     );
-                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
                 }
-                idx += 16;
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-                if mask != 0 {
-                    return Some(idx + (mask.trailing_zeros() as usize));
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        let _: usize = len;
         let mut idx: usize = 0;
         let spread: u64 = SWAR_LO_ONES * u64::from(needle);
         let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
@@ -608,23 +623,36 @@ pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> O
     None
 }
 
-/// Inserts or replaces a single lowercase request header on `request`.
+/// Inserts or replaces a single lowercase request header on `request`, reusing keep-alive map/string slots.
 ///
 /// # Arguments
 ///
 /// - `&mut Request` - Mutable Hyperlane request.
 /// - `&str` - Lowercased header name.
 /// - `&str` - Header value.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_request_header(request: &mut Request, lower_name: &str, value: &str) {
+    let headers: &mut RequestHeaders = request.get_mut_headers();
+    if let Some(vals) = headers.get_mut(lower_name) {
+        if vals.len() == 1 {
+            let first: &mut String = &mut vals[0];
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            return;
+        }
+        vals.clear();
+        vals.push_back(value.to_owned());
+        return;
+    }
     let mut values: VecDeque<String> = VecDeque::with_capacity(1);
     values.push_back(value.to_owned());
-    let _: Option<VecDeque<String>> = request
-        .get_mut_headers()
-        .insert(lower_name.to_owned(), values);
+    let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), values);
 }
 
-/// Merges `Accept-Language` into the response `Vary` header without duplicating existing tokens or overriding `*`.
+/// Merges `Accept-Language` into the response `Vary` header without allocating on no-ops or short headers.
 ///
 /// # Arguments
 ///
@@ -633,37 +661,68 @@ pub(crate) fn set_request_header(request: &mut Request, lower_name: &str, value:
 /// # Returns
 ///
 /// - `bool` - `true` when the `Vary` header was inserted or updated.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn merge_vary_accept_language(response: &mut Response) -> bool {
-    let existing: Option<String> = response
+    let mut stack: [MaybeUninit<u8>; VARY_STACK_MERGE_CAP] =
+        [const { MaybeUninit::uninit() }; VARY_STACK_MERGE_CAP];
+    let action: Option<Result<usize, String>> = response
         .get_headers()
         .get(VARY)
         .and_then(|vals: &VecDeque<String>| vals.back())
-        .cloned();
-    match existing {
-        None => {
-            response.set_header(VARY, VARY_ACCEPT_LANGUAGE_TOKEN);
-            true
-        }
-        Some(current) => {
+        .map(|current: &String| {
             let trimmed: &str = current.trim();
             if trimmed.is_empty() {
-                response.set_header(VARY, VARY_ACCEPT_LANGUAGE_TOKEN);
-                return true;
+                return Ok(usize::MAX);
             }
             for token in trimmed.split(',') {
                 let tok: &str = token.trim();
                 if tok == WILDCARD_TOKEN || tok.eq_ignore_ascii_case(VARY_ACCEPT_LANGUAGE_TOKEN) {
-                    return false;
+                    return Ok(0);
                 }
             }
-            let mut merged: String = String::with_capacity(
-                trimmed.len() + VARY_SEPARATOR.len() + VARY_ACCEPT_LANGUAGE_TOKEN.len(),
-            );
+            let merged_len: usize =
+                trimmed.len() + VARY_SEPARATOR.len() + VARY_ACCEPT_LANGUAGE_TOKEN.len();
+            if merged_len <= VARY_STACK_MERGE_CAP {
+                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                // SAFETY: `merged_len <= VARY_STACK_MERGE_CAP` and all fragments are valid UTF-8.
+                unsafe {
+                    copy_nonoverlapping(trimmed.as_ptr(), dst, trimmed.len());
+                    copy_nonoverlapping(
+                        VARY_SEPARATOR.as_ptr(),
+                        dst.add(trimmed.len()),
+                        VARY_SEPARATOR.len(),
+                    );
+                    copy_nonoverlapping(
+                        VARY_ACCEPT_LANGUAGE_TOKEN.as_ptr(),
+                        dst.add(trimmed.len() + VARY_SEPARATOR.len()),
+                        VARY_ACCEPT_LANGUAGE_TOKEN.len(),
+                    );
+                }
+                return Ok(merged_len);
+            }
+            let mut merged: String = String::with_capacity(merged_len);
             merged.push_str(trimmed);
             merged.push_str(VARY_SEPARATOR);
             merged.push_str(VARY_ACCEPT_LANGUAGE_TOKEN);
-            response.set_header(VARY, merged);
+            Err(merged)
+        });
+    match action {
+        None | Some(Ok(usize::MAX)) => {
+            response.set_header(VARY, VARY_ACCEPT_LANGUAGE_TOKEN);
+            true
+        }
+        Some(Ok(0)) => false,
+        Some(Ok(stack_len)) => {
+            // SAFETY: First `stack_len` bytes of `stack` were initialized with valid UTF-8 above.
+            let merged_str: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), stack_len))
+            };
+            response.set_header(VARY, merged_str);
+            true
+        }
+        Some(Err(heap_merged)) => {
+            response.set_header(VARY, heap_merged);
             true
         }
     }
@@ -712,18 +771,21 @@ pub(crate) fn format_template_args(template: &str, args: &[(&str, &str)]) -> Str
     out
 }
 
-/// Stores `locale` inside `ctx` attributes under [`ATTR_I18N_LOCALE`].
+/// Stores a shared `Arc<ResolvedLocale>` inside `ctx` attributes under [`ATTR_I18N_LOCALE`], reusing any keep-alive key slot.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane context.
-/// - `ResolvedLocale` - Resolved locale metadata.
-#[inline(always)]
-pub(crate) fn store_resolved_locale(ctx: &mut Context, locale: ResolvedLocale) {
-    let val: ArcAnySendSync = Arc::new(locale);
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_I18N_LOCALE.to_owned(), val);
+/// - `ArcAnySendSync` - Shared resolved locale attribute value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_resolved_locale_arc(ctx: &mut Context, val: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(ATTR_I18N_LOCALE) {
+        *slot = val;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(ATTR_I18N_LOCALE.to_owned(), val);
+    }
 }
 
 /// Reads the previously stored [`ResolvedLocale`] from `ctx` attributes, if present.

@@ -339,7 +339,13 @@ impl EtagPlugin {
             }
             if body.is_empty() {
                 let tag: &str = empty_etag.as_str();
-                let is_match: bool = has_req_headers && matches_if_none_match_fast(request, tag);
+                let opaque: &[u8] = if tag.as_bytes().starts_with(WEAK_PREFIX_BYTES) {
+                    &tag.as_bytes()[2..]
+                } else {
+                    tag.as_bytes()
+                };
+                let is_match: bool =
+                    has_req_headers && matches_if_none_match_opaque(request, opaque);
                 ctx.get_mut_response().set_header(ETAG, tag);
                 is_match
             } else {
@@ -349,7 +355,7 @@ impl EtagPlugin {
                         let buf: [u8; 18] = format_strong_etag_stack(digest);
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
-                            has_req_headers && matches_if_none_match_fast(request, tag);
+                            has_req_headers && matches_if_none_match_opaque(request, &buf);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
@@ -357,7 +363,7 @@ impl EtagPlugin {
                         let buf: [u8; 20] = format_weak_etag_stack(digest);
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
-                            has_req_headers && matches_if_none_match_fast(request, tag);
+                            has_req_headers && matches_if_none_match_opaque(request, &buf[2..]);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
@@ -409,7 +415,7 @@ impl ServerHook for EtagRequestHook {
         if plugin.check_if_match(ctx.get_request()) {
             return Some(Status::Continue);
         }
-        ctx.set_attribute(ATTR_ETAG_IF_MATCH_REJECT, true);
+        stash_if_match_reject(ctx);
         None
     }
 
@@ -429,12 +435,12 @@ impl ServerHook for EtagRequestHook {
         let Some(plugin) = EtagPlugin::get() else {
             return Status::Continue;
         };
-        let stashed_reject: bool = ctx
-            .try_get_attribute_ref::<bool, _>(ATTR_ETAG_IF_MATCH_REJECT)
-            .copied()
-            .unwrap_or(false);
+        let stashed_reject: bool = !ctx.get_attributes().is_empty()
+            && ctx
+                .get_mut_attributes()
+                .remove(ATTR_MAP_KEY_IF_MATCH_REJECT)
+                .is_some();
         let rejected: bool = if stashed_reject {
-            ctx.remove_attribute(ATTR_ETAG_IF_MATCH_REJECT);
             true
         } else {
             !plugin.check_if_match(ctx.get_request())

@@ -526,4 +526,37 @@ fn test_etag_simd_matching_edge_cases() {
         "\"0123456789abcdef\", \"fedcba9876543210\", \"deadbeefcafebabe\"",
         Some("\"deadbeefcafebabe\"")
     ));
+    put_req_header(&mut req, IF_NONE_MATCH, "X/\"abc\"");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "W\\\"abc\"");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "W/\"xyz\"");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+
+    let weak_empty_plugin: EtagPlugin = EtagPlugin::new(
+        EtagConfig::default()
+            .with_strength(EtagStrength::Weak)
+            .with_min_body_bytes(0),
+        None,
+    );
+    let mut weak_empty_ctx: Context = Context::default();
+    weak_empty_ctx.get_mut_request().set_method(Method::Get);
+    weak_empty_ctx.get_mut_response().set_status_code(200);
+    assert!(!weak_empty_plugin.apply_response(&mut weak_empty_ctx));
+    assert!(
+        weak_empty_ctx
+            .get_response()
+            .try_get_header_back(ETAG)
+            .unwrap()
+            .starts_with("W/\"")
+    );
+
+    let mut stash_ctx: Context = Context::default();
+    stash_if_match_reject(&mut stash_ctx);
+    stash_if_match_reject(&mut stash_ctx);
+    assert!(
+        stash_ctx
+            .get_attributes()
+            .contains_key(ATTR_MAP_KEY_IF_MATCH_REJECT)
+    );
 }

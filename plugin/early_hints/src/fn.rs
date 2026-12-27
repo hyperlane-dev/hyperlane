@@ -274,10 +274,12 @@ pub(crate) fn compile_hint_rule(
     let link_count: u64 = link_headers.len() as u64;
     let rule_bit: u64 = 1u64 << (rule_idx & 63);
     Ok(CompiledHintRule {
-        wire_103,
+        wire_103: Arc::from(wire_103),
         link_headers,
         rule_bit,
         link_count,
+        emitted_bit_arc: Arc::new(rule_bit),
+        matched_rule_arc: Arc::new(rule_idx),
     })
 }
 
@@ -355,7 +357,198 @@ pub(crate) fn match_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option<
     best
 }
 
-/// Performs a zero-allocation ASCII case-insensitive substring search.
+/// Inserts or updates a [`Context`] attribute reusing the existing key slot on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `ArcAnySendSync` - Shared attribute payload.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reusing_slot(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+    }
+}
+
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or scalar scan.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load lies within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq_tail: uint8x16_t = vceqq_u8(tail, vneedle);
+                if vmaxvq_u8(eq_tail) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_tail), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every unaligned 16-byte load lies within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+    }
+    bytes.iter().position(|&b: &u8| b == needle)
+}
+
+/// Finds whether lowercase `needle` occurs inside already-lowercased `haystack` using SIMD first-byte scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Already ASCII-lowercased haystack bytes.
+/// - `&[u8]` - Non-empty lowercase ASCII needle bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `needle` occurs anywhere inside `haystack`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn contains_lower_simd(haystack: &[u8], needle: &[u8]) -> bool {
+    let n_len: usize = needle.len();
+    if haystack.len() < n_len {
+        return false;
+    }
+    let first: u8 = needle[0];
+    let last_offset: usize = n_len - 1;
+    let last: u8 = needle[last_offset];
+    let limit: usize = haystack.len() - n_len;
+    let mut pos: usize = 0;
+    while pos <= limit {
+        let Some(rel) = find_byte_simd(&haystack[pos..=limit], first) else {
+            return false;
+        };
+        let idx: usize = pos + rel;
+        if haystack[idx + last_offset] == last && &haystack[idx..idx + n_len] == needle {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+/// Converts ASCII uppercase letters in `src` to lowercase into `dst` using 16-byte NEON/SSE2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice with `src.len() <= BOT_UA_STACK_CAP`.
+/// - `&'a mut [MaybeUninit<u8>; BOT_UA_STACK_CAP]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `&'a [u8]` - Borrowed lowercased byte slice backed by `dst`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn lowercase_ascii_into<'a>(
+    src: &[u8],
+    dst: &'a mut [MaybeUninit<u8>; BOT_UA_STACK_CAP],
+) -> &'a [u8] {
+    let len: usize = src.len();
+    let src_ptr: *const u8 = src.as_ptr();
+    let dst_ptr: *mut u8 = dst.as_mut_ptr().cast::<u8>();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory on aarch64 and every 16-byte load/store lies within `0..len`.
+    unsafe {
+        let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
+        let vbit: uint8x16_t = vdupq_n_u8(BYTE_CASE_BIT);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(src_ptr.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            let lowered: uint8x16_t = vaddq_u8(chunk, vandq_u8(is_upper, vbit));
+            vst1q_u8(dst_ptr.add(idx), lowered);
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is mandatory on x86_64 and every unaligned 16-byte load/store lies within `0..len`.
+    unsafe {
+        let va_m1: __m128i = _mm_set1_epi8((BYTE_UPPER_A - 1) as i8);
+        let vz_p1: __m128i = _mm_set1_epi8((BYTE_UPPER_Z + 1) as i8);
+        let vbit: __m128i = _mm_set1_epi8(BYTE_CASE_BIT as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(src_ptr.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            let lowered: __m128i = _mm_add_epi8(chunk, _mm_and_si128(is_upper, vbit));
+            _mm_storeu_si128(dst_ptr.add(idx).cast::<__m128i>(), lowered);
+            idx += 16;
+        }
+    }
+    // SAFETY: All remaining bytes in `idx..len` are written into `dst` within `0..len <= BOT_UA_STACK_CAP`.
+    unsafe {
+        while idx < len {
+            dst_ptr
+                .add(idx)
+                .write((*src_ptr.add(idx)).to_ascii_lowercase());
+            idx += 1;
+        }
+        from_raw_parts(dst_ptr.cast_const(), len)
+    }
+}
+
+/// Performs a zero-allocation ASCII case-insensitive substring search accelerated by 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -365,29 +558,27 @@ pub(crate) fn match_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option<
 /// # Returns
 ///
 /// - `bool` - `true` when `needle` appears anywhere inside `haystack` ignoring ASCII case.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
     let n_len: usize = needle.len();
     if n_len == 0 || haystack.len() < n_len {
         return false;
     }
+    if haystack.len() <= BOT_UA_STACK_CAP {
+        let mut stack: [MaybeUninit<u8>; BOT_UA_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; BOT_UA_STACK_CAP];
+        let lowered: &[u8] = lowercase_ascii_into(haystack, &mut stack);
+        return contains_lower_simd(lowered, needle);
+    }
     let first: u8 = needle[0];
     let limit: usize = haystack.len() - n_len;
     let mut idx: usize = 0;
     while idx <= limit {
-        if haystack[idx].to_ascii_lowercase() == first {
-            let mut matched: bool = true;
-            let mut j: usize = 1;
-            while j < n_len {
-                if haystack[idx + j].to_ascii_lowercase() != needle[j] {
-                    matched = false;
-                    break;
-                }
-                j += 1;
-            }
-            if matched {
-                return true;
-            }
+        if haystack[idx].to_ascii_lowercase() == first
+            && haystack[idx..idx + n_len].eq_ignore_ascii_case(needle)
+        {
+            return true;
         }
         idx += 1;
     }
@@ -404,17 +595,26 @@ pub(crate) fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
 /// # Returns
 ///
 /// - `bool` - `true` when an `Accept` header value advertises `text/html` (or `*/*` when enabled).
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn accepts_html(request: &Request, allow_wildcard: bool) -> bool {
     let Some(values) = request.get_headers().get(ACCEPT) else {
         return false;
     };
     for value in values {
         let bytes: &[u8] = value.as_bytes();
-        if contains_ascii_ignore_case(bytes, MIME_TEXT_HTML) {
-            return true;
-        }
-        if allow_wildcard && contains_ascii_ignore_case(bytes, MIME_WILDCARD) {
+        if bytes.len() <= BOT_UA_STACK_CAP {
+            let mut stack: [MaybeUninit<u8>; BOT_UA_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; BOT_UA_STACK_CAP];
+            let lowered: &[u8] = lowercase_ascii_into(bytes, &mut stack);
+            if contains_lower_simd(lowered, MIME_TEXT_HTML)
+                || (allow_wildcard && contains_lower_simd(lowered, MIME_WILDCARD))
+            {
+                return true;
+            }
+        } else if contains_ascii_ignore_case(bytes, MIME_TEXT_HTML)
+            || (allow_wildcard && contains_ascii_ignore_case(bytes, MIME_WILDCARD))
+        {
             return true;
         }
     }
@@ -468,7 +668,7 @@ pub(crate) fn is_xhr_request(request: &Request) -> bool {
     false
 }
 
-/// Checks whether a request's `User-Agent` matches any configured bot token without allocating.
+/// Checks whether a request's `User-Agent` matches any configured bot token in a single SIMD lowercase pass.
 ///
 /// # Arguments
 ///
@@ -478,16 +678,28 @@ pub(crate) fn is_xhr_request(request: &Request) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when any bot token matches the request `User-Agent`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_bot_user_agent(request: &Request, bot_tokens: &[String]) -> bool {
     let Some(values) = request.get_headers().get(USER_AGENT) else {
         return false;
     };
     for value in values {
         let bytes: &[u8] = value.as_bytes();
-        for token in bot_tokens {
-            if contains_ascii_ignore_case(bytes, token.as_bytes()) {
-                return true;
+        if bytes.len() <= BOT_UA_STACK_CAP {
+            let mut stack: [MaybeUninit<u8>; BOT_UA_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; BOT_UA_STACK_CAP];
+            let lowered: &[u8] = lowercase_ascii_into(bytes, &mut stack);
+            for token in bot_tokens {
+                if contains_lower_simd(lowered, token.as_bytes()) {
+                    return true;
+                }
+            }
+        } else {
+            for token in bot_tokens {
+                if contains_ascii_ignore_case(bytes, token.as_bytes()) {
+                    return true;
+                }
             }
         }
     }

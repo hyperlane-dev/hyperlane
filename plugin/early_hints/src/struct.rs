@@ -101,13 +101,17 @@ pub struct EarlyHintsMetricsSnapshot {
 /// Pre-serialized frozen hint payload compiled once per route rule.
 pub(crate) struct CompiledHintRule {
     /// Frozen HTTP/1.1 `103 Early Hints\r\nLink: ...\r\n\r\n` wire bytes.
-    pub(crate) wire_103: Vec<u8>,
+    pub(crate) wire_103: Arc<[u8]>,
     /// Individual RFC 8288 `Link` header values for H2/H3/final-response injection.
     pub(crate) link_headers: Vec<String>,
     /// Bitmask bit `(1u64 << (rule_idx & 63))` used for O(1) duplicate suppression per request.
     pub(crate) rule_bit: u64,
     /// Number of links in this rule for lock-free telemetry accounting.
     pub(crate) link_count: u64,
+    /// Pre-cached `Arc` carrying `rule_bit` for zero-alloc first-time attribute insertion.
+    pub(crate) emitted_bit_arc: ArcAnySendSync,
+    /// Pre-cached `Arc` carrying `rule_idx` for zero-alloc response/wire attribute insertion.
+    pub(crate) matched_rule_arc: ArcAnySendSync,
 }
 
 /// Segment-bounded prefix trie node mapping URL path segments to compiled rule indices.

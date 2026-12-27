@@ -21,7 +21,7 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
-/// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using 16-byte SIMD.
+/// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using overlapping-tail 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -30,59 +30,92 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 /// # Returns
 ///
 /// - `Option<usize>` - Byte offset of the first unsafe character, or `None` if all bytes are clean.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
-        let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
-        let v_pct: uint8x16_t = unsafe { vdupq_n_u8(ASCII_PERCENT) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let hit: uint8x16_t = unsafe {
-                vorrq_u8(
-                    vorrq_u8(vcltq_u8(chunk, v_sp), vcgeq_u8(chunk, v_del)),
-                    vceqq_u8(chunk, v_pct),
-                )
-            };
-            if unsafe { vmaxvq_u8(hit) } != 0 {
-                let nibbles: u64 = unsafe {
-                    vget_lane_u64(
-                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_sp: uint8x16_t = vdupq_n_u8(0x20);
+                let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+                let v_pct: uint8x16_t = vdupq_n_u8(ASCII_PERCENT);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vcltq_u8(chunk, v_sp), vcgeq_u8(chunk, v_del)),
+                        vceqq_u8(chunk, v_pct),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    i += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let hit_tail: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vcltq_u8(tail, v_sp), vcgeq_u8(tail, v_del)),
+                    vceqq_u8(tail, v_pct),
+                );
+                if vmaxvq_u8(hit_tail) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit_tail), 4)),
                         0,
-                    )
-                };
-                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
             }
-            i += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
-        let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
-        let v_hi: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x7E)) };
-        let v_pct: __m128i = unsafe { _mm_set1_epi8(ASCII_PERCENT as i8) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let biased: __m128i = unsafe { _mm_add_epi8(chunk, v_bias) };
-            let hit: __m128i = unsafe {
-                _mm_or_si128(
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+                let v_lo: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+                let v_hi: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x7E));
+                let v_pct: __m128i = _mm_set1_epi8(ASCII_PERCENT as i8);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let biased: __m128i = _mm_add_epi8(chunk, v_bias);
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmplt_epi8(biased, v_lo), _mm_cmpgt_epi8(biased, v_hi)),
+                        _mm_cmpeq_epi8(chunk, v_pct),
+                    );
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        return Some(i + (mask.trailing_zeros() as usize));
+                    }
+                    i += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let biased: __m128i = _mm_add_epi8(tail, v_bias);
+                let hit_tail: __m128i = _mm_or_si128(
                     _mm_or_si128(_mm_cmplt_epi8(biased, v_lo), _mm_cmpgt_epi8(biased, v_hi)),
-                    _mm_cmpeq_epi8(chunk, v_pct),
-                )
-            };
-            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
-            if mask != 0 {
-                return Some(i + (mask.trailing_zeros() as usize));
+                    _mm_cmpeq_epi8(tail, v_pct),
+                );
+                let mask: i32 = _mm_movemask_epi8(hit_tail);
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
-            i += 16;
         }
     }
+    let mut i: usize = 0;
     while i < len {
         let b: u8 = bytes[i];
         if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {

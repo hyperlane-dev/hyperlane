@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-deprecation"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9745 Deprecation, RFC 8594 Sunset, and RFC 8288 Link API lifecycle governance middleware plugin for Hyperlane with exact and segment-bounded prefix rules, HTTP method bitmasks, compile-time IMF-fixdate HTTP-date formatting, frozen HTTP/1.1 410 Gone wire responses with H2/H3 fallback, 16-byte NEON/SSE2/8-byte SWAR URL and header validation, 512-byte stack Link merging, dynamic per-request Context APIs, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "deprecation", "sunset", "rfc9745", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
