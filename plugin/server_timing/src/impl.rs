@@ -382,29 +382,38 @@ impl ServerTimingEngineInner {
             excluded_small,
             excluded_set,
             excluded_prefixes,
+            excluded_first_mask,
+            has_root_excluded,
             included_prefixes,
+            included_first_mask,
+            has_root_included,
             ..
         } = self;
         if !*has_path_filters {
             return true;
         }
-        if let Some(set) = excluded_set {
-            if set.contains(path) {
-                return false;
+        if path_mask_may_match(path, excluded_first_mask, *has_root_excluded) {
+            if let Some(set) = excluded_set {
+                if set.contains(path) {
+                    return false;
+                }
+            } else {
+                for item in excluded_small.iter() {
+                    if item.as_ref() == path {
+                        return false;
+                    }
+                }
             }
-        } else {
-            for item in excluded_small.iter() {
-                if item.as_ref() == path {
+            for prefix in excluded_prefixes.iter() {
+                if path_matches_prefix(path, prefix.as_ref()) {
                     return false;
                 }
             }
         }
-        for prefix in excluded_prefixes.iter() {
-            if path_matches_prefix(path, prefix.as_ref()) {
+        if !included_prefixes.is_empty() {
+            if !path_mask_may_match(path, included_first_mask, *has_root_included) {
                 return false;
             }
-        }
-        if !included_prefixes.is_empty() {
             for prefix in included_prefixes.iter() {
                 if path_matches_prefix(path, prefix.as_ref()) {
                     return true;
@@ -473,23 +482,12 @@ impl ServerTimingEngineInner {
         }
     }
 
-    /// Formats `Server-Timing` and stamps headers onto `ctx.response` using a zero-alloc 512B stack fast path.
+    /// Formats `Server-Timing` directly from the borrowed `Context` state without cloning `Vec<ServerTimingMetric>`, then stamps response headers.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active request/response context.
-    /// - `u64` - Total elapsed request duration in microseconds.
-    /// - `bool` - Whether `Server-Timing` emission is allowed for this request.
-    /// - `&[ServerTimingMetric]` - Recorded custom stage metrics.
-    /// - `usize` - Count of custom metrics dropped during request handling.
-    pub(crate) fn emit_for_timing(
-        &self,
-        ctx: &mut Context,
-        total_micros: u64,
-        allowed: bool,
-        metrics: &[ServerTimingMetric],
-        dropped_metrics: usize,
-    ) {
+    pub(crate) fn apply_response_zero_clone(&self, ctx: &mut Context) {
         let Self {
             include_total,
             total_metric_name,
@@ -502,6 +500,61 @@ impl ServerTimingEngineInner {
             telemetry,
             ..
         } = self;
+        let mut stack_buf: [MaybeUninit<u8>; STACK_HEADER_CAP] =
+            [MaybeUninit::uninit(); STACK_HEADER_CAP];
+        let mut heap_buf: Option<Vec<u8>> = None;
+        let mut stack_written: usize = 0;
+        let allowed: bool;
+        let metrics_len: usize;
+        let dropped_metrics: usize;
+        let should_emit_header: bool;
+        {
+            let Some(state) = find_timing_state_ref(ctx) else {
+                return;
+            };
+            allowed = state.allowed;
+            metrics_len = state.metrics.len();
+            dropped_metrics = state.dropped_metrics;
+            should_emit_header = allowed && (*include_total || metrics_len > 0);
+            if should_emit_header {
+                let total_micros: u64 = state.started_at.elapsed().as_micros() as u64;
+                let max_cap: usize = estimate_header_capacity(
+                    *include_total,
+                    total_metric_name.as_ref(),
+                    total_desc_suffix.as_deref(),
+                    &state.metrics,
+                );
+                if max_cap <= STACK_HEADER_CAP {
+                    let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+                    stack_written = unsafe {
+                        write_server_timing_header_raw(
+                            base,
+                            *include_total,
+                            total_metric_name.as_ref(),
+                            total_desc_suffix.as_deref(),
+                            total_micros,
+                            *precision_digits,
+                            &state.metrics,
+                        )
+                    };
+                } else {
+                    let mut buf: Vec<u8> = Vec::with_capacity(max_cap);
+                    unsafe {
+                        let n: usize = write_server_timing_header_raw(
+                            buf.as_mut_ptr(),
+                            *include_total,
+                            total_metric_name.as_ref(),
+                            total_desc_suffix.as_deref(),
+                            total_micros,
+                            *precision_digits,
+                            &state.metrics,
+                        );
+                        buf.set_len(n);
+                    }
+                    heap_buf = Some(buf);
+                }
+            }
+        }
         let stripe: &ServerTimingTelemetryStripe = &telemetry[current_telemetry_stripe()];
         if dropped_metrics > 0 {
             let _: u64 = stripe
@@ -514,33 +567,12 @@ impl ServerTimingEngineInner {
             }
             return;
         }
-        if !*include_total && metrics.is_empty() {
+        if !should_emit_header {
             self.maybe_emit_tao_only(ctx, stripe);
             return;
         }
-        let max_cap: usize = estimate_header_capacity(
-            *include_total,
-            total_metric_name.as_ref(),
-            total_desc_suffix.as_deref(),
-            metrics,
-        );
-        let tao_emitted: bool = if max_cap <= STACK_HEADER_CAP {
-            let mut stack_buf: [MaybeUninit<u8>; STACK_HEADER_CAP] =
-                [MaybeUninit::uninit(); STACK_HEADER_CAP];
-            let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
-            let written: usize = unsafe {
-                write_server_timing_header_raw(
-                    base,
-                    *include_total,
-                    total_metric_name.as_ref(),
-                    total_desc_suffix.as_deref(),
-                    total_micros,
-                    *precision_digits,
-                    metrics,
-                )
-            };
-            let formatted: &str =
-                unsafe { from_utf8_unchecked(from_raw_parts(base.cast_const(), written)) };
+        let tao_emitted: bool = if let Some(ref buf) = heap_buf {
+            let formatted: &str = unsafe { from_utf8_unchecked(buf.as_slice()) };
             stamp_response_headers(
                 ctx.get_mut_response(),
                 formatted,
@@ -549,21 +581,12 @@ impl ServerTimingEngineInner {
                 *skip_tao_if_present,
             )
         } else {
-            let mut heap_buf: Vec<u8> = Vec::with_capacity(max_cap);
-            let written: usize = unsafe {
-                let n: usize = write_server_timing_header_raw(
-                    heap_buf.as_mut_ptr(),
-                    *include_total,
-                    total_metric_name.as_ref(),
-                    total_desc_suffix.as_deref(),
-                    total_micros,
-                    *precision_digits,
-                    metrics,
-                );
-                heap_buf.set_len(n);
-                n
+            let formatted: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    stack_buf.as_ptr().cast::<u8>(),
+                    stack_written,
+                ))
             };
-            let formatted: &str = unsafe { from_utf8_unchecked(&heap_buf[..written]) };
             stamp_response_headers(
                 ctx.get_mut_response(),
                 formatted,
@@ -573,10 +596,10 @@ impl ServerTimingEngineInner {
             )
         };
         let _: u64 = stripe.headers_emitted.fetch_add(1, Ordering::Relaxed);
-        if !metrics.is_empty() {
+        if metrics_len > 0 {
             let _: u64 = stripe
                 .custom_metrics_emitted
-                .fetch_add(metrics.len() as u64, Ordering::Relaxed);
+                .fetch_add(metrics_len as u64, Ordering::Relaxed);
         }
         if tao_emitted {
             let _: u64 = stripe.tao_headers_emitted.fetch_add(1, Ordering::Relaxed);
@@ -667,6 +690,15 @@ impl ServerTimingEngine {
         for raw in config.get_excluded_paths() {
             excluded_paths.push(normalize_path(raw)?);
         }
+        let mut excluded_prefixes: Vec<Box<str>> =
+            Vec::with_capacity(config.get_excluded_prefixes().len());
+        for raw in config.get_excluded_prefixes() {
+            excluded_prefixes.push(normalize_path(raw)?);
+        }
+        let (excluded_first_mask, has_root_excluded): ([u64; 4], bool) =
+            build_path_first_mask(&excluded_paths, &excluded_prefixes);
+        let (included_first_mask, has_root_included): ([u64; 4], bool) =
+            build_path_first_mask(&included_prefixes, &[]);
         let (excluded_small, excluded_set): (Box<[Box<str>]>, Option<HashSetXxHash3_64<String>>) =
             if excluded_paths.len() > EXACT_EXEMPT_HASH_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -678,11 +710,6 @@ impl ServerTimingEngine {
             } else {
                 (excluded_paths.into_boxed_slice(), None)
             };
-        let mut excluded_prefixes: Vec<Box<str>> =
-            Vec::with_capacity(config.get_excluded_prefixes().len());
-        for raw in config.get_excluded_prefixes() {
-            excluded_prefixes.push(normalize_path(raw)?);
-        }
         let has_path_filters: bool = !included_prefixes.is_empty()
             || !excluded_small.is_empty()
             || excluded_set.is_some()
@@ -704,9 +731,13 @@ impl ServerTimingEngine {
                 opt_in_header,
                 opt_in_value,
                 included_prefixes: included_prefixes.into_boxed_slice(),
+                included_first_mask,
+                has_root_included,
                 excluded_small,
                 excluded_set,
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
+                excluded_first_mask,
+                has_root_excluded,
                 has_path_filters,
                 telemetry,
             }),
@@ -754,28 +785,7 @@ impl ServerTimingEngine {
         if !inner.enabled {
             return;
         }
-        let (total_micros, allowed, metrics, dropped_metrics): (
-            u64,
-            bool,
-            Vec<ServerTimingMetric>,
-            usize,
-        ) = match find_timing_state_ref(ctx) {
-            Some(state) => {
-                let elapsed_us: u64 = state.started_at.elapsed().as_micros() as u64;
-                if state.metrics.is_empty() {
-                    (elapsed_us, state.allowed, Vec::new(), state.dropped_metrics)
-                } else {
-                    (
-                        elapsed_us,
-                        state.allowed,
-                        state.metrics.clone(),
-                        state.dropped_metrics,
-                    )
-                }
-            }
-            None => return,
-        };
-        inner.emit_for_timing(ctx, total_micros, allowed, &metrics, dropped_metrics);
+        inner.apply_response_zero_clone(ctx);
     }
 
     /// Formats a standalone `Server-Timing` header string for `total_micros` and `metrics` using this engine's formatting rules.

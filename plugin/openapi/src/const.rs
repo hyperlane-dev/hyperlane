@@ -95,3 +95,12 @@ pub(crate) const BYTE_GT: u8 = b'>';
 
 /// ASCII single-quote byte escaped in HTML.
 pub(crate) const BYTE_APOS: u8 = b'\'';
+
+/// Maximum bucket capacity scanned linearly to avoid SipHash on small header/attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// SWAR broadcast of `0x01` per byte for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane mask (`0x80` per byte) for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;

@@ -41,6 +41,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufWriter, Stdout, Write, stdout},
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{

@@ -573,7 +573,7 @@ impl LoggerPlugin {
     pub(crate) fn put_started_at(ctx: &mut Context, started: Instant) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if !attrs.is_empty() {
-            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
                 let mut found: Option<&mut ArcAnySendSync> = None;
                 for (k, v) in attrs.iter_mut() {
                     if k == ATTRIBUTE_STARTED_AT_MAP_KEY {
@@ -650,6 +650,20 @@ impl LoggerPlugin {
         let Some(custom_sink) = sink else {
             return;
         };
+        let mut stack_buf: [MaybeUninit<u8>; ACCESS_LOG_STACK_CAP] =
+            [MaybeUninit::uninit(); ACCESS_LOG_STACK_CAP];
+        if let Some(line_str) = format_http_access_stack(
+            format,
+            method,
+            path,
+            status,
+            elapsed,
+            target,
+            &mut stack_buf,
+        ) {
+            custom_sink.write_record(LevelFilter::Info, line_str);
+            return;
+        }
         let dispatched: bool = LOG_LINE_BUF
             .try_with(|cell: &RefCell<String>| {
                 if let Ok(mut buf) = cell.try_borrow_mut() {

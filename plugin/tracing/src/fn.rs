@@ -1,91 +1,146 @@
 use super::*;
 
-/// Validates 48 contiguous traceparent bytes (32B trace ID + `'-'` + 16B span ID) for lowercase hex and non-zero IDs.
+/// Validates and lowercases 48 W3C `traceparent` hex bytes (32B trace ID + 16B parent span ID) in a single SIMD pass.
 ///
-/// Uses 16-byte NEON/SSE2 SIMD on `aarch64`/`x86_64` to validate 16 hex digits per vector operation.
+/// Handles both lowercase and uppercase hexadecimal digits without scalar fallback on `aarch64` and `x86_64`.
 ///
 /// # Arguments
 ///
 /// - `&[u8; TRACEPARENT_LEN]` - Full 55-byte `traceparent` buffer.
+/// - `&mut [MaybeUninit<u8>; 32]` - Output buffer receiving the 32 lowercased hex trace ID bytes.
+/// - `&mut [MaybeUninit<u8>; 16]` - Output buffer receiving the 16 lowercased hex parent span ID bytes.
 ///
 /// # Returns
 ///
-/// - `Option<bool>` - `Some(true)` if valid lowercase hex and non-zero, `Some(false)` if lowercase hex with an all-zero ID, or `None` if uppercase/invalid hex requires scalar fallback.
-#[inline(always)]
-pub(crate) fn check_traceparent_lower_hex_simd(bytes: &[u8; TRACEPARENT_LEN]) -> Option<bool> {
+/// - `bool` - `true` when all 48 bytes are valid hex and neither trace ID nor parent span ID is all-zero.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_traceparent_hex_into(
+    bytes: &[u8; TRACEPARENT_LEN],
+    out_trace: &mut [MaybeUninit<u8>; 32],
+    out_parent: &mut [MaybeUninit<u8>; 16],
+) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         let ptr: *const u8 = bytes.as_ptr();
+        let dst_t: *mut u8 = out_trace.as_mut_ptr().cast::<u8>();
+        let dst_p: *mut u8 = out_parent.as_mut_ptr().cast::<u8>();
         unsafe {
             let v_0: uint8x16_t = vdupq_n_u8(BYTE_ZERO);
             let v_a: uint8x16_t = vdupq_n_u8(b'a');
             let v_10: uint8x16_t = vdupq_n_u8(10);
             let v_6: uint8x16_t = vdupq_n_u8(6);
+            let v_20: uint8x16_t = vdupq_n_u8(0x20);
             let t0: uint8x16_t = vld1q_u8(ptr.add(3));
             let t1: uint8x16_t = vld1q_u8(ptr.add(19));
             let p0: uint8x16_t = vld1q_u8(ptr.add(36));
-            let ok0: uint8x16_t = vorrq_u8(
-                vcltq_u8(vsubq_u8(t0, v_0), v_10),
-                vcltq_u8(vsubq_u8(t0, v_a), v_6),
-            );
-            let ok1: uint8x16_t = vorrq_u8(
-                vcltq_u8(vsubq_u8(t1, v_0), v_10),
-                vcltq_u8(vsubq_u8(t1, v_a), v_6),
-            );
-            let ok2: uint8x16_t = vorrq_u8(
-                vcltq_u8(vsubq_u8(p0, v_0), v_10),
-                vcltq_u8(vsubq_u8(p0, v_a), v_6),
-            );
-            if vminvq_u8(ok0) == 0 || vminvq_u8(ok1) == 0 || vminvq_u8(ok2) == 0 {
-                return None;
+            let a0: uint8x16_t = vcltq_u8(vsubq_u8(vorrq_u8(t0, v_20), v_a), v_6);
+            let a1: uint8x16_t = vcltq_u8(vsubq_u8(vorrq_u8(t1, v_20), v_a), v_6);
+            let a2: uint8x16_t = vcltq_u8(vsubq_u8(vorrq_u8(p0, v_20), v_a), v_6);
+            let ok0: uint8x16_t = vorrq_u8(vcltq_u8(vsubq_u8(t0, v_0), v_10), a0);
+            let ok1: uint8x16_t = vorrq_u8(vcltq_u8(vsubq_u8(t1, v_0), v_10), a1);
+            let ok2: uint8x16_t = vorrq_u8(vcltq_u8(vsubq_u8(p0, v_0), v_10), a2);
+            if vminvq_u8(vandq_u8(vandq_u8(ok0, ok1), ok2)) == 0 {
+                return false;
             }
-            let t0_zero: uint8x16_t = vceqq_u8(t0, v_0);
-            let t1_zero: uint8x16_t = vceqq_u8(t1, v_0);
-            let p0_zero: uint8x16_t = vceqq_u8(p0, v_0);
-            let trace_all_zero: bool = vminvq_u8(t0_zero) != 0 && vminvq_u8(t1_zero) != 0;
-            let parent_all_zero: bool = vminvq_u8(p0_zero) != 0;
-            Some(!trace_all_zero && !parent_all_zero)
+            let trace_zero: uint8x16_t = vandq_u8(vceqq_u8(t0, v_0), vceqq_u8(t1, v_0));
+            let parent_zero: uint8x16_t = vceqq_u8(p0, v_0);
+            if vminvq_u8(trace_zero) != 0 || vminvq_u8(parent_zero) != 0 {
+                return false;
+            }
+            vst1q_u8(dst_t, vorrq_u8(t0, vandq_u8(a0, v_20)));
+            vst1q_u8(dst_t.add(16), vorrq_u8(t1, vandq_u8(a1, v_20)));
+            vst1q_u8(dst_p, vorrq_u8(p0, vandq_u8(a2, v_20)));
+            true
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         let ptr: *const u8 = bytes.as_ptr();
+        let dst_t: *mut u8 = out_trace.as_mut_ptr().cast::<u8>();
+        let dst_p: *mut u8 = out_parent.as_mut_ptr().cast::<u8>();
         unsafe {
             let v_0: __m128i = _mm_set1_epi8(BYTE_ZERO as i8);
             let v_a: __m128i = _mm_set1_epi8(b'a' as i8);
+            let v_20: __m128i = _mm_set1_epi8(0x20);
             let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
             let v_10: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(10));
             let v_6: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(6));
             let t0: __m128i = _mm_loadu_si128(ptr.add(3).cast::<__m128i>());
             let t1: __m128i = _mm_loadu_si128(ptr.add(19).cast::<__m128i>());
             let p0: __m128i = _mm_loadu_si128(ptr.add(36).cast::<__m128i>());
-            let m0: i32 = _mm_movemask_epi8(_mm_or_si128(
+            let a0: __m128i = _mm_cmplt_epi8(
+                _mm_add_epi8(_mm_sub_epi8(_mm_or_si128(t0, v_20), v_a), v_bias),
+                v_6,
+            );
+            let a1: __m128i = _mm_cmplt_epi8(
+                _mm_add_epi8(_mm_sub_epi8(_mm_or_si128(t1, v_20), v_a), v_bias),
+                v_6,
+            );
+            let a2: __m128i = _mm_cmplt_epi8(
+                _mm_add_epi8(_mm_sub_epi8(_mm_or_si128(p0, v_20), v_a), v_bias),
+                v_6,
+            );
+            let ok0: __m128i = _mm_or_si128(
                 _mm_cmplt_epi8(_mm_add_epi8(_mm_sub_epi8(t0, v_0), v_bias), v_10),
-                _mm_cmplt_epi8(_mm_add_epi8(_mm_sub_epi8(t0, v_a), v_bias), v_6),
-            ));
-            let m1: i32 = _mm_movemask_epi8(_mm_or_si128(
+                a0,
+            );
+            let ok1: __m128i = _mm_or_si128(
                 _mm_cmplt_epi8(_mm_add_epi8(_mm_sub_epi8(t1, v_0), v_bias), v_10),
-                _mm_cmplt_epi8(_mm_add_epi8(_mm_sub_epi8(t1, v_a), v_bias), v_6),
-            ));
-            let m2: i32 = _mm_movemask_epi8(_mm_or_si128(
+                a1,
+            );
+            let ok2: __m128i = _mm_or_si128(
                 _mm_cmplt_epi8(_mm_add_epi8(_mm_sub_epi8(p0, v_0), v_bias), v_10),
-                _mm_cmplt_epi8(_mm_add_epi8(_mm_sub_epi8(p0, v_a), v_bias), v_6),
-            ));
-            if (m0 & m1 & m2) != 0xFFFF {
-                return None;
+                a2,
+            );
+            if _mm_movemask_epi8(_mm_and_si128(_mm_and_si128(ok0, ok1), ok2)) != 0xFFFF {
+                return false;
             }
-            let tz0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(t0, v_0));
-            let tz1: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(t1, v_0));
-            let pz0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(p0, v_0));
-            let trace_all_zero: bool = tz0 == 0xFFFF && tz1 == 0xFFFF;
-            let parent_all_zero: bool = pz0 == 0xFFFF;
-            Some(!trace_all_zero && !parent_all_zero)
+            let trace_zero: __m128i =
+                _mm_and_si128(_mm_cmpeq_epi8(t0, v_0), _mm_cmpeq_epi8(t1, v_0));
+            let parent_zero: __m128i = _mm_cmpeq_epi8(p0, v_0);
+            if _mm_movemask_epi8(trace_zero) == 0xFFFF || _mm_movemask_epi8(parent_zero) == 0xFFFF {
+                return false;
+            }
+            _mm_storeu_si128(
+                dst_t.cast::<__m128i>(),
+                _mm_or_si128(t0, _mm_and_si128(a0, v_20)),
+            );
+            _mm_storeu_si128(
+                dst_t.add(16).cast::<__m128i>(),
+                _mm_or_si128(t1, _mm_and_si128(a1, v_20)),
+            );
+            _mm_storeu_si128(
+                dst_p.cast::<__m128i>(),
+                _mm_or_si128(p0, _mm_and_si128(a2, v_20)),
+            );
+            true
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let _: &[u8; TRACEPARENT_LEN] = bytes;
-        None
+        let mut invalid: u8 = 0;
+        let mut trace_nonzero: u8 = 0;
+        let mut idx: usize = 0;
+        while idx < 32 {
+            let raw: u8 = bytes[3 + idx];
+            let nibble: u8 = HEX_DECODE_TABLE[raw as usize];
+            invalid |= nibble;
+            trace_nonzero |= nibble;
+            out_trace[idx].write(raw | ((raw & 0x40) >> 1));
+            idx += 1;
+        }
+        let mut parent_nonzero: u8 = 0;
+        let mut pidx: usize = 0;
+        while pidx < 16 {
+            let raw: u8 = bytes[36 + pidx];
+            let nibble: u8 = HEX_DECODE_TABLE[raw as usize];
+            invalid |= nibble;
+            parent_nonzero |= nibble;
+            out_parent[pidx].write(raw | ((raw & 0x40) >> 1));
+            pidx += 1;
+        }
+        (invalid & 0x80) == 0 && trace_nonzero != 0 && parent_nonzero != 0
     }
 }
 
@@ -123,61 +178,141 @@ pub(crate) fn process_trace_seed() -> u64 {
     })
 }
 
-/// Formats a 64-bit value into 16 lowercase hexadecimal ASCII bytes without bounds checks.
+/// Formats a 64-bit value into 16 lowercase hexadecimal ASCII bytes using NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
 /// - `u64` - 64-bit word.
 /// - `&mut [u8; 16]` - Fixed-size 16-byte destination buffer.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8; 16]) {
     let bytes: [u8; 8] = word.to_be_bytes();
-    let p0: [u8; 2] = HEX_ENCODE_PAIRS[bytes[0] as usize];
-    let p1: [u8; 2] = HEX_ENCODE_PAIRS[bytes[1] as usize];
-    let p2: [u8; 2] = HEX_ENCODE_PAIRS[bytes[2] as usize];
-    let p3: [u8; 2] = HEX_ENCODE_PAIRS[bytes[3] as usize];
-    let p4: [u8; 2] = HEX_ENCODE_PAIRS[bytes[4] as usize];
-    let p5: [u8; 2] = HEX_ENCODE_PAIRS[bytes[5] as usize];
-    let p6: [u8; 2] = HEX_ENCODE_PAIRS[bytes[6] as usize];
-    let p7: [u8; 2] = HEX_ENCODE_PAIRS[bytes[7] as usize];
-    dst[0] = p0[0];
-    dst[1] = p0[1];
-    dst[2] = p1[0];
-    dst[3] = p1[1];
-    dst[4] = p2[0];
-    dst[5] = p2[1];
-    dst[6] = p3[0];
-    dst[7] = p3[1];
-    dst[8] = p4[0];
-    dst[9] = p4[1];
-    dst[10] = p5[0];
-    dst[11] = p5[1];
-    dst[12] = p6[0];
-    dst[13] = p6[1];
-    dst[14] = p7[0];
-    dst[15] = p7[1];
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let raw: uint8x16_t = vcombine_u8(vld1_u8(bytes.as_ptr()), vdup_n_u8(0));
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_LUT_NEON.as_ptr());
+        let mask: uint8x16_t = vdupq_n_u8(0x0F);
+        let hi: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(raw));
+        let lo: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(raw, mask));
+        vst1q_u8(dst.as_mut_ptr(), vzip1q_u8(hi, lo));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let raw: __m128i = _mm_loadl_epi64(bytes.as_ptr().cast::<__m128i>());
+        let mask: __m128i = _mm_set1_epi8(0x0F);
+        let v_zero: __m128i = _mm_set1_epi8(BYTE_ZERO as i8);
+        let v_nine: __m128i = _mm_set1_epi8(9);
+        let v_adj: __m128i = _mm_set1_epi8((b'a' - BYTE_ZERO - 10) as i8);
+        let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+        let lo_n: __m128i = _mm_and_si128(raw, mask);
+        let hi_a: __m128i = _mm_add_epi8(
+            _mm_add_epi8(hi_n, v_zero),
+            _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_adj),
+        );
+        let lo_a: __m128i = _mm_add_epi8(
+            _mm_add_epi8(lo_n, v_zero),
+            _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_adj),
+        );
+        _mm_storeu_si128(
+            dst.as_mut_ptr().cast::<__m128i>(),
+            _mm_unpacklo_epi8(hi_a, lo_a),
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let p0: [u8; 2] = HEX_ENCODE_PAIRS[bytes[0] as usize];
+        let p1: [u8; 2] = HEX_ENCODE_PAIRS[bytes[1] as usize];
+        let p2: [u8; 2] = HEX_ENCODE_PAIRS[bytes[2] as usize];
+        let p3: [u8; 2] = HEX_ENCODE_PAIRS[bytes[3] as usize];
+        let p4: [u8; 2] = HEX_ENCODE_PAIRS[bytes[4] as usize];
+        let p5: [u8; 2] = HEX_ENCODE_PAIRS[bytes[5] as usize];
+        let p6: [u8; 2] = HEX_ENCODE_PAIRS[bytes[6] as usize];
+        let p7: [u8; 2] = HEX_ENCODE_PAIRS[bytes[7] as usize];
+        dst[0] = p0[0];
+        dst[1] = p0[1];
+        dst[2] = p1[0];
+        dst[3] = p1[1];
+        dst[4] = p2[0];
+        dst[5] = p2[1];
+        dst[6] = p3[0];
+        dst[7] = p3[1];
+        dst[8] = p4[0];
+        dst[9] = p4[1];
+        dst[10] = p5[0];
+        dst[11] = p5[1];
+        dst[12] = p6[0];
+        dst[13] = p6[1];
+        dst[14] = p7[0];
+        dst[15] = p7[1];
+    }
 }
 
-/// Formats two 64-bit words into 32 lowercase hexadecimal ASCII bytes without bounds checks.
+/// Formats two 64-bit words into 32 lowercase hexadecimal ASCII bytes using NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
 /// - `u64` - Upper 64-bit word.
 /// - `u64` - Lower 64-bit word.
 /// - `&mut [u8; 32]` - Fixed-size 32-byte destination buffer.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn write_hex_u128(hi: u64, lo: u64, dst: &mut [u8; 32]) {
-    let hi_bytes: [u8; 8] = hi.to_be_bytes();
-    let lo_bytes: [u8; 8] = lo.to_be_bytes();
-    let mut i: usize = 0;
-    while i < 8 {
-        let hp: [u8; 2] = HEX_ENCODE_PAIRS[hi_bytes[i] as usize];
-        let lp: [u8; 2] = HEX_ENCODE_PAIRS[lo_bytes[i] as usize];
-        dst[i * 2] = hp[0];
-        dst[i * 2 + 1] = hp[1];
-        dst[16 + i * 2] = lp[0];
-        dst[16 + i * 2 + 1] = lp[1];
-        i += 1;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let bytes: [u8; 16] = ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes();
+        unsafe {
+            let raw: uint8x16_t = vld1q_u8(bytes.as_ptr());
+            let lut: uint8x16_t = vld1q_u8(HEX_LOWER_LUT_NEON.as_ptr());
+            let mask: uint8x16_t = vdupq_n_u8(0x0F);
+            let hi_h: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(raw));
+            let lo_h: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(raw, mask));
+            let out_ptr: *mut u8 = dst.as_mut_ptr();
+            vst1q_u8(out_ptr, vzip1q_u8(hi_h, lo_h));
+            vst1q_u8(out_ptr.add(16), vzip2q_u8(hi_h, lo_h));
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let bytes: [u8; 16] = ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes();
+        unsafe {
+            let raw: __m128i = _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>());
+            let mask: __m128i = _mm_set1_epi8(0x0F);
+            let v_zero: __m128i = _mm_set1_epi8(BYTE_ZERO as i8);
+            let v_nine: __m128i = _mm_set1_epi8(9);
+            let v_adj: __m128i = _mm_set1_epi8((b'a' - BYTE_ZERO - 10) as i8);
+            let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            let lo_n: __m128i = _mm_and_si128(raw, mask);
+            let hi_a: __m128i = _mm_add_epi8(
+                _mm_add_epi8(hi_n, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_adj),
+            );
+            let lo_a: __m128i = _mm_add_epi8(
+                _mm_add_epi8(lo_n, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_adj),
+            );
+            let out_ptr: *mut u8 = dst.as_mut_ptr();
+            _mm_storeu_si128(out_ptr.cast::<__m128i>(), _mm_unpacklo_epi8(hi_a, lo_a));
+            _mm_storeu_si128(
+                out_ptr.add(16).cast::<__m128i>(),
+                _mm_unpackhi_epi8(hi_a, lo_a),
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let hi_bytes: [u8; 8] = hi.to_be_bytes();
+        let lo_bytes: [u8; 8] = lo.to_be_bytes();
+        let mut i: usize = 0;
+        while i < 8 {
+            let hp: [u8; 2] = HEX_ENCODE_PAIRS[hi_bytes[i] as usize];
+            let lp: [u8; 2] = HEX_ENCODE_PAIRS[lo_bytes[i] as usize];
+            dst[i * 2] = hp[0];
+            dst[i * 2 + 1] = hp[1];
+            dst[16 + i * 2] = lp[0];
+            dst[16 + i * 2 + 1] = lp[1];
+            i += 1;
+        }
     }
 }
 
@@ -308,61 +443,23 @@ pub(crate) fn parse_traceparent_stack(header: &str) -> Option<([u8; 32], [u8; 16
     let ver_lo: u8 = HEX_DECODE_TABLE[bytes[1] as usize];
     let flags_hi: u8 = HEX_DECODE_TABLE[bytes[53] as usize];
     let flags_lo: u8 = HEX_DECODE_TABLE[bytes[54] as usize];
-    let mut invalid: u8 = (ver_hi | ver_lo) | (flags_hi | flags_lo);
+    let invalid: u8 = (ver_hi | ver_lo) | (flags_hi | flags_lo);
     let version: u8 = ((ver_hi & 0x0F) << 4) | (ver_lo & 0x0F);
     if (invalid & 0x80) != 0 || version == TRACEPARENT_INVALID_VERSION {
         return None;
     }
-    if let Some(valid_nonzero) = check_traceparent_lower_hex_simd(bytes) {
-        if !valid_nonzero {
-            return None;
-        }
-        let mut trace_id: [MaybeUninit<u8>; 32] = [MaybeUninit::uninit(); 32];
-        let mut parent_id: [MaybeUninit<u8>; 16] = [MaybeUninit::uninit(); 16];
-        let (tid, pid): ([u8; 32], [u8; 16]) = unsafe {
-            ptr::copy_nonoverlapping(
-                bytes.as_ptr().add(3),
-                trace_id.as_mut_ptr().cast::<u8>(),
-                32,
-            );
-            ptr::copy_nonoverlapping(
-                bytes.as_ptr().add(36),
-                parent_id.as_mut_ptr().cast::<u8>(),
-                16,
-            );
-            (
-                trace_id.as_ptr().cast::<[u8; 32]>().read(),
-                parent_id.as_ptr().cast::<[u8; 16]>().read(),
-            )
-        };
-        return Some((tid, pid, (flags_lo & 0x01) != 0));
-    }
-    let mut trace_id: [u8; 32] = [0u8; 32];
-    let mut trace_nonzero: u8 = 0;
-    let mut idx: usize = 0;
-    while idx < 32 {
-        let raw: u8 = bytes[3 + idx];
-        let nibble: u8 = HEX_DECODE_TABLE[raw as usize];
-        invalid |= nibble;
-        trace_nonzero |= nibble;
-        trace_id[idx] = raw | ((raw & 0x40) >> 1);
-        idx += 1;
-    }
-    let mut parent_id: [u8; 16] = [0u8; 16];
-    let mut parent_nonzero: u8 = 0;
-    let mut pidx: usize = 0;
-    while pidx < 16 {
-        let raw: u8 = bytes[36 + pidx];
-        let nibble: u8 = HEX_DECODE_TABLE[raw as usize];
-        invalid |= nibble;
-        parent_nonzero |= nibble;
-        parent_id[pidx] = raw | ((raw & 0x40) >> 1);
-        pidx += 1;
-    }
-    if (invalid & 0x80) != 0 || trace_nonzero == 0 || parent_nonzero == 0 {
+    let mut trace_id: [MaybeUninit<u8>; 32] = [MaybeUninit::uninit(); 32];
+    let mut parent_id: [MaybeUninit<u8>; 16] = [MaybeUninit::uninit(); 16];
+    if !parse_traceparent_hex_into(bytes, &mut trace_id, &mut parent_id) {
         return None;
     }
-    Some((trace_id, parent_id, (flags_lo & 0x01) != 0))
+    let (tid, pid): ([u8; 32], [u8; 16]) = unsafe {
+        (
+            trace_id.as_ptr().cast::<[u8; 32]>().read(),
+            parent_id.as_ptr().cast::<[u8; 16]>().read(),
+        )
+    };
+    Some((tid, pid, (flags_lo & 0x01) != 0))
 }
 
 /// Formats fixed-size ASCII hex trace and span identifiers into an uninitialized 55-byte W3C `traceparent` stack buffer.
@@ -462,45 +559,63 @@ pub(crate) fn format_server_timing_stack<'a>(
 ) -> Option<&'a str> {
     let centi_ms: u64 = duration_us.saturating_add(5) / 10;
     let whole_ms: u64 = centi_ms / 100;
-    let frac: usize = (centi_ms % 100) as usize;
+    let frac: usize = (centi_ms - whole_ms * 100) as usize;
+    let prefix: &[u8] = SERVER_TIMING_DUR_PREFIX.as_bytes();
+    let frac_pair: [u8; 2] = DEC_DIGITS_LUT[frac];
+    if whole_ms < 100 {
+        let whole_len: usize = if whole_ms < 10 { 1 } else { 2 };
+        let total: usize = label.len() + prefix.len() + whole_len + 3;
+        if total > SERVER_TIMING_STACK_CAP {
+            return None;
+        }
+        let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let mut pos: usize = 0;
+            ptr::copy_nonoverlapping(label.as_ptr(), dst, label.len());
+            pos += label.len();
+            ptr::copy_nonoverlapping(prefix.as_ptr(), dst.add(pos), prefix.len());
+            pos += prefix.len();
+            if whole_ms < 10 {
+                dst.add(pos).write(BYTE_ZERO + (whole_ms as u8));
+                pos += 1;
+            } else {
+                let pair: [u8; 2] = DEC_DIGITS_LUT[whole_ms as usize];
+                dst.add(pos).write(pair[0]);
+                dst.add(pos + 1).write(pair[1]);
+                pos += 2;
+            }
+            dst.add(pos).write(BYTE_DOT);
+            dst.add(pos + 1).write(frac_pair[0]);
+            dst.add(pos + 2).write(frac_pair[1]);
+            return Some(from_utf8_unchecked(from_raw_parts(dst.cast_const(), total)));
+        }
+    }
     let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut dpos: usize = digits.len();
-    if whole_ms < 10 {
-        dpos -= 1;
-        digits[dpos].write(BYTE_ZERO + (whole_ms as u8));
-    } else if whole_ms < 100 {
-        let pair: [u8; 2] = DEC_DIGITS_LUT[whole_ms as usize];
+    let mut n: u64 = whole_ms;
+    while n >= 100 {
+        let pair: [u8; 2] = DEC_DIGITS_LUT[(n % 100) as usize];
+        dpos -= 2;
+        digits[dpos].write(pair[0]);
+        digits[dpos + 1].write(pair[1]);
+        n /= 100;
+    }
+    if n >= 10 {
+        let pair: [u8; 2] = DEC_DIGITS_LUT[n as usize];
         dpos -= 2;
         digits[dpos].write(pair[0]);
         digits[dpos + 1].write(pair[1]);
     } else {
-        let mut n: u64 = whole_ms;
-        while n >= 100 {
-            let pair: [u8; 2] = DEC_DIGITS_LUT[(n % 100) as usize];
-            dpos -= 2;
-            digits[dpos].write(pair[0]);
-            digits[dpos + 1].write(pair[1]);
-            n /= 100;
-        }
-        if n >= 10 {
-            let pair: [u8; 2] = DEC_DIGITS_LUT[n as usize];
-            dpos -= 2;
-            digits[dpos].write(pair[0]);
-            digits[dpos + 1].write(pair[1]);
-        } else {
-            dpos -= 1;
-            digits[dpos].write(BYTE_ZERO + (n as u8));
-        }
+        dpos -= 1;
+        digits[dpos].write(BYTE_ZERO + (n as u8));
     }
     let whole_slice: &[u8] =
         unsafe { from_raw_parts(digits.as_ptr().add(dpos).cast::<u8>(), digits.len() - dpos) };
-    let prefix: &[u8] = SERVER_TIMING_DUR_PREFIX.as_bytes();
     let total: usize = label.len() + prefix.len() + whole_slice.len() + 3;
     if total > SERVER_TIMING_STACK_CAP {
         return None;
     }
     let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
-    let frac_pair: [u8; 2] = DEC_DIGITS_LUT[frac];
     unsafe {
         let mut pos: usize = 0;
         ptr::copy_nonoverlapping(label.as_ptr(), dst.add(pos), label.len());
@@ -525,14 +640,15 @@ pub(crate) fn format_server_timing_stack<'a>(
 /// # Returns
 ///
 /// - `(Option<&'a str>, Option<&'a str>, Option<&'a str>)` - `(traceparent, tracestate, x_request_id)`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn extract_trace_headers<'a>(
     headers: &'a RequestHeaders,
 ) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
     if headers.is_empty() {
         return (None, None, None);
     }
-    if headers.len() <= 4 && headers.capacity() <= 8 {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut traceparent: Option<&'a str> = None;
         let mut tracestate: Option<&'a str> = None;
         let mut request_id: Option<&'a str> = None;
@@ -661,7 +777,7 @@ pub(crate) fn check_resp_headers_present(
     if headers.is_empty() {
         return (false, false);
     }
-    if headers.capacity() <= 7 {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut has_tp: bool = false;
         let mut has_req: bool = false;
         for k in headers.keys() {
@@ -678,7 +794,7 @@ pub(crate) fn check_resp_headers_present(
     (has_tp, has_req)
 }
 
-/// Validates that an HTTP header value contains no forbidden control bytes (`CR`, `LF`, `NUL`, `DEL`, or non-HTAB CTL).
+/// Validates that an HTTP header value contains no forbidden control bytes (`CR`, `LF`, `NUL`, `DEL`, or non-HTAB CTL) using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -690,28 +806,78 @@ pub(crate) fn check_resp_headers_present(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_wire_safe_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b: u8| (b >= 0x20 || b == b'\t') && b != 0x7F)
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_sp: uint8x16_t = vdupq_n_u8(0x20);
+            let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
+            let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let low: uint8x16_t = vbicq_u8(vcltq_u8(chunk, v_sp), vceqq_u8(chunk, v_tab));
+                if vmaxvq_u8(vorrq_u8(low, vceqq_u8(chunk, v_del))) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let low: uint8x16_t = vbicq_u8(vcltq_u8(tail, v_sp), vceqq_u8(tail, v_tab));
+            return vmaxvq_u8(vorrq_u8(low, vceqq_u8(tail, v_del))) == 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+            let v_lo: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+            let v_tab: __m128i = _mm_set1_epi8(b'\t' as i8);
+            let v_del: __m128i = _mm_set1_epi8(0x7F);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let low: __m128i = _mm_andnot_si128(
+                    _mm_cmpeq_epi8(chunk, v_tab),
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_lo),
+                );
+                if _mm_movemask_epi8(_mm_or_si128(low, _mm_cmpeq_epi8(chunk, v_del))) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let low: __m128i = _mm_andnot_si128(
+                _mm_cmpeq_epi8(tail, v_tab),
+                _mm_cmplt_epi8(_mm_add_epi8(tail, v_bias), v_lo),
+            );
+            return _mm_movemask_epi8(_mm_or_si128(low, _mm_cmpeq_epi8(tail, v_del))) == 0;
+        }
+    }
+    bytes
+        .iter()
+        .all(|&b: &u8| (b >= 0x20 || b == b'\t') && b != 0x7F)
 }
 
-/// Sets a response header reusing any existing `String` buffer in place and bypassing SipHash on small maps.
-///
-/// Rejects header values containing forbidden control bytes identically to [`Response::set_header`].
+/// Sets a pre-validated wire-safe response header reusing any existing `String` buffer in place.
 ///
 /// # Arguments
 ///
 /// - `&mut ResponseHeaders` - Mutable response header map.
 /// - `&str` - Header name key.
-/// - `&str` - Header value to set.
+/// - `&str` - Guaranteed wire-safe header value to set.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    if !is_wire_safe_header_value(value) {
-        return;
-    }
+pub(crate) fn set_resp_header_reuse_trusted(
+    headers: &mut ResponseHeaders,
+    name: &str,
+    value: &str,
+) {
     if !headers.is_empty() {
-        let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= 7 {
+        let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
             let mut found: Option<&mut VecDeque<String>> = None;
             for (k, v) in headers.iter_mut() {
                 if k.as_str() == name {
@@ -736,6 +902,24 @@ pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, name: &str, v
     let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
     deque.push_back(value.to_owned());
     let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+}
+
+/// Sets a response header reusing any existing `String` buffer in place and bypassing SipHash on small maps.
+///
+/// Rejects header values containing forbidden control bytes identically to [`Response::set_header`].
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable response header map.
+/// - `&str` - Header name key.
+/// - `&str` - Header value to set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    if !is_wire_safe_header_value(value) {
+        return;
+    }
+    set_resp_header_reuse_trusted(headers, name, value);
 }
 
 /// Copies `src` into `dst` reusing `dst`'s existing heap allocation whenever possible.

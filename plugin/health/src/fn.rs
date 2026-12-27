@@ -106,6 +106,36 @@ pub(crate) fn find_json_escape_simd(bytes: &[u8]) -> Option<usize> {
             }
         }
     }
+    if len >= 8 {
+        let w0: u64 = u64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1: u64 = u64::from_ne_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        let q0: u64 = w0 ^ SWAR_QUOTE;
+        let bs0: u64 = w0 ^ SWAR_BACKSLASH;
+        let bad0: u64 = ((w0 & SWAR_HIGH_BITS)
+            | (w0.wrapping_sub(SWAR_SPACE) & !w0 & SWAR_HIGH_BITS))
+            | ((q0.wrapping_sub(SWAR_ONES) & !q0 & SWAR_HIGH_BITS)
+                | (bs0.wrapping_sub(SWAR_ONES) & !bs0 & SWAR_HIGH_BITS));
+        let q1: u64 = w1 ^ SWAR_QUOTE;
+        let bs1: u64 = w1 ^ SWAR_BACKSLASH;
+        let bad1: u64 = ((w1 & SWAR_HIGH_BITS)
+            | (w1.wrapping_sub(SWAR_SPACE) & !w1 & SWAR_HIGH_BITS))
+            | ((q1.wrapping_sub(SWAR_ONES) & !q1 & SWAR_HIGH_BITS)
+                | (bs1.wrapping_sub(SWAR_ONES) & !bs1 & SWAR_HIGH_BITS));
+        if (bad0 | bad1) == 0 {
+            return None;
+        }
+    }
     while i < len {
         let b: u8 = bytes[i];
         if b < 0x20 || b == b'"' || b == b'\\' {
@@ -114,6 +144,43 @@ pub(crate) fn find_json_escape_simd(bytes: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Builds 64-bit length and 256-bit byte-1 prefilter masks over the three health probe paths.
+///
+/// # Arguments
+///
+/// - `&HealthConfig` - Configured health, liveness, and readiness endpoint paths.
+///
+/// # Returns
+///
+/// - `(u64, bool, [u64; 4], bool)` - `(len_mask, has_long, byte1_mask, has_short)`.
+pub(crate) fn build_probe_route_masks(config: &HealthConfig) -> (u64, bool, [u64; 4], bool) {
+    let paths: [&str; 3] = [
+        config.get_live_path().as_str(),
+        config.get_ready_path().as_str(),
+        config.get_health_path().as_str(),
+    ];
+    let mut len_mask: u64 = 0;
+    let mut has_long: bool = false;
+    let mut byte1_mask: [u64; 4] = [0u64; 4];
+    let mut has_short: bool = false;
+    for path in paths {
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        if len < 64 {
+            len_mask |= 1u64 << len;
+        } else {
+            has_long = true;
+        }
+        if len <= 1 {
+            has_short = true;
+        } else {
+            let b: u8 = bytes[1];
+            byte1_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (len_mask, has_long, byte1_mask, has_short)
 }
 
 /// Appends `text` as a JSON-escaped quoted string directly into `out` using 16-byte SIMD fast scanning.

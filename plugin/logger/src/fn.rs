@@ -1,13 +1,86 @@
 use super::*;
 
-/// Appends a `u128` decimal integer directly into `out` using an uninitialized stack buffer and 2-digit LUT.
+/// Formats a `u64` integer directly into `base` at `*pos` without 128-bit division.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination byte buffer with at least 20 bytes remaining.
+/// - `&mut usize` - Running write cursor advanced in place.
+/// - `u64` - Unsigned integer to format.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn write_u64_raw(base: *mut u8, pos: &mut usize, mut value: u64) {
+    if value < 10 {
+        unsafe {
+            base.add(*pos).write(ASCII_ZERO + value as u8);
+        }
+        *pos += 1;
+        return;
+    }
+    if value < 100 {
+        let pair: usize = (value as usize) * 2;
+        unsafe {
+            base.add(*pos).write(LOGGER_DEC_DIGITS_LUT[pair]);
+            base.add(*pos + 1).write(LOGGER_DEC_DIGITS_LUT[pair + 1]);
+        }
+        *pos += 2;
+        return;
+    }
+    if value < 1000 {
+        let hundreds: u64 = value / 100;
+        let pair: usize = ((value - hundreds * 100) as usize) * 2;
+        unsafe {
+            base.add(*pos).write(ASCII_ZERO + hundreds as u8);
+            base.add(*pos + 1).write(LOGGER_DEC_DIGITS_LUT[pair]);
+            base.add(*pos + 2).write(LOGGER_DEC_DIGITS_LUT[pair + 1]);
+        }
+        *pos += 3;
+        return;
+    }
+    let mut buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let mut idx: usize = 20;
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        idx -= 2;
+        buf[idx].write(LOGGER_DEC_DIGITS_LUT[pair]);
+        buf[idx + 1].write(LOGGER_DEC_DIGITS_LUT[pair + 1]);
+    }
+    if value >= 10 {
+        let pair: usize = (value as usize) * 2;
+        idx -= 2;
+        buf[idx].write(LOGGER_DEC_DIGITS_LUT[pair]);
+        buf[idx + 1].write(LOGGER_DEC_DIGITS_LUT[pair + 1]);
+    } else {
+        idx -= 1;
+        buf[idx].write(ASCII_ZERO + value as u8);
+    }
+    let n: usize = 20 - idx;
+    unsafe {
+        copy_nonoverlapping(buf.as_ptr().add(idx).cast::<u8>(), base.add(*pos), n);
+    }
+    *pos += n;
+}
+
+/// Appends a `u128` decimal integer directly into `out` using fast 64-bit arithmetic when in range.
 ///
 /// # Arguments
 ///
 /// - `u128` - Non-negative integer to format.
 /// - `&mut String` - Destination string buffer.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn push_u128_ascii(mut value: u128, out: &mut String) {
+    if value <= u128::from(u64::MAX) {
+        let mut buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+        let mut len: usize = 0;
+        unsafe {
+            write_u64_raw(buf.as_mut_ptr().cast::<u8>(), &mut len, value as u64);
+            let slice: &[u8] = from_raw_parts(buf.as_ptr().cast::<u8>(), len);
+            out.push_str(from_utf8_unchecked(slice));
+        }
+        return;
+    }
     let mut buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] = [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
     let mut pos: usize = INT_STACK_BUF_LEN;
     while value >= 100 {
@@ -29,6 +102,132 @@ pub(crate) fn push_u128_ascii(mut value: u128, out: &mut String) {
     let slice: &[u8] =
         unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), INT_STACK_BUF_LEN - pos) };
     out.push_str(unsafe { from_utf8_unchecked(slice) });
+}
+
+/// Returns the static ASCII slice for standard HTTP methods, or `None` for custom unknown methods.
+///
+/// # Arguments
+///
+/// - `&Method` - Incoming HTTP request method.
+///
+/// # Returns
+///
+/// - `Option<&'static str>` - Pre-validated static method string when standard.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn standard_method_str(method: &Method) -> Option<&'static str> {
+    match method {
+        Method::Get => Some(GET),
+        Method::Post => Some(POST),
+        Method::Put => Some(PUT),
+        Method::Delete => Some(DELETE),
+        Method::Patch => Some(PATCH),
+        Method::Head => Some(HEAD),
+        Method::Options => Some(OPTIONS),
+        Method::Connect => Some(CONNECT),
+        Method::Trace => Some(TRACE),
+        Method::Unknown(_) => None,
+    }
+}
+
+/// Formats a clean HTTP access log line directly into an uninitialized stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `LogFormat` - Output wire format (`Plain` or `Json`).
+/// - `&Method` - Request HTTP method.
+/// - `&str` - Request path.
+/// - `usize` - Response HTTP status code.
+/// - `u128` - Request latency in milliseconds.
+/// - `&str` - Log target module path for JSON records.
+/// - `&'a mut [MaybeUninit<u8>; ACCESS_LOG_STACK_CAP]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Formatted stack slice when clean and within [`ACCESS_LOG_STACK_CAP`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn format_http_access_stack<'a>(
+    format: LogFormat,
+    method: &Method,
+    path: &str,
+    status: usize,
+    elapsed: u128,
+    target: &str,
+    buf: &'a mut [MaybeUninit<u8>; ACCESS_LOG_STACK_CAP],
+) -> Option<&'a str> {
+    let method_str: &str = standard_method_str(method)?;
+    if elapsed > u128::from(u64::MAX) {
+        return None;
+    }
+    let display_path: &str = if path.is_empty() { PATH_UNKNOWN } else { path };
+    let is_clean: bool = match format {
+        LogFormat::Plain => find_first_plain_unsafe(display_path.as_bytes()).is_none(),
+        LogFormat::Json => find_first_json_unsafe(display_path.as_bytes()).is_none(),
+    };
+    if !is_clean {
+        return None;
+    }
+    let fixed_overhead: usize = match format {
+        LogFormat::Plain => PLAIN_PREFIX_INFO.len() + method_str.len() + display_path.len() + 48,
+        LogFormat::Json => {
+            JSON_PREFIX_INFO.len()
+                + target.len()
+                + JSON_SEP_MESSAGE.len()
+                + method_str.len()
+                + display_path.len()
+                + JSON_SUFFIX.len()
+                + 48
+        }
+    };
+    if fixed_overhead > ACCESS_LOG_STACK_CAP {
+        return None;
+    }
+    let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    let mut pos: usize = 0;
+    unsafe {
+        match format {
+            LogFormat::Plain => {
+                copy_nonoverlapping(PLAIN_PREFIX_INFO.as_ptr(), base, PLAIN_PREFIX_INFO.len());
+                pos += PLAIN_PREFIX_INFO.len();
+            }
+            LogFormat::Json => {
+                copy_nonoverlapping(JSON_PREFIX_INFO.as_ptr(), base, JSON_PREFIX_INFO.len());
+                pos += JSON_PREFIX_INFO.len();
+                copy_nonoverlapping(target.as_ptr(), base.add(pos), target.len());
+                pos += target.len();
+                copy_nonoverlapping(
+                    JSON_SEP_MESSAGE.as_ptr(),
+                    base.add(pos),
+                    JSON_SEP_MESSAGE.len(),
+                );
+                pos += JSON_SEP_MESSAGE.len();
+            }
+        }
+        copy_nonoverlapping(method_str.as_ptr(), base.add(pos), method_str.len());
+        pos += method_str.len();
+        base.add(pos).write(b' ');
+        pos += 1;
+        copy_nonoverlapping(display_path.as_ptr(), base.add(pos), display_path.len());
+        pos += display_path.len();
+        base.add(pos).write(b' ');
+        pos += 1;
+        write_u64_raw(base, &mut pos, status as u64);
+        base.add(pos).write(b' ');
+        pos += 1;
+        write_u64_raw(base, &mut pos, elapsed as u64);
+        copy_nonoverlapping(
+            ACCESS_LOG_MS_SUFFIX.as_ptr(),
+            base.add(pos),
+            ACCESS_LOG_MS_SUFFIX.len(),
+        );
+        pos += ACCESS_LOG_MS_SUFFIX.len();
+        if format == LogFormat::Json {
+            copy_nonoverlapping(JSON_SUFFIX.as_ptr(), base.add(pos), JSON_SUFFIX.len());
+            pos += JSON_SUFFIX.len();
+        }
+        Some(from_utf8_unchecked(from_raw_parts(base.cast_const(), pos)))
+    }
 }
 
 /// Appends an HTTP [`Method`] into `out`, skipping sanitization for known static methods.
@@ -225,6 +424,30 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
             }
         }
     }
+    if len >= 8 {
+        let w0: u64 = u64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1: u64 = u64::from_ne_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        let bad0: u64 = ((w0 & SWAR_HIGH_BITS)
+            | (w0.wrapping_sub(SWAR_SPACE_BROADCAST) & !w0 & SWAR_HIGH_BITS))
+            | (w0.wrapping_add(SWAR_ONES_BROADCAST) & !w0 & SWAR_HIGH_BITS);
+        let bad1: u64 = ((w1 & SWAR_HIGH_BITS)
+            | (w1.wrapping_sub(SWAR_SPACE_BROADCAST) & !w1 & SWAR_HIGH_BITS))
+            | (w1.wrapping_add(SWAR_ONES_BROADCAST) & !w1 & SWAR_HIGH_BITS);
+        if (bad0 | bad1) == 0 {
+            return None;
+        }
+    }
     while i < len {
         let b: u8 = bytes[i];
         if (b < 0x20 && b != b'\t') || b == 0x7f {
@@ -313,6 +536,38 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
             }
         }
     }
+    if len >= 8 {
+        let w0: u64 = u64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1: u64 = u64::from_ne_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        let q0: u64 = w0 ^ SWAR_QUOTE_BROADCAST;
+        let bs0: u64 = w0 ^ SWAR_BACKSLASH_BROADCAST;
+        let ctl0: u64 = ((w0 & SWAR_HIGH_BITS)
+            | (w0.wrapping_sub(SWAR_SPACE_BROADCAST) & !w0 & SWAR_HIGH_BITS))
+            | (w0.wrapping_add(SWAR_ONES_BROADCAST) & !w0 & SWAR_HIGH_BITS);
+        let esc0: u64 = (q0.wrapping_sub(SWAR_ONES_BROADCAST) & !q0 & SWAR_HIGH_BITS)
+            | (bs0.wrapping_sub(SWAR_ONES_BROADCAST) & !bs0 & SWAR_HIGH_BITS);
+        let q1: u64 = w1 ^ SWAR_QUOTE_BROADCAST;
+        let bs1: u64 = w1 ^ SWAR_BACKSLASH_BROADCAST;
+        let ctl1: u64 = ((w1 & SWAR_HIGH_BITS)
+            | (w1.wrapping_sub(SWAR_SPACE_BROADCAST) & !w1 & SWAR_HIGH_BITS))
+            | (w1.wrapping_add(SWAR_ONES_BROADCAST) & !w1 & SWAR_HIGH_BITS);
+        let esc1: u64 = (q1.wrapping_sub(SWAR_ONES_BROADCAST) & !q1 & SWAR_HIGH_BITS)
+            | (bs1.wrapping_sub(SWAR_ONES_BROADCAST) & !bs1 & SWAR_HIGH_BITS);
+        if ((ctl0 | esc0) | (ctl1 | esc1)) == 0 {
+            return None;
+        }
+    }
     while i < len {
         let b: u8 = bytes[i];
         if b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH || b == 0x7f {
@@ -339,7 +594,7 @@ pub(crate) fn find_logger_started_at(ctx: &Context) -> Option<Instant> {
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= 7 {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter() {
             if k == ATTRIBUTE_STARTED_AT_MAP_KEY {
                 return v.downcast_ref::<Instant>().copied();

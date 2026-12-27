@@ -810,4 +810,71 @@ fn baggage_wave14_sse2_high_bit_and_large_map_coverage() {
         find_baggage_ref(ctx.get_attributes()).map(BaggageContext::get_raw_bytes),
         Some(11)
     );
+
+    let long_allow: String = "a".repeat(64);
+    let long_deny: String = "d".repeat(64);
+    let (mask_a, has_long_a): (u64, bool) =
+        build_key_len_mask(&[long_allow.clone(), long_deny.clone()]);
+    assert_eq!(mask_a, 0);
+    assert!(has_long_a);
+    let cfg_long: BaggageConfig = BaggageConfig::default()
+        .with_allow_key(long_allow.clone())
+        .with_deny_key(long_deny.clone());
+    let eng_long: BaggageEngine = BaggageEngine::from_config(cfg_long).unwrap();
+    let mut ctx_long: Context = Context::default();
+    let hdr_val: String = format!("{long_allow}=1,{long_deny}=2");
+    ctx_long
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("baggage".to_owned(), VecDeque::from([hdr_val]));
+    assert_eq!(
+        eng_long.process_request_sync(&mut ctx_long),
+        Some(Status::Continue)
+    );
+
+    let mut prop_dst: Vec<BaggageProperty> = vec![
+        BaggageProperty {
+            key: "p1".to_owned(),
+            value: None,
+        },
+        BaggageProperty {
+            key: "p2".to_owned(),
+            value: Some("old".to_owned()),
+        },
+    ];
+    write_validated_properties(&mut prop_dst, Some(b"p1=new;p2"));
+    assert_eq!(prop_dst[0].try_get_value().as_deref(), Some("new"));
+    assert_eq!(prop_dst[1].try_get_value(), &None);
+
+    let mut def_cfg: BaggageConfig = BaggageConfig::default();
+    def_cfg = def_cfg.with_default_entry(BaggageEntry::pair("k1", "v1"));
+    let def_eng: BaggageEngine = BaggageEngine::from_config(def_cfg).unwrap();
+    let mut ctx_def: Context = Context::default();
+    ctx_def.get_mut_request().get_mut_headers().insert(
+        "baggage".to_owned(),
+        VecDeque::from(["a=1;p=1, b=2;q=2".to_owned()]),
+    );
+    assert_eq!(
+        def_eng.process_request_sync(&mut ctx_def),
+        Some(Status::Continue)
+    );
+    ctx_def
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("baggage".to_owned(), VecDeque::from(["a=1".to_owned()]));
+    assert_eq!(
+        def_eng.process_request_sync(&mut ctx_def),
+        Some(Status::Continue)
+    );
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        big_resp.set_header(format!("x-r-{i}"), "1");
+    }
+    set_response_header_in_place(&mut big_resp, "baggage", "a=1");
+    set_response_header_in_place(&mut big_resp, "baggage", "a=2");
+    big_resp
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    assert!(!response_has_header(big_resp.get_headers(), "x-empty"));
 }

@@ -171,6 +171,108 @@ pub(crate) fn has_quote_or_backslash_simd(bytes: &[u8]) -> bool {
     }
 }
 
+/// Builds a 256-bit first-segment byte prefilter mask over byte 1 of normalized paths starting with `'/'`.
+///
+/// # Arguments
+///
+/// - `&[Box<str>]` - Primary normalized paths or prefixes.
+/// - `&[Box<str>]` - Secondary normalized prefixes combined into the same mask.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_slash)`.
+pub(crate) fn build_path_first_mask(
+    primary: &[Box<str>],
+    secondary: &[Box<str>],
+) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for entry in primary.iter().chain(secondary.iter()) {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Tests whether `path` can possibly match any path/prefix represented by `(mask, has_root)`.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `bool` - Whether a root `"/"` rule is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` passes the 1-cycle prefilter check.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() <= 1 {
+        return false;
+    }
+    let b: u8 = bytes[1];
+    ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+}
+
+/// Validates that every byte in non-empty `bytes` is an RFC 7230 `tchar` using 6-instruction NEON nibble LUTs.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Non-empty candidate byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when every byte is a valid HTTP token character.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn all_tchar_bytes_fast(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let hi_lut: uint8x16_t = vld1q_u8(TCHAR_HI_LUT_NEON.as_ptr());
+                let lo_lut: uint8x16_t = vld1q_u8(TCHAR_LO_LUT_NEON.as_ptr());
+                let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let c: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let ok: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                        vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+                    );
+                    if vminvq_u8(ok) == 0 {
+                        return false;
+                    }
+                    idx += 16;
+                }
+                let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+                );
+                return vminvq_u8(ok) != 0;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if has_invalid_header_bytes_simd(bytes) {
+        return false;
+    }
+    bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
+}
+
 /// Validates that `raw` is a non-empty RFC 7230 / RFC 9110 HTTP token within `max_len`.
 ///
 /// # Arguments
@@ -188,10 +290,7 @@ pub(crate) fn is_valid_tchar_token(raw: &str, max_len: usize) -> bool {
     if bytes.is_empty() || bytes.len() > max_len {
         return false;
     }
-    if has_invalid_header_bytes_simd(bytes) {
-        return false;
-    }
-    bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
+    all_tchar_bytes_fast(bytes)
 }
 
 /// Classifies a candidate metric `desc` value using 16-byte SIMD validation and `TCHAR_LUT`.
@@ -207,11 +306,14 @@ pub(crate) fn is_valid_tchar_token(raw: &str, max_len: usize) -> bool {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn scan_description_simd(raw: &str) -> DescScanKind {
     let bytes: &[u8] = raw.as_bytes();
-    if bytes.len() > MAX_METRIC_DESC_LEN || has_invalid_header_bytes_simd(bytes) {
+    if bytes.len() > MAX_METRIC_DESC_LEN {
         return DescScanKind::Invalid;
     }
-    if !bytes.is_empty() && bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize]) {
+    if !bytes.is_empty() && all_tchar_bytes_fast(bytes) {
         return DescScanKind::PureToken;
+    }
+    if has_invalid_header_bytes_simd(bytes) {
+        return DescScanKind::Invalid;
     }
     if has_quote_or_backslash_simd(bytes) {
         DescScanKind::NeedsEscaping
@@ -578,28 +680,45 @@ pub(crate) unsafe fn write_bytes_raw(base: *mut u8, pos: &mut usize, src: &[u8])
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn write_u64_raw(base: *mut u8, pos: &mut usize, mut value: u64) {
-    let mut tmp: [u8; 20] = [0u8; 20];
+    if value < 10 {
+        unsafe {
+            base.add(*pos).write(BYTE_ZERO + (value as u8));
+        }
+        *pos += 1;
+        return;
+    }
+    if value < 100 {
+        let pair: usize = (value as usize) * 2;
+        unsafe {
+            base.add(*pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(*pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        *pos += 2;
+        return;
+    }
+    let mut tmp: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut idx: usize = 20;
     while value >= 100 {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         idx -= 2;
-        tmp[idx] = DEC_DIGITS_LUT[pair];
-        tmp[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        tmp[idx].write(DEC_DIGITS_LUT[pair]);
+        tmp[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = (value as usize) * 2;
         idx -= 2;
-        tmp[idx] = DEC_DIGITS_LUT[pair];
-        tmp[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        tmp[idx].write(DEC_DIGITS_LUT[pair]);
+        tmp[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        tmp[idx] = BYTE_ZERO + (value as u8);
+        tmp[idx].write(BYTE_ZERO + (value as u8));
     }
-    let slice: &[u8] = &tmp[idx..];
+    let n: usize = 20 - idx;
     unsafe {
-        write_bytes_raw(base, pos, slice);
+        copy_nonoverlapping(tmp.as_ptr().add(idx).cast::<u8>(), base.add(*pos), n);
     }
+    *pos += n;
 }
 
 /// Formats `micros` as fixed-point fractional milliseconds (`0..=3` digits) into `base` at `*pos`.
@@ -621,7 +740,7 @@ pub(crate) unsafe fn write_duration_ms_raw(
     precision: u8,
 ) {
     let whole_ms: u64 = micros / 1_000;
-    let rem_us: u64 = micros % 1_000;
+    let rem_us: u64 = micros - whole_ms * 1_000;
     unsafe {
         write_u64_raw(base, pos, whole_ms);
     }
@@ -629,9 +748,12 @@ pub(crate) unsafe fn write_duration_ms_raw(
         return;
     }
     let d1: u8 = (rem_us / 100) as u8;
-    let d2: u8 = ((rem_us / 10) % 10) as u8;
-    let d3: u8 = (rem_us % 10) as u8;
-    let frac: [u8; 3] = [BYTE_ZERO + d1, BYTE_ZERO + d2, BYTE_ZERO + d3];
+    let rem_low: usize = ((rem_us - u64::from(d1) * 100) as usize) * 2;
+    let frac: [u8; 3] = [
+        BYTE_ZERO + d1,
+        DEC_DIGITS_LUT[rem_low],
+        DEC_DIGITS_LUT[rem_low + 1],
+    ];
     let mut frac_len: usize = usize::from(precision);
     while frac_len > 0 && frac[frac_len - 1] == BYTE_ZERO {
         frac_len -= 1;
@@ -858,7 +980,27 @@ pub(crate) fn stamp_response_headers(
             response.set_header(HEADER_SERVER_TIMING, server_timing_val);
         }
     } else {
-        response.set_header(HEADER_SERVER_TIMING, server_timing_val);
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
+        let existing_opt: Option<&mut VecDeque<String>> =
+            if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                headers
+                    .iter_mut()
+                    .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                        k.as_str() == HEADER_SERVER_TIMING
+                    })
+                    .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+            } else {
+                headers.get_mut(HEADER_SERVER_TIMING)
+            };
+        if let Some(values) = existing_opt
+            && let Some(first) = values.front_mut()
+        {
+            first.clear();
+            first.push_str(server_timing_val);
+            values.truncate(1);
+        } else {
+            response.set_header(HEADER_SERVER_TIMING, server_timing_val);
+        }
     }
     if let Some(tao) = tao_opt
         && (!skip_tao_if_present

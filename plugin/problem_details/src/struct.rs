@@ -24,9 +24,9 @@ pub struct ProblemDetails {
 
 /// Borrowed fields passed to [`write_problem_json_into`] to serialize RFC 9457 JSON without cloning.
 pub(crate) struct ProblemJsonParts<'a> {
-    /// Optional cleaned base URI for `<base>/<status>` problem types.
-    pub(crate) type_base: Option<&'a str>,
-    /// Explicit problem `type` URI used when `type_base` is `None`.
+    /// Optional pre-escaped JSON prefix `{"type":"<escaped_base>/` for `<base>/<status>` problem types.
+    pub(crate) type_base_json_prefix: Option<&'a [u8]>,
+    /// Explicit problem `type` URI used when `type_base_json_prefix` is `None`.
     pub(crate) problem_type: &'a str,
     /// Human-readable `title`.
     pub(crate) title: &'a str,
@@ -61,8 +61,8 @@ pub struct ProblemDetailsConfig {
 pub struct ProblemDetailsPlugin {
     /// Retained configuration.
     pub(crate) config: ProblemDetailsConfig,
-    /// Trimmed base URI without trailing slash, if configured.
-    pub(crate) type_base_clean: Option<String>,
+    /// Pre-escaped JSON prefix `{"type":"<escaped_base>/` when `type_base_uri` is configured.
+    pub(crate) type_base_json_prefix: Option<Box<[u8]>>,
 }
 
 /// Opt-in response middleware normalizing `4xx`/`5xx` error responses into RFC 9457 Problem Details.

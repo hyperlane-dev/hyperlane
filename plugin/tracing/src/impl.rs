@@ -35,32 +35,8 @@ impl TraceContext {
     /// - `Option<(String, String, bool)>` - `(trace_id, parent_span_id, sampled)` when valid.
     #[inline]
     pub fn parse_traceparent(header: &str) -> Option<(String, String, bool)> {
-        let trimmed: &str = header.trim();
-        let bytes: &[u8; TRACEPARENT_LEN] = trimmed.as_bytes().try_into().ok()?;
-        if bytes[2] != BYTE_DASH || bytes[35] != BYTE_DASH || bytes[52] != BYTE_DASH {
-            return None;
-        }
-        let ver_hi: u8 = HEX_DECODE_TABLE[bytes[0] as usize];
-        let ver_lo: u8 = HEX_DECODE_TABLE[bytes[1] as usize];
-        let flags_hi: u8 = HEX_DECODE_TABLE[bytes[53] as usize];
-        let flags_lo: u8 = HEX_DECODE_TABLE[bytes[54] as usize];
-        let meta_invalid: u8 = (ver_hi | ver_lo) | (flags_hi | flags_lo);
-        let version: u8 = ((ver_hi & 0x0F) << 4) | (ver_lo & 0x0F);
-        if (meta_invalid & 0x80) != 0 || version == TRACEPARENT_INVALID_VERSION {
-            return None;
-        }
-        if let Some(valid_nonzero) = check_traceparent_lower_hex_simd(bytes) {
-            if !valid_nonzero {
-                return None;
-            }
-            return Some((
-                trimmed[3..35].to_owned(),
-                trimmed[36..52].to_owned(),
-                (flags_lo & 0x01) != 0,
-            ));
-        }
         let (trace_bytes, parent_bytes, sampled): ([u8; 32], [u8; 16], bool) =
-            parse_traceparent_stack(trimmed)?;
+            parse_traceparent_stack(header)?;
         let trace_id: String = unsafe { from_utf8_unchecked(&trace_bytes) }.to_owned();
         let parent_id: String = unsafe { from_utf8_unchecked(&parent_bytes) }.to_owned();
         Some((trace_id, parent_id, sampled))
@@ -268,6 +244,7 @@ impl TracingPlugin {
         }
         let emit_tp: bool = config.get_emit_traceparent();
         let emit_req: bool = config.get_emit_request_id();
+        let req_is_minted: bool = req_id_stack_len == 0 && req_id_overflow.is_none();
         let req_str: &str = if req_id_stack_len > 0 {
             unsafe {
                 from_utf8_unchecked(from_raw_parts(
@@ -286,24 +263,36 @@ impl TracingPlugin {
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
             let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-            set_resp_header_reuse(resp_headers, HEADER_TRACEPARENT, tp_str);
-            set_resp_header_reuse(resp_headers, X_REQUEST_ID, req_str);
+            set_resp_header_reuse_trusted(resp_headers, HEADER_TRACEPARENT, tp_str);
+            if req_is_minted {
+                set_resp_header_reuse_trusted(resp_headers, X_REQUEST_ID, req_str);
+            } else {
+                set_resp_header_reuse(resp_headers, X_REQUEST_ID, req_str);
+            }
         } else if emit_tp {
             let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
                 [MaybeUninit::uninit(); TRACEPARENT_LEN];
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
-            set_resp_header_reuse(
+            set_resp_header_reuse_trusted(
                 ctx.get_mut_response().get_mut_headers(),
                 HEADER_TRACEPARENT,
                 tp_str,
             );
         } else if emit_req {
-            set_resp_header_reuse(
-                ctx.get_mut_response().get_mut_headers(),
-                X_REQUEST_ID,
-                req_str,
-            );
+            if req_is_minted {
+                set_resp_header_reuse_trusted(
+                    ctx.get_mut_response().get_mut_headers(),
+                    X_REQUEST_ID,
+                    req_str,
+                );
+            } else {
+                set_resp_header_reuse(
+                    ctx.get_mut_response().get_mut_headers(),
+                    X_REQUEST_ID,
+                    req_str,
+                );
+            }
         }
         PreparedTraceStart {
             trace_bytes,
@@ -375,7 +364,7 @@ impl TracingPlugin {
     ) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if !attrs.is_empty() {
-            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
                 let mut found: Option<&mut ArcAnySendSync> = None;
                 for (k, v) in attrs.iter_mut() {
                     if k == ATTR_TRACE_CONTEXT_MAP_KEY {

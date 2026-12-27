@@ -232,6 +232,19 @@ async fn test_logger_subproc_sink_only() {
         ResponseLogger::try_handle_sync(&mut stream, &mut no_start_ctx),
         Some(Status::Continue)
     );
+    let active_cfg: &LoggerConfig = CONFIG.get().unwrap();
+    LoggerPlugin::log_http_access(active_cfg, &Method::Get, "/a\"b", 200, 1);
+    let huge_path: String = format!("/{}", "z".repeat(5000));
+    LoggerPlugin::log_http_access(active_cfg, &Method::Get, &huge_path, 200, 1);
+    LOG_LINE_BUF.with(|cell: &RefCell<String>| {
+        let _borrowed: RefMut<'_, String> = cell.borrow_mut();
+        LoggerPlugin::log_http_access(active_cfg, &Method::Get, "/a\"b", 200, 1);
+    });
+    let plain_cfg: LoggerConfig = LoggerConfig::new(LevelFilter::Info)
+        .with_console(false)
+        .with_format(LogFormat::Plain)
+        .with_sink(Arc::clone(active_cfg.sink.as_ref().unwrap()));
+    LoggerPlugin::log_http_access(&plain_cfg, &Method::Get, "/plain-fast", 200, 12);
     set_max_level(LevelFilter::Warn);
     assert_eq!(
         RequestLogger::try_handle_sync(&mut stream, &mut ctx),
@@ -745,11 +758,90 @@ fn test_logger_sanitize_exact_swar_tail() {
     assert!(find_logger_started_at(&ctx_small_miss).is_some());
 
     let mut ctx_large: Context = Context::default();
-    for i in 0..9usize {
+    for i in 0..20usize {
         ctx_large.set_attribute(format!("k_{i}"), i);
     }
     assert!(find_logger_started_at(&ctx_large).is_none());
     LoggerPlugin::put_started_at(&mut ctx_large, Instant::now());
     LoggerPlugin::put_started_at(&mut ctx_large, Instant::now());
     assert!(find_logger_started_at(&ctx_large).is_some());
+
+    let mut big_u128_a: String = String::new();
+    push_u128_ascii(u128::MAX, &mut big_u128_a);
+    assert_eq!(big_u128_a, "340282366920938463463374607431768211455");
+    let mut big_u128_b: String = String::new();
+    push_u128_ascii(20_000_000_000_000_000_000u128, &mut big_u128_b);
+    assert_eq!(big_u128_b, "20000000000000000000");
+    let mut u64_ten: String = String::new();
+    push_u128_ascii(1234, &mut u64_ten);
+    assert_eq!(u64_ten, "1234");
+    for m in [
+        Method::Get,
+        Method::Post,
+        Method::Put,
+        Method::Delete,
+        Method::Patch,
+        Method::Head,
+        Method::Options,
+        Method::Connect,
+        Method::Trace,
+    ] {
+        assert!(standard_method_str(&m).is_some());
+    }
+    assert!(standard_method_str(&Method::Unknown("CUSTOM".to_owned())).is_none());
+    let mut sbuf: [MaybeUninit<u8>; ACCESS_LOG_STACK_CAP] =
+        [MaybeUninit::uninit(); ACCESS_LOG_STACK_CAP];
+    assert!(
+        format_http_access_stack(
+            LogFormat::Plain,
+            &Method::Get,
+            "/ok",
+            200,
+            u128::MAX,
+            "m",
+            &mut sbuf
+        )
+        .is_none()
+    );
+    assert_eq!(
+        format_http_access_stack(LogFormat::Plain, &Method::Get, "", 200, 12, "m", &mut sbuf),
+        Some("INFO GET - 200 12ms")
+    );
+    assert!(
+        format_http_access_stack(
+            LogFormat::Plain,
+            &Method::Get,
+            "/bad\npath",
+            200,
+            1,
+            "m",
+            &mut sbuf
+        )
+        .is_none()
+    );
+    assert!(
+        format_http_access_stack(
+            LogFormat::Json,
+            &Method::Get,
+            "/bad\"path",
+            200,
+            1,
+            "m",
+            &mut sbuf
+        )
+        .is_none()
+    );
+    let long_p: String = format!("/{}", "a".repeat(ACCESS_LOG_STACK_CAP));
+    assert!(
+        format_http_access_stack(
+            LogFormat::Plain,
+            &Method::Get,
+            &long_p,
+            200,
+            1,
+            "m",
+            &mut sbuf
+        )
+        .is_none()
+    );
 }

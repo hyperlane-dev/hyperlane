@@ -118,6 +118,14 @@ pub struct HealthPlugin {
     pub(crate) config: HealthConfig,
     /// Registered probes and drain state.
     pub(crate) registry: HealthRegistry,
+    /// 64-bit length prefilter mask covering configured probe paths (`len < 64`).
+    pub(crate) probe_len_mask: u64,
+    /// Whether any configured probe path has byte length `>= 64`.
+    pub(crate) probe_has_long: bool,
+    /// 256-bit prefilter mask over byte 1 of configured probe paths.
+    pub(crate) probe_byte1_mask: [u64; 4],
+    /// Whether any configured probe path has byte length `<= 1`.
+    pub(crate) probe_has_short: bool,
     /// Prebuilt HTTP/1.1 GET wire bytes for healthy non-draining empty probes.
     pub(crate) wire_up: Arc<[u8]>,
     /// Prebuilt HTTP/1.1 HEAD wire bytes for healthy non-draining empty probes.

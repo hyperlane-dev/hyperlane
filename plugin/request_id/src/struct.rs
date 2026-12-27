@@ -132,6 +132,10 @@ pub(crate) struct RequestIdEngineInner {
     pub(crate) excluded_paths_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[String]>,
+    /// 256-bit first-segment byte prefilter mask over byte 1 of excluded paths and prefixes.
+    pub(crate) excluded_first_mask: [u64; 4],
+    /// Whether a root `"/"` entry exists in excluded paths or prefixes.
+    pub(crate) has_root_excluded: bool,
     /// Precomputed flag indicating whether any exclusion is configured.
     pub(crate) has_exclusions: bool,
     /// Plain-text body bytes for `400 Bad Request` rejections.

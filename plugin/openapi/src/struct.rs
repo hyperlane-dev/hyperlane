@@ -108,6 +108,14 @@ pub struct OpenApiConfig {
 pub struct OpenApiPlugin {
     /// Retained configuration.
     pub(crate) config: OpenApiConfig,
+    /// 64-bit length prefilter mask covering `spec_path` and optional `docs_path` (`len < 64`).
+    pub(crate) route_len_mask: u64,
+    /// Whether any configured OpenAPI endpoint path has byte length `>= 64`.
+    pub(crate) route_has_long: bool,
+    /// 256-bit prefilter mask over byte 1 of configured OpenAPI endpoint paths.
+    pub(crate) route_byte1_mask: [u64; 4],
+    /// Whether any configured OpenAPI endpoint path has byte length `<= 1`.
+    pub(crate) route_has_short: bool,
     /// Strong ETag computed over the pre-serialized JSON document.
     pub(crate) spec_etag: String,
     /// Pre-serialized OpenAPI JSON payload bytes.

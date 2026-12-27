@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-slowloris-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise Slowloris, Slow-POST, and connection-exhaustion defense middleware for Hyperlane featuring a 64-shard lock-free per-IP concurrent-request and strike tracker with monotonic cooldown bans, header count and total header byte budgets, incomplete Slow-POST and minimum body throughput enforcement, frozen HTTP/1.1 408 Request Timeout and 429 Too Many Requests wire frames stamped with Connection: close (full and HEAD) plus HTTP/2 and HTTP/3 fallback, trusted-proxy SIMD/SWAR reverse-XFF and Forwarded IP resolution, 256-bit first-byte excluded path prefilters, monitor-only mode, 5 enterprise presets, keep-alive Context slot reuse, zero-future synchronous hooks (-156 / -10), and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "slowloris", "ddos", "security", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

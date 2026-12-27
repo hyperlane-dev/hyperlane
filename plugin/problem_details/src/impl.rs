@@ -177,7 +177,7 @@ impl ProblemDetails {
             instance.as_deref().map(str::as_bytes).or(instance_override);
         write_problem_json_into(
             &ProblemJsonParts {
-                type_base: None,
+                type_base_json_prefix: None,
                 problem_type,
                 title,
                 status: *status,
@@ -206,9 +206,8 @@ impl ProblemDetails {
     /// - `&mut Response` - Target HTTP response.
     #[inline]
     pub fn write_to_response(&self, response: &mut Response) {
-        response
-            .set_status_code(self.get_status())
-            .set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
+        response.set_status_code(self.get_status());
+        set_content_type_problem_json(response.get_mut_headers());
         let body: &mut Vec<u8> = response.get_mut_body();
         body.clear();
         self.write_json_into(body);
@@ -243,9 +242,8 @@ impl ProblemDetails {
             &heap_path
         };
         let response: &mut Response = ctx.get_mut_response();
-        response
-            .set_status_code(self.get_status())
-            .set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
+        response.set_status_code(self.get_status());
+        set_content_type_problem_json(response.get_mut_headers());
         let body: &mut Vec<u8> = response.get_mut_body();
         body.clear();
         self.write_json_with_instance_into(Some(path_slice), body);
@@ -315,14 +313,22 @@ impl ProblemDetailsPlugin {
     ///
     /// - `Self` - Compiled plugin.
     pub fn new(config: ProblemDetailsConfig) -> Self {
-        let type_base_clean: Option<String> = config
+        let type_base_json_prefix: Option<Box<[u8]>> = config
             .try_get_type_base_uri()
             .as_ref()
-            .map(|u: &String| u.trim().trim_end_matches('/').to_owned())
-            .filter(|u: &String| !u.is_empty());
+            .map(|u: &String| u.trim().trim_end_matches('/'))
+            .filter(|u: &&str| !u.is_empty())
+            .map(|base: &str| {
+                let mut prefix: Vec<u8> = Vec::with_capacity(JSON_TYPE_KEY.len() + base.len() + 2);
+                prefix.extend_from_slice(JSON_TYPE_KEY);
+                prefix.push(BYTE_QUOTE);
+                write_json_escaped_inner(base.as_bytes(), &mut prefix);
+                prefix.push(BYTE_SLASH);
+                prefix.into_boxed_slice()
+            });
         Self {
             config,
-            type_base_clean,
+            type_base_json_prefix,
         }
     }
 
@@ -362,7 +368,7 @@ impl ProblemDetailsPlugin {
     pub fn normalize_context(&self, ctx: &mut Context) -> bool {
         let Self {
             config,
-            type_base_clean,
+            type_base_json_prefix,
             ..
         } = self;
         if !config.get_auto_normalize() {
@@ -373,11 +379,7 @@ impl ProblemDetailsPlugin {
             return false;
         }
         let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
-        if !resp_headers.is_empty()
-            && let Some(ct) = resp_headers
-                .get(CONTENT_TYPE)
-                .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
-        {
+        if let Some(ct) = find_content_type_back(resp_headers) {
             let trimmed: &str = ct.trim();
             if trimmed.len() >= PROBLEM_JSON_PREFIX.len()
                 && trimmed.as_bytes()[..PROBLEM_JSON_PREFIX.len()]
@@ -454,12 +456,12 @@ impl ProblemDetailsPlugin {
             None
         };
         let response: &mut Response = ctx.get_mut_response();
-        response.set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
+        set_content_type_problem_json(response.get_mut_headers());
         let out_body: &mut Vec<u8> = response.get_mut_body();
         out_body.clear();
         write_problem_json_into(
             &ProblemJsonParts {
-                type_base: type_base_clean.as_deref(),
+                type_base_json_prefix: type_base_json_prefix.as_deref(),
                 problem_type: ABOUT_BLANK_TYPE,
                 title: ProblemDetails::default_title_for_status(status),
                 status,

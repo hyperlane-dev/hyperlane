@@ -483,56 +483,189 @@ pub(crate) fn upsert_baggage_entry(entries: &mut Vec<BaggageEntry>, entry: Bagga
     }
 }
 
-/// Reports whether `key` is permitted by the compiled `allowlist` and `denylist` filters.
+/// Builds a 64-bit length bitmask and long-key flag for fast `O(1)` allowlist/denylist prefiltering.
+///
+/// # Arguments
+///
+/// - `&[String]` - Pre-validated baggage key list.
+///
+/// # Returns
+///
+/// - `(u64, bool)` - `(length_bitmask, has_key_len_ge_64)`.
+pub(crate) fn build_key_len_mask(keys: &[String]) -> (u64, bool) {
+    let mut mask: u64 = 0;
+    let mut has_long: bool = false;
+    for key in keys {
+        let len: usize = key.len();
+        if len < 64 {
+            mask |= 1u64 << len;
+        } else {
+            has_long = true;
+        }
+    }
+    (mask, has_long)
+}
+
+/// Finds the first occurrence of `needle` inside `bytes` using overlapping-tail 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - First matching byte index, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(idx)), vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(tail_start)), vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            return None;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return Some(tail_start + (mask.trailing_zeros() as usize));
+            }
+            return None;
+        }
+    }
+    bytes.iter().position(|&b: &u8| b == needle)
+}
+
+/// Copies `src` into `dst` reusing `dst`'s existing heap buffer in place.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination string buffer.
+/// - `&str` - Source slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn reuse_string_in_place(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+/// Reports whether `key` is permitted by the compiled `allowlist` and `denylist` filters using 64-bit length prefilters.
 ///
 /// `denylist` takes precedence over `allowlist`. An empty `allowlist` permits all non-denied keys.
 ///
 /// # Arguments
 ///
 /// - `&str` - Candidate baggage key.
-/// - `&[String]` - Configured allowlist.
-/// - `&[String]` - Configured denylist.
+/// - `&BaggageEngineInner` - Compiled engine holding allowlist, denylist, and length bitmasks.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the key passes policy filtering.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn is_key_allowed(key: &str, allowlist: &[String], denylist: &[String]) -> bool {
-    if denylist.iter().any(|item: &String| item.as_str() == key) {
-        return false;
+pub(crate) fn is_key_allowed_fast(key: &str, inner: &BaggageEngineInner) -> bool {
+    let klen: usize = key.len();
+    if !inner.denylist.is_empty() {
+        let may_deny: bool = if klen < 64 {
+            ((inner.deny_len_mask >> klen) & 1) != 0
+        } else {
+            inner.deny_has_long
+        };
+        if may_deny
+            && inner
+                .denylist
+                .iter()
+                .any(|item: &String| item.as_str() == key)
+        {
+            return false;
+        }
     }
-    allowlist.is_empty() || allowlist.iter().any(|item: &String| item.as_str() == key)
+    if inner.allowlist.is_empty() {
+        return true;
+    }
+    let may_allow: bool = if klen < 64 {
+        ((inner.allow_len_mask >> klen) & 1) != 0
+    } else {
+        inner.allow_has_long
+    };
+    may_allow
+        && inner
+            .allowlist
+            .iter()
+            .any(|item: &String| item.as_str() == key)
 }
 
-/// Parses one comma-separated W3C Baggage list-member slice into a validated [`BaggageEntry`].
+/// Validates one comma-separated W3C Baggage list-member slice without heap allocation, returning borrowed slices.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Raw member byte slice (`key=value[;prop[=pval]]*`).
+/// - `&'a [u8]` - Raw member byte slice (`key=value[;prop[=pval]]*`).
 /// - `&BaggageEngineInner` - Compiled validation and property-stripping rules.
 ///
 /// # Returns
 ///
-/// - `Result<BaggageEntry, BaggageError>` - Parsed entry, or a syntax/limit error.
-pub(crate) fn parse_single_member(
-    raw_member: &[u8],
+/// - `Result<(&'a str, &'a str, Option<&'a [u8]>), BaggageError>` - Validated `(key, value, optional_raw_properties)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_single_member_borrowed<'a>(
+    raw_member: &'a [u8],
     inner: &BaggageEngineInner,
-) -> Result<BaggageEntry, BaggageError> {
-    let member: &[u8] = trim_ows(raw_member);
+) -> Result<(&'a str, &'a str, Option<&'a [u8]>), BaggageError> {
+    let member: &'a [u8] = trim_ows(raw_member);
     if member.is_empty() {
         return Err(BaggageError::MalformedHeader);
     }
-    let (head, rest_props): (&[u8], Option<&[u8]>) =
-        match member.iter().position(|b: &u8| *b == ASCII_SEMI_BYTE) {
+    let (head, rest_props): (&'a [u8], Option<&'a [u8]>) =
+        match find_byte_simd(member, ASCII_SEMI_BYTE) {
             Some(semi_pos) => (&member[..semi_pos], Some(&member[semi_pos + 1..])),
             None => (member, None),
         };
-    let Some(eq_pos) = head.iter().position(|b: &u8| *b == ASCII_EQUALS_BYTE) else {
+    let Some(eq_pos) = find_byte_simd(head, ASCII_EQUALS_BYTE) else {
         return Err(BaggageError::MalformedHeader);
     };
-    let key_bytes: &[u8] = trim_ows(&head[..eq_pos]);
-    let val_bytes: &[u8] = trim_ows(&head[eq_pos + 1..]);
+    let key_bytes: &'a [u8] = trim_ows(&head[..eq_pos]);
+    let val_bytes: &'a [u8] = trim_ows(&head[eq_pos + 1..]);
     if !is_valid_baggage_token(key_bytes) {
         return Err(BaggageError::MalformedHeader);
     }
@@ -545,53 +678,81 @@ pub(crate) fn parse_single_member(
     if val_bytes.len() > inner.max_value_len {
         return Err(BaggageError::LimitsExceeded);
     }
-    let mut properties: Vec<BaggageProperty> = Vec::new();
     if let Some(prop_slice) = rest_props {
         for raw_prop in prop_slice.split(|b: &u8| *b == ASCII_SEMI_BYTE) {
             let prop: &[u8] = trim_ows(raw_prop);
             if prop.is_empty() {
                 return Err(BaggageError::MalformedHeader);
             }
-            if let Some(prop_eq) = prop.iter().position(|b: &u8| *b == ASCII_EQUALS_BYTE) {
+            if let Some(prop_eq) = find_byte_simd(prop, ASCII_EQUALS_BYTE) {
                 let pkey_bytes: &[u8] = trim_ows(&prop[..prop_eq]);
                 let pval_bytes: &[u8] = trim_ows(&prop[prop_eq + 1..]);
                 if !is_valid_baggage_token(pkey_bytes) || !is_valid_baggage_value(pval_bytes) {
                     return Err(BaggageError::MalformedHeader);
                 }
-                if !inner.strip_properties {
-                    // SAFETY: `pkey_bytes` and `pval_bytes` were validated as pure ASCII.
-                    let pkey_str: &str = unsafe { from_utf8_unchecked(pkey_bytes) };
-                    // SAFETY: `pval_bytes` passed `is_valid_baggage_value` (strict ASCII `0x21..=0x7E`).
-                    let pval_str: &str = unsafe { from_utf8_unchecked(pval_bytes) };
-                    properties.push(BaggageProperty {
-                        key: pkey_str.to_owned(),
-                        value: Some(pval_str.to_owned()),
-                    });
-                }
-            } else {
-                if !is_valid_baggage_token(prop) {
-                    return Err(BaggageError::MalformedHeader);
-                }
-                if !inner.strip_properties {
-                    // SAFETY: `prop` passed `is_valid_baggage_token` (strict ASCII `tchar`).
-                    let pkey_str: &str = unsafe { from_utf8_unchecked(prop) };
-                    properties.push(BaggageProperty {
-                        key: pkey_str.to_owned(),
-                        value: None,
-                    });
-                }
+            } else if !is_valid_baggage_token(prop) {
+                return Err(BaggageError::MalformedHeader);
             }
         }
     }
-    // SAFETY: `key_bytes` passed `is_valid_baggage_token` (strict ASCII).
-    let key_str: &str = unsafe { from_utf8_unchecked(key_bytes) };
-    // SAFETY: `val_bytes` passed `is_valid_baggage_value` (strict ASCII).
-    let val_str: &str = unsafe { from_utf8_unchecked(val_bytes) };
-    Ok(BaggageEntry {
-        key: key_str.to_owned(),
-        value: val_str.to_owned(),
-        properties,
-    })
+    // SAFETY: `key_bytes` and `val_bytes` were validated as strict ASCII.
+    let key_str: &'a str = unsafe { from_utf8_unchecked(key_bytes) };
+    let val_str: &'a str = unsafe { from_utf8_unchecked(val_bytes) };
+    let keep_props: Option<&'a [u8]> = if inner.strip_properties {
+        None
+    } else {
+        rest_props
+    };
+    Ok((key_str, val_str, keep_props))
+}
+
+/// Populates a [`BaggageProperty`] slice in place from a pre-validated semicolon-delimited raw property slice.
+///
+/// # Arguments
+///
+/// - `&mut Vec<BaggageProperty>` - Destination property list (cleared/reused in place).
+/// - `Option<&[u8]>` - Optional pre-validated raw property slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_validated_properties(
+    dst: &mut Vec<BaggageProperty>,
+    prop_slice_opt: Option<&[u8]>,
+) {
+    let Some(prop_slice) = prop_slice_opt else {
+        dst.clear();
+        return;
+    };
+    let mut used: usize = 0;
+    for raw_prop in prop_slice.split(|b: &u8| *b == ASCII_SEMI_BYTE) {
+        let prop: &[u8] = trim_ows(raw_prop);
+        let (pkey_str, pval_opt): (&str, Option<&str>) =
+            if let Some(prop_eq) = find_byte_simd(prop, ASCII_EQUALS_BYTE) {
+                let pkey_bytes: &[u8] = trim_ows(&prop[..prop_eq]);
+                let pval_bytes: &[u8] = trim_ows(&prop[prop_eq + 1..]);
+                (
+                    unsafe { from_utf8_unchecked(pkey_bytes) },
+                    Some(unsafe { from_utf8_unchecked(pval_bytes) }),
+                )
+            } else {
+                (unsafe { from_utf8_unchecked(prop) }, None)
+            };
+        if used < dst.len() {
+            let slot: &mut BaggageProperty = &mut dst[used];
+            reuse_string_in_place(&mut slot.key, pkey_str);
+            match (slot.value.as_mut(), pval_opt) {
+                (Some(existing), Some(val)) => reuse_string_in_place(existing, val),
+                (None, Some(val)) => slot.value = Some(val.to_owned()),
+                (_, None) => slot.value = None,
+            }
+        } else {
+            dst.push(BaggageProperty {
+                key: pkey_str.to_owned(),
+                value: pval_opt.map(str::to_owned),
+            });
+        }
+        used += 1;
+    }
+    dst.truncate(used);
 }
 
 /// Borrows the value queue for `lower_name` from `headers`, avoiding SipHash on compact maps.
@@ -690,7 +851,7 @@ pub(crate) fn mutate_baggage_slot(ctx: &mut Context, f: &mut dyn FnMut(&mut Bagg
     let _: Option<ArcAnySendSync> = attrs.insert(BAGGAGE_ATTR_MAP_KEY.to_owned(), Arc::new(fresh));
 }
 
-/// Sets a single-value response header on `response`, fast-pathing empty header maps and reusing existing slots.
+/// Sets a single-value response header on `response`, fast-pathing empty/small header maps and reusing existing slots.
 ///
 /// # Arguments
 ///
@@ -707,7 +868,15 @@ pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, 
         let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
         return;
     }
-    if let Some(vals) = headers.get_mut(name)
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(vals) = existing
         && let Some(first) = vals.front_mut()
     {
         if first.as_str() != value {
@@ -736,10 +905,11 @@ pub(crate) fn response_has_header(headers: &ResponseHeaders, header_name: &str) 
     if headers.is_empty() {
         return false;
     }
+    let target_len: usize = header_name.len();
     headers
         .iter()
         .any(|(name, values): (&String, &VecDeque<String>)| {
-            name.eq_ignore_ascii_case(header_name) && !values.is_empty()
+            name.len() == target_len && name.eq_ignore_ascii_case(header_name) && !values.is_empty()
         })
 }
 

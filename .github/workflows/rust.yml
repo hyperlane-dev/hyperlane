@@ -577,6 +577,7 @@ jobs:
             "hyperlane-plugin-shutdown"
             "hyperlane-plugin-signed-cookies"
             "hyperlane-plugin-signing"
+            "hyperlane-plugin-slowloris-guard"
             "hyperlane-plugin-sse"
             "hyperlane-plugin-ssrf-guard"
             "hyperlane-plugin-stale-while-revalidate"

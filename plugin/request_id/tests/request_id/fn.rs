@@ -735,4 +735,118 @@ fn test_large_maps_and_long_id_response_echo_coverage() {
     assert!(
         request_header_back(ctx.get_request().get_headers(), DEFAULT_REQUEST_ID_HEADER).is_some()
     );
+
+    let (_m_root, has_root): ([u64; 4], bool) = build_excluded_first_mask(&["/".to_owned()], &[]);
+    assert!(has_root);
+    assert!(excluded_mask_may_match("/anything", &[0u64; 4], true));
+    assert!(!excluded_mask_may_match("/", &[0u64; 4], false));
+    let many_excl: Vec<String> = (0..12usize).map(|i: usize| format!("/p{i}")).collect();
+    let excl_eng: RequestIdEngine =
+        RequestIdEngine::try_new(RequestIdConfig::default().with_excluded_paths(many_excl))
+            .unwrap();
+    let mut non_excl_req: Request = Request::default();
+    non_excl_req.set_path("/users".to_owned());
+    assert!(!excl_eng.inner.is_excluded(&non_excl_req));
+    let mut same_byte_miss_req: Request = Request::default();
+    same_byte_miss_req.set_path("/p-not-found".to_owned());
+    assert!(!excl_eng.inner.is_excluded(&same_byte_miss_req));
+
+    let mut ulid_st: RequestIdRngState = RequestIdRngState::seeded();
+    ulid_st.ulid_last_ms = 5000;
+    ulid_st.ulid_rand_lo = u64::MAX;
+    ulid_st.ulid_rand_hi = 10;
+    let mut id_buf: [MaybeUninit<u8>; STACK_ID_BUF_LEN] = [MaybeUninit::uninit(); STACK_ID_BUF_LEN];
+    write_next_ulid_from_state(5000, &mut ulid_st, &mut id_buf);
+    assert_eq!(ulid_st.ulid_rand_hi, 11);
+    ulid_st.ulid_rand_lo = u64::MAX;
+    ulid_st.ulid_rand_hi = ULID_RAND_HI_MASK;
+    write_next_ulid_from_state(5000, &mut ulid_st, &mut id_buf);
+    assert_eq!(ulid_st.ulid_last_ms, 5001);
+    assert_eq!(ulid_st.ulid_rand_hi, 0);
+    write_next_ulid_from_state(6000, &mut ulid_st, &mut id_buf);
+    assert_eq!(ulid_st.ulid_last_ms, 6000);
+
+    let (l_b62, o_b62): (usize, Option<String>) = generate_request_id_into(
+        &RequestIdStrategy::PrefixedBase62 {
+            prefix: "p_".to_owned(),
+            random_len: STACK_ID_BUF_LEN + 4,
+        },
+        &mut id_buf,
+    );
+    assert_eq!(l_b62, 0);
+    assert!(o_b62.is_some());
+    let (l_hex_s, o_hex_s): (usize, Option<String>) = generate_request_id_into(
+        &RequestIdStrategy::PrefixedHex {
+            prefix: "h_".to_owned(),
+            random_len: 8,
+        },
+        &mut id_buf,
+    );
+    assert_eq!(l_hex_s, 10);
+    assert!(o_hex_s.is_none());
+    let (l_hex_l, o_hex_l): (usize, Option<String>) = generate_request_id_into(
+        &RequestIdStrategy::PrefixedHex {
+            prefix: "h_".to_owned(),
+            random_len: STACK_ID_BUF_LEN + 4,
+        },
+        &mut id_buf,
+    );
+    assert_eq!(l_hex_l, 0);
+    assert!(o_hex_l.is_some());
+    let (l_cust, o_cust): (usize, Option<String>) = generate_request_id_into(
+        &RequestIdStrategy::Custom(Arc::new(|| "custom-1".to_owned())),
+        &mut id_buf,
+    );
+    assert_eq!(l_cust, 0);
+    assert_eq!(o_cust.as_deref(), Some("custom-1"));
+
+    let mut ctx_rej_long: Context = Context::default();
+    let long_valid_id: String = "a".repeat(STACK_ID_BUF_LEN + 10);
+    set_req_header(
+        ctx_rej_long.get_mut_request(),
+        DEFAULT_REQUEST_ID_HEADER,
+        &long_valid_id,
+    );
+    let rej_eng: RequestIdEngine = RequestIdEngine::try_new(
+        RequestIdConfig::default()
+            .with_trust_policy(RequestIdTrustPolicy::TrustValidOrReject400)
+            .with_length_bounds(1, STACK_ID_BUF_LEN + 32),
+    )
+    .unwrap();
+    assert_eq!(
+        rej_eng.handle_request_sync(&mut ctx_rej_long),
+        Some(Status::Continue)
+    );
+
+    let mut reuse_ctx: Context = Context::default();
+    set_attr_string_reuse(&mut reuse_ctx, "k", "same");
+    set_attr_string_reuse(&mut reuse_ctx, "k", "same");
+    set_attr_string_reuse(&mut reuse_ctx, "k", "diff");
+    let shared_attr: ArcAnySendSync = Arc::clone(reuse_ctx.get_attributes().get("k").unwrap());
+    set_attr_string_reuse(&mut reuse_ctx, "k", "next");
+    drop(shared_attr);
+    reuse_ctx
+        .get_mut_attributes()
+        .insert("k".to_owned(), Arc::new(99u32));
+    set_attr_string_reuse(&mut reuse_ctx, "k", "after");
+
+    let mut req_h: RequestHeaders = RequestHeaders::default();
+    set_req_header_reuse(&mut req_h, "x-id", "v1");
+    set_req_header_reuse(&mut req_h, "x-id", "v1");
+    req_h.get_mut("x-id").unwrap().clear();
+    set_req_header_reuse(&mut req_h, "x-id", "v2");
+    for i in 0..20usize {
+        set_req_header_reuse(&mut req_h, &format!("x-k-{i}"), "1");
+    }
+    set_req_header_reuse(&mut req_h, "x-id", "v3");
+
+    let mut resp_h: ResponseHeaders = ResponseHeaders::default();
+    set_resp_header_reuse(&mut resp_h, "x-id", "r1");
+    set_resp_header_reuse(&mut resp_h, "x-id", "r1");
+    resp_h.get_mut("x-id").unwrap().clear();
+    set_resp_header_reuse(&mut resp_h, "x-id", "r2");
+    for i in 0..20usize {
+        set_resp_header_reuse(&mut resp_h, &format!("x-r-{i}"), "1");
+    }
+    set_resp_header_reuse(&mut resp_h, "x-id", "r3");
 }

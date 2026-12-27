@@ -307,4 +307,25 @@ async fn test_problem_details_global_singleton_and_hook() {
         esc_out.as_slice(),
         b"\\\"0123456789abcdef\\\\0123456789abcdef\\u0001"
     );
+
+    let mut big_hdrs: ResponseHeaders = ResponseHeaders::default();
+    big_hdrs.reserve(32);
+    for i in 0..20usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back("v".to_owned());
+        big_hdrs.insert(format!("x-p-{i}"), q);
+    }
+    assert_eq!(find_content_type_back(&big_hdrs), None);
+    set_content_type_problem_json(&mut big_hdrs);
+    assert_eq!(
+        find_content_type_back(&big_hdrs),
+        Some(PROBLEM_JSON_MEDIA_TYPE)
+    );
+    set_content_type_problem_json(&mut big_hdrs);
+    big_hdrs.get_mut(CONTENT_TYPE).unwrap().clear();
+    set_content_type_problem_json(&mut big_hdrs);
+    assert_eq!(
+        find_content_type_back(&big_hdrs),
+        Some(PROBLEM_JSON_MEDIA_TYPE)
+    );
 }

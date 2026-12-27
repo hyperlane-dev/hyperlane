@@ -158,7 +158,57 @@ pub(crate) fn prefix_matches_segment(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
 }
 
-/// Validates that all bytes in `bytes` belong to strict safe ASCII `[A-Za-z0-9._-]` using 16-byte SIMD.
+/// Builds a 256-bit first-segment byte prefilter mask over byte 1 of excluded paths and prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized excluded exact paths.
+/// - `&[String]` - Normalized excluded path prefixes.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_slash)`.
+pub(crate) fn build_excluded_first_mask(exact: &[String], prefixes: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for entry in exact.iter().chain(prefixes.iter()) {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Tests whether `path` can possibly match any excluded path/prefix represented by `(mask, has_root)`.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `bool` - Whether a root `"/"` exclusion exists.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` passes the 1-cycle prefilter check.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn excluded_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() <= 1 {
+        return false;
+    }
+    let b: u8 = bytes[1];
+    ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+}
+
+/// Validates that all bytes in `bytes` belong to strict safe ASCII `[A-Za-z0-9._-]` using 6-instruction NEON nibble LUTs or SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -175,38 +225,29 @@ pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
     {
         if len >= 16 {
             let ptr: *const u8 = bytes.as_ptr();
-            let v_20: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
-            let v_a: uint8x16_t = unsafe { vdupq_n_u8(b'a') };
-            let v_26: uint8x16_t = unsafe { vdupq_n_u8(26) };
-            let v_0: uint8x16_t = unsafe { vdupq_n_u8(b'0') };
-            let v_10: uint8x16_t = unsafe { vdupq_n_u8(10) };
-            let v_dash: uint8x16_t = unsafe { vdupq_n_u8(BYTE_DASH) };
-            let v_dot: uint8x16_t = unsafe { vdupq_n_u8(BYTE_DOT) };
-            let v_under: uint8x16_t = unsafe { vdupq_n_u8(BYTE_UNDERSCORE) };
-            let mut i: usize = 0;
-            while i + 16 <= len {
-                let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-                let folded: uint8x16_t = unsafe { vorrq_u8(chunk, v_20) };
-                let is_alpha: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(folded, v_a), v_26) };
-                let is_digit: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(chunk, v_0), v_10) };
-                let is_p0: uint8x16_t =
-                    unsafe { vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_dot)) };
-                let is_punct: uint8x16_t = unsafe { vorrq_u8(is_p0, vceqq_u8(chunk, v_under)) };
-                let valid: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(is_alpha, is_digit), is_punct) };
-                if unsafe { vminvq_u8(valid) } == 0 {
-                    return false;
+            unsafe {
+                let hi_lut: uint8x16_t = vld1q_u8(ID_HI_LUT_NEON.as_ptr());
+                let lo_lut: uint8x16_t = vld1q_u8(ID_LO_LUT_NEON.as_ptr());
+                let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let c: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let ok: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                        vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+                    );
+                    if vminvq_u8(ok) == 0 {
+                        return false;
+                    }
+                    i += 16;
                 }
-                i += 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(tail)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(tail, mask_lo)),
+                );
+                return vminvq_u8(ok) != 0;
             }
-            let tail: uint8x16_t = unsafe { vld1q_u8(ptr.add(len - 16)) };
-            let folded: uint8x16_t = unsafe { vorrq_u8(tail, v_20) };
-            let is_alpha: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(folded, v_a), v_26) };
-            let is_digit: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(tail, v_0), v_10) };
-            let is_p0: uint8x16_t =
-                unsafe { vorrq_u8(vceqq_u8(tail, v_dash), vceqq_u8(tail, v_dot)) };
-            let is_punct: uint8x16_t = unsafe { vorrq_u8(is_p0, vceqq_u8(tail, v_under)) };
-            let valid: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(is_alpha, is_digit), is_punct) };
-            return unsafe { vminvq_u8(valid) } != 0;
         }
         bytes.iter().all(|&b: &u8| VALID_ID_BYTE_LUT[b as usize])
     }
@@ -303,59 +344,91 @@ pub(crate) fn is_valid_request_id(candidate: &str, min_length: usize, max_length
 ///
 /// # Arguments
 ///
-/// - `&mut [MaybeUninit<u8>; UUID_V7_STR_LEN]` - Uninitialized UUIDv7 stack buffer.
+/// - `&mut [MaybeUninit<u8>]` - Uninitialized destination buffer with at least `offset + 2` bytes.
 /// - `usize` - Destination byte offset.
 /// - `u8` - Source byte value.
-#[inline(always)]
-pub(crate) fn write_hex_pair(
-    buf: &mut [MaybeUninit<u8>; UUID_V7_STR_LEN],
-    offset: usize,
-    byte: u8,
-) {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_hex_pair(buf: &mut [MaybeUninit<u8>], offset: usize, byte: u8) {
     let idx: usize = (byte as usize) * 2;
     buf[offset].write(HEX_PAIR_LUT[idx]);
     buf[offset + 1].write(HEX_PAIR_LUT[idx + 1]);
 }
 
-/// Formats a canonical 36-byte RFC 9562 UUIDv7 string on the stack from `ms`, `seq`, and `rand64`.
+/// Formats a canonical 36-byte RFC 9562 UUIDv7 directly into an uninitialized stack buffer.
 ///
 /// # Arguments
 ///
 /// - `u64` - 48-bit UNIX millisecond timestamp.
 /// - `u16` - 12-bit monotonic sub-millisecond counter (`0..=0x0FFF`).
 /// - `u64` - 64-bit random bits (top 2 bits overwritten by RFC 9562 variant `10`).
-///
-/// # Returns
-///
-/// - `String` - Formatted 36-byte lowercase hyphenated UUIDv7 string.
-#[inline]
-pub(crate) fn format_uuid_v7(ms: u64, seq: u16, rand64: u64) -> String {
+/// - `&mut [MaybeUninit<u8>]` - Destination buffer with at least [`UUID_V7_STR_LEN`] bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_uuid_v7_into(ms: u64, seq: u16, rand64: u64, buf: &mut [MaybeUninit<u8>]) {
     let ms_bytes: [u8; 8] = ms.to_be_bytes();
     let ver_seq: [u8; 2] = (UUID_V7_VERSION_BITS | (seq & UUID_V7_SEQ_MASK)).to_be_bytes();
     let var_rand: [u8; 8] = (UUID_VARIANT_BITS | (rand64 & UUID_VARIANT_MASK)).to_be_bytes();
-    let mut buf: [MaybeUninit<u8>; UUID_V7_STR_LEN] = [MaybeUninit::uninit(); UUID_V7_STR_LEN];
-    write_hex_pair(&mut buf, 0, ms_bytes[2]);
-    write_hex_pair(&mut buf, 2, ms_bytes[3]);
-    write_hex_pair(&mut buf, 4, ms_bytes[4]);
-    write_hex_pair(&mut buf, 6, ms_bytes[5]);
+    write_hex_pair(buf, 0, ms_bytes[2]);
+    write_hex_pair(buf, 2, ms_bytes[3]);
+    write_hex_pair(buf, 4, ms_bytes[4]);
+    write_hex_pair(buf, 6, ms_bytes[5]);
     buf[8].write(BYTE_DASH);
-    write_hex_pair(&mut buf, 9, ms_bytes[6]);
-    write_hex_pair(&mut buf, 11, ms_bytes[7]);
+    write_hex_pair(buf, 9, ms_bytes[6]);
+    write_hex_pair(buf, 11, ms_bytes[7]);
     buf[13].write(BYTE_DASH);
-    write_hex_pair(&mut buf, 14, ver_seq[0]);
-    write_hex_pair(&mut buf, 16, ver_seq[1]);
+    write_hex_pair(buf, 14, ver_seq[0]);
+    write_hex_pair(buf, 16, ver_seq[1]);
     buf[18].write(BYTE_DASH);
-    write_hex_pair(&mut buf, 19, var_rand[0]);
-    write_hex_pair(&mut buf, 21, var_rand[1]);
+    write_hex_pair(buf, 19, var_rand[0]);
+    write_hex_pair(buf, 21, var_rand[1]);
     buf[23].write(BYTE_DASH);
-    write_hex_pair(&mut buf, 24, var_rand[2]);
-    write_hex_pair(&mut buf, 26, var_rand[3]);
-    write_hex_pair(&mut buf, 28, var_rand[4]);
-    write_hex_pair(&mut buf, 30, var_rand[5]);
-    write_hex_pair(&mut buf, 32, var_rand[6]);
-    write_hex_pair(&mut buf, 34, var_rand[7]);
-    let slice: &[u8] = unsafe { from_raw_parts(buf.as_ptr().cast::<u8>(), UUID_V7_STR_LEN) };
-    unsafe { from_utf8_unchecked(slice) }.to_owned()
+    write_hex_pair(buf, 24, var_rand[2]);
+    write_hex_pair(buf, 26, var_rand[3]);
+    write_hex_pair(buf, 28, var_rand[4]);
+    write_hex_pair(buf, 30, var_rand[5]);
+    write_hex_pair(buf, 32, var_rand[6]);
+    write_hex_pair(buf, 34, var_rand[7]);
+}
+
+/// Formats a canonical 26-byte Crockford Base32 ULID directly into an uninitialized stack buffer using pure 64-bit shifts.
+///
+/// # Arguments
+///
+/// - `u64` - 48-bit UNIX millisecond timestamp.
+/// - `u16` - High 16 bits of the 80-bit random payload.
+/// - `u64` - Low 64 bits of the 80-bit random payload.
+/// - `&mut [MaybeUninit<u8>]` - Destination buffer with at least [`ULID_STR_LEN`] bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_ulid_into(ms: u64, rand_hi: u16, rand_lo: u64, buf: &mut [MaybeUninit<u8>]) {
+    let hi: u64 = u64::from(rand_hi);
+    buf[0].write(CROCKFORD_B32_LUT[((ms >> 45) & 0x1F) as usize]);
+    buf[1].write(CROCKFORD_B32_LUT[((ms >> 40) & 0x1F) as usize]);
+    buf[2].write(CROCKFORD_B32_LUT[((ms >> 35) & 0x1F) as usize]);
+    buf[3].write(CROCKFORD_B32_LUT[((ms >> 30) & 0x1F) as usize]);
+    buf[4].write(CROCKFORD_B32_LUT[((ms >> 25) & 0x1F) as usize]);
+    buf[5].write(CROCKFORD_B32_LUT[((ms >> 20) & 0x1F) as usize]);
+    buf[6].write(CROCKFORD_B32_LUT[((ms >> 15) & 0x1F) as usize]);
+    buf[7].write(CROCKFORD_B32_LUT[((ms >> 10) & 0x1F) as usize]);
+    buf[8].write(CROCKFORD_B32_LUT[((ms >> 5) & 0x1F) as usize]);
+    buf[9].write(CROCKFORD_B32_LUT[(ms & 0x1F) as usize]);
+    buf[10].write(CROCKFORD_B32_LUT[((hi >> 11) & 0x1F) as usize]);
+    buf[11].write(CROCKFORD_B32_LUT[((hi >> 6) & 0x1F) as usize]);
+    buf[12].write(CROCKFORD_B32_LUT[((hi >> 1) & 0x1F) as usize]);
+    buf[13].write(CROCKFORD_B32_LUT[(((hi & 1) << 4) | (rand_lo >> 60)) as usize]);
+    buf[14].write(CROCKFORD_B32_LUT[((rand_lo >> 55) & 0x1F) as usize]);
+    buf[15].write(CROCKFORD_B32_LUT[((rand_lo >> 50) & 0x1F) as usize]);
+    buf[16].write(CROCKFORD_B32_LUT[((rand_lo >> 45) & 0x1F) as usize]);
+    buf[17].write(CROCKFORD_B32_LUT[((rand_lo >> 40) & 0x1F) as usize]);
+    buf[18].write(CROCKFORD_B32_LUT[((rand_lo >> 35) & 0x1F) as usize]);
+    buf[19].write(CROCKFORD_B32_LUT[((rand_lo >> 30) & 0x1F) as usize]);
+    buf[20].write(CROCKFORD_B32_LUT[((rand_lo >> 25) & 0x1F) as usize]);
+    buf[21].write(CROCKFORD_B32_LUT[((rand_lo >> 20) & 0x1F) as usize]);
+    buf[22].write(CROCKFORD_B32_LUT[((rand_lo >> 15) & 0x1F) as usize]);
+    buf[23].write(CROCKFORD_B32_LUT[((rand_lo >> 10) & 0x1F) as usize]);
+    buf[24].write(CROCKFORD_B32_LUT[((rand_lo >> 5) & 0x1F) as usize]);
+    buf[25].write(CROCKFORD_B32_LUT[(rand_lo & 0x1F) as usize]);
 }
 
 /// Formats a canonical 26-byte Crockford Base32 ULID string on the stack from `ms`, `rand_hi`, and `rand_lo`.
@@ -372,23 +445,36 @@ pub(crate) fn format_uuid_v7(ms: u64, seq: u16, rand64: u64) -> String {
 #[inline]
 pub(crate) fn format_ulid(ms: u64, rand_hi: u16, rand_lo: u64) -> String {
     let mut buf: [MaybeUninit<u8>; ULID_STR_LEN] = [MaybeUninit::uninit(); ULID_STR_LEN];
-    buf[0].write(CROCKFORD_B32_LUT[((ms >> 45) & 0x1F) as usize]);
-    buf[1].write(CROCKFORD_B32_LUT[((ms >> 40) & 0x1F) as usize]);
-    buf[2].write(CROCKFORD_B32_LUT[((ms >> 35) & 0x1F) as usize]);
-    buf[3].write(CROCKFORD_B32_LUT[((ms >> 30) & 0x1F) as usize]);
-    buf[4].write(CROCKFORD_B32_LUT[((ms >> 25) & 0x1F) as usize]);
-    buf[5].write(CROCKFORD_B32_LUT[((ms >> 20) & 0x1F) as usize]);
-    buf[6].write(CROCKFORD_B32_LUT[((ms >> 15) & 0x1F) as usize]);
-    buf[7].write(CROCKFORD_B32_LUT[((ms >> 10) & 0x1F) as usize]);
-    buf[8].write(CROCKFORD_B32_LUT[((ms >> 5) & 0x1F) as usize]);
-    buf[9].write(CROCKFORD_B32_LUT[(ms & 0x1F) as usize]);
-    let rand80: u128 = (u128::from(rand_hi) << 64) | u128::from(rand_lo);
-    for idx in 0..16usize {
-        let shift: u32 = 75 - (idx as u32) * 5;
-        buf[10 + idx].write(CROCKFORD_B32_LUT[((rand80 >> shift) & 0x1F) as usize]);
-    }
+    write_ulid_into(ms, rand_hi, rand_lo, &mut buf);
     let slice: &[u8] = unsafe { from_raw_parts(buf.as_ptr().cast::<u8>(), ULID_STR_LEN) };
     unsafe { from_utf8_unchecked(slice) }.to_owned()
+}
+
+/// Advances monotonic UUIDv7 state and writes the 36-byte UUIDv7 directly into `dst`.
+///
+/// # Arguments
+///
+/// - `u64` - Current 48-bit UNIX millisecond timestamp.
+/// - `&mut RequestIdRngState` - Per-thread PRNG and monotonicity state.
+/// - `&mut [MaybeUninit<u8>]` - Destination buffer with at least [`UUID_V7_STR_LEN`] bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_next_uuid_v7_from_state(
+    now_ms: u64,
+    state: &mut RequestIdRngState,
+    dst: &mut [MaybeUninit<u8>],
+) {
+    let rand64: u64 = state.next_u64();
+    if now_ms > state.uuid_last_ms {
+        state.uuid_last_ms = now_ms;
+        state.uuid_seq = (state.next_u64() as u16) & (UUID_V7_SEQ_MASK >> 1);
+    } else if state.uuid_seq < UUID_V7_SEQ_MASK {
+        state.uuid_seq += 1;
+    } else {
+        state.uuid_last_ms = state.uuid_last_ms.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+        state.uuid_seq = 0;
+    }
+    write_uuid_v7_into(state.uuid_last_ms, state.uuid_seq, rand64, dst);
 }
 
 /// Generates a monotonic RFC 9562 UUIDv7 using caller-provided `now_ms` and `state`.
@@ -403,17 +489,48 @@ pub(crate) fn format_ulid(ms: u64, rand_hi: u16, rand_lo: u64) -> String {
 /// - `String` - Monotonic 36-byte RFC 9562 UUIDv7 string.
 #[inline]
 pub(crate) fn next_uuid_v7_from_state(now_ms: u64, state: &mut RequestIdRngState) -> String {
-    let rand64: u64 = state.next_u64();
-    if now_ms > state.uuid_last_ms {
-        state.uuid_last_ms = now_ms;
-        state.uuid_seq = (state.next_u64() as u16) & (UUID_V7_SEQ_MASK >> 1);
-    } else if state.uuid_seq < UUID_V7_SEQ_MASK {
-        state.uuid_seq += 1;
+    let mut buf: [MaybeUninit<u8>; UUID_V7_STR_LEN] = [MaybeUninit::uninit(); UUID_V7_STR_LEN];
+    write_next_uuid_v7_from_state(now_ms, state, &mut buf);
+    let slice: &[u8] = unsafe { from_raw_parts(buf.as_ptr().cast::<u8>(), UUID_V7_STR_LEN) };
+    unsafe { from_utf8_unchecked(slice) }.to_owned()
+}
+
+/// Advances monotonic ULID state and writes the 26-byte ULID directly into `dst`.
+///
+/// # Arguments
+///
+/// - `u64` - Current 48-bit UNIX millisecond timestamp.
+/// - `&mut RequestIdRngState` - Per-thread PRNG and monotonicity state.
+/// - `&mut [MaybeUninit<u8>]` - Destination buffer with at least [`ULID_STR_LEN`] bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_next_ulid_from_state(
+    now_ms: u64,
+    state: &mut RequestIdRngState,
+    dst: &mut [MaybeUninit<u8>],
+) {
+    if now_ms > state.ulid_last_ms {
+        state.ulid_last_ms = now_ms;
+        state.ulid_rand_lo = state.next_u64();
+        state.ulid_rand_hi = (state.next_u64() as u16) & ULID_RAND_HI_MASK;
     } else {
-        state.uuid_last_ms = state.uuid_last_ms.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
-        state.uuid_seq = 0;
+        let (next_lo, carry): (u64, bool) = state.ulid_rand_lo.overflowing_add(1);
+        state.ulid_rand_lo = next_lo;
+        if carry {
+            if state.ulid_rand_hi < ULID_RAND_HI_MASK {
+                state.ulid_rand_hi += 1;
+            } else {
+                state.ulid_last_ms = state.ulid_last_ms.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+                state.ulid_rand_hi = 0;
+            }
+        }
     }
-    format_uuid_v7(state.uuid_last_ms, state.uuid_seq, rand64)
+    write_ulid_into(
+        state.ulid_last_ms,
+        state.ulid_rand_hi,
+        state.ulid_rand_lo,
+        dst,
+    );
 }
 
 /// Generates a monotonic Crockford Base32 ULID using caller-provided `now_ms` and `state`.
@@ -539,6 +656,93 @@ pub(crate) fn generate_prefixed_id(
     }
 }
 
+/// Generates one request ID into `stack_buf` without heap allocation when it fits, or returns an owned `String` fallback.
+///
+/// # Arguments
+///
+/// - `&RequestIdStrategy` - Active generation strategy.
+/// - `&mut [MaybeUninit<u8>; STACK_ID_BUF_LEN]` - Uninitialized stack scratch buffer.
+///
+/// # Returns
+///
+/// - `(usize, Option<String>)` - `(stack_len, None)` when written into `stack_buf`, or `(0, Some(owned))` on heap fallback.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn generate_request_id_into(
+    strategy: &RequestIdStrategy,
+    stack_buf: &mut [MaybeUninit<u8>; STACK_ID_BUF_LEN],
+) -> (usize, Option<String>) {
+    match strategy {
+        RequestIdStrategy::UuidV7 => {
+            let now_ms: u64 = current_unix_millis();
+            THREAD_RNG_STATE.with(|cell: &RefCell<RequestIdRngState>| {
+                let mut state: RefMut<'_, RequestIdRngState> = cell.borrow_mut();
+                write_next_uuid_v7_from_state(now_ms, &mut state, stack_buf);
+            });
+            (UUID_V7_STR_LEN, None)
+        }
+        RequestIdStrategy::Ulid => {
+            let now_ms: u64 = current_unix_millis();
+            THREAD_RNG_STATE.with(|cell: &RefCell<RequestIdRngState>| {
+                let mut state: RefMut<'_, RequestIdRngState> = cell.borrow_mut();
+                write_next_ulid_from_state(now_ms, &mut state, stack_buf);
+            });
+            (ULID_STR_LEN, None)
+        }
+        RequestIdStrategy::PrefixedBase62 { prefix, random_len } => {
+            let total: usize = prefix.len() + *random_len;
+            if total <= STACK_ID_BUF_LEN {
+                let pfx: &[u8] = prefix.as_bytes();
+                unsafe {
+                    copy_nonoverlapping(
+                        pfx.as_ptr(),
+                        stack_buf.as_mut_ptr().cast::<u8>(),
+                        pfx.len(),
+                    );
+                }
+                THREAD_RNG_STATE.with(|cell: &RefCell<RequestIdRngState>| {
+                    let mut state: RefMut<'_, RequestIdRngState> = cell.borrow_mut();
+                    fill_random_base62(&mut stack_buf[pfx.len()..total], &mut state);
+                });
+                return (total, None);
+            }
+            (
+                0,
+                Some(THREAD_RNG_STATE.with(|cell: &RefCell<RequestIdRngState>| {
+                    let mut state: RefMut<'_, RequestIdRngState> = cell.borrow_mut();
+                    generate_prefixed_id(prefix, *random_len, true, &mut state)
+                })),
+            )
+        }
+        RequestIdStrategy::PrefixedHex { prefix, random_len } => {
+            let total: usize = prefix.len() + *random_len;
+            if total <= STACK_ID_BUF_LEN {
+                let pfx: &[u8] = prefix.as_bytes();
+                unsafe {
+                    copy_nonoverlapping(
+                        pfx.as_ptr(),
+                        stack_buf.as_mut_ptr().cast::<u8>(),
+                        pfx.len(),
+                    );
+                }
+                THREAD_RNG_STATE.with(|cell: &RefCell<RequestIdRngState>| {
+                    let mut state: RefMut<'_, RequestIdRngState> = cell.borrow_mut();
+                    fill_random_hex(&mut stack_buf[pfx.len()..total], &mut state);
+                });
+                return (total, None);
+            }
+            (
+                0,
+                Some(THREAD_RNG_STATE.with(|cell: &RefCell<RequestIdRngState>| {
+                    let mut state: RefMut<'_, RequestIdRngState> = cell.borrow_mut();
+                    generate_prefixed_id(prefix, *random_len, false, &mut state)
+                })),
+            )
+        }
+        RequestIdStrategy::Custom(generator) => (0, Some(generator())),
+    }
+}
+
 /// Generates one request ID according to `strategy` using the calling thread's PRNG state.
 ///
 /// # Arguments
@@ -657,7 +861,42 @@ pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySend
     let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
 }
 
-/// Writes or updates a single-value request header in place, reusing existing key and `VecDeque` capacity.
+/// Stores a request ID string in `ctx` attributes, reusing any unique `Arc<String>` heap buffer in place on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `&str` - Active request ID slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_string_reuse(ctx: &mut Context, map_key: &str, value: &str) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(buf) = any_mut.downcast_mut::<String>()
+        {
+            if buf.as_str() != value {
+                buf.clear();
+                buf.push_str(value);
+            }
+            return;
+        }
+        *slot = Arc::new(value.to_owned());
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(value.to_owned()));
+}
+
+/// Writes or updates a single-value request header in place, reusing existing key, `VecDeque`, and `String` capacity.
 ///
 /// # Arguments
 ///
@@ -676,9 +915,53 @@ pub(crate) fn set_req_header_reuse(headers: &mut RequestHeaders, lower_key: &str
         headers.get_mut(lower_key)
     };
     if let Some(vals) = existing {
-        vals.clear();
+        vals.truncate(1);
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            return;
+        }
         vals.push_back(value.to_owned());
         return;
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_key.to_owned(), vals);
+}
+
+/// Writes or updates a single-value response header in place, bypassing SipHash on small maps and reusing `String` capacity.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Outgoing response header map.
+/// - `&str` - Lowercased response header key name.
+/// - `&str` - Pre-validated safe request ID value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, lower_key: &str, value: &str) {
+    if !headers.is_empty() {
+        let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            headers
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == lower_key)
+                .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+        } else {
+            headers.get_mut(lower_key)
+        };
+        if let Some(vals) = existing {
+            vals.truncate(1);
+            if let Some(first) = vals.front_mut() {
+                if first.as_str() != value {
+                    first.clear();
+                    first.push_str(value);
+                }
+                return;
+            }
+            vals.push_back(value.to_owned());
+            return;
+        }
     }
     let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
     vals.push_back(value.to_owned());

@@ -831,4 +831,75 @@ fn test_large_maps_tao_edge_cases_and_invalid_init() {
             .as_deref(),
         Some("hit")
     );
+
+    let (_m_r, has_r): ([u64; 4], bool) = build_path_first_mask(&["/".into()], &[]);
+    assert!(has_r);
+    assert!(path_mask_may_match("/any", &[0u64; 4], true));
+    assert!(!path_mask_may_match("/", &[0u64; 4], false));
+
+    let mut inc_cfg: ServerTimingConfig =
+        ServerTimingConfig::default().with_included_prefix("/api");
+    for i in 0..12usize {
+        inc_cfg = inc_cfg.with_excluded_path(format!("/e{i}"));
+    }
+    let inc_eng: ServerTimingEngine = ServerTimingEngine::compile(inc_cfg).unwrap();
+    let mut miss_inc: Context = make_ctx("/other");
+    inc_eng.apply_request(&mut miss_inc);
+    inc_eng.apply_response(&mut miss_inc);
+    assert!(!miss_inc.get_response().has_header(HEADER_SERVER_TIMING));
+    let mut near_inc: Context = make_ctx("/assets");
+    inc_eng.apply_request(&mut near_inc);
+    inc_eng.apply_response(&mut near_inc);
+    assert!(!near_inc.get_response().has_header(HEADER_SERVER_TIMING));
+    let mut excl_miss_set: Context = make_ctx("/e-not-excluded");
+    inc_eng.apply_request(&mut excl_miss_set);
+    inc_eng.apply_response(&mut excl_miss_set);
+    assert!(
+        !excl_miss_set
+            .get_response()
+            .has_header(HEADER_SERVER_TIMING)
+    );
+    let mut excl_hit_set: Context = make_ctx("/e0");
+    inc_eng.apply_request(&mut excl_hit_set);
+    inc_eng.apply_response(&mut excl_hit_set);
+    assert!(!excl_hit_set.get_response().has_header(HEADER_SERVER_TIMING));
+
+    let mut ubuf: [u8; 32] = [0u8; 32];
+    let mut upos: usize = 0;
+    unsafe {
+        write_u64_raw(ubuf.as_mut_ptr(), &mut upos, 1234);
+    }
+    assert_eq!(&ubuf[..upos], b"1234");
+
+    let mut rep_resp: Response = Response::default();
+    rep_resp.set_header("x-a", "1");
+    assert!(!stamp_response_headers(
+        &mut rep_resp,
+        "total;dur=1",
+        ServerTimingHeaderMode::Replace,
+        None,
+        false
+    ));
+    rep_resp
+        .get_mut_headers()
+        .get_mut(HEADER_SERVER_TIMING)
+        .unwrap()
+        .clear();
+    assert!(!stamp_response_headers(
+        &mut rep_resp,
+        "total;dur=2",
+        ServerTimingHeaderMode::Replace,
+        None,
+        false
+    ));
+    for i in 0..20usize {
+        rep_resp.set_header(format!("x-m-{i}"), "1");
+    }
+    assert!(!stamp_response_headers(
+        &mut rep_resp,
+        "total;dur=3",
+        ServerTimingHeaderMode::Replace,
+        None,
+        false
+    ));
 }

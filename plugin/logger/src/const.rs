@@ -116,6 +116,18 @@ pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
 /// SWAR broadcast of `0x01` for exact byte and `0x7f` detection.
 pub(crate) const SWAR_ONES_BROADCAST: u64 = 0x0101_0101_0101_0101;
 
+/// SWAR broadcast of `"` (`0x22`) for 8-byte parallel JSON quote detection.
+pub(crate) const SWAR_QUOTE_BROADCAST: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast of `\` (`0x5C`) for 8-byte parallel JSON backslash detection.
+pub(crate) const SWAR_BACKSLASH_BROADCAST: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// Maximum bucket capacity scanned linearly to avoid SipHash on small attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack buffer capacity in bytes for zero-allocation HTTP access log formatting.
+pub(crate) const ACCESS_LOG_STACK_CAP: usize = 512;
+
 /// Two-digit ASCII decimal lookup pairs for `00..=99`.
 pub(crate) const LOGGER_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

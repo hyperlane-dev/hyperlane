@@ -630,6 +630,10 @@ impl BaggageEngine {
         };
         let reject_body: String = config.get_reject_body().clone();
         let prebuilt_reject_wire: Box<[u8]> = build_reject_wire(reject_body.as_str());
+        let allowlist: Box<[String]> = config.get_allowlist().clone().into_boxed_slice();
+        let (allow_len_mask, allow_has_long): (u64, bool) = build_key_len_mask(&allowlist);
+        let denylist: Box<[String]> = config.get_denylist().clone().into_boxed_slice();
+        let (deny_len_mask, deny_has_long): (u64, bool) = build_key_len_mask(&denylist);
         let telemetry: Box<[BaggageTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| BaggageTelemetryStripe::default()));
         Ok(Self {
@@ -639,8 +643,12 @@ impl BaggageEngine {
                 max_bytes,
                 max_key_len,
                 max_value_len,
-                allowlist: config.get_allowlist().clone().into_boxed_slice(),
-                denylist: config.get_denylist().clone().into_boxed_slice(),
+                allowlist,
+                allow_len_mask,
+                allow_has_long,
+                denylist,
+                deny_len_mask,
+                deny_has_long,
                 strip_properties: config.get_strip_properties(),
                 default_entries: defaults.into_boxed_slice(),
                 frozen_default_header,
@@ -677,7 +685,7 @@ impl BaggageEngine {
         snap
     }
 
-    /// Parses comma-joined incoming `baggage` header bytes into `out`, applying mode, limits, and static defaults.
+    /// Parses comma-joined incoming `baggage` header bytes into `out`, reusing existing `BaggageEntry` heap buffers in place across keep-alive requests.
     ///
     /// # Arguments
     ///
@@ -697,8 +705,11 @@ impl BaggageEngine {
         let Self { inner } = self;
         let total_bytes: usize = joined_bytes.len();
         out.set_raw_bytes(total_bytes);
+        out.set_truncated(false);
+        out.set_sanitized(false);
         if total_bytes > inner.max_bytes {
             if inner.mode == BaggageMode::Enforce {
+                out.get_mut_entries().clear();
                 return Err(BaggageError::LimitsExceeded);
             }
             out.set_truncated(true);
@@ -707,10 +718,15 @@ impl BaggageEngine {
         let mut consumed_bytes: usize = 0;
         let mut parsed_count: u64 = 0;
         let mut filtered_count: u64 = 0;
-        for (m_idx, raw_member) in joined_bytes
-            .split(|b: &u8| *b == ASCII_COMMA_BYTE)
-            .enumerate()
-        {
+        let mut active_len: usize = 0;
+        let mut rest: &[u8] = joined_bytes;
+        let mut m_idx: usize = 0;
+        loop {
+            let (raw_member, next_rest, is_last): (&[u8], &[u8], bool) =
+                match find_byte_simd(rest, ASCII_COMMA_BYTE) {
+                    Some(comma_pos) => (&rest[..comma_pos], &rest[comma_pos + 1..], false),
+                    None => (rest, &[], true),
+                };
             let member_overhead: usize = if m_idx > 0 { 1 } else { 0 };
             let next_bytes: usize = consumed_bytes + member_overhead + raw_member.len();
             if next_bytes > inner.max_bytes {
@@ -719,50 +735,84 @@ impl BaggageEngine {
                 break;
             }
             consumed_bytes = next_bytes;
-            let entry: BaggageEntry = match parse_single_member(raw_member, inner) {
-                Ok(entry) => entry,
+            let parsed: Result<(&str, &str, Option<&[u8]>), BaggageError> =
+                parse_single_member_borrowed(raw_member, inner);
+            match parsed {
+                Ok((key_str, val_str, props_opt)) => {
+                    if !is_key_allowed_fast(key_str, inner) {
+                        filtered_count += 1;
+                        out.set_sanitized(true);
+                    } else {
+                        let entries: &mut Vec<BaggageEntry> = out.get_mut_entries();
+                        let existing_pos: Option<usize> = entries[..active_len]
+                            .iter()
+                            .position(|item: &BaggageEntry| item.get_key().as_str() == key_str);
+                        if let Some(pos) = existing_pos {
+                            let slot: &mut BaggageEntry = &mut entries[pos];
+                            reuse_string_in_place(&mut slot.value, val_str);
+                            write_validated_properties(&mut slot.properties, props_opt);
+                            parsed_count += 1;
+                        } else if active_len >= inner.max_members {
+                            if inner.mode == BaggageMode::Enforce {
+                                entries.clear();
+                                return Err(BaggageError::LimitsExceeded);
+                            }
+                            out.set_truncated(true);
+                            out.set_sanitized(true);
+                        } else {
+                            if active_len < entries.len() {
+                                let slot: &mut BaggageEntry = &mut entries[active_len];
+                                reuse_string_in_place(&mut slot.key, key_str);
+                                reuse_string_in_place(&mut slot.value, val_str);
+                                write_validated_properties(&mut slot.properties, props_opt);
+                            } else {
+                                let mut properties: Vec<BaggageProperty> = Vec::new();
+                                write_validated_properties(&mut properties, props_opt);
+                                entries.push(BaggageEntry {
+                                    key: key_str.to_owned(),
+                                    value: val_str.to_owned(),
+                                    properties,
+                                });
+                            }
+                            active_len += 1;
+                            parsed_count += 1;
+                        }
+                    }
+                }
                 Err(err) => {
                     if inner.mode == BaggageMode::Enforce {
+                        out.get_mut_entries().clear();
                         return Err(err);
                     }
                     out.set_sanitized(true);
-                    continue;
                 }
-            };
-            if !is_key_allowed(entry.get_key().as_str(), &inner.allowlist, &inner.denylist) {
-                filtered_count += 1;
-                out.set_sanitized(true);
-                continue;
             }
-            let existing_pos: Option<usize> =
-                out.get_entries().iter().position(|item: &BaggageEntry| {
-                    item.get_key().as_str() == entry.get_key().as_str()
-                });
-            if let Some(pos) = existing_pos {
-                out.get_mut_entries()[pos] = entry;
-                parsed_count += 1;
-                continue;
+            if is_last {
+                break;
             }
-            if out.get_entries().len() >= inner.max_members {
-                if inner.mode == BaggageMode::Enforce {
-                    return Err(BaggageError::LimitsExceeded);
-                }
-                out.set_truncated(true);
-                out.set_sanitized(true);
-                continue;
-            }
-            out.get_mut_entries().push(entry);
-            parsed_count += 1;
+            rest = next_rest;
+            m_idx += 1;
         }
+        let entries: &mut Vec<BaggageEntry> = out.get_mut_entries();
         for default_entry in inner.default_entries.iter() {
-            let exists: bool = out
-                .get_entries()
+            let exists: bool = entries[..active_len]
                 .iter()
                 .any(|item: &BaggageEntry| item.get_key() == default_entry.get_key());
-            if !exists && out.get_entries().len() < inner.max_members {
-                out.get_mut_entries().push(default_entry.clone());
+            if !exists && active_len < inner.max_members {
+                if active_len < entries.len() {
+                    let slot: &mut BaggageEntry = &mut entries[active_len];
+                    reuse_string_in_place(&mut slot.key, default_entry.get_key().as_str());
+                    reuse_string_in_place(&mut slot.value, default_entry.get_value().as_str());
+                    if slot.properties != *default_entry.get_properties() {
+                        slot.properties = default_entry.get_properties().clone();
+                    }
+                } else {
+                    entries.push(default_entry.clone());
+                }
+                active_len += 1;
             }
         }
+        entries.truncate(active_len);
         if parsed_count > 0 {
             stripe
                 .members_parsed
@@ -841,7 +891,6 @@ impl BaggageEngine {
         let raw_bytes: &[u8] = stack_buf.as_str().as_bytes();
         let mut parse_res: Result<(), BaggageError> = Ok(());
         mutate_baggage_slot(ctx, &mut |baggage_ctx: &mut BaggageContext| {
-            baggage_ctx.reset_in_place();
             parse_res = self.parse_bytes_into(raw_bytes, baggage_ctx, stripe);
         });
         match parse_res {

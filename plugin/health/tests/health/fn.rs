@@ -479,12 +479,34 @@ async fn test_health_hook_subprocess_child_uncached() {
         for method in [Method::Get, Method::Head] {
             let mut ctx: Context = Context::default();
             ctx.get_mut_request()
-                .set_method(method)
+                .set_method(method.clone())
                 .set_path(DEFAULT_HEALTH_PATH.to_owned());
             let hook: HealthHook = HealthHook::new(&mut stream, &mut ctx).await;
             assert_eq!(hook.handle(&mut stream, &mut ctx).await, Status::Reject);
+
+            let mut h2_ctx: Context = Context::default();
+            h2_ctx
+                .get_mut_request()
+                .set_method(method)
+                .set_version(HttpVersion::Http2)
+                .set_path(DEFAULT_HEALTH_PATH.to_owned());
+            h2_ctx.get_mut_response().set_header("x-custom", "1");
+            let h2_hook: HealthHook = HealthHook::new(&mut stream, &mut h2_ctx).await;
+            assert_eq!(
+                h2_hook.handle(&mut stream, &mut h2_ctx).await,
+                Status::Reject
+            );
         }
     }
+    let mut near_miss_ctx: Context = Context::default();
+    near_miss_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/hxxxx".to_owned());
+    assert_eq!(
+        HealthHook::try_handle_sync(&mut stream, &mut near_miss_ctx),
+        Some(Status::Continue)
+    );
 }
 
 #[tokio::test]
@@ -532,4 +554,46 @@ async fn test_health_hook_subprocess_child_cached() {
         find_json_escape_simd(b"0123456789abcdef0123456789abcdef"),
         None
     );
+
+    let long_probe: String = format!("/{}", "p".repeat(64));
+    let long_cfg: HealthConfig = HealthConfig::default()
+        .with_live_path("/")
+        .with_ready_path(long_probe.clone());
+    let (lm, hl, bm, hs): (u64, bool, [u64; 4], bool) = build_probe_route_masks(&long_cfg);
+    assert!(lm != 0 && hl && hs);
+    let long_plugin: HealthPlugin = HealthPlugin {
+        config: long_cfg,
+        registry: HealthRegistry::new(),
+        probe_len_mask: lm,
+        probe_has_long: hl,
+        probe_byte1_mask: bm,
+        probe_has_short: hs,
+        wire_up: Arc::from(&[][..]),
+        wire_up_head: Arc::from(&[][..]),
+        wire_live_draining: Arc::from(&[][..]),
+        wire_live_draining_head: Arc::from(&[][..]),
+        wire_ready_draining: Arc::from(&[][..]),
+        wire_ready_draining_head: Arc::from(&[][..]),
+    };
+    assert!(long_plugin.may_match_probe_path("/"));
+    assert!(long_plugin.may_match_probe_path(&long_probe));
+    assert!(!long_plugin.may_match_probe_path(&format!("/{}", "q".repeat(64))));
+    let def_cfg: HealthConfig = HealthConfig::default();
+    let (dlm, dhl, dbm, dhs): (u64, bool, [u64; 4], bool) = build_probe_route_masks(&def_cfg);
+    let short_only: HealthPlugin = HealthPlugin {
+        config: def_cfg,
+        registry: HealthRegistry::new(),
+        probe_len_mask: dlm,
+        probe_has_long: dhl,
+        probe_byte1_mask: dbm,
+        probe_has_short: dhs,
+        wire_up: Arc::from(&[][..]),
+        wire_up_head: Arc::from(&[][..]),
+        wire_live_draining: Arc::from(&[][..]),
+        wire_live_draining_head: Arc::from(&[][..]),
+        wire_ready_draining: Arc::from(&[][..]),
+        wire_ready_draining_head: Arc::from(&[][..]),
+    };
+    assert!(!short_only.may_match_probe_path("/"));
+    assert!(!short_only.may_match_probe_path(&long_probe));
 }

@@ -534,4 +534,55 @@ async fn test_openapi_plugin_request_paths_and_global_hook() {
         html_escape("0123456789abcdef0123>mid<end"),
         "0123456789abcdef0123&gt;mid&lt;end"
     );
+
+    assert_eq!(find_byte_simd(b"abcdefghij", b','), None);
+    assert_eq!(find_byte_simd(b"abcd,efghij", b','), Some(4));
+
+    let long_spec: String = format!("/{}", "s".repeat(64));
+    let long_cfg: OpenApiConfig = OpenApiConfig::default()
+        .with_spec_path(long_spec.clone())
+        .with_docs_path(Some("/".to_owned()));
+    let long_plugin: OpenApiPlugin = OpenApiPlugin::new(long_cfg);
+    assert!(long_plugin.may_match_openapi_path(&long_spec));
+    assert!(long_plugin.may_match_openapi_path("/"));
+    let no_docs_cfg: OpenApiConfig = OpenApiConfig::default().with_docs_path(None);
+    let no_docs_plugin: OpenApiPlugin = OpenApiPlugin::new(no_docs_cfg);
+    assert!(!no_docs_plugin.may_match_openapi_path(&long_spec));
+    assert!(!no_docs_plugin.may_match_openapi_path("/"));
+    let mut no_docs_ctx: Context = Context::default();
+    no_docs_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/oxxxxxxxxxxx".to_owned());
+    assert_eq!(
+        no_docs_plugin.try_handle_sync_request(&mut no_docs_ctx),
+        Some(Status::Continue)
+    );
+    let mut near_docs_ctx: Context = Context::default();
+    near_docs_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/dxxx".to_owned());
+    assert_eq!(
+        global.try_handle_sync_request(&mut near_docs_ctx),
+        Some(Status::Continue)
+    );
+
+    let mut big_req: Request = Request::default();
+    for i in 0..20usize {
+        set_req_headers(&mut big_req, &format!("x-h-{i}"), &["1"]);
+    }
+    set_req_headers(&mut big_req, IF_NONE_MATCH, &[spec_etag.as_str()]);
+    assert!(matches_spec_etag(&big_req, &spec_etag));
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("a-{i}"), i);
+    }
+    stash_openapi_wire_kind(&mut big_ctx, OPENAPI_WIRE_SPEC_200);
+    stash_openapi_wire_kind(&mut big_ctx, OPENAPI_WIRE_SPEC_304);
+    assert_eq!(
+        take_openapi_wire_kind(&mut big_ctx),
+        Some(OPENAPI_WIRE_SPEC_304)
+    );
 }
