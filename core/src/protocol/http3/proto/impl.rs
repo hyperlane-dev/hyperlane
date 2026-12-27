@@ -14,7 +14,6 @@ impl H3ConnCell {
     pub(crate) fn new(proto: Connection) -> Self {
         Self {
             owner_thread: AtomicUsize::new(0),
-            borrowed: UnsafeCell::new(false),
             inner: UnsafeCell::new(H3ConnInner {
                 proto,
                 blocked_readers: HashMap::new(),
@@ -81,11 +80,7 @@ impl H3ConnCell {
     /// - `H3ConnLockGuard<'_>` - Mutable guard over the underlying [`H3ConnInner`].
     #[inline(always)]
     pub(crate) fn lock(&self) -> H3ConnLockGuard<'_> {
-        let Self {
-            owner_thread,
-            borrowed,
-            ..
-        } = self;
+        let Self { owner_thread, .. } = self;
         let tid: usize = current_h3_thread_tag();
         let acquired_owner: bool = if owner_thread.load(sync::atomic::Ordering::Relaxed) == tid {
             false
@@ -93,11 +88,6 @@ impl H3ConnCell {
             self.acquire_owner_slow(tid);
             true
         };
-        // SAFETY: `owner_thread == tid` guarantees exclusive access by this thread; no nested
-        // guards are held across polls or user callbacks.
-        unsafe {
-            *borrowed.get() = true;
-        }
         H3ConnLockGuard {
             cell: self,
             acquired_owner,
@@ -190,10 +180,6 @@ impl Drop for H3ConnLockGuard<'_> {
         } else {
             None
         };
-        // SAFETY: Exclusive access is still held until `owner_thread` is released below.
-        unsafe {
-            *cell.borrowed.get() = false;
-        }
         if *acquired_owner {
             cell.owner_thread.store(0, sync::atomic::Ordering::Release);
         }
@@ -285,6 +271,36 @@ impl H3QuicConn {
         })
     }
 
+    /// Accepts the next peer bidirectional stream and reads its initial chunks under one cell lock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - Task context.
+    /// - `&mut [Bytes]` - Destination chunk array for the immediate zero-copy fast read.
+    ///
+    /// # Returns
+    ///
+    /// - `H3AcceptBiReadPoll` - Accepted stream ID paired with its immediate read result.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn poll_accept_bi_and_read_fast(
+        &self,
+        cx: &mut task::Context<'_>,
+        bufs: &mut [Bytes],
+    ) -> H3AcceptBiReadPoll {
+        let Self { cell } = self;
+        let mut inner: H3ConnLockGuard<'_> = cell.lock();
+        if let Some(id) = inner.proto.streams().accept(Dir::Bi) {
+            let read_poll: H3ReadChunksPoll = read_chunks_with_fin_locked(&mut inner, id, cx, bufs);
+            return Poll::Ready(Ok((id, read_poll)));
+        }
+        if inner.closed {
+            return Poll::Ready(Err(io::Error::other(H3_PROTO_CONNECTION_CLOSED)));
+        }
+        store_waker(&mut inner.accept_bi_waker, cx.waker());
+        Poll::Pending
+    }
+
     /// Polls for the next peer-initiated bidirectional QUIC stream ID without cloning `Arc`s.
     ///
     /// # Arguments
@@ -294,7 +310,9 @@ impl H3QuicConn {
     /// # Returns
     ///
     /// - `Poll<Result<StreamId, io::Error>>` - Accepted stream ID, `Pending`, or closed error.
-    #[inline(always)]
+    #[cfg(test)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn poll_accept_bi_id(
         &self,
         cx: &mut task::Context<'_>,
@@ -385,7 +403,9 @@ impl H3QuicConn {
     /// # Returns
     ///
     /// - `Poll<Result<(usize, bool), io::Error>>` - `(chunk_count, fin_seen)` or error.
-    #[inline(always)]
+    #[cfg(test)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn poll_read_chunks_with_fin_id(
         &self,
         id: StreamId,
@@ -501,6 +521,58 @@ impl H3QuicSendStream {
     pub(crate) fn same_conn(&self, other: &Arc<H3ConnCell>) -> bool {
         let Self { cell, .. } = self;
         Arc::ptr_eq(cell, other)
+    }
+
+    /// Writes one complete `Bytes` chunk and sends QUIC `FIN` under a single cell lock and stream lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - Task context for flow-control backpressure.
+    /// - `&mut [Bytes; 1]` - Single wire chunk to transmit completely.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<Result<(), io::Error>>` - `Ready(Ok(()))` once written and finished, `Pending` on backpressure, or error.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn poll_write_single_chunk_and_finish(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        single: &mut [Bytes; 1],
+    ) -> Poll<Result<(), io::Error>> {
+        let Self { cell, id, finished } = self;
+        let mut inner: H3ConnLockGuard<'_> = cell.lock();
+        if inner.closed {
+            return Poll::Ready(Err(io::Error::other(H3_PROTO_CONNECTION_CLOSED)));
+        }
+        let mut send: SendStream<'_> = inner.proto.send_stream(*id);
+        let mut dirty: bool = false;
+        let res: Poll<Result<(), io::Error>> = loop {
+            match send.write_chunks(single) {
+                Ok(written) => {
+                    dirty = true;
+                    if written.chunks == 1 {
+                        let _: Result<(), _> = send.finish();
+                        *finished = true;
+                        break Poll::Ready(Ok(()));
+                    }
+                }
+                Err(WriteError::Blocked) => break Poll::Pending,
+                Err(WriteError::Stopped(_)) => {
+                    break Poll::Ready(Err(io::Error::other(H3_PROTO_STREAM_STOPPED)));
+                }
+                Err(WriteError::ClosedStream) => {
+                    break Poll::Ready(Err(io::Error::other(H3_PROTO_STREAM_CLOSED)));
+                }
+            }
+        };
+        if dirty {
+            inner.dirty_transmit = true;
+        }
+        if res.is_pending() {
+            inner.blocked_writers.insert(*id, cx.waker().clone());
+        }
+        res
     }
 
     /// Polls a zero-copy vectored chunk write directly onto `quinn_proto::SendStream::write_chunks`.

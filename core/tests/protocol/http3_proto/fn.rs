@@ -470,6 +470,7 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
     };
     let mut tx_scratch: H3ConnTxScratch = H3ConnTxScratch {
         send_buf: Vec::new(),
+        second_buf: Vec::new(),
         metas: Vec::new(),
         payloads: Vec::new(),
     };
@@ -635,6 +636,95 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
     );
     flush_conn_transmits(&mut srv_conn4, time::Instant::now(), &udp, &mut tx_scratch);
     drain_tx_queue(&udp);
+    {
+        let (_, _, _, mut srv_multi_room, _, _): (
+            Endpoint,
+            Endpoint,
+            ConnectionHandle,
+            Connection,
+            ConnectionHandle,
+            Connection,
+        ) = build_in_memory_proto_pair(4, 16_384);
+        let multi_id: StreamId = srv_multi_room.streams().open(Dir::Uni).unwrap();
+        let big_payload: Vec<u8> = vec![b'M'; 4096];
+        let _: usize = srv_multi_room
+            .send_stream(multi_id)
+            .write(&big_payload)
+            .unwrap();
+        udp.tx_queue.lock().unwrap().flushing = true;
+        flush_conn_transmits(
+            &mut srv_multi_room,
+            time::Instant::now(),
+            &udp,
+            &mut tx_scratch,
+        );
+        assert!(udp.tx_queue.lock().unwrap().metas.len() >= 2);
+        {
+            let mut q: MutexGuard<'_, H3TxQueueState> = udp.tx_queue.lock().unwrap();
+            while q.metas.len() < H3_TX_QUEUE_MAX_PACKETS {
+                q.metas.push(H3TxQueued {
+                    transmit: Transmit {
+                        destination: rx_addr,
+                        ecn: None,
+                        size: 0,
+                        segment_size: None,
+                        src_ip: None,
+                    },
+                    offset: 0,
+                });
+            }
+        }
+        let (_, _, _, mut srv_multi_full, _, _): (
+            Endpoint,
+            Endpoint,
+            ConnectionHandle,
+            Connection,
+            ConnectionHandle,
+            Connection,
+        ) = build_in_memory_proto_pair(4, 16_384);
+        let full_id: StreamId = srv_multi_full.streams().open(Dir::Uni).unwrap();
+        let _: usize = srv_multi_full
+            .send_stream(full_id)
+            .write(&big_payload)
+            .unwrap();
+        flush_conn_transmits(
+            &mut srv_multi_full,
+            time::Instant::now(),
+            &udp,
+            &mut tx_scratch,
+        );
+        drain_tx_queue(&udp);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut storage_v4: sockaddr_storage = unsafe { mem::zeroed() };
+        let sin4: &mut sockaddr_in =
+            unsafe { &mut *ptr::from_mut(&mut storage_v4).cast::<sockaddr_in>() };
+        sin4.sin_family = AF_INET as u8;
+        sin4.sin_port = 4433u16.to_be();
+        sin4.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+        assert_eq!(
+            decode_macos_sockaddr(&storage_v4),
+            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433)))
+        );
+        let mut storage_v6: sockaddr_storage = unsafe { mem::zeroed() };
+        let sin6: &mut sockaddr_in6 =
+            unsafe { &mut *ptr::from_mut(&mut storage_v6).cast::<sockaddr_in6>() };
+        sin6.sin6_family = AF_INET6 as u8;
+        sin6.sin6_port = 8443u16.to_be();
+        sin6.sin6_addr.s6_addr = Ipv6Addr::LOCALHOST.octets();
+        assert_eq!(
+            decode_macos_sockaddr(&storage_v6),
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                8443,
+                0,
+                0
+            )))
+        );
+        let storage_unknown: sockaddr_storage = unsafe { mem::zeroed() };
+        assert_eq!(decode_macos_sockaddr(&storage_unknown), None);
+    }
     let batch_items: Vec<H3TxQueued> = vec![
         H3TxQueued {
             transmit: Transmit {
@@ -817,9 +907,15 @@ async fn test_h3_proto_cell_contention_and_stream_edge_cases() {
         send2b.poll_write_chunks(&mut cx, &mut one_chunk),
         Poll::Ready(Err(_))
     ));
+    let mut closed_single: [Bytes; 1] = [Bytes::from_static(b"x")];
+    assert!(matches!(
+        send2b.poll_write_single_chunk_and_finish(&mut cx, &mut closed_single),
+        Poll::Ready(Err(_))
+    ));
     assert!(send2b.write_all(b"x").await.is_err());
     let s3: StreamId = cl_conn.streams().open(Dir::Bi).unwrap();
     let _: usize = cl_conn.send_stream(s3).write(b"hi").unwrap();
+    let _: Result<(), _> = cl_conn.recv_stream(s3).stop(VarInt::from_u32(7));
     {
         let mut inner: H3ConnLockGuard<'_> = cell.lock();
         exchange_in_memory_packets(
@@ -835,11 +931,26 @@ async fn test_h3_proto_cell_contention_and_stream_edge_cases() {
         Poll::Ready(Ok(id)) => id,
         _ => panic!("expected s3"),
     };
+    let mut send3: H3QuicSendStream = conn.send_stream(srv_s3);
+    let mut stopped_single: [Bytes; 1] = [Bytes::from_static(b"y")];
+    assert!(matches!(
+        send3.poll_write_single_chunk_and_finish(&mut cx, &mut stopped_single),
+        Poll::Ready(Err(_))
+    ));
     assert!(matches!(
         poll_read_chunks_with_fin_cell(&cell, srv_s3, &mut cx, &mut bufs),
         Poll::Ready(Ok((1, false)))
     ));
     conn.close(VarInt::from_u32(0), b"closed");
+    assert!(matches!(
+        conn.poll_accept_bi_id(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    let mut closed_conn_single: [Bytes; 1] = [Bytes::from_static(b"z")];
+    assert!(matches!(
+        send3.poll_write_single_chunk_and_finish(&mut cx, &mut closed_conn_single),
+        Poll::Ready(Err(_))
+    ));
     assert!(matches!(
         poll_read_chunks_with_fin_cell(&cell, srv_s3, &mut cx, &mut bufs),
         Poll::Ready(Err(_))
@@ -955,4 +1066,38 @@ async fn test_h3_proto_endpoint_live_edge_cases() {
     let _: Result<(), _> = shutdown_tx.send(());
     ep_task.await.unwrap();
     cl_ep.close(VarInt::from_u32(0), b"done");
+    let srv_tls_unspec: Arc<rustls::ServerConfig> =
+        build_server_tls_config(&tls, b"h3", &[&TLS13]).unwrap();
+    let quic_srv_unspec: Arc<QuicServerConfig> = build_quic_server_config(srv_tls_unspec).unwrap();
+    let mut unspec_set: QuicEndpointSet = create_quic_endpoint_set(
+        quic_srv_unspec,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+    )
+    .unwrap();
+    let unspec_ep: H3QuicEndpoint = unspec_set.endpoints.remove(0);
+    let unspec_port: u16 = unspec_ep.udp.local_addr.port();
+    let server_unspec: Server = Server::default();
+    let pipeline_unspec: CompiledPipeline = CompiledPipeline::from_server(&server_unspec);
+    let env_unspec: ConnectionEnv = ConnectionEnv {
+        shared: Arc::new(ConnectionShared {
+            server: server_unspec,
+            pipeline: pipeline_unspec,
+            request_config: RequestConfig::default(),
+            protocol: ServerProtocol::Http3,
+            tls_config: None,
+        }),
+    };
+    let (unspec_tx, unspec_rx): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
+    let unspec_task: JoinHandle<()> =
+        spawn(drive_h3_proto_endpoint(env_unspec, unspec_ep, unspec_rx));
+    let _: usize = raw_udp
+        .send_to(
+            &[0x01, 0x02, 0x03, 0x04],
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), unspec_port),
+        )
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(30)).await;
+    let _: Result<(), _> = unspec_tx.send(());
+    unspec_task.await.unwrap();
 }

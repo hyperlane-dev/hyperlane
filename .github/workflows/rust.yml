@@ -549,6 +549,7 @@ jobs:
             "hyperlane-plugin-rate-limit"
             "hyperlane-plugin-rbac"
             "hyperlane-plugin-redirect"
+            "hyperlane-plugin-referrer-policy"
             "hyperlane-plugin-reporting-api"
             "hyperlane-plugin-request-id"
             "hyperlane-plugin-rewrite"

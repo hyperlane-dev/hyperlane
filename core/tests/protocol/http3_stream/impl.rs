@@ -67,3 +67,44 @@ impl ServerHook for UniDrainH3Route {
         Status::Continue
     }
 }
+
+impl ServerHook for SyncPanicH3Route {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    fn try_handle_sync(_stream: &mut Stream, _ctx: &mut Context) -> Option<Status> {
+        panic!("sync-h3-direct-panic");
+    }
+
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
+impl ServerHook for AsyncPanicH3Route {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        sleep(Duration::from_millis(5)).await;
+        panic!("async-h3-direct-panic");
+    }
+}
+
+impl ServerHook for AsyncBackpressureH3Route {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, stream: &mut Stream, _ctx: &mut Context) -> Status {
+        sleep(Duration::from_millis(5)).await;
+        let body: Vec<u8> = vec![b'B'; 4096];
+        let mut wire: Vec<u8> = Vec::with_capacity(64 + body.len());
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 4096\r\n\r\n");
+        wire.extend_from_slice(&body);
+        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        Status::Continue
+    }
+}
