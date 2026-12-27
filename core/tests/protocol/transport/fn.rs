@@ -1519,13 +1519,17 @@ async fn listener_paths_full_coverage() {
     assert!(compute_max_header_list_size(&cfg_lv) >= 1024);
     let q_tls: Arc<rustls::ServerConfig> =
         build_test_server_tls(vec![b"h3".to_vec(), b"bad".to_vec()], 0);
-    let q_cfg: quinn::ServerConfig =
-        quinn::ServerConfig::with_crypto(build_quic_server_config(q_tls).unwrap());
-    let q_ep1: Endpoint =
-        Endpoint::server(q_cfg.clone(), "127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
-    let q_ep2: Endpoint =
-        Endpoint::server(q_cfg, "127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
-    let q_addr1: SocketAddr = q_ep1.local_addr().unwrap();
+    let q_cfg: Arc<QuicServerConfig> = build_quic_server_config(q_tls).unwrap();
+    let mut q_set1: QuicEndpointSet = create_quic_endpoint_set(
+        Arc::clone(&q_cfg),
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+    )
+    .unwrap();
+    let mut q_set2: QuicEndpointSet =
+        create_quic_endpoint_set(q_cfg, "127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+    let q_ep1: H3QuicEndpoint = q_set1.endpoints.remove(0);
+    let q_ep2: H3QuicEndpoint = q_set2.endpoints.remove(0);
+    let q_addr1: SocketAddr = q_ep1.udp.local_addr;
     let (disp_tx, disp_rx): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
     let disp_handle: thread::JoinHandle<()> = thread::spawn(move || {
         while !disp_rx.has_changed().unwrap_or(true) {
@@ -1553,8 +1557,8 @@ async fn listener_paths_full_coverage() {
     let bad_q_cl_tls: Arc<ClientConfig> = build_test_client_tls(vec![b"bad".to_vec()], false);
     let bad_q_cl_cfg: quinn::ClientConfig =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(bad_q_cl_tls).unwrap()));
-    let mut cl_ep: Endpoint =
-        Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+    let mut cl_ep: quinn::Endpoint =
+        quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
     cl_ep.set_default_client_config(bad_q_cl_cfg);
     if let Ok(conn) = cl_ep.connect(q_addr1, "localhost").unwrap().await {
         let _: ConnectionError = conn.closed().await;

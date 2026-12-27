@@ -219,52 +219,19 @@ pub(crate) async fn serve_h1_tls_connection(
     serve_h1_transport(env, transport).await;
 }
 
-/// Runs one QUIC accept shard until shutdown, then closes and drains its endpoint.
+/// Runs one direct `quinn-proto` QUIC accept shard until shutdown, then closes active connections.
 ///
 /// # Arguments
 ///
 /// - `ConnectionEnv` - Shared server state and protocol configuration.
-/// - `Endpoint` - Bound QUIC endpoint shard.
+/// - `H3QuicEndpoint` - Bound direct `quinn-proto` QUIC endpoint shard.
 /// - `Receiver<()>` - Shutdown signal.
-///
-/// # Returns
-///
-/// - `Result<(), Box<ServerError>>` - `Ok(())` once drained.
 async fn quic_accept_loop(
     env: ConnectionEnv,
-    endpoint: Endpoint,
-    mut shutdown_receiver: Receiver<()>,
-) -> Result<(), Box<ServerError>> {
-    let local: SocketAddr = endpoint.local_addr().map_err(ServerError::from)?;
-    loop {
-        let connecting: Option<Incoming> = tokio::select! {
-            biased;
-            _ = shutdown_receiver.changed() => None,
-            accepted = endpoint.accept() => accepted,
-        };
-        let Some(connecting) = connecting else {
-            break;
-        };
-        let remote: SocketAddr = connecting.remote_address();
-        let env: ConnectionEnv = env.clone();
-        spawn(async move {
-            let Ok(Ok(connection)) =
-                bounded_handshake(env.shared.request_config, async move { connecting.await }).await
-            else {
-                return;
-            };
-            if !negotiated_quic_protocol_matches(&connection) {
-                connection.close(VarInt::from_u32(QUIC_CLOSE_CODE), QUIC_CLOSE_REASON);
-                return;
-            }
-            serve_h3_connection(env, StreamPeers { local, remote }, connection).await;
-        });
-    }
-    let close_code: VarInt = VarInt::from_u32(QUIC_CLOSE_CODE);
-    endpoint.close(close_code, QUIC_CLOSE_REASON);
-    endpoint.wait_idle().await;
-    drop(endpoint);
-    Ok(())
+    endpoint: H3QuicEndpoint,
+    shutdown_receiver: Receiver<()>,
+) {
+    drive_h3_proto_endpoint(env, endpoint, shutdown_receiver).await;
 }
 
 /// Accepts TCP connections across all bound listener shards and publishes stopped state once every shard exits.
@@ -335,17 +302,15 @@ pub(crate) async fn quic_accept_all(
         dispatcher_stop,
     } = endpoint_set;
     if endpoints.len() == 1 {
-        let endpoint: Endpoint = endpoints.remove(0);
-        let _: Result<(), Box<ServerError>> =
-            quic_accept_loop(env, endpoint, shutdown_receiver).await;
+        let endpoint: H3QuicEndpoint = endpoints.remove(0);
+        quic_accept_loop(env, endpoint, shutdown_receiver).await;
     } else {
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(endpoints.len());
         for endpoint in endpoints {
             let shard_env: ConnectionEnv = env.clone();
             let shard_shutdown: Receiver<()> = shutdown_receiver.clone();
             handles.push(spawn(async move {
-                let _: Result<(), Box<ServerError>> =
-                    quic_accept_loop(shard_env, endpoint, shard_shutdown).await;
+                quic_accept_loop(shard_env, endpoint, shard_shutdown).await;
             }));
         }
         for handle in handles {
@@ -459,30 +424,6 @@ where
         Some(negotiated) => negotiated == protocol.get_alpn_protocol(),
         None => protocol != &ServerProtocol::Http2,
     }
-}
-
-/// Reports whether a QUIC connection negotiated HTTP/3.
-///
-/// QUIC requires TLS 1.3 and carries the handshake inside its own transport,
-/// so the negotiated identifier is the only statement of intent a client can
-/// make. A connection that negotiated nothing, or something other than `h3`,
-/// is closed rather than served: it is a client aimed at a different protocol,
-/// and answering it under HTTP/3 rules would produce a response it cannot read.
-///
-/// # Arguments
-///
-/// - `&quinn::Connection` - The established QUIC connection.
-///
-/// # Returns
-///
-/// - `bool` - `true` when the connection negotiated the `h3` identifier.
-pub(crate) fn negotiated_quic_protocol_matches(connection: &quinn::Connection) -> bool {
-    connection
-        .handshake_data()
-        .and_then(|handshake: Box<dyn Any>| handshake.downcast::<HandshakeData>().ok())
-        .is_some_and(|data: Box<HandshakeData>| {
-            data.protocol.as_deref() == Some(ServerProtocol::Http3.get_alpn_protocol())
-        })
 }
 
 /// Bounds a protocol handshake with the configured read timeout.

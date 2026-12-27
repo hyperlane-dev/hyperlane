@@ -1,0 +1,143 @@
+use super::*;
+
+/// Mutable per-connection `quinn-proto` state and stream wait queues protected by [`H3ConnCell`].
+pub(crate) struct H3ConnInner {
+    /// Underlying sans-I/O QUIC protocol state machine.
+    pub(crate) proto: Connection,
+    /// Task wakers parked on blocked receive streams.
+    pub(crate) blocked_readers: HashMap<StreamId, Waker>,
+    /// Task wakers parked on backpressured send streams.
+    pub(crate) blocked_writers: HashMap<StreamId, Waker>,
+    /// Task waker waiting for newly opened peer bidirectional streams.
+    pub(crate) accept_bi_waker: Option<Waker>,
+    /// Task waker waiting for newly opened peer unidirectional streams.
+    pub(crate) accept_uni_waker: Option<Waker>,
+    /// Endpoint driver task waker notified when out-of-band I/O queues outbound packets.
+    pub(crate) endpoint_waker: Option<Waker>,
+    /// Whether the QUIC connection has been lost or closed.
+    pub(crate) closed: bool,
+    /// Whether outbound frames were queued and need `poll_transmit`.
+    pub(crate) dirty_transmit: bool,
+    /// Whether unidirectional stream events arrived and require polling.
+    pub(crate) uni_ready: bool,
+}
+
+/// Lock-free single-task owner cell protecting [`H3ConnInner`] with zero atomic RMWs
+/// while the endpoint driver holds [`H3ConnOwnerGuard`], and atomic CAS fallback otherwise.
+pub(crate) struct H3ConnCell {
+    /// Non-zero per-thread tag of the exclusive owner, or `0` when unowned.
+    pub(super) owner_thread: AtomicUsize,
+    /// Reentrancy marker accessed exclusively while owning `owner_thread`.
+    pub(super) borrowed: UnsafeCell<bool>,
+    /// Protected QUIC connection protocol state.
+    pub(super) inner: UnsafeCell<H3ConnInner>,
+}
+
+/// RAII guard pinning exclusive thread ownership of [`H3ConnCell`] across one driver turn.
+pub(crate) struct H3ConnOwnerGuard<'a> {
+    /// Borrowed cell whose `owner_thread` is cleared on drop.
+    pub(super) cell: &'a H3ConnCell,
+}
+
+/// RAII guard providing mutable access to [`H3ConnInner`] inside [`H3ConnCell`].
+pub(crate) struct H3ConnLockGuard<'a> {
+    /// Borrowed cell being accessed.
+    pub(super) cell: &'a H3ConnCell,
+    /// Whether this guard acquired `owner_thread` and must release it on drop.
+    pub(super) acquired_owner: bool,
+}
+
+/// Lightweight cloneable handle to a direct `quinn-proto` QUIC connection.
+#[derive(Clone)]
+pub(crate) struct H3QuicConn {
+    /// Shared lock-free connection cell.
+    pub(crate) cell: Arc<H3ConnCell>,
+}
+
+/// Direct `quinn-proto` QUIC send stream bypassing `quinn::SendStream` mutexes and wrappers.
+pub(crate) struct H3QuicSendStream {
+    /// Owning lock-free connection cell.
+    pub(crate) cell: Arc<H3ConnCell>,
+    /// QUIC stream identifier.
+    pub(crate) id: StreamId,
+    /// Whether `finish()` or `reset()` has already been issued.
+    pub(crate) finished: bool,
+}
+
+/// Direct `quinn-proto` QUIC receive stream bypassing `quinn::RecvStream` mutexes and wrappers.
+pub(crate) struct H3QuicRecvStream {
+    /// Owning lock-free connection cell.
+    pub(crate) cell: Arc<H3ConnCell>,
+    /// QUIC stream identifier.
+    pub(crate) id: StreamId,
+    /// Whether all stream bytes were read or `stop()` was issued.
+    pub(crate) finished: bool,
+}
+
+/// Shared UDP socket and platform GRO/GSO state accessed directly by the endpoint and connection tasks.
+pub(crate) struct H3SharedUdp {
+    /// Bound async Tokio UDP socket.
+    pub(crate) socket: UdpSocket,
+    /// Platform-accelerated `quinn-udp` GRO/GSO socket state.
+    pub(crate) udp_state: UdpSocketState,
+    /// Cached local bound UDP address.
+    pub(crate) local_addr: SocketAddr,
+    /// Maximum GSO datagram segments per transmit.
+    pub(crate) max_gso: usize,
+}
+
+/// Bound exclusive UDP socket paired with a direct `quinn-proto` server endpoint.
+pub(crate) struct H3QuicEndpoint {
+    /// Shared UDP socket and platform GRO/GSO state.
+    pub(crate) udp: Arc<H3SharedUdp>,
+    /// Sans-I/O QUIC server endpoint state machine.
+    pub(crate) endpoint: Endpoint,
+}
+
+/// Reusable lock-minimal event inbox delivering batched `ConnectionEvent`s to one connection task.
+pub(crate) struct H3ConnInboxState {
+    /// Queued protocol events swapped into the connection task without heap churn.
+    pub(crate) events: Vec<ConnectionEvent>,
+    /// Whether the endpoint requested immediate graceful close of this connection.
+    pub(crate) force_close: bool,
+    /// Connection task waker notified when new events or close signals arrive.
+    pub(crate) waker: Option<Waker>,
+}
+
+/// Thread-safe handle to a connection's reusable event inbox.
+pub(crate) struct H3ConnInbox {
+    /// Protected inbox queue and waker.
+    pub(crate) state: Mutex<H3ConnInboxState>,
+}
+
+/// Reusable event inbox delivering rare `EndpointEvent`s (CID rotation / drain) back to the endpoint task.
+pub(crate) struct H3EndpointInboxState {
+    /// Queued `(ConnectionHandle, EndpointEvent)` tuples.
+    pub(crate) events: Vec<(ConnectionHandle, EndpointEvent)>,
+    /// Endpoint task waker notified when events arrive.
+    pub(crate) waker: Option<Waker>,
+}
+
+/// Thread-safe handle to the endpoint's reusable event inbox.
+pub(crate) struct H3EndpointInbox {
+    /// Protected endpoint event queue and waker.
+    pub(crate) state: Mutex<H3EndpointInboxState>,
+}
+
+/// Parameters required to spawn one merged per-connection HTTP/3 driver task.
+pub(super) struct H3ProtoConnSpawn {
+    /// Shared server state, compiled pipeline, and request limits.
+    pub(super) env: ConnectionEnv,
+    /// Shared UDP socket for direct parallel packet transmission.
+    pub(super) udp: Arc<H3SharedUdp>,
+    /// Endpoint connection handle for forwarding `EndpointEvent`s.
+    pub(super) handle: ConnectionHandle,
+    /// Local and remote UDP peer addresses.
+    pub(super) peers: StreamPeers,
+    /// Accepted sans-I/O `quinn-proto` connection.
+    pub(super) proto: Connection,
+    /// Inbound `ConnectionEvent` inbox fed by the endpoint demuxer.
+    pub(super) inbox: Arc<H3ConnInbox>,
+    /// Outbound `EndpointEvent` inbox read by the endpoint demuxer.
+    pub(super) ep_inbox: Arc<H3EndpointInbox>,
+}

@@ -1,13 +1,13 @@
 use super::*;
 
-/// Internal state of a direct `quinn`-native HTTP/3 response transport.
+/// Internal state of a direct `quinn-proto`-native HTTP/3 response transport.
 #[derive(Data)]
 pub(crate) struct H3DirectState {
-    /// The underlying QUIC send stream owned directly without intermediate `h3` wrappers.
+    /// The underlying direct `quinn-proto` send stream handle retained across requests.
     #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) send_stream: Option<SendStream>,
+    pub(super) send_stream: Option<H3QuicSendStream>,
     /// Reusable wire buffer holding any backpressured encoded HTTP/3 frame bytes.
     #[get(pub(super))]
     #[get_mut(pub(super))]
@@ -68,7 +68,7 @@ pub(crate) struct H3DirectState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) direct_complete: bool,
-    /// Vectored HTTP/3 frame chunks queued for zero-copy `quinn::SendStream::write_chunks`.
+    /// Vectored HTTP/3 frame chunks queued for zero-copy `H3QuicSendStream::poll_write_chunks`.
     #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
@@ -86,7 +86,7 @@ pub(crate) struct H3DirectState {
 }
 
 /// Direct `Transport` implementation that encodes responses straight into
-/// HTTP/3 `HEADERS` and `DATA` frames on a `quinn::SendStream` without `Arc` or `Mutex`.
+/// HTTP/3 `HEADERS` and `DATA` frames on a `quinn-proto` send stream without mutexes.
 pub(crate) struct H3DirectTransport {
     /// The local and remote addresses of the carrying QUIC connection.
     pub(super) peers: StreamPeers,
@@ -114,12 +114,6 @@ pub(crate) struct H3ReusableSlot {
     pub(super) last_valid_authority: String,
     /// Connection-shared rolling `64 KiB` wire slab lent to this stream during response framing.
     pub(super) wire_slab: BytesMut,
-}
-
-/// RAII guard aborting the background HTTP/3 unidirectional stream task when the connection exits.
-pub(super) struct H3UniTaskGuard {
-    /// Background task accepting and driving peer unidirectional control and QPACK streams.
-    pub(super) handle: JoinHandle<()>,
 }
 
 /// RAII guard borrowing a pooled boxed HTTP/3 `Stream` and returning it on drop.

@@ -35,7 +35,7 @@ fn create_quic_endpoint_set_v4_v6_and_bind_error_full_coverage() {
         .unwrap();
         assert_eq!(ep_v6.endpoints.len(), 1);
         drop(ep_v6);
-        let occupied: UdpSocket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied: net::UdpSocket = net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let occupied_addr: SocketAddr = occupied.local_addr().unwrap();
         assert!(create_quic_endpoint_set(Arc::clone(&quic_cfg), occupied_addr).is_err());
         drop(occupied);

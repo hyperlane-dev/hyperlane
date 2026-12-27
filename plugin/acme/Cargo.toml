@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-acme"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 8555 ACME HTTP-01 automated TLS certificate challenge middleware plugin for Hyperlane with 16-byte NEON/SSE2 (+ 8-byte SWAR) Base64URL token validation, 16-shard dynamic challenge store with TTL and stateless account thumbprint mode, pre-baked frozen HTTP/1.1 GET/HEAD wire buffers with H2/H3 fallback, host allowlisting, Enforce/Monitor modes, zero-future synchronous fast path, and 32-stripe atomic telemetry."""
+keywords = ["http", "acme", "tls", "lets-encrypt", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

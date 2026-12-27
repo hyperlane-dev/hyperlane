@@ -18,7 +18,6 @@ http-type = { workspace = true }
 http = { workspace = true }
 ring = { workspace = true }
 bytes = { workspace = true }
-quinn = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
@@ -26,6 +25,8 @@ rustls = { workspace = true }
 futures = { workspace = true }
 socket2 = { workspace = true }
 inventory = { workspace = true }
+quinn-udp = { workspace = true }
+quinn-proto = { workspace = true }
 raw-ptr-cast = { workspace = true }
 lombok-macros = { workspace = true }
 rustls-pki-types = { workspace = true }
@@ -33,6 +34,7 @@ rustls-pki-types = { workspace = true }
 [dev-dependencies]
 h2 = { workspace = true }
 h3 = { workspace = true }
+quinn = { workspace = true }
 h3-quinn = { workspace = true }
 tokio-rustls = { workspace = true }
 
