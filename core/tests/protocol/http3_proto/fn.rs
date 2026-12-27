@@ -405,6 +405,7 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         state: Mutex::new(H3ConnInboxState {
             events: Vec::new(),
             force_close: false,
+            notified: false,
             waker: None,
         }),
     };
@@ -467,12 +468,16 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         default_ecn: None,
         tx_queue: new_h3_tx_queue(),
     };
-    let mut send_buf: Vec<u8> = Vec::new();
+    let mut tx_scratch: H3ConnTxScratch = H3ConnTxScratch {
+        send_buf: Vec::new(),
+        metas: Vec::new(),
+        payloads: Vec::new(),
+    };
     flush_conn_transmits(
         &mut srv_conn2,
         time::Instant::now(),
         &bad_udp,
-        &mut send_buf,
+        &mut tx_scratch,
     );
     let mut w_slot: Option<Waker> = None;
     wake_slot_if_external(&mut w_slot, &waker);
@@ -488,13 +493,13 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         state: Mutex::new(H3ConnInboxState {
             events: Vec::new(),
             force_close: false,
+            notified: false,
             waker: Some(w_other.clone()),
         }),
     });
     insert_endpoint_conn(&mut conns, ConnectionHandle(1), Arc::clone(&inbox_arc));
     insert_endpoint_conn(&mut conns, ConnectionHandle(0), Arc::clone(&inbox_arc));
     let mut dirty: Vec<usize> = Vec::new();
-    let mut pending_wakers: Vec<Waker> = Vec::new();
     let make_conn_ev: fn() -> ConnectionEvent = || -> ConnectionEvent {
         let (mut ep_tmp, _, _, _, _, mut cl_tmp): (
             Endpoint,
@@ -526,15 +531,26 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(99), make_conn_ev());
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
-    flush_staged_conn_events(&mut conns, &mut dirty, &mut pending_wakers);
+    flush_staged_conn_events(&mut conns, &mut dirty);
     assert_eq!(inbox_arc.state.lock().unwrap().events.len(), 2);
     assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 1);
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
     dirty.push(99);
-    flush_staged_conn_events(&mut conns, &mut dirty, &mut pending_wakers);
+    flush_staged_conn_events(&mut conns, &mut dirty);
     assert_eq!(inbox_arc.state.lock().unwrap().events.len(), 3);
+    assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 1);
+    inbox_arc.state.lock().unwrap().notified = false;
     push_conn_event_by_handle(&conns, ConnectionHandle(99), make_conn_ev());
     push_conn_event_by_handle(&conns, ConnectionHandle(0), make_conn_ev());
+    assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 2);
+    push_conn_event_by_handle(&conns, ConnectionHandle(0), make_conn_ev());
+    assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 2);
+    inbox_arc.state.lock().unwrap().waker = None;
+    inbox_arc.state.lock().unwrap().notified = false;
+    push_conn_event_by_handle(&conns, ConnectionHandle(0), make_conn_ev());
+    stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
+    inbox_arc.state.lock().unwrap().notified = false;
+    flush_staged_conn_events(&mut conns, &mut dirty);
     remove_endpoint_conn(&mut conns, ConnectionHandle(99));
     remove_endpoint_conn(&mut conns, ConnectionHandle(1));
     assert!(conns[1].is_none());
@@ -587,7 +603,7 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         Bytes::from_static(b"bye2"),
     );
     udp.tx_queue.lock().unwrap().flushing = true;
-    flush_conn_transmits(&mut srv_conn3, time::Instant::now(), &udp, &mut send_buf);
+    flush_conn_transmits(&mut srv_conn3, time::Instant::now(), &udp, &mut tx_scratch);
     assert_eq!(udp.tx_queue.lock().unwrap().metas.len(), 1);
     {
         let mut q: MutexGuard<'_, H3TxQueueState> = udp.tx_queue.lock().unwrap();
@@ -617,8 +633,87 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         VarInt::from_u32(0),
         Bytes::from_static(b"bye3"),
     );
-    flush_conn_transmits(&mut srv_conn4, time::Instant::now(), &udp, &mut send_buf);
+    flush_conn_transmits(&mut srv_conn4, time::Instant::now(), &udp, &mut tx_scratch);
     drain_tx_queue(&udp);
+    let batch_items: Vec<H3TxQueued> = vec![
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: Some(EcnCodepoint::Ect1),
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+    ];
+    assert!(try_send_udp_batch(&udp, &batch_items, &payload).is_ok());
+    let fallback_first: Vec<H3TxQueued> = vec![
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: Some(EcnCodepoint::Ect1),
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+    ];
+    assert!(try_send_udp_batch(&udp, &fallback_first, &payload).is_ok());
+    let bad_batch: Vec<H3TxQueued> = vec![
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+        H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        },
+    ];
+    assert!(try_send_udp_batch(&bad_udp, &bad_batch, &payload).is_err());
 }
 
 #[tokio::test]

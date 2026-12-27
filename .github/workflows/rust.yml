@@ -488,6 +488,7 @@ jobs:
             "hyperlane-plugin-api-version"
             "hyperlane-plugin-audit"
             "hyperlane-plugin-auth"
+            "hyperlane-plugin-baggage"
             "hyperlane-plugin-body-limit"
             "hyperlane-plugin-bot-guard"
             "hyperlane-plugin-bulkhead"
