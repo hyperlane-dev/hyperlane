@@ -523,6 +523,22 @@ impl SecurityPlugin {
         let csrf_header_lower: String = config.get_csrf().get_header_name().to_ascii_lowercase();
         let csrf_cookie_name_valid: bool =
             is_valid_cookie_name(config.get_csrf().get_cookie_name());
+        let mut allowed_host_mask: [u64; 4] = [0u64; 4];
+        let mut min_allowed_host_len: usize = usize::MAX;
+        let mut max_allowed_host_len: usize = 0;
+        for host in config.get_guard().get_allowed_hosts() {
+            let hb: &[u8] = host.as_bytes();
+            if hb.len() < min_allowed_host_len {
+                min_allowed_host_len = hb.len();
+            }
+            if hb.len() > max_allowed_host_len {
+                max_allowed_host_len = hb.len();
+            }
+            if let Some(&b0) = hb.first() {
+                mask256_set(&mut allowed_host_mask, b0.to_ascii_lowercase());
+                mask256_set(&mut allowed_host_mask, b0.to_ascii_uppercase());
+            }
+        }
         let allowed_hosts_set: Option<HashSetXxHash3_64<String>> =
             if config.get_guard().get_allowed_hosts().len() > HASH_LOOKUP_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -534,6 +550,21 @@ impl SecurityPlugin {
             } else {
                 None
             };
+        let mut csrf_exempt_mask: [u64; 4] = [0u64; 4];
+        let mut min_csrf_exempt_len: usize = usize::MAX;
+        let mut max_csrf_exempt_len: usize = 0;
+        for exempt in config.get_csrf().get_exempt_paths() {
+            let pb: &[u8] = exempt.as_bytes();
+            if pb.len() < min_csrf_exempt_len {
+                min_csrf_exempt_len = pb.len();
+            }
+            if pb.len() > max_csrf_exempt_len {
+                max_csrf_exempt_len = pb.len();
+            }
+            if pb.len() >= 2 {
+                mask256_set(&mut csrf_exempt_mask, pb[1]);
+            }
+        }
         let csrf_exempt_set: Option<HashSetXxHash3_64<String>> =
             if config.get_csrf().get_exempt_paths().len() > HASH_LOOKUP_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -562,7 +593,13 @@ impl SecurityPlugin {
             csrf_cookie_name_valid,
             remove_powered_by,
             allowed_hosts_set,
+            allowed_host_mask,
+            min_allowed_host_len,
+            max_allowed_host_len,
             csrf_exempt_set,
+            csrf_exempt_mask,
+            min_csrf_exempt_len,
+            max_csrf_exempt_len,
             wire_reject_400,
             wire_reject_403,
             wire_reject_413,
@@ -636,7 +673,13 @@ impl SecurityPlugin {
             csrf_header_lower,
             csrf_cookie_name_valid,
             allowed_hosts_set,
+            allowed_host_mask,
+            min_allowed_host_len,
+            max_allowed_host_len,
             csrf_exempt_set,
+            csrf_exempt_mask,
+            min_csrf_exempt_len,
+            max_csrf_exempt_len,
             ..
         } = self;
         let guard: &RequestGuardConfig = config.get_guard();
@@ -651,53 +694,76 @@ impl SecurityPlugin {
         if guard.get_block_path_traversal() && SecurityPlugin::has_path_traversal(path) {
             return Err(SecurityViolation::PathTraversal);
         }
-        if !guard.get_allowed_hosts().is_empty() {
-            let host_ok: bool =
-                get_request_header_back_ref(request, HOST).is_some_and(|incoming: &str| {
-                    let trimmed: &str = incoming.trim();
-                    if let Some(host_set) = allowed_hosts_set {
-                        let bytes: &[u8] = trimmed.as_bytes();
-                        if !has_ascii_uppercase_simd(bytes) {
-                            return host_set.contains(trimmed);
-                        }
-                        if bytes.len() <= STACK_HOST_LOWER_LEN {
-                            let mut lower: MaybeUninit<[u8; STACK_HOST_LOWER_LEN]> =
-                                MaybeUninit::uninit();
-                            let dst: *mut u8 = lower.as_mut_ptr().cast::<u8>();
-                            // SAFETY: `trimmed` is valid UTF-8 and ASCII lowercasing preserves UTF-8 validity.
-                            let lower_str: &str = unsafe {
-                                lowercase_ascii_into_ptr(bytes, dst);
-                                from_utf8_unchecked(from_raw_parts(dst.cast_const(), bytes.len()))
-                            };
-                            return host_set.contains(lower_str);
-                        }
-                        return host_set.contains(&trimmed.to_ascii_lowercase());
-                    }
-                    guard
-                        .get_allowed_hosts()
+        let need_host: bool = !guard.get_allowed_hosts().is_empty();
+        let csrf: &CsrfConfig = config.get_csrf();
+        let csrf_key: Option<&HmacSha256Key> = if let Some(pre) = csrf_hmac_key
+            && !is_csrf_safe_method(request.get_method())
+        {
+            let pb: &[u8] = path.as_bytes();
+            let plen: usize = pb.len();
+            let is_exempt: bool = plen >= *min_csrf_exempt_len
+                && plen <= *max_csrf_exempt_len
+                && (plen < 2 || mask256_contains(csrf_exempt_mask, pb[1]))
+                && match csrf_exempt_set {
+                    Some(set) => set.contains(path),
+                    None => csrf
+                        .get_exempt_paths()
                         .iter()
-                        .any(|allowed: &String| allowed.eq_ignore_ascii_case(trimmed))
-                });
+                        .any(|exempt: &String| exempt.len() == plen && exempt.as_bytes() == pb),
+                };
+            if is_exempt { None } else { Some(pre) }
+        } else {
+            None
+        };
+        let need_csrf: bool = csrf_key.is_some();
+        let scanned: ScannedSecurityHeaders<'_> = if need_host || need_csrf {
+            scan_security_headers(request, need_host, need_csrf, csrf_header_lower)
+        } else {
+            ScannedSecurityHeaders::default()
+        };
+        if need_host {
+            let host_ok: bool = scanned.host.is_some_and(|incoming: &str| {
+                let trimmed: &str = incoming.trim();
+                let bytes: &[u8] = trimmed.as_bytes();
+                let blen: usize = bytes.len();
+                if blen < *min_allowed_host_len || blen > *max_allowed_host_len {
+                    return false;
+                }
+                if let Some(&b0) = bytes.first()
+                    && !mask256_contains(allowed_host_mask, b0)
+                {
+                    return false;
+                }
+                if let Some(host_set) = allowed_hosts_set {
+                    if !has_ascii_uppercase_simd(bytes) {
+                        return host_set.contains(trimmed);
+                    }
+                    if blen <= STACK_HOST_LOWER_LEN {
+                        let mut lower: MaybeUninit<[u8; STACK_HOST_LOWER_LEN]> =
+                            MaybeUninit::uninit();
+                        let dst: *mut u8 = lower.as_mut_ptr().cast::<u8>();
+                        // SAFETY: `trimmed` is valid UTF-8 and ASCII lowercasing preserves UTF-8 validity.
+                        let lower_str: &str = unsafe {
+                            lowercase_ascii_into_ptr(bytes, dst);
+                            from_utf8_unchecked(from_raw_parts(dst.cast_const(), blen))
+                        };
+                        return host_set.contains(lower_str);
+                    }
+                    return host_set.contains(&trimmed.to_ascii_lowercase());
+                }
+                guard.get_allowed_hosts().iter().any(|allowed: &String| {
+                    allowed.len() == blen && allowed.eq_ignore_ascii_case(trimmed)
+                })
+            });
             if !host_ok {
                 return Err(SecurityViolation::InvalidHost);
             }
         }
-        let csrf: &CsrfConfig = config.get_csrf();
-        let is_csrf_exempt: bool = match csrf_exempt_set {
-            Some(set) => set.contains(path),
-            None => csrf
-                .get_exempt_paths()
-                .iter()
-                .any(|exempt: &String| exempt == path),
-        };
-        if let Some(pre) = csrf_hmac_key
-            && !is_csrf_safe_method(request.get_method())
-            && !is_csrf_exempt
-        {
-            let Some(header_token) = get_request_header_back_ref(request, csrf_header_lower) else {
+        if let Some(pre) = csrf_key {
+            let Some(header_token) = scanned.csrf_header else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
-            let Some(raw_cookie) = get_request_header_back_ref(request, COOKIE) else {
+            let Some(raw_cookie) = scanned.cookie else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
             let Some(cookie_token) =
@@ -738,7 +804,7 @@ impl SecurityPlugin {
         let mut missing: [(&str, &str); 9] = [("", ""); 9];
         let mut missing_len: usize = 0;
         for (name, value) in headers_slice {
-            if !response.get_headers().contains_key(*name) {
+            if !resp_headers_contains_key(response.get_headers(), name) {
                 missing[missing_len] = (*name, value.as_str());
                 missing_len += 1;
             }
@@ -878,8 +944,8 @@ impl SecurityPlugin {
         let first_name: &str = headers_slice[0].0;
         let last_name: &str = headers_slice[headers_slice.len() - 1].0;
         if resp_headers.len() >= headers_slice.len()
-            && resp_headers.contains_key(first_name)
-            && (headers_slice.len() == 1 || resp_headers.contains_key(last_name))
+            && resp_headers_contains_key(resp_headers, first_name)
+            && (headers_slice.len() == 1 || resp_headers_contains_key(resp_headers, last_name))
         {
             if *remove_powered_by && resp_headers.len() > headers_slice.len() {
                 let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);

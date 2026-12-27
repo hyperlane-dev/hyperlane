@@ -45,20 +45,32 @@ pub struct BodyLimitConfig {
 /// Precompiled zero-allocation request body size guard backing [`BodyLimitHook`].
 #[derive(Clone, Debug)]
 pub struct BodyLimitPlugin {
-    /// Retained configuration.
-    pub(crate) config: BodyLimitConfig,
     /// Cached global fallback maximum body size (`0` = unlimited).
     pub(crate) default_max_bytes: usize,
     /// Cached flag indicating whether `Content-Length` is checked.
     pub(crate) check_content_length: bool,
     /// Cached flag indicating whether any prefix or MIME limit overrides exist.
     pub(crate) has_overrides: bool,
+    /// Whether a root `"/"` prefix override rule exists.
+    pub(crate) has_root_prefix: bool,
+    /// Whether all MIME rules are free of `;` and whitespace (enables zero-delimiter prefix matching).
+    pub(crate) mime_rules_clean: bool,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root prefix rules.
+    pub(crate) prefix_first_mask: u64,
+    /// Minimum byte length among configured prefix rules (`usize::MAX` when empty).
+    pub(crate) min_prefix_len: usize,
+    /// Compact 64-bit case-folded prefilter mask over byte 0 (`b & 63`) of MIME prefix rules.
+    pub(crate) mime_first_mask: u64,
+    /// Minimum byte length among configured MIME rules (`usize::MAX` when empty).
+    pub(crate) min_mime_len: usize,
     /// Normalized prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[(String, usize)]>,
     /// Lowercased MIME prefix rules sorted longest-prefix first.
     pub(crate) mime_rules: Box<[(String, usize)]>,
     /// Pre-serialized `413 Payload Too Large` HTTP wire buffer.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Retained configuration.
+    pub(crate) config: BodyLimitConfig,
 }
 
 /// Opt-in request middleware enforcing global, per-prefix, and per-MIME body size caps.

@@ -46,7 +46,7 @@ use std::arch::x86_64::_mm_or_si128;
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     net::{IpAddr, SocketAddr},

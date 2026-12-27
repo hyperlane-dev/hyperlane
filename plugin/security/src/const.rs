@@ -50,6 +50,9 @@ pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
 /// Maximum entry count scanned linearly before promoting host/path allowlists to `O(1)` hash sets.
 pub(crate) const HASH_LOOKUP_THRESHOLD: usize = 4;
 
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Stack buffer length for lowercasing `Host` headers during `O(1)` hash-set lookup.
 pub(crate) const STACK_HOST_LOWER_LEN: usize = 128;
 

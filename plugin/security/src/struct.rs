@@ -114,8 +114,20 @@ pub struct SecurityPlugin {
     pub(crate) remove_powered_by: bool,
     /// Precompiled lowercase `O(1)` host allowlist used when `allowed_hosts.len() > HASH_LOOKUP_THRESHOLD`.
     pub(crate) allowed_hosts_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit case-folded prefilter mask over byte 0 of allowed hosts.
+    pub(crate) allowed_host_mask: [u64; 4],
+    /// Minimum byte length among allowed hosts.
+    pub(crate) min_allowed_host_len: usize,
+    /// Maximum byte length among allowed hosts.
+    pub(crate) max_allowed_host_len: usize,
     /// Precompiled `O(1)` CSRF exempt path set used when `exempt_paths.len() > HASH_LOOKUP_THRESHOLD`.
     pub(crate) csrf_exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of CSRF exempt paths with length >= 2.
+    pub(crate) csrf_exempt_mask: [u64; 4],
+    /// Minimum byte length among CSRF exempt paths.
+    pub(crate) min_csrf_exempt_len: usize,
+    /// Maximum byte length among CSRF exempt paths.
+    pub(crate) max_csrf_exempt_len: usize,
     /// Pre-baked frozen HTTP/1.1 `400 Bad Request` violation wire bytes with security headers.
     pub(crate) wire_reject_400: Arc<[u8]>,
     /// Pre-baked frozen HTTP/1.1 `403 Forbidden` violation wire bytes with security headers.
@@ -135,3 +147,14 @@ pub struct SecurityRequestHook;
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::response_middleware(-75)]
 pub struct SecurityResponseHook;
+
+/// Borrowed `Host`, CSRF header, and `Cookie` slices extracted in a single pass on small maps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannedSecurityHeaders<'a> {
+    /// Borrowed last `Host` header value, if requested and present.
+    pub(crate) host: Option<&'a str>,
+    /// Borrowed last CSRF request header value, if requested and present.
+    pub(crate) csrf_header: Option<&'a str>,
+    /// Borrowed last `Cookie` header value, if requested and present.
+    pub(crate) cookie: Option<&'a str>,
+}

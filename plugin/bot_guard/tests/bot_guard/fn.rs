@@ -905,4 +905,64 @@ fn test_bot_guard_simd_dfa_and_case_insensitive_edges() {
             );
         }
     }
+
+    let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    assert!(find_attr_slot_mut(&mut large_attrs, "missing").is_none());
+    assert!(find_attr_ref(&large_attrs, "missing").is_none());
+    let _: Option<ArcAnySendSync> = large_attrs.insert("only_small".to_owned(), Arc::new(1usize));
+    assert!(find_attr_slot_mut(&mut large_attrs, "missing").is_none());
+    assert!(find_attr_ref(&large_attrs, "missing").is_none());
+    for idx in 0..20usize {
+        let _: Option<ArcAnySendSync> = large_attrs.insert(format!("k{idx}"), Arc::new(idx));
+    }
+    assert!(find_attr_slot_mut(&mut large_attrs, "missing").is_none());
+    assert!(find_attr_slot_mut(&mut large_attrs, "k3").is_some());
+    assert!(find_attr_ref(&large_attrs, "missing").is_none());
+    assert!(find_attr_ref(&large_attrs, "k3").is_some());
+
+    let mut root_bot_cfg: BotGuardConfig = BotGuardConfig::default();
+    root_bot_cfg.set_exempt_paths(vec!["/".to_owned(), "/healthz".to_owned()]);
+    root_bot_cfg.set_exempt_prefixes(vec!["/".to_owned()]);
+    root_bot_cfg.set_include_prefixes(vec!["/".to_owned()]);
+    let root_bot: BotGuardEngine = BotGuardEngine::compile(root_bot_cfg).unwrap();
+    assert!(root_bot.inner.is_exempt("/", &Method::Get));
+    assert!(root_bot.inner.is_exempt("/any", &Method::Get));
+
+    let mut scoped_bot_cfg: BotGuardConfig = BotGuardConfig::default();
+    scoped_bot_cfg.set_include_prefixes(vec!["/api".to_owned()]);
+    scoped_bot_cfg.set_exempt_paths(vec!["/api/ping".to_owned()]);
+    scoped_bot_cfg.set_exempt_prefixes(vec!["/api/public".to_owned()]);
+    let scoped_bot: BotGuardEngine = BotGuardEngine::compile(scoped_bot_cfg).unwrap();
+    assert!(scoped_bot.inner.is_exempt("/", &Method::Get));
+    assert!(scoped_bot.inner.is_exempt("/zzz", &Method::Get));
+    assert!(scoped_bot.inner.is_exempt("/app", &Method::Get));
+    assert!(scoped_bot.inner.is_exempt("/api/ping", &Method::Get));
+    assert!(scoped_bot.inner.is_exempt("/api/public/doc", &Method::Get));
+    assert!(!scoped_bot.inner.is_exempt("/api/v1", &Method::Get));
+
+    let mut exempt_only_cfg: BotGuardConfig = BotGuardConfig::default();
+    exempt_only_cfg.set_exempt_paths(vec!["/healthz".to_owned()]);
+    exempt_only_cfg.set_exempt_prefixes(vec!["/public".to_owned()]);
+    let exempt_only_bot: BotGuardEngine = BotGuardEngine::compile(exempt_only_cfg).unwrap();
+    assert!(!exempt_only_bot.inner.is_exempt("/", &Method::Get));
+    assert!(!exempt_only_bot.inner.is_exempt("/xhealth", &Method::Get));
+    assert!(!exempt_only_bot.inner.is_exempt("/h_other", &Method::Get));
+    assert!(!exempt_only_bot.inner.is_exempt("/other", &Method::Get));
+    assert!(!exempt_only_bot.inner.is_exempt("/pub", &Method::Get));
+    assert!(exempt_only_bot.inner.is_exempt("/public/a", &Method::Get));
+
+    let mut set_exempt_cfg: BotGuardConfig = BotGuardConfig::default();
+    let mut many_exempts: Vec<String> = Vec::new();
+    for idx in 0..10usize {
+        many_exempts.push(format!("/exempt-{idx}"));
+    }
+    set_exempt_cfg.set_exempt_paths(many_exempts);
+    let set_exempt_bot: BotGuardEngine = BotGuardEngine::compile(set_exempt_cfg).unwrap();
+    assert!(set_exempt_bot.inner.is_exempt("/exempt-0", &Method::Get));
+    assert!(!set_exempt_bot.inner.is_exempt("/exempt-x", &Method::Get));
+
+    let mut two_exempt_cfg: BotGuardConfig = BotGuardConfig::default();
+    two_exempt_cfg.set_exempt_paths(vec!["/healthz".to_owned(), "/status_check".to_owned()]);
+    let two_exempt_bot: BotGuardEngine = BotGuardEngine::compile(two_exempt_cfg).unwrap();
+    assert!(!two_exempt_bot.inner.is_exempt("/h_other", &Method::Get));
 }

@@ -753,6 +753,18 @@ impl IdempotencyPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let mut require_prefix_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_require_prefix: bool = false;
+        let mut min_require_prefix_len: usize = usize::MAX;
+        for prefix in require_prefixes.iter() {
+            let pb: &[u8] = prefix.as_bytes();
+            min_require_prefix_len = min_require_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_require_prefix = true;
+            } else {
+                mask256_set(&mut require_prefix_mask, pb[1]);
+            }
+        }
         let prebuilt_bad_key_wire: Vec<u8> =
             build_static_error_wire(HttpStatus::BadRequest, BODY_BAD_KEY, None);
         let prebuilt_in_flight_wire: Vec<u8> = build_static_error_wire(
@@ -771,6 +783,9 @@ impl IdempotencyPlugin {
             guarded_method_mask,
             has_unknown_method,
             require_prefixes,
+            require_prefix_mask,
+            has_root_require_prefix,
+            min_require_prefix_len,
             store,
             local_store,
             prebuilt_bad_key_wire,
@@ -855,15 +870,25 @@ impl IdempotencyPlugin {
     /// # Returns
     ///
     /// - `bool` - `true` when key presence is mandatory.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn requires_key(&self, path: &str) -> bool {
         let Self {
-            require_prefixes, ..
+            require_prefixes,
+            require_prefix_mask,
+            has_root_require_prefix,
+            min_require_prefix_len,
+            ..
         } = self;
-        !require_prefixes.is_empty()
-            && require_prefixes
-                .iter()
-                .any(|prefix: &String| path_matches_prefix(path, prefix))
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < *min_require_prefix_len {
+            return false;
+        }
+        if !*has_root_require_prefix && !mask256_contains(require_prefix_mask, pb[1]) {
+            return false;
+        }
+        require_prefixes
+            .iter()
+            .any(|prefix: &String| path_matches_prefix(path, prefix))
     }
 
     /// Returns the pre-lowercased idempotency header name for `O(1)` map lookups.
@@ -887,10 +912,8 @@ impl IdempotencyPlugin {
     /// - `IdempotencyInFlightGuard` - Guard tracking the acquired in-flight key.
     #[inline(always)]
     pub(crate) fn put_guard(ctx: &mut Context, guard: IdempotencyInFlightGuard) {
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)
-        {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_IDEMPOTENCY_GUARD_MAP_KEY) {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<IdempotencyInFlightGuard>()
             {
@@ -900,8 +923,7 @@ impl IdempotencyPlugin {
             *slot = Arc::new(guard);
             return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTR_IDEMPOTENCY_GUARD_MAP_KEY.to_owned(), Arc::new(guard));
+        attrs.insert(ATTR_IDEMPOTENCY_GUARD_MAP_KEY.to_owned(), Arc::new(guard));
     }
 
     /// Removes and returns an [`IdempotencyInFlightGuard`] from `ctx`, if present.
@@ -915,12 +937,22 @@ impl IdempotencyPlugin {
     /// - `Option<IdempotencyInFlightGuard>` - Acquired guard when present.
     #[inline(always)]
     pub(crate) fn take_guard(ctx: &mut Context) -> Option<IdempotencyInFlightGuard> {
-        if ctx.get_attributes().is_empty() {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if attrs.is_empty() {
             return None;
         }
-        let arc: ArcAnySendSync = ctx
-            .get_mut_attributes()
-            .remove(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)?;
+        if attrs.len() == 1 {
+            let matches_sole: bool = attrs
+                .keys()
+                .next()
+                .is_some_and(|k: &String| k.as_str() == ATTR_IDEMPOTENCY_GUARD_MAP_KEY);
+            if !matches_sole {
+                return None;
+            }
+            let (_, arc): (String, ArcAnySendSync) = attrs.drain().next()?;
+            return arc.downcast_ref::<IdempotencyInFlightGuard>().cloned();
+        }
+        let arc: ArcAnySendSync = attrs.remove(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)?;
         arc.downcast_ref::<IdempotencyInFlightGuard>().cloned()
     }
 
@@ -932,7 +964,18 @@ impl IdempotencyPlugin {
     /// - `IdempotencyPendingReject` - Computed rejection or cached replay decision.
     #[inline(always)]
     pub(crate) fn put_pending_reject(ctx: &mut Context, reject: IdempotencyPendingReject) {
-        ctx.get_mut_attributes().insert(
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<IdempotencyPendingReject>()
+            {
+                *existing = reject;
+                return;
+            }
+            *slot = Arc::new(reject);
+            return;
+        }
+        attrs.insert(
             ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY.to_owned(),
             Arc::new(reject),
         );
@@ -949,12 +992,22 @@ impl IdempotencyPlugin {
     /// - `Option<IdempotencyPendingReject>` - Stashed decision if `try_handle_sync` produced one.
     #[inline(always)]
     pub(crate) fn take_pending_reject(ctx: &mut Context) -> Option<IdempotencyPendingReject> {
-        if ctx.get_attributes().is_empty() {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if attrs.is_empty() {
             return None;
         }
-        let arc: ArcAnySendSync = ctx
-            .get_mut_attributes()
-            .remove(ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)?;
+        if attrs.len() == 1 {
+            let matches_sole: bool = attrs
+                .keys()
+                .next()
+                .is_some_and(|k: &String| k.as_str() == ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY);
+            if !matches_sole {
+                return None;
+            }
+            let (_, arc): (String, ArcAnySendSync) = attrs.drain().next()?;
+            return arc.downcast_ref::<IdempotencyPendingReject>().cloned();
+        }
+        let arc: ArcAnySendSync = attrs.remove(ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)?;
         arc.downcast_ref::<IdempotencyPendingReject>().cloned()
     }
 
@@ -1343,10 +1396,7 @@ impl ServerHook for IdempotencyResponseHook {
             }
             return Some(Status::Continue);
         }
-        if !ctx
-            .get_attributes()
-            .contains_key(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)
-        {
+        if !contains_attr_key(ctx.get_attributes(), ATTR_IDEMPOTENCY_GUARD_MAP_KEY) {
             return Some(Status::Continue);
         }
         None

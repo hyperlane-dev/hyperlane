@@ -251,4 +251,79 @@ fn test_body_limit_wave10_fast_paths_and_slot_reuse() {
         prefix_only.effective_limit(&req_nomatch),
         DEFAULT_MAX_BODY_BYTES
     );
+
+    let mut large_ctx: Context = Context::default();
+    for idx in 0..20usize {
+        large_ctx.set_attribute(format!("k{idx}"), "v".to_owned());
+    }
+    stash_body_limit_reject(&mut large_ctx);
+    stash_body_limit_reject(&mut large_ctx);
+    assert!(
+        large_ctx
+            .get_mut_attributes()
+            .remove(ATTR_BODY_LIMIT_REJECT_MAP_KEY)
+            .is_some()
+    );
+
+    let root_and_dirty: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_prefix_limit("/", 99)
+            .with_mime_limit("text/plain; charset=utf-8", 32),
+    );
+    let mut req_root: Request = Request::default();
+    req_root.set_path("/anything".to_owned());
+    assert_eq!(root_and_dirty.effective_limit(&req_root), 99);
+    assert_eq!(root_and_dirty.match_mime_limit("   "), None);
+    assert_eq!(
+        root_and_dirty.match_mime_limit("text/plain; charset=utf-8"),
+        None
+    );
+
+    let clean_mime_only: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_prefix_limit("/upload", 256)
+            .with_mime_limit("application/json", 128),
+    );
+    let mut req_short: Request = Request::default();
+    req_short.set_path("/".to_owned());
+    assert_eq!(
+        clean_mime_only.effective_limit(&req_short),
+        DEFAULT_MAX_BODY_BYTES
+    );
+    assert_eq!(clean_mime_only.match_prefix_limit("/user"), None);
+    assert_eq!(clean_mime_only.match_prefix_limit("/upload_other"), None);
+    assert_eq!(clean_mime_only.match_mime_limit("a"), None);
+    assert_eq!(clean_mime_only.match_mime_limit("video/mp4"), None);
+    assert_eq!(clean_mime_only.match_mime_limit("application/xml"), None);
+
+    let two_mime: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_mime_limit("application/json", 128)
+            .with_mime_limit("text/plain", 64),
+    );
+    assert_eq!(two_mime.match_mime_limit("text/html"), None);
+    assert_eq!(two_mime.match_mime_limit("text/html_extra"), None);
+
+    let mut bad_cl_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = bad_cl_req.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["not-a-number".to_owned()]),
+    );
+    assert!(matches!(
+        two_mime.evaluate(&bad_cl_req),
+        BodyLimitDecision::Allow { .. }
+    ));
+
+    let mut no_cl_cfg: BodyLimitConfig = BodyLimitConfig::default().with_default_max_bytes(10);
+    no_cl_cfg.set_check_content_length(false);
+    let no_cl_plugin: BodyLimitPlugin = BodyLimitPlugin::new(no_cl_cfg);
+    let mut req_no_cl: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_no_cl.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["999".to_owned()]),
+    );
+    assert!(matches!(
+        no_cl_plugin.evaluate(&req_no_cl),
+        BodyLimitDecision::Allow { limit_bytes: 10 }
+    ));
 }

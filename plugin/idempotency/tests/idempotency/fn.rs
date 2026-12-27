@@ -1272,3 +1272,107 @@ fn bench_idempotency_fingerprint_and_replay_lookup() {
         ops_per_sec / 1e6
     );
 }
+
+#[test]
+fn test_idempotency_wave16_small_large_maps_and_prefilter_branches() {
+    let mut hdrs_large: RequestHeaders = RequestHeaders::default();
+    assert_eq!(find_header_back_ref(&hdrs_large, "idempotency-key"), None);
+    let mut hdrs_small_same_len: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> = hdrs_small_same_len.insert(
+        "x-other-15-byte".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    assert_eq!(
+        find_header_back_ref(&hdrs_small_same_len, "idempotency-key"),
+        None
+    );
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            hdrs_large.insert(format!("x-h-{idx}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(find_header_back_ref(&hdrs_large, "idempotency-key"), None);
+    let _: Option<VecDeque<String>> = hdrs_large.insert(
+        "idempotency-key".to_owned(),
+        VecDeque::from(["k-large".to_owned()]),
+    );
+    assert_eq!(
+        find_header_back_ref(&hdrs_large, "idempotency-key"),
+        Some("k-large")
+    );
+
+    let mut attrs_large: HashMap<String, ArcAnySendSync> = HashMap::new();
+    assert!(find_attr_slot_mut(&mut attrs_large, "missing").is_none());
+    assert!(!contains_attr_key(&attrs_large, "missing"));
+    for idx in 0..20usize {
+        let _: Option<ArcAnySendSync> = attrs_large.insert(format!("k{idx}"), Arc::new(idx));
+    }
+    assert!(find_attr_slot_mut(&mut attrs_large, "missing").is_none());
+    assert!(find_attr_slot_mut(&mut attrs_large, "k4").is_some());
+    assert!(!contains_attr_key(&attrs_large, "missing"));
+    assert!(contains_attr_key(&attrs_large, "k4"));
+
+    let store: Arc<dyn IdempotencyStore> = Arc::new(InMemoryIdempotencyStore::new(16, 1024));
+    let root_plugin: IdempotencyPlugin = IdempotencyPlugin::new_instance_with_local(
+        IdempotencyConfig::default().with_require_key_prefixes(["/"]),
+        Arc::clone(&store),
+        None,
+    );
+    assert!(root_plugin.requires_key("/anything"));
+
+    let scoped_plugin: IdempotencyPlugin = IdempotencyPlugin::new_instance_with_local(
+        IdempotencyConfig::default().with_require_key_prefixes(["/orders"]),
+        Arc::clone(&store),
+        None,
+    );
+    assert!(!scoped_plugin.requires_key("/"));
+    assert!(!scoped_plugin.requires_key("/zzzzzzz"));
+    assert!(!scoped_plugin.requires_key("/other/x"));
+    assert!(scoped_plugin.requires_key("/orders/1"));
+
+    let mut ctx_guard: Context = Context::default();
+    assert!(IdempotencyPlugin::take_guard(&mut ctx_guard).is_none());
+    ctx_guard.set_attribute("other", "1".to_owned());
+    assert!(IdempotencyPlugin::take_guard(&mut ctx_guard).is_none());
+    let g1: IdempotencyInFlightGuard = IdempotencyInFlightGuard {
+        inner: Arc::new(IdempotencyInFlightGuardInner {
+            settled: AtomicBool::new(true),
+            storage_key: "k1".to_owned(),
+            fingerprint: 1,
+            store: Arc::clone(&store),
+        }),
+    };
+    IdempotencyPlugin::put_guard(&mut ctx_guard, g1);
+    assert!(IdempotencyPlugin::take_guard(&mut ctx_guard).is_some());
+    assert!(IdempotencyPlugin::take_guard(&mut ctx_guard).is_none());
+
+    let mut ctx_pending: Context = Context::default();
+    assert!(IdempotencyPlugin::take_pending_reject(&mut ctx_pending).is_none());
+    ctx_pending.set_attribute("other", "1".to_owned());
+    assert!(IdempotencyPlugin::take_pending_reject(&mut ctx_pending).is_none());
+    IdempotencyPlugin::put_pending_reject(&mut ctx_pending, IdempotencyPendingReject::BadKey);
+    IdempotencyPlugin::put_pending_reject(&mut ctx_pending, IdempotencyPendingReject::InFlight);
+    let shared_pending: ArcAnySendSync = Arc::clone(
+        ctx_pending
+            .get_attributes()
+            .get(ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    IdempotencyPlugin::put_pending_reject(
+        &mut ctx_pending,
+        IdempotencyPendingReject::FingerprintMismatch,
+    );
+    drop(shared_pending);
+    let _: Option<ArcAnySendSync> = ctx_pending.get_mut_attributes().insert(
+        ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY.to_owned(),
+        Arc::new(1u8),
+    );
+    IdempotencyPlugin::put_pending_reject(
+        &mut ctx_pending,
+        IdempotencyPendingReject::FingerprintMismatch,
+    );
+    assert!(matches!(
+        IdempotencyPlugin::take_pending_reject(&mut ctx_pending),
+        Some(IdempotencyPendingReject::FingerprintMismatch)
+    ));
+    assert!(IdempotencyPlugin::take_pending_reject(&mut ctx_pending).is_none());
+}

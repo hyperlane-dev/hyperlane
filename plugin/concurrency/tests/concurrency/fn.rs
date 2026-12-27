@@ -717,4 +717,37 @@ fn test_concurrency_wave10_shed_slot_and_fast_recycle() {
             release_and_recycle_hook_permit(&mut single_ctx1);
             release_and_recycle_hook_permit(&mut single_ctx2);
         });
+
+    let mut large_ctx: Context = Context::default();
+    for idx in 0..20usize {
+        large_ctx.set_attribute(format!("k{idx}"), "v".to_owned());
+    }
+    stash_concurrency_shed(&mut large_ctx);
+    stash_concurrency_shed(&mut large_ctx);
+    assert!(
+        large_ctx
+            .get_mut_attributes()
+            .remove(ATTR_CONCURRENCY_SHED_MAP_KEY)
+            .is_some()
+    );
+
+    let root_pref: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(4)
+            .with_exempt_paths(["/", "/healthz"])
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/", 2)),
+    );
+    assert!(root_pref.is_path_exempt("/"));
+    assert!(root_pref.is_path_exempt("/healthz"));
+    assert!(!root_pref.is_path_exempt("/z"));
+    assert!(!root_pref.is_path_exempt("/xhealth"));
+    assert!(!root_pref.is_path_exempt("/h_other"));
+    assert!(!root_pref.is_path_exempt("/very/long/nonexempt"));
+    assert_eq!(root_pref.match_prefix_slot("/any"), 0u32);
+
+    let scoped_pref: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(4).with_prefix_limit(PrefixConcurrencyLimit::new("/api", 2)),
+    );
+    assert_eq!(scoped_pref.match_prefix_slot("/"), NO_PREFIX_SLOT);
+    assert_eq!(scoped_pref.match_prefix_slot("/other"), NO_PREFIX_SLOT);
+    assert_eq!(scoped_pref.match_prefix_slot("/app"), NO_PREFIX_SLOT);
 }

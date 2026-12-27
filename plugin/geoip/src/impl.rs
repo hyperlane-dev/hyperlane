@@ -850,8 +850,17 @@ impl GeoIpEngineInner {
         let Self {
             exempt_small,
             exempt_set,
+            exempt_first_mask,
+            min_exempt_len,
+            max_exempt_len,
             exempt_prefixes,
+            exempt_prefix_mask,
+            has_root_exempt_prefix,
+            min_exempt_prefix_len,
             include_prefixes,
+            include_prefix_mask,
+            has_root_include_prefix,
+            min_include_prefix_len,
             allowed_methods,
             has_exemption_rules,
             ..
@@ -862,26 +871,36 @@ impl GeoIpEngineInner {
         if !*has_exemption_rules {
             return false;
         }
-        if !include_prefixes.is_empty()
-            && !include_prefixes
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if !include_prefixes.is_empty() {
+            let can_match_include: bool = plen >= *min_include_prefix_len
+                && (*has_root_include_prefix || (*include_prefix_mask & mask64_bit(pb[1])) != 0);
+            if !can_match_include
+                || !include_prefixes
+                    .iter()
+                    .any(|prefix: &String| prefix_matches_path(prefix, path))
+            {
+                return true;
+            }
+        }
+        if plen >= *min_exempt_len
+            && plen <= *max_exempt_len
+            && (plen < 2 || (*exempt_first_mask & mask64_bit(pb[1])) != 0)
+        {
+            if let Some(set) = exempt_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if exempt_small
                 .iter()
-                .any(|prefix: &String| prefix_matches_path(prefix, path))
-        {
-            return true;
+                .any(|exempt: &String| exempt.len() == plen && exempt.as_bytes() == pb)
+            {
+                return true;
+            }
         }
-        if !exempt_small.is_empty()
-            && exempt_small
-                .iter()
-                .any(|exempt: &String| exempt.as_str() == path)
-        {
-            return true;
-        }
-        if let Some(set) = exempt_set
-            && set.contains(path)
-        {
-            return true;
-        }
-        !exempt_prefixes.is_empty()
+        plen >= *min_exempt_prefix_len
+            && (*has_root_exempt_prefix || (*exempt_prefix_mask & mask64_bit(pb[1])) != 0)
             && exempt_prefixes
                 .iter()
                 .any(|prefix: &String| prefix_matches_path(prefix, path))
@@ -906,7 +925,9 @@ impl GeoIpEngineInner {
             has_deny_countries,
             allow_continents,
             deny_continents,
+            allow_asns_small,
             allow_asns,
+            deny_asns_small,
             deny_asns,
             deny_flags,
             block_unknown_geo,
@@ -937,13 +958,21 @@ impl GeoIpEngineInner {
             return Some(GeoBlockReason::ContinentNotAllowed);
         }
         let asn: u32 = rec.get_asn();
-        if let Some(deny) = deny_asns
+        if !deny_asns_small.is_empty() {
+            if asn != 0 && deny_asns_small.contains(&asn) {
+                return Some(GeoBlockReason::AsnDenied);
+            }
+        } else if let Some(deny) = deny_asns
             && asn != 0
             && deny.contains(&asn)
         {
             return Some(GeoBlockReason::AsnDenied);
         }
-        if let Some(allow) = allow_asns
+        if !allow_asns_small.is_empty() {
+            if asn == 0 || !allow_asns_small.contains(&asn) {
+                return Some(GeoBlockReason::AsnNotAllowed);
+            }
+        } else if let Some(allow) = allow_asns
             && (asn == 0 || !allow.contains(&asn))
         {
             return Some(GeoBlockReason::AsnNotAllowed);
@@ -1121,27 +1150,76 @@ impl GeoIpEngine {
         let db: GeoCidrDb = compile_geo_db(config.get_entries())?;
         let trusted_proxies: TrustedProxyTable =
             compile_trusted_proxies(config.get_trusted_proxies());
-        let allow_asns: Option<HashSetXxHash3_64<u32>> = if config.get_allow_asns().is_empty() {
-            None
-        } else {
-            let mut set: HashSetXxHash3_64<u32> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
-            for &asn in config.get_allow_asns() {
-                set.insert(asn);
-            }
-            Some(set)
-        };
-        let deny_asns: Option<HashSetXxHash3_64<u32>> = if config.get_deny_asns().is_empty() {
-            None
-        } else {
-            let mut set: HashSetXxHash3_64<u32> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
-            for &asn in config.get_deny_asns() {
-                set.insert(asn);
-            }
-            Some(set)
-        };
+        let mut allow_asns_vec: Vec<u32> = config.get_allow_asns().clone();
+        allow_asns_vec.sort_unstable();
+        allow_asns_vec.dedup();
+        let (allow_asns_small, allow_asns): (Box<[u32]>, Option<HashSetXxHash3_64<u32>>) =
+            if allow_asns_vec.len() <= ASN_SMALL_THRESHOLD {
+                (allow_asns_vec.into_boxed_slice(), None)
+            } else {
+                let mut set: HashSetXxHash3_64<u32> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for asn in allow_asns_vec {
+                    set.insert(asn);
+                }
+                (Box::new([]), Some(set))
+            };
+        let mut deny_asns_vec: Vec<u32> = config.get_deny_asns().clone();
+        deny_asns_vec.sort_unstable();
+        deny_asns_vec.dedup();
+        let (deny_asns_small, deny_asns): (Box<[u32]>, Option<HashSetXxHash3_64<u32>>) =
+            if deny_asns_vec.len() <= ASN_SMALL_THRESHOLD {
+                (deny_asns_vec.into_boxed_slice(), None)
+            } else {
+                let mut set: HashSetXxHash3_64<u32> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for asn in deny_asns_vec {
+                    set.insert(asn);
+                }
+                (Box::new([]), Some(set))
+            };
         let has_exemption_rules: bool = !normalized_exempt_paths.is_empty()
             || !normalized_exempt_prefixes.is_empty()
             || !normalized_include_prefixes.is_empty();
+        let mut exempt_first_mask: u64 = 0;
+        let mut min_exempt_len: usize = usize::MAX;
+        let mut max_exempt_len: usize = 0;
+        for path in &normalized_exempt_paths {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < min_exempt_len {
+                min_exempt_len = pb.len();
+            }
+            if pb.len() > max_exempt_len {
+                max_exempt_len = pb.len();
+            }
+            if pb.len() >= 2 {
+                exempt_first_mask |= mask64_bit(pb[1]);
+            }
+        }
+        let mut exempt_prefix_mask: u64 = 0;
+        let mut has_root_exempt_prefix: bool = false;
+        let mut min_exempt_prefix_len: usize = usize::MAX;
+        for prefix in &normalized_exempt_prefixes {
+            let pb: &[u8] = prefix.as_bytes();
+            min_exempt_prefix_len = min_exempt_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_exempt_prefix = true;
+            } else {
+                exempt_prefix_mask |= mask64_bit(pb[1]);
+            }
+        }
+        let mut include_prefix_mask: u64 = 0;
+        let mut has_root_include_prefix: bool = false;
+        let mut min_include_prefix_len: usize = usize::MAX;
+        for prefix in &normalized_include_prefixes {
+            let pb: &[u8] = prefix.as_bytes();
+            min_include_prefix_len = min_include_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_include_prefix = true;
+            } else {
+                include_prefix_mask |= mask64_bit(pb[1]);
+            }
+        }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if normalized_exempt_paths.len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -1175,7 +1253,9 @@ impl GeoIpEngine {
                 has_deny_countries,
                 allow_continents: config.get_allow_continents(),
                 deny_continents: config.get_deny_continents(),
+                allow_asns_small,
                 allow_asns,
+                deny_asns_small,
                 deny_asns,
                 deny_flags: config.get_deny_flags(),
                 block_unknown_geo: config.get_block_unknown_geo(),
@@ -1199,8 +1279,17 @@ impl GeoIpEngine {
                 has_exemption_rules,
                 exempt_small,
                 exempt_set,
+                exempt_first_mask,
+                min_exempt_len,
+                max_exempt_len,
                 exempt_prefixes: normalized_exempt_prefixes.into_boxed_slice(),
+                exempt_prefix_mask,
+                has_root_exempt_prefix,
+                min_exempt_prefix_len,
                 include_prefixes: normalized_include_prefixes.into_boxed_slice(),
+                include_prefix_mask,
+                has_root_include_prefix,
+                min_include_prefix_len,
                 allowed_methods: config.get_allowed_methods(),
                 reject_status: config.get_reject_status(),
                 reject_content_type: reject_ct.to_owned(),
@@ -1426,7 +1515,9 @@ impl GeoIpPlugin {
     ///
     /// - `Option<GeoLookup>` - Resolved GeoIP lookup metadata, or `None`.
     pub fn get_lookup(ctx: &Context) -> Option<GeoLookup> {
-        ctx.try_get_attribute(ATTR_GEO_INFO)
+        find_attr_ref(ctx.get_attributes(), ATTR_GEO_INFO_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<GeoLookup>())
+            .copied()
     }
 }
 

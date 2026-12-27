@@ -22,6 +22,20 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
     }
 }
 
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[inline(always)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
 /// Reports whether `path` matches normalized `prefix` on a segment boundary.
 ///
 /// # Arguments
@@ -116,9 +130,7 @@ pub(crate) fn elapsed_micros_u64(epoch: Instant) -> u64 {
 /// - `usize` - Thread-local stripe index.
 #[inline(always)]
 pub(crate) fn current_thread_stripe() -> usize {
-    CONCURRENCY_THREAD_STRIPE
-        .try_with(|stripe: &usize| *stripe)
-        .unwrap_or(0)
+    CONCURRENCY_THREAD_STRIPE.with(|stripe: &usize| *stripe)
 }
 
 /// Returns a cloned preallocated shed marker token avoiding per-shed `Arc::new`.
@@ -150,8 +162,7 @@ pub(crate) fn acquire_pooled_permit(
     acquired_at_us_plus_one: u64,
     prefix_slot: u32,
 ) -> ConcurrencyPermit {
-    let fast_recycled: Option<Arc<ConcurrencyPermitInner>> =
-        PERMIT_INNER_FAST.try_with(Cell::take).ok().flatten();
+    let fast_recycled: Option<Arc<ConcurrencyPermitInner>> = PERMIT_INNER_FAST.with(Cell::take);
     let recycled: Option<Arc<ConcurrencyPermitInner>> = if fast_recycled.is_some() {
         fast_recycled
     } else {
@@ -217,9 +228,14 @@ pub(crate) fn recycle_permit_inner(arc: Arc<ConcurrencyPermitInner>) {
 pub(crate) fn stash_concurrency_shed(ctx: &mut Context) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let token: ArcAnySendSync = concurrency_shed_token();
-    if !attrs.is_empty()
-        && let Some(slot) = attrs.get_mut(ATTR_CONCURRENCY_SHED_MAP_KEY)
-    {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_CONCURRENCY_SHED_MAP_KEY {
+                *slot = token;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(ATTR_CONCURRENCY_SHED_MAP_KEY) {
         *slot = token;
         return;
     }

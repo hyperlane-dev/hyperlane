@@ -104,8 +104,20 @@ pub struct CompiledIpFilter {
     pub(crate) exempt_small: Box<[String]>,
     /// Exact exempt paths in an `O(1)` `XxHash3_64` hash set when `len > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exact exempt paths.
+    pub(crate) exempt_first_mask: u64,
+    /// Minimum byte length among exact exempt paths.
+    pub(crate) min_exempt_len: usize,
+    /// Maximum byte length among exact exempt paths.
+    pub(crate) max_exempt_len: usize,
     /// Normalized exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
+    pub(crate) prefix_first_mask: u64,
+    /// Whether a root `"/"` exempt prefix exists.
+    pub(crate) has_root_prefix: bool,
+    /// Minimum byte length among exempt prefixes.
+    pub(crate) min_prefix_len: usize,
     /// `true` when at least one exact exempt path or prefix is configured.
     pub(crate) has_exemptions: bool,
     /// Pre-serialized HTTP rejection response wire bytes sent without allocating.

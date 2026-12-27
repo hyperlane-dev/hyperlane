@@ -487,7 +487,33 @@ pub(crate) fn build_replayed_wire(
     out
 }
 
-/// Looks up a request header value in `O(1)` without cloning using normalized lowercase keys.
+/// Sets `byte` inside a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to mark.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Looks up a request header value without hashing on small header maps (`cap <= 16`).
 ///
 /// # Arguments
 ///
@@ -505,9 +531,75 @@ pub(crate) fn find_header_back_ref<'a>(
     if headers.is_empty() {
         return None;
     }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target: &[u8] = lower_name.as_bytes();
+        let target_len: usize = target.len();
+        for (k, vals) in headers.iter() {
+            let kb: &[u8] = k.as_bytes();
+            if kb.len() == target_len && kb == target {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
     headers
         .get(lower_name)
         .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[inline(always)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Checks whether `attrs` contains `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `map_key` is present.
+#[inline(always)]
+pub(crate) fn contains_attr_key(attrs: &HashMap<String, ArcAnySendSync>, map_key: &str) -> bool {
+    if attrs.is_empty() {
+        return false;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for k in attrs.keys() {
+            if k.as_str() == map_key {
+                return true;
+            }
+        }
+        return false;
+    }
+    attrs.contains_key(map_key)
 }
 
 /// Validates a client `Idempotency-Key` header value for non-emptiness, length cap, and absence of control bytes.

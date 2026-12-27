@@ -773,6 +773,121 @@ pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b: u8| COOKIE_TOKEN_LUT[b as usize])
 }
 
+/// Reports whether `bytes` contains any ASCII control byte (`<= 0x1F` or `0x7F`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate cookie value byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one forbidden control byte is present.
+#[inline(always)]
+pub(crate) fn has_ctl_bytes_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_ctl: uint8x16_t = vdupq_n_u8(0x1F);
+        let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del));
+            if vmaxvq_u8(bad) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+        let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+        let v_del: __m128i = _mm_set1_epi8(0x7F);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let bad: __m128i = _mm_or_si128(
+                _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                _mm_cmpeq_epi8(chunk, v_del),
+            );
+            if _mm_movemask_epi8(bad) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b <= 0x1F || b == 0x7F {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Borrows the last `Cookie` request header value without SipHash overhead on small maps (`cap <= 16`).
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Request headers map.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Borrowed last `Cookie` header slice, if present.
+#[inline(always)]
+pub(crate) fn find_cookie_header_back(headers: &RequestHeaders) -> Option<&str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target: &[u8] = COOKIE.as_bytes();
+        let tlen: usize = target.len();
+        for (k, vals) in headers.iter() {
+            let kb: &[u8] = k.as_bytes();
+            if kb.len() == tlen && kb == target {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(COOKIE)
+        .and_then(|values: &VecDeque<String>| values.back())
+        .map(String::as_str)
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps (`cap <= 16`).
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[inline(always)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
 /// Extracts the first valid cookie value matching `target_name` with pre-validated name status.
 ///
 /// # Arguments
@@ -825,7 +940,7 @@ pub(crate) fn find_cookie_value_trusted<'a>(
                         val_end -= 1;
                     }
                     let val_bytes: &[u8] = &bytes[val_start..val_end];
-                    if !val_bytes.iter().any(|&b: &u8| b <= 0x1F || b == 0x7F) {
+                    if !has_ctl_bytes_simd(val_bytes) {
                         return Some(&raw_cookie[val_start..val_end]);
                     }
                 }
@@ -868,7 +983,7 @@ pub(crate) fn find_session_handle_ref(ctx: &Context) -> Option<&SessionHandle> {
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 && attrs.capacity() <= 16 {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter() {
             if k == ATTR_SESSION_HANDLE_MAP_KEY {
                 return v.downcast_ref::<SessionHandle>();
@@ -881,7 +996,7 @@ pub(crate) fn find_session_handle_ref(ctx: &Context) -> Option<&SessionHandle> {
         .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
 }
 
-/// Reports whether `value` contains only bytes permitted inside an RFC 6265 cookie value.
+/// Reports whether `value` contains only bytes permitted inside an RFC 6265 cookie value using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -892,9 +1007,62 @@ pub(crate) fn find_session_handle_ref(ctx: &Context) -> Option<&SessionHandle> {
 /// - `bool` - `true` when `CookieBuilder::try_build` would accept `value`.
 #[inline]
 pub(crate) fn is_valid_set_cookie_value(value: &str) -> bool {
-    !value
-        .bytes()
-        .any(|b: u8| SET_COOKIE_VALUE_BAD_LUT[b as usize])
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_ctl: uint8x16_t = vdupq_n_u8(0x1F);
+        let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+        let v_q: uint8x16_t = vdupq_n_u8(b'"');
+        let v_c: uint8x16_t = vdupq_n_u8(b',');
+        let v_s: uint8x16_t = vdupq_n_u8(b';');
+        let v_b: uint8x16_t = vdupq_n_u8(b'\\');
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let b1: uint8x16_t = vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del));
+            let b2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_q), vceqq_u8(chunk, v_c));
+            let b3: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_s), vceqq_u8(chunk, v_b));
+            let bad: uint8x16_t = vorrq_u8(vorrq_u8(b1, b2), b3);
+            if vmaxvq_u8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+        let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+        let v_del: __m128i = _mm_set1_epi8(0x7F);
+        let v_q: __m128i = _mm_set1_epi8(b'"' as i8);
+        let v_c: __m128i = _mm_set1_epi8(b',' as i8);
+        let v_s: __m128i = _mm_set1_epi8(b';' as i8);
+        let v_b: __m128i = _mm_set1_epi8(b'\\' as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let b1: __m128i = _mm_or_si128(
+                _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                _mm_cmpeq_epi8(chunk, v_del),
+            );
+            let b2: __m128i = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_c));
+            let b3: __m128i = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_s), _mm_cmpeq_epi8(chunk, v_b));
+            let bad: __m128i = _mm_or_si128(_mm_or_si128(b1, b2), b3);
+            if _mm_movemask_epi8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if SET_COOKIE_VALUE_BAD_LUT[bytes[idx] as usize] {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }
 
 /// Verifies a signed session cookie in constant time using a precomputed key without allocating.

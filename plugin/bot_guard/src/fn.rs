@@ -140,7 +140,29 @@ pub(crate) fn method_to_mask(method: &Method) -> u16 {
     }
 }
 
-/// Maps a [`DFA_CLASS_*`](crate) byte code to its public [`BotCategory`].
+/// Decodes the highest-priority [`BotCategory`] from an OR-accumulated one-hot DFA transition word.
+///
+/// # Arguments
+///
+/// - `u32` - OR-accumulated packed DFA transition word.
+///
+/// # Returns
+///
+/// - `BotCategory` - Highest-priority matched classification (`MaliciousBot > HeadlessAutomation > VerifiedCrawler > Standard`).
+#[inline(always)]
+pub(crate) fn dfa_acc_to_category(acc: u32) -> BotCategory {
+    if (acc & DFA_FLAG_MALICIOUS) != 0 {
+        BotCategory::MaliciousBot
+    } else if (acc & DFA_FLAG_HEADLESS) != 0 {
+        BotCategory::HeadlessAutomation
+    } else if (acc & DFA_FLAG_VERIFIED) != 0 {
+        BotCategory::VerifiedCrawler
+    } else {
+        BotCategory::Standard
+    }
+}
+
+/// Maps a [`DFA_CLASS_*`](crate) byte code to its one-hot packed transition flag bit.
 ///
 /// # Arguments
 ///
@@ -148,13 +170,14 @@ pub(crate) fn method_to_mask(method: &Method) -> u16 {
 ///
 /// # Returns
 ///
-/// - `BotCategory` - Corresponding public bot classification.
+/// - `u32` - One-hot bitmask flag (`0` for `DFA_CLASS_NONE`).
 #[inline(always)]
-pub(crate) fn dfa_class_to_category(code: u8) -> BotCategory {
+pub(crate) fn dfa_class_to_flag(code: u8) -> u32 {
     match code {
-        DFA_CLASS_HEADLESS => BotCategory::HeadlessAutomation,
-        DFA_CLASS_VERIFIED => BotCategory::VerifiedCrawler,
-        _ => BotCategory::Standard,
+        DFA_CLASS_MALICIOUS => DFA_FLAG_MALICIOUS,
+        DFA_CLASS_HEADLESS => DFA_FLAG_HEADLESS,
+        DFA_CLASS_VERIFIED => DFA_FLAG_VERIFIED,
+        _ => 0,
     }
 }
 
@@ -281,7 +304,7 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
     for row in &trie_next {
         for &next_raw in row {
             let next_state: usize = next_raw as usize;
-            let out_bits: u32 = u32::from(outputs[next_state]) << DFA_CLASS_SHIFT;
+            let out_bits: u32 = dfa_class_to_flag(outputs[next_state]);
             let hint_bits: u32 = u32::from(hints[next_state]) << DFA_HINT_SHIFT;
             let row_offset: u32 = (next_state * stride) as u32;
             transitions.push((row_offset | hint_bits) | out_bits);
@@ -392,6 +415,20 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) ->
     false
 }
 
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[inline(always)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
 /// Looks up the first value of lowercase header `name` inside `headers` without allocating.
 ///
 /// # Arguments
@@ -410,12 +447,42 @@ pub(crate) fn first_header_value<'a>(headers: &'a RequestHeaders, name: &str) ->
         .map(String::as_str)
 }
 
-/// Evaluates header-anomaly and browser-fingerprint signals in `O(1)` using pre-collected DFA browser hints.
+/// Extracts all bot-detection and optional proxy headers using `XxHash3_64` direct lookups.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Parsed request header map.
+/// - `bool` - Whether `X-Forwarded-For` and `X-Real-IP` should also be captured.
+///
+/// # Returns
+///
+/// - `ScannedBotHeaders<'a>` - Extracted header presence flags and borrowed slices.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_bot_headers<'a>(
+    headers: &'a RequestHeaders,
+    need_proxy: bool,
+) -> ScannedBotHeaders<'a> {
+    let mut out: ScannedBotHeaders<'a> = ScannedBotHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    out.user_agent = first_header_value(headers, USER_AGENT);
+    out.has_accept = first_header_value(headers, ACCEPT).is_some();
+    out.has_accept_language = first_header_value(headers, ACCEPT_LANGUAGE).is_some();
+    if need_proxy {
+        out.x_forwarded_for = first_header_value(headers, X_FORWARDED_FOR);
+        out.x_real_ip = first_header_value(headers, X_REAL_IP);
+    }
+    out
+}
+
+/// Evaluates header-anomaly and browser-fingerprint signals in `O(1)` using scanned headers and lazy modern-browser lookups.
 ///
 /// # Arguments
 ///
 /// - `&Request` - Incoming HTTP request.
-/// - `Option<&str>` - Extracted `User-Agent` value slice, if present.
+/// - `&ScannedBotHeaders<'_>` - Pre-scanned request header presence flags and `User-Agent`.
 /// - `usize` - Maximum accepted `User-Agent` byte length.
 /// - `u8` - Browser-hint bitmask collected during the single-pass `UaDfa` scan.
 ///
@@ -424,15 +491,15 @@ pub(crate) fn first_header_value<'a>(headers: &'a RequestHeaders, name: &str) ->
 /// - `u16` - Bitmask of triggered [`ANOMALY_*`](crate) flags.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn compute_header_anomalies_with_hints(
+pub(crate) fn compute_header_anomalies_from_scan(
     request: &Request,
-    ua: Option<&str>,
+    scanned: &ScannedBotHeaders<'_>,
     max_ua_len: usize,
     ua_hints: u8,
 ) -> u16 {
     let headers: &RequestHeaders = request.get_headers();
     let mut mask: u16 = ANOMALY_NONE;
-    let has_ua: bool = match ua {
+    let has_ua: bool = match scanned.user_agent {
         Some(value) if !value.trim_ascii().is_empty() => {
             if value.len() > max_ua_len {
                 mask |= ANOMALY_OVERSIZED_UA;
@@ -444,13 +511,10 @@ pub(crate) fn compute_header_anomalies_with_hints(
             false
         }
     };
-    if headers.is_empty() {
-        return (mask | ANOMALY_MISSING_ACCEPT) | ANOMALY_MISSING_ACCEPT_LANGUAGE;
-    }
-    if first_header_value(headers, ACCEPT).is_none() {
+    if !scanned.has_accept {
         mask |= ANOMALY_MISSING_ACCEPT;
     }
-    if first_header_value(headers, ACCEPT_LANGUAGE).is_none() {
+    if !scanned.has_accept_language {
         mask |= ANOMALY_MISSING_ACCEPT_LANGUAGE;
     }
     if has_ua && (ua_hints & UA_HINT_MOZILLA5) != 0 {
@@ -490,39 +554,37 @@ pub(crate) fn mix_u64_nonzero(mut z: u64) -> u64 {
     (z ^ (z >> 31)).max(1)
 }
 
-/// Computes a non-zero 64-bit behavioral rate key from proxy headers or peer IP.
+/// Computes a non-zero 64-bit behavioral rate key from pre-scanned proxy headers or peer IP.
 ///
 /// # Arguments
 ///
 /// - `Option<SocketAddr>` - Direct TCP/QUIC peer socket address, if available.
-/// - `&RequestHeaders` - Request headers inspected when `trust_proxy_headers` is `true`.
-/// - `bool` - Whether `X-Forwarded-For` and `X-Real-IP` may override the peer IP.
+/// - `Option<&str>` - Pre-scanned `X-Forwarded-For` header slice.
+/// - `Option<&str>` - Pre-scanned `X-Real-IP` header slice.
 ///
 /// # Returns
 ///
 /// - `u64` - Non-zero 64-bit key digest identifying the client for rate-anomaly tracking.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn compute_client_key_hash(
+pub(crate) fn compute_client_key_hash_from_scan(
     peer_addr: Option<SocketAddr>,
-    headers: &RequestHeaders,
-    trust_proxy_headers: bool,
+    xff_opt: Option<&str>,
+    real_ip_opt: Option<&str>,
 ) -> u64 {
-    if trust_proxy_headers {
-        if let Some(xff) = first_header_value(headers, X_FORWARDED_FOR) {
-            let first: &str = match xff.find(BYTE_COMMA as char) {
-                Some(idx) => xff[..idx].trim_ascii(),
-                None => xff.trim_ascii(),
-            };
-            if !first.is_empty() {
-                return XxHash3_64::oneshot(first.as_bytes()).max(1);
-            }
+    if let Some(xff) = xff_opt {
+        let first: &str = match xff.find(BYTE_COMMA as char) {
+            Some(idx) => xff[..idx].trim_ascii(),
+            None => xff.trim_ascii(),
+        };
+        if !first.is_empty() {
+            return XxHash3_64::oneshot(first.as_bytes()).max(1);
         }
-        if let Some(real_ip) = first_header_value(headers, X_REAL_IP) {
-            let trimmed: &str = real_ip.trim_ascii();
-            if !trimmed.is_empty() {
-                return XxHash3_64::oneshot(trimmed.as_bytes()).max(1);
-            }
+    }
+    if let Some(real_ip) = real_ip_opt {
+        let trimmed: &str = real_ip.trim_ascii();
+        if !trimmed.is_empty() {
+            return XxHash3_64::oneshot(trimmed.as_bytes()).max(1);
         }
     }
     match peer_addr.map(|addr: SocketAddr| addr.ip()) {
@@ -533,6 +595,87 @@ pub(crate) fn compute_client_key_hash(
         }
         None => 1,
     }
+}
+
+/// Computes a non-zero 64-bit behavioral rate key from request headers or peer IP.
+///
+/// # Arguments
+///
+/// - `Option<SocketAddr>` - Direct TCP/QUIC peer socket address, if available.
+/// - `&RequestHeaders` - Request headers inspected when `trust_proxy_headers` is `true`.
+/// - `bool` - Whether `X-Forwarded-For` and `X-Real-IP` may override the peer IP.
+///
+/// # Returns
+///
+/// - `u64` - Non-zero 64-bit key digest identifying the client for rate-anomaly tracking.
+#[cfg(test)]
+pub(crate) fn compute_client_key_hash(
+    peer_addr: Option<SocketAddr>,
+    headers: &RequestHeaders,
+    trust_proxy_headers: bool,
+) -> u64 {
+    let scanned: ScannedBotHeaders<'_> = scan_bot_headers(headers, trust_proxy_headers);
+    compute_client_key_hash_from_scan(peer_addr, scanned.x_forwarded_for, scanned.x_real_ip)
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
 }
 
 /// Writes a single header value into `request` under pre-lowercased `lower_name`, reusing existing slot capacity in place.

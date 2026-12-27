@@ -282,9 +282,13 @@ pub(crate) struct GeoIpEngineInner {
     pub(crate) allow_continents: u8,
     /// Continent denylist bitmask.
     pub(crate) deny_continents: u8,
-    /// Optional ASN allowlist set (`None` = allow all).
+    /// Small linear ASN allowlist (`len <= ASN_SMALL_THRESHOLD`).
+    pub(crate) allow_asns_small: Box<[u32]>,
+    /// Optional ASN allowlist set (`len > ASN_SMALL_THRESHOLD`).
     pub(crate) allow_asns: Option<HashSetXxHash3_64<u32>>,
-    /// Optional ASN denylist set (`None` = deny none).
+    /// Small linear ASN denylist (`len <= ASN_SMALL_THRESHOLD`).
+    pub(crate) deny_asns_small: Box<[u32]>,
+    /// Optional ASN denylist set (`len > ASN_SMALL_THRESHOLD`).
     pub(crate) deny_asns: Option<HashSetXxHash3_64<u32>>,
     /// Risk-flag denylist bitmask.
     pub(crate) deny_flags: u8,
@@ -330,10 +334,28 @@ pub(crate) struct GeoIpEngineInner {
     pub(crate) exempt_small: Box<[String]>,
     /// `O(1)` exact exempt path set (`len > EXEMPT_SET_THRESHOLD`).
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exact exempt paths.
+    pub(crate) exempt_first_mask: u64,
+    /// Minimum byte length among exact exempt paths.
+    pub(crate) min_exempt_len: usize,
+    /// Maximum byte length among exact exempt paths.
+    pub(crate) max_exempt_len: usize,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
+    pub(crate) exempt_prefix_mask: u64,
+    /// Whether a root `"/"` exempt prefix exists.
+    pub(crate) has_root_exempt_prefix: bool,
+    /// Minimum byte length among exempt prefixes.
+    pub(crate) min_exempt_prefix_len: usize,
     /// Normalized segment-bounded included path prefixes (empty = include all).
     pub(crate) include_prefixes: Box<[String]>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root included prefixes.
+    pub(crate) include_prefix_mask: u64,
+    /// Whether a root `"/"` included prefix exists.
+    pub(crate) has_root_include_prefix: bool,
+    /// Minimum byte length among included prefixes.
+    pub(crate) min_include_prefix_len: usize,
     /// Eligible HTTP method bitmask.
     pub(crate) allowed_methods: u16,
     /// HTTP rejection status.
@@ -363,3 +385,16 @@ pub struct GeoIpPlugin;
 /// Auto-registered request middleware (`order = -124`) enforcing GeoIP/ASN policy and enriching context/headers.
 #[request_middleware(-124)]
 pub struct GeoIpHook;
+
+/// Borrowed forwarding headers extracted in a single pass on small request header maps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannedGeoProxyHeaders<'a> {
+    /// Borrowed `CF-Connecting-IP` header values, if enabled and present.
+    pub(crate) cf_connecting_ip: Option<&'a VecDeque<String>>,
+    /// Borrowed `X-Forwarded-For` header values, if enabled and present.
+    pub(crate) x_forwarded_for: Option<&'a VecDeque<String>>,
+    /// Borrowed RFC 7239 `Forwarded` header values, if enabled and present.
+    pub(crate) forwarded: Option<&'a VecDeque<String>>,
+    /// Borrowed `X-Real-IP` header values, if enabled and present.
+    pub(crate) x_real_ip: Option<&'a VecDeque<String>>,
+}

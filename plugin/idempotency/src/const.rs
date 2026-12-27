@@ -122,6 +122,9 @@ pub(crate) const ASCII_ZERO: u8 = b'0';
 /// ASCII colon byte (`:`).
 pub(crate) const ASCII_COLON: u8 = b':';
 
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Second wyhash secret constant used for zero-allocation 64-bit request fingerprinting.
 pub(crate) const FP_SECRET1: u64 = 0xe703_7ed1_a0b4_28db;
 

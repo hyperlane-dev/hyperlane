@@ -866,4 +866,48 @@ fn test_ip_filter_wave10_slot_reuse_and_large_attrs() {
     CompiledIpFilter::mark_rejected(&mut ctx);
     CompiledIpFilter::mark_rejected(&mut ctx);
     assert!(CompiledIpFilter::take_rejected(&mut ctx));
+
+    let mut large_ctx: Context = Context::default();
+    assert!(find_attr_ref(large_ctx.get_attributes(), "missing").is_none());
+    assert!(find_attr_slot_mut(large_ctx.get_mut_attributes(), "missing").is_none());
+    large_ctx.set_attribute("only_small", "v".to_owned());
+    assert!(find_attr_ref(large_ctx.get_attributes(), "missing").is_none());
+    for idx in 0..20usize {
+        large_ctx.set_attribute(format!("k{idx}"), "v".to_owned());
+    }
+    assert!(find_attr_ref(large_ctx.get_attributes(), "missing").is_none());
+    assert!(find_attr_slot_mut(large_ctx.get_mut_attributes(), "missing").is_none());
+    CompiledIpFilter::put_client_ip(&mut large_ctx, cip);
+    CompiledIpFilter::put_client_ip(&mut large_ctx, cip);
+    assert_eq!(ClientIp::from_context(&large_ctx), Some(cip));
+
+    let root_exempt: CompiledIpFilter = CompiledIpFilter::compile(
+        IpFilterConfig::default()
+            .with_exempt_paths(["/", "/healthz"])
+            .with_exempt_prefixes(["/"]),
+    );
+    assert!(root_exempt.is_path_exempt("/"));
+    assert!(root_exempt.is_path_exempt("/healthz"));
+    assert!(root_exempt.is_path_exempt("/anything"));
+
+    let scoped_exempt: CompiledIpFilter = CompiledIpFilter::compile(
+        IpFilterConfig::default()
+            .with_exempt_paths(["/healthz"])
+            .with_exempt_prefixes(["/metrics"]),
+    );
+    assert!(!scoped_exempt.is_path_exempt("/"));
+    assert!(!scoped_exempt.is_path_exempt("/xhealth"));
+    assert!(!scoped_exempt.is_path_exempt("/h_other"));
+    assert!(!scoped_exempt.is_path_exempt("/other"));
+    assert!(!scoped_exempt.is_path_exempt("/meta"));
+    assert!(!scoped_exempt.is_path_exempt("/metrics_other"));
+    assert!(scoped_exempt.is_path_exempt("/metrics/cpu"));
+
+    let many_exempts: Vec<String> = (0..10usize)
+        .map(|idx: usize| format!("/exempt-{idx}"))
+        .collect();
+    let set_exempt: CompiledIpFilter =
+        CompiledIpFilter::compile(IpFilterConfig::default().with_exempt_paths(many_exempts));
+    assert!(set_exempt.is_path_exempt("/exempt-0"));
+    assert!(!set_exempt.is_path_exempt("/exempt-x"));
 }

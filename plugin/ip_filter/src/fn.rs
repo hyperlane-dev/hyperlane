@@ -259,6 +259,20 @@ pub(crate) fn parse_rfc7239_element_for(element: &str) -> Option<IpAddr> {
     None
 }
 
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[inline(always)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
 /// Looks up a request header's values slice in `O(1)` using normalized lowercase header keys.
 ///
 /// # Arguments
@@ -307,11 +321,13 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
-            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get_mut(map_key)
 }
@@ -335,11 +351,13 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter()
-            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == map_key)
-            .map(|(_, slot): (&String, &ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get(map_key)
 }

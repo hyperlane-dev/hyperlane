@@ -735,6 +735,21 @@ impl CompiledIpFilter {
             .collect();
         unique_exempt.sort_unstable();
         unique_exempt.dedup();
+        let mut exempt_first_mask: u64 = 0;
+        let mut min_exempt_len: usize = usize::MAX;
+        let mut max_exempt_len: usize = 0;
+        for path in &unique_exempt {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < min_exempt_len {
+                min_exempt_len = pb.len();
+            }
+            if pb.len() > max_exempt_len {
+                max_exempt_len = pb.len();
+            }
+            if pb.len() >= 2 {
+                exempt_first_mask |= mask64_bit(pb[1]);
+            }
+        }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
                 (unique_exempt.into_boxed_slice(), None)
@@ -753,6 +768,18 @@ impl CompiledIpFilter {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let mut prefix_first_mask: u64 = 0;
+        let mut has_root_prefix: bool = false;
+        let mut min_prefix_len: usize = usize::MAX;
+        for prefix in exempt_prefixes.iter() {
+            let pb: &[u8] = prefix.as_bytes();
+            min_prefix_len = min_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_prefix = true;
+            } else {
+                prefix_first_mask |= mask64_bit(pb[1]);
+            }
+        }
         let has_exemptions: bool =
             !exempt_small.is_empty() || exempt_set.is_some() || !exempt_prefixes.is_empty();
         let mut reject_resp: Response = Response::default();
@@ -768,7 +795,13 @@ impl CompiledIpFilter {
             trusted_proxies,
             exempt_small,
             exempt_set,
+            exempt_first_mask,
+            min_exempt_len,
+            max_exempt_len,
             exempt_prefixes,
+            prefix_first_mask,
+            has_root_prefix,
+            min_prefix_len,
             has_exemptions,
             prebuilt_reject_wire,
         }
@@ -812,28 +845,47 @@ impl CompiledIpFilter {
         let Self {
             exempt_small,
             exempt_set,
+            exempt_first_mask,
+            min_exempt_len,
+            max_exempt_len,
             exempt_prefixes,
+            prefix_first_mask,
+            has_root_prefix,
+            min_prefix_len,
             has_exemptions,
             ..
         } = self;
         if !*has_exemptions {
             return false;
         }
-        if let Some(set) = exempt_set {
-            if set.contains(path) {
-                return true;
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if plen >= *min_exempt_len
+            && plen <= *max_exempt_len
+            && (plen < 2 || (*exempt_first_mask & mask64_bit(pb[1])) != 0)
+        {
+            if let Some(set) = exempt_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else {
+                for exact in exempt_small.iter() {
+                    if exact.len() == plen && exact.as_bytes() == pb {
+                        return true;
+                    }
+                }
             }
-        } else {
-            for exact in exempt_small.iter() {
-                if exact.as_str() == path {
+        }
+        if plen >= *min_prefix_len
+            && (*has_root_prefix || (*prefix_first_mask & mask64_bit(pb[1])) != 0)
+        {
+            for prefix in exempt_prefixes.iter() {
+                if path_matches_prefix(path, prefix) {
                     return true;
                 }
             }
         }
-        !exempt_prefixes.is_empty()
-            && exempt_prefixes
-                .iter()
-                .any(|prefix: &String| path_matches_prefix(path, prefix))
+        false
     }
 
     /// Resolves the real client IP from `peer_ip` and trusted forwarding headers with zero heap allocations.

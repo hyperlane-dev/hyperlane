@@ -1280,5 +1280,225 @@ fn test_global_plugin_hook_and_wire_responses() {
         let mut bad_geo_cfg: GeoIpConfig = GeoIpConfig::default();
         bad_geo_cfg.set_country_header("invalid\r\nheader".to_owned());
         assert!(GeoIpPlugin::init(bad_geo_cfg).is_err());
+
+        assert!(prefix_matches_path(ROOT_PATH, "/anything"));
+        assert_eq!(parse_forwarded_ip_token("   "), None);
+        assert_eq!(parse_forwarded_ip_token("\"\""), None);
+        assert_eq!(
+            parse_forwarded_ip_token("\"203.0.113.5\""),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+        );
+        assert_eq!(
+            parse_forwarded_ip_token("203.0.113.5:8080"),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+        );
+        let mut fhv_hdrs: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = fhv_hdrs.insert(
+            "X-Other-15-Byte".to_owned(),
+            VecDeque::from(["0".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = fhv_hdrs.insert(
+            "X-Forwarded-For".to_owned(),
+            VecDeque::from(["203.0.113.8".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> =
+            fhv_hdrs.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+        assert!(find_header_values(&fhv_hdrs, "x-other").is_some());
+        assert!(find_header_values(&fhv_hdrs, X_FORWARDED_FOR).is_some());
+        assert!(find_header_values(&fhv_hdrs, "x-missing").is_none());
+
+        let trusted_peer: Option<SocketAddr> = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            8080,
+        ));
+        let ci_geo_all: GeoIpEngine = GeoIpEngine::compile(
+            GeoIpConfig::default()
+                .with_trusted_proxy("127.0.0.1/32")
+                .unwrap()
+                .with_trust_cf_connecting_ip(true)
+                .with_trust_x_real_ip(true),
+        )
+        .unwrap();
+        let mut ci_cf: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ci_cf.insert(
+            "CF-Connecting-IP".to_owned(),
+            VecDeque::from(["203.0.113.10".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = ci_cf.insert(
+            "X-NineLen".to_owned(),
+            VecDeque::from(["ignored".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = ci_cf.insert(
+            "X-Other-16-Bytes".to_owned(),
+            VecDeque::from(["ignored".to_owned()]),
+        );
+        assert_eq!(
+            resolve_client_ip(trusted_peer, &ci_cf, &ci_geo_all.inner),
+            Some((IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), true))
+        );
+        let mut ci_fwd: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ci_fwd.insert(
+            "Forwarded".to_owned(),
+            VecDeque::from(["for=203.0.113.11".to_owned()]),
+        );
+        assert_eq!(
+            resolve_client_ip(trusted_peer, &ci_fwd, &ci_geo_all.inner),
+            Some((IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)), true))
+        );
+        let mut ci_real: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ci_real.insert(
+            "X-Real-IP".to_owned(),
+            VecDeque::from(["203.0.113.12".to_owned()]),
+        );
+        assert_eq!(
+            resolve_client_ip(trusted_peer, &ci_real, &ci_geo_all.inner),
+            Some((IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12)), true))
+        );
+        let mut ci_none_cfg: GeoIpConfig = GeoIpConfig::default()
+            .with_trusted_proxy("127.0.0.1/32")
+            .unwrap()
+            .with_trust_cf_connecting_ip(false)
+            .with_trust_x_real_ip(false);
+        ci_none_cfg.set_trust_x_forwarded_for(false);
+        ci_none_cfg.set_trust_forwarded(false);
+        let ci_geo_none: GeoIpEngine = GeoIpEngine::compile(ci_none_cfg).unwrap();
+        let mut ci_all_hdrs: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ci_all_hdrs.insert(
+            "CF-Connecting-IP".to_owned(),
+            VecDeque::from(["203.0.113.10".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = ci_all_hdrs.insert(
+            "X-Forwarded-For".to_owned(),
+            VecDeque::from(["203.0.113.10".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = ci_all_hdrs.insert(
+            "Forwarded".to_owned(),
+            VecDeque::from(["for=203.0.113.10".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = ci_all_hdrs.insert(
+            "X-Real-IP".to_owned(),
+            VecDeque::from(["203.0.113.10".to_owned()]),
+        );
+        assert_eq!(
+            resolve_client_ip(trusted_peer, &ci_all_hdrs, &ci_geo_none.inner),
+            Some((IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), false))
+        );
+
+        let mut asn_buf: [u8; 16] = [0u8; 16];
+        assert_eq!(format_asn_stack(5, &mut asn_buf), "5");
+        assert_eq!(format_asn_stack(42, &mut asn_buf), "42");
+        assert_eq!(format_asn_stack(64512, &mut asn_buf), "64512");
+
+        let mut small_attr_ctx: Context = Context::default();
+        small_attr_ctx.set_attribute("unrelated", "1".to_owned());
+        assert!(find_attr_ref(small_attr_ctx.get_attributes(), ATTR_GEO_INFO_MAP_KEY).is_none());
+        let sample_lookup: GeoLookup = GeoLookup {
+            ip: None,
+            via_proxy: false,
+            record: None,
+            decision: GeoDecision::Allowed,
+        };
+        store_geo_lookup(&mut small_attr_ctx, sample_lookup);
+        assert!(find_attr_ref(small_attr_ctx.get_attributes(), ATTR_GEO_INFO_MAP_KEY).is_some());
+
+        let mut large_attr_ctx: Context = Context::default();
+        for idx in 0..20usize {
+            large_attr_ctx.set_attribute(format!("k{idx}"), "v".to_owned());
+        }
+        assert!(find_attr_ref(large_attr_ctx.get_attributes(), ATTR_GEO_INFO_MAP_KEY).is_none());
+        store_geo_lookup(&mut large_attr_ctx, sample_lookup);
+        store_geo_lookup(&mut large_attr_ctx, sample_lookup);
+        assert!(find_attr_ref(large_attr_ctx.get_attributes(), ATTR_GEO_INFO_MAP_KEY).is_some());
+
+        let mut big_asn_cfg: GeoIpConfig = GeoIpConfig::default();
+        for asn in 100u32..110u32 {
+            big_asn_cfg = big_asn_cfg.with_allow_asn(asn);
+        }
+        for asn in 200u32..210u32 {
+            big_asn_cfg = big_asn_cfg.with_deny_asn(asn);
+        }
+        let big_asn_geo: GeoIpEngine = GeoIpEngine::compile(big_asn_cfg).unwrap();
+        assert_eq!(
+            big_asn_geo
+                .inner
+                .check_policy(Some(GeoRecord::new(*b"US", *b"NA", 205, 0))),
+            Some(GeoBlockReason::AsnDenied)
+        );
+        assert_eq!(
+            big_asn_geo
+                .inner
+                .check_policy(Some(GeoRecord::new(*b"US", *b"NA", 0, 0))),
+            Some(GeoBlockReason::AsnNotAllowed)
+        );
+        assert_eq!(
+            big_asn_geo
+                .inner
+                .check_policy(Some(GeoRecord::new(*b"US", *b"NA", 999, 0))),
+            Some(GeoBlockReason::AsnNotAllowed)
+        );
+        assert_eq!(
+            big_asn_geo
+                .inner
+                .check_policy(Some(GeoRecord::new(*b"US", *b"NA", 105, 0))),
+            None
+        );
+
+        let root_route_geo: GeoIpEngine = GeoIpEngine::compile(
+            GeoIpConfig::default()
+                .with_exempt_path("/")
+                .with_exempt_path("/healthz")
+                .with_exempt_prefix("/")
+                .with_include_prefix("/"),
+        )
+        .unwrap();
+        assert!(root_route_geo.inner.is_exempt("/", &Method::Get));
+        assert!(root_route_geo.inner.is_exempt("/any", &Method::Get));
+
+        let scoped_route_geo: GeoIpEngine = GeoIpEngine::compile(
+            GeoIpConfig::default()
+                .with_include_prefix("/api")
+                .with_exempt_path("/api/ping")
+                .with_exempt_prefix("/api/public"),
+        )
+        .unwrap();
+        assert!(scoped_route_geo.inner.is_exempt("/", &Method::Get));
+        assert!(scoped_route_geo.inner.is_exempt("/zzz", &Method::Get));
+        assert!(scoped_route_geo.inner.is_exempt("/app", &Method::Get));
+        assert!(scoped_route_geo.inner.is_exempt("/api/ping", &Method::Get));
+        assert!(
+            scoped_route_geo
+                .inner
+                .is_exempt("/api/public/x", &Method::Get)
+        );
+        assert!(!scoped_route_geo.inner.is_exempt("/api/v1", &Method::Get));
+
+        let exempt_only_geo: GeoIpEngine = GeoIpEngine::compile(
+            GeoIpConfig::default()
+                .with_exempt_path("/healthz")
+                .with_exempt_prefix("/public"),
+        )
+        .unwrap();
+        assert!(!exempt_only_geo.inner.is_exempt("/", &Method::Get));
+        assert!(!exempt_only_geo.inner.is_exempt("/xhealth", &Method::Get));
+        assert!(!exempt_only_geo.inner.is_exempt("/h_other", &Method::Get));
+        assert!(!exempt_only_geo.inner.is_exempt("/other", &Method::Get));
+        assert!(!exempt_only_geo.inner.is_exempt("/pub", &Method::Get));
+        assert!(exempt_only_geo.inner.is_exempt("/public/x", &Method::Get));
+
+        let mut set_geo_cfg: GeoIpConfig = GeoIpConfig::default();
+        for idx in 0..10usize {
+            set_geo_cfg = set_geo_cfg.with_exempt_path(format!("/exempt-{idx}"));
+        }
+        let set_geo: GeoIpEngine = GeoIpEngine::compile(set_geo_cfg).unwrap();
+        assert!(set_geo.inner.is_exempt("/exempt-0", &Method::Get));
+        assert!(!set_geo.inner.is_exempt("/exempt-x", &Method::Get));
+
+        let two_geo: GeoIpEngine = GeoIpEngine::compile(
+            GeoIpConfig::default()
+                .with_exempt_path("/healthz")
+                .with_exempt_path("/status_check"),
+        )
+        .unwrap();
+        assert!(!two_geo.inner.is_exempt("/h_other", &Method::Get));
     });
 }

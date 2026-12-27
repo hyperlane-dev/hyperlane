@@ -103,18 +103,24 @@ pub(crate) struct HeldSemaphorePermits {
 
 /// Shared interior state of [`ConcurrencyLimiter`].
 pub(crate) struct ConcurrencyLimiterInner {
-    /// Source configuration retained for inspection.
-    pub(crate) config: ConcurrencyConfig,
     /// Cached global maximum in-flight ceiling (`>= 1`).
     pub(crate) max_in_flight: usize,
     /// `true` when latency-driven AIMD adaptive load shedding is enabled.
     pub(crate) is_adaptive: bool,
-    /// Cached adaptive configuration used when `is_adaptive` is `true`.
-    pub(crate) adaptive_cfg: AdaptiveShedConfig,
     /// `true` when global or any prefix rule has bounded wait queuing enabled.
     pub(crate) has_wait_queue: bool,
-    /// Monotonic time origin for compact 64-bit microsecond latency timestamps.
-    pub(crate) epoch: Instant,
+    /// Whether a root `"/"` prefix rule exists.
+    pub(crate) has_root_prefix: bool,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root prefix rules.
+    pub(crate) prefix_first_mask: u64,
+    /// Minimum byte length among configured prefix rules (`usize::MAX` when empty).
+    pub(crate) min_prefix_len: usize,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exempt paths.
+    pub(crate) exempt_first_mask: u64,
+    /// Minimum byte length among exact exempt paths (`usize::MAX` when empty).
+    pub(crate) min_exempt_len: usize,
+    /// Maximum byte length among exact exempt paths.
+    pub(crate) max_exempt_len: usize,
     /// Optional global Tokio semaphore created only when `wait_timeout_ms > 0`.
     pub(crate) global_semaphore: Option<Arc<Semaphore>>,
     /// Compiled prefix rules sorted from longest prefix to shortest prefix.
@@ -123,8 +129,14 @@ pub(crate) struct ConcurrencyLimiterInner {
     pub(crate) exempt_small: Box<[String]>,
     /// Exact exempt paths hash set compiled when `len > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Cached adaptive configuration used when `is_adaptive` is `true`.
+    pub(crate) adaptive_cfg: AdaptiveShedConfig,
+    /// Monotonic time origin for compact 64-bit microsecond latency timestamps.
+    pub(crate) epoch: Instant,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Source configuration retained for inspection.
+    pub(crate) config: ConcurrencyConfig,
     /// Cache-line-isolated active global in-flight requests counter.
     pub(crate) global_in_flight: CachePaddedUsize,
     /// Cache-line-isolated effective global concurrency ceiling (AIMD adaptive mode).

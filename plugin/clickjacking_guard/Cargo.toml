@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-clickjacking-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise OWASP Clickjacking and UI Redressing defense middleware for Hyperlane combining request-phase Sec-Fetch-Dest/Sec-Fetch-Site/Origin/Referer frame-embedding inspection with response-phase X-Frame-Options and Content-Security-Policy frame-ancestors enforcement, smart stack MaybeUninit CSP merging, branchless packed u64 HTML Content-Type filtering, segment-bounded path rules with 256-bit prefilter masks, frozen HTTP/1.1 403 wire frames with H2/H3 fallback, keep-alive Context slot reuse, zero-future sync hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "security", "clickjacking", "csp", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

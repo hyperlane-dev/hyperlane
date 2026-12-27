@@ -469,12 +469,39 @@ impl ConcurrencyLimiter {
                 .iter()
                 .any(|rule: &CompiledPrefixLimit| rule.semaphore.is_some());
         let prefixes: Box<[CompiledPrefixLimit]> = prefixes_vec.into_boxed_slice();
+        let mut prefix_first_mask: u64 = 0;
+        let mut has_root_prefix: bool = false;
+        let mut min_prefix_len: usize = usize::MAX;
+        for rule in prefixes.iter() {
+            let pb: &[u8] = rule.prefix.as_bytes();
+            min_prefix_len = min_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_prefix = true;
+            } else {
+                prefix_first_mask |= mask64_bit(pb[1]);
+            }
+        }
         let non_empty_exempt: Vec<String> = config
             .get_exempt_paths()
             .iter()
             .filter(|p: &&String| !p.is_empty())
             .cloned()
             .collect();
+        let mut exempt_first_mask: u64 = 0;
+        let mut min_exempt_len: usize = usize::MAX;
+        let mut max_exempt_len: usize = 0;
+        for path in &non_empty_exempt {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < min_exempt_len {
+                min_exempt_len = pb.len();
+            }
+            if pb.len() > max_exempt_len {
+                max_exempt_len = pb.len();
+            }
+            if pb.len() >= 2 {
+                exempt_first_mask |= mask64_bit(pb[1]);
+            }
+        }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if non_empty_exempt.len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -508,8 +535,14 @@ impl ConcurrencyLimiter {
                 epoch: Instant::now(),
                 global_semaphore,
                 prefixes,
+                prefix_first_mask,
+                has_root_prefix,
+                min_prefix_len,
                 exempt_small,
                 exempt_set,
+                exempt_first_mask,
+                min_exempt_len,
+                max_exempt_len,
                 prebuilt_reject_wire,
                 global_in_flight: CachePaddedUsize {
                     value: AtomicUsize::new(0),
@@ -569,18 +602,20 @@ impl ConcurrencyLimiter {
     #[inline(always)]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if plen < inner.min_exempt_len || plen > inner.max_exempt_len {
+            return false;
+        }
+        if plen >= 2 && (inner.exempt_first_mask & mask64_bit(pb[1])) == 0 {
+            return false;
+        }
         if let Some(ref set) = inner.exempt_set {
             return set.contains(path);
         }
-        let small: &[String] = &inner.exempt_small;
-        if small.is_empty() {
-            return false;
-        }
-        let path_bytes: &[u8] = path.as_bytes();
-        let path_len: usize = path_bytes.len();
-        for item in small {
+        for item in inner.exempt_small.iter() {
             let item_bytes: &[u8] = item.as_bytes();
-            if item_bytes.len() == path_len && item_bytes == path_bytes {
+            if item_bytes.len() == plen && item_bytes == pb {
                 return true;
             }
         }
@@ -599,12 +634,14 @@ impl ConcurrencyLimiter {
     #[inline(always)]
     pub(crate) fn match_prefix_slot(&self, path: &str) -> u32 {
         let Self { inner } = self;
-        let prefixes: &[CompiledPrefixLimit] = &inner.prefixes;
-        if prefixes.is_empty() {
+        let path_bytes: &[u8] = path.as_bytes();
+        if path_bytes.len() < inner.min_prefix_len {
             return NO_PREFIX_SLOT;
         }
-        let path_bytes: &[u8] = path.as_bytes();
-        for (idx, rule) in prefixes.iter().enumerate() {
+        if !inner.has_root_prefix && (inner.prefix_first_mask & mask64_bit(path_bytes[1])) == 0 {
+            return NO_PREFIX_SLOT;
+        }
+        for (idx, rule) in inner.prefixes.iter().enumerate() {
             if path_matches_prefix_bytes(path_bytes, rule.prefix.as_bytes()) {
                 return idx as u32;
             }
