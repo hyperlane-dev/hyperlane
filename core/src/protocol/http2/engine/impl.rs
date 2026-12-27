@@ -260,7 +260,8 @@ impl H2ConnShared {
     }
 
     /// Appends an empty `SETTINGS` ACK frame to `out_buf`.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn write_settings_ack(&mut self) {
         self.write_frame_header(0, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
     }
@@ -270,7 +271,8 @@ impl H2ConnShared {
     /// # Arguments
     ///
     /// - `&[u8; 8]` - Opaque ping payload from the client.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn write_ping_ack(&mut self, opaque: &[u8; 8]) {
         self.write_frame_header(8, H2_FRAME_PING, H2_FLAG_ACK, 0);
         let Self { out_buf, .. } = self;
@@ -296,7 +298,8 @@ impl H2ConnShared {
     ///
     /// - `u32` - Target stream identifier.
     /// - `u32` - RFC 9113 error code.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn write_rst_stream(&mut self, stream_id: u32, error_code: u32) {
         self.write_frame_header(4, H2_FRAME_RST_STREAM, 0, stream_id);
         let Self { out_buf, .. } = self;
@@ -309,7 +312,8 @@ impl H2ConnShared {
     ///
     /// - `u32` - Highest processed client stream identifier.
     /// - `u32` - RFC 9113 error code.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn write_goaway(&mut self, last_stream_id: u32, error_code: u32) {
         self.write_frame_header(8, H2_FRAME_GOAWAY, 0, 0);
         let Self { out_buf, .. } = self;
@@ -459,6 +463,8 @@ impl H2ConnShared {
     /// # Returns
     ///
     /// - `bool` - `true` when all updated windows remain `<= H2_MAX_WINDOW_SIZE`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn apply_peer_initial_window_delta(&mut self, delta: i64) -> bool {
         let Self { send_streams, .. } = self;
         for entry in send_streams.iter_mut() {
@@ -477,7 +483,8 @@ impl H2ConnShared {
     }
 
     /// Wakes all tasks waiting on connection send window or outbound buffer drainage.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn wake_conn_senders(&mut self) {
         let Self {
             conn_send_waiters, ..

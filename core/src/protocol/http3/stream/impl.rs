@@ -182,7 +182,7 @@ impl H3DirectState {
     /// # Returns
     ///
     /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` when all chunks are transmitted, or `Pending` under backpressure.
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn poll_drain_pending_chunks(
         &mut self,
         context: &mut task::Context<'_>,
@@ -399,7 +399,7 @@ impl H3DirectState {
     /// # Returns
     ///
     /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` when fully flushed, or `Pending` under backpressure.
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn poll_drain_pending_wire(
         &mut self,
         context: &mut task::Context<'_>,

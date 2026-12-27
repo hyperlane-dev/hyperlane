@@ -436,8 +436,7 @@ pub(super) fn try_send_udp(
 ///
 /// - `io::Result<()>` - `Ok(())` when every datagram in `items` was handed to the kernel.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[inline(never)]
 pub(super) fn try_send_udp_batch(
     udp: &H3SharedUdp,
     items: &[H3TxQueued],
@@ -534,8 +533,7 @@ pub(super) fn try_send_udp_batch(
 ///
 /// - `io::Result<()>` - `Ok(())` when every datagram in `items` was handed to the kernel.
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[inline(never)]
 pub(super) fn try_send_udp_batch(
     udp: &H3SharedUdp,
     items: &[H3TxQueued],
@@ -631,8 +629,7 @@ pub(super) fn try_send_udp_batch(
 ///
 /// - `io::Result<()>` - `Ok(())` when every datagram in `items` was handed to the kernel.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[inline(never)]
 pub(super) fn try_send_udp_batch(
     udp: &H3SharedUdp,
     items: &[H3TxQueued],
@@ -652,8 +649,8 @@ pub(super) fn try_send_udp_batch(
 /// - `&H3SharedUdp` - Shared UDP socket and platform GSO/ECN state.
 /// - `Option<&Transmit>` - Optional transmit descriptor.
 /// - `&[u8]` - Backing response buffer containing encoded datagram bytes.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(super) fn send_optional_udp(udp: &H3SharedUdp, transmit: Option<&Transmit>, buf: &[u8]) {
     if let Some(tx) = transmit {
         let _: io::Result<()> = try_send_udp(udp, tx, &buf[..tx.size]);
@@ -1136,8 +1133,8 @@ pub(super) fn push_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) {
 /// # Arguments
 ///
 /// - `&H3ConnInbox` - Target connection inbox.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(super) fn signal_conn_close(inbox: &H3ConnInbox) {
     let mut guard: MutexGuard<'_, H3ConnInboxState> =
         inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1155,8 +1152,8 @@ pub(super) fn signal_conn_close(inbox: &H3ConnInbox) {
 /// - `&H3EndpointInbox` - Shared endpoint event inbox.
 /// - `ConnectionHandle` - Originating connection handle.
 /// - `EndpointEvent` - Endpoint event to deliver.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 fn push_endpoint_event(ep_inbox: &H3EndpointInbox, handle: ConnectionHandle, event: EndpointEvent) {
     let waker: Option<Waker> = {
         let mut guard: MutexGuard<'_, H3EndpointInboxState> = ep_inbox
@@ -1182,8 +1179,7 @@ fn push_endpoint_event(ep_inbox: &H3EndpointInbox, handle: ConnectionHandle, eve
 /// # Arguments
 ///
 /// - `&H3SharedUdp` - Shared UDP socket and flat-combining TX queue.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[inline(never)]
 pub(super) fn drain_tx_queue(udp: &H3SharedUdp) {
     let mut reclaimed_metas: Option<Vec<H3TxQueued>> = None;
     let mut reclaimed_payloads: Option<Vec<u8>> = None;
@@ -1226,8 +1222,7 @@ pub(super) fn drain_tx_queue(udp: &H3SharedUdp) {
 /// - `time::Instant` - Current monotonic timestamp.
 /// - `&H3SharedUdp` - Shared UDP socket and flat-combining TX queue.
 /// - `&mut H3ConnTxScratch` - Reusable per-connection transmit scratch buffers.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[inline(never)]
 pub(super) fn flush_conn_transmits(
     proto: &mut Connection,
     now: time::Instant,

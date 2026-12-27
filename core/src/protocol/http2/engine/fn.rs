@@ -314,6 +314,8 @@ where
 /// # Returns
 ///
 /// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
+#[cold]
+#[inline(never)]
 pub(crate) fn handle_h2_settings_frame_mut(
     payload: &[u8],
     flags: u8,

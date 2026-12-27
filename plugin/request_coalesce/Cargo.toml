@@ -1,0 +1,21 @@
+[package]
+name = "hyperlane-plugin-request-coalesce"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead singleflight request coalescing and thundering-herd protection middleware plugin for Hyperlane combining a 64-shard cache-line-aligned singleflight table with XxHash3_64 composite keys (method, path, optional normalized query, configurable Vary headers, optional tenant header), configurable per-key waiter caps with bypass or frozen HTTP/1.1 503/429 wire-frame overflow rejection (plus HTTP/2 and HTTP/3 fallback), max in-flight key caps, max response body caps, follower wait timeouts, optional micro-TTL response share windows, segment-bounded path exclusions with 256-bit prefilter masks, SIMD/SWAR case-insensitive Cache-Control no-cache/no-store directive scanning, Authorization/Cookie bypass gates, configurable status-code sharing policies isolating 5xx errors, RAII leader panic cleanup, X-Coalesce-Status and X-Coalesce-Waiters diagnostic headers, monitor_only dry-run mode, keep-alive summary slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "singleflight", "coalesce", "thundering-herd", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+tokio = { workspace = true }
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }

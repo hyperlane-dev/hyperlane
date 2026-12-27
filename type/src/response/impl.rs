@@ -1278,6 +1278,7 @@ impl Response {
     /// # Arguments
     ///
     /// - `&mut Vec<u8>` - Destination wire buffer.
+    #[inline(never)]
     fn build_wire_into<const INCLUDE_BODY: bool, const POPULATE_HEADERS: bool>(
         &mut self,
         out: &mut Vec<u8>,
