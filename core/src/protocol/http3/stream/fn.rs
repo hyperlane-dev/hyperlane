@@ -222,6 +222,362 @@ pub(super) fn take_h3_slot(
     slot
 }
 
+/// Finishes an HTTP/3 fast-path slot synchronously when possible, returning `Err(slot)` if slow shutdown is needed.
+///
+/// # Arguments
+///
+/// - `Box<H3ReusableSlot>` - Slot whose request pipeline just completed cleanly.
+///
+/// # Returns
+///
+/// - `Result<Box<H3ReusableSlot>, Box<H3ReusableSlot>>` - `Ok(slot)` when finished and reset inline, or `Err(slot)` for async shutdown.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn finalize_h3_fast_slot_sync(
+    mut slot: Box<H3ReusableSlot>,
+) -> Result<Box<H3ReusableSlot>, Box<H3ReusableSlot>> {
+    let H3ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        wire_slab,
+        ..
+    } = &mut *slot;
+    let finished_sync: bool = stream_slot.as_mut().is_some_and(|stream: &mut Stream| {
+        H3StreamGuard::finish_bound_sync_with_slab(stream, wire_slab)
+    });
+    if !finished_sync {
+        return Err(slot);
+    }
+    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    Ok(slot)
+}
+
+/// Outlined slow task finishing async stream shutdown or panic hooks for a fast-path HTTP/3 slot.
+///
+/// # Arguments
+///
+/// - `&ConnectionShared` - Shared server holding optional task panic hooks.
+/// - `Box<H3ReusableSlot>` - Slot owning the active context and bound HTTP/3 stream.
+/// - `Option<PanicData>` - Captured panic payload when the handler unwound.
+///
+/// # Returns
+///
+/// - `Box<H3ReusableSlot>` - Cleaned slot ready for connection-local reuse.
+#[cold]
+pub(crate) async fn h3_finish_slow_or_panic(
+    shared: &ConnectionShared,
+    mut slot: Box<H3ReusableSlot>,
+    panic: Option<PanicData>,
+) -> Box<H3ReusableSlot> {
+    let H3ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        wire_slab,
+        ..
+    } = &mut *slot;
+    if let Some(stream) = stream_slot.as_mut() {
+        if let Some(panic_data) = panic {
+            shared
+                .server
+                .run_protocol_panic_hooks(stream, ctx, panic_data)
+                .await;
+        }
+        if !H3StreamGuard::finish_bound_sync_with_slab(stream, wire_slab) {
+            H3StreamGuard::finish_bound_slow(stream).await;
+            H3StreamGuard::swap_wire_slab(stream, wire_slab);
+        }
+    }
+    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    slot
+}
+
+/// Starts and performs the first poll of a zero-overhead HTTP/3 request directly in `fast_slot`.
+///
+/// Eliminates the outer `h3_request_task_with_slot`, `run_protocol_lifecycle_in_place`, and
+/// `catch_connection_panic` future state machines when a request completes synchronously on its first poll.
+///
+/// # Arguments
+///
+/// - `(&'a ConnectionShared, StreamPeers, &H3QuicConn)` - Shared server, peers, and QUIC connection.
+/// - `(StreamId, bool)` - Active QUIC stream identifier and whether the method was `HEAD`.
+/// - `Box<H3ReusableSlot>` - Reusable slot owning context, target, stream, and rolling wire slab.
+/// - `&mut Option<Box<H3ReusableSlot>>` - Stationary slot-box storage for index `idx`.
+/// - `&mut Pin<&mut Option<InlineRequestFuture<'a>>>` - Pinned inline pipeline future slot.
+/// - `&mut task::Context<'_>` - Current connection task context.
+///
+/// # Returns
+///
+/// - `H3DirectPollOutcome` - `None` if pending, `Some(Ok(slot))` if completed synchronously, or `Some(Err((slot, panic)))` if slow cleanup is needed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn start_h3_direct_slot<'a>(
+    conn_ctx: (&'a ConnectionShared, StreamPeers, &H3QuicConn),
+    stream_info: (StreamId, bool),
+    slot: Box<H3ReusableSlot>,
+    slot_box: &mut Option<Box<H3ReusableSlot>>,
+    fast_slot: &mut Pin<&mut Option<InlineRequestFuture<'a>>>,
+    cx: &mut task::Context<'_>,
+) -> H3DirectPollOutcome {
+    let (shared, peers, connection): (&'a ConnectionShared, StreamPeers, &H3QuicConn) = conn_ctx;
+    let (stream_id, is_head): (StreamId, bool) = stream_info;
+    let slot_ref: &mut H3ReusableSlot = slot_box.insert(slot);
+    if slot_ref.huffman_name.capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        slot_ref.huffman_name = Vec::new();
+    }
+    if slot_ref.huffman_val.capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        slot_ref.huffman_val = Vec::new();
+    }
+    let target: String = mem::take(&mut slot_ref.target);
+    let H3ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        wire_slab,
+        ..
+    } = slot_ref;
+    let stream: &mut Stream = H3StreamGuard::bind_slot_id_with_slab(
+        stream_slot,
+        connection,
+        stream_id,
+        peers,
+        shared.request_config,
+        is_head,
+        wire_slab,
+    );
+    let stream_ptr: RawPtr<Stream> = RawPtr::from_mut(stream);
+    let ctx_ptr: RawPtr<Context> = RawPtr::from_mut(ctx);
+    let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
+        catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
+            fast_slot.set(Some(
+                shared
+                    .pipeline
+                    .run_protocol_request(stream_ptr, ctx_ptr, target),
+            ));
+            fast_slot.as_mut().as_pin_mut().map_or(
+                Poll::Ready(false),
+                |fut: Pin<&mut InlineRequestFuture<'a>>| Future::poll(fut, cx),
+            )
+        }));
+    match poll_res {
+        Ok(Poll::Ready(_)) => {
+            fast_slot.set(None);
+            let done_slot: Box<H3ReusableSlot> = slot_box.take()?;
+            match finalize_h3_fast_slot_sync(done_slot) {
+                Ok(clean) => Some(Ok(clean)),
+                Err(slow) => Some(Err((slow, None))),
+            }
+        }
+        Ok(Poll::Pending) => None,
+        Err(payload) => {
+            fast_slot.set(None);
+            let done_slot: Box<H3ReusableSlot> = slot_box.take()?;
+            let panic_data: PanicData = panic_data_from_payload(payload);
+            Some(Err((done_slot, Some(panic_data))))
+        }
+    }
+}
+
+/// Dispatches a ready HTTP/3 request into an available inline direct slot and routes its outcome.
+///
+/// # Arguments
+///
+/// - `(&'a ConnectionShared, StreamPeers, &H3QuicConn)` - Shared server, peers, and QUIC connection.
+/// - `(StreamId, bool)` - Active QUIC stream identifier and whether the method was `HEAD`.
+/// - `Box<H3ReusableSlot>` - Reusable slot owning context, target, stream, and wire slab.
+/// - `H3InlineSlotState<'a, 'b, 'c>` - Inline slot arrays and active bitmask.
+/// - `H3RecycleSlotState<'a, 'b>` - Connection slot cache, rolling slabs, and slow task queue.
+/// - `&mut task::Context<'_>` - Current connection task context.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn dispatch_h3_direct_slot<'a, 'b, 'c>(
+    conn_ctx: (&'a ConnectionShared, StreamPeers, &H3QuicConn),
+    stream_info: (StreamId, bool),
+    req_slot: Box<H3ReusableSlot>,
+    inline_state: H3InlineSlotState<'a, 'b, 'c>,
+    recycle_state: H3RecycleSlotState<'a, 'b>,
+    cx: &mut task::Context<'_>,
+) {
+    let (slot_boxes, inline_slots, active_mask): H3InlineSlotState<'a, 'b, 'c> = inline_state;
+    let (cached_slots, cached_len, shared_wire_slab, standby_wire_slab, extra_reqs): H3RecycleSlotState<'a, 'b> =
+        recycle_state;
+    let idx: usize = (!*active_mask).trailing_zeros() as usize;
+    match start_h3_direct_slot(
+        conn_ctx,
+        stream_info,
+        req_slot,
+        &mut slot_boxes[idx],
+        &mut inline_slots[idx],
+        cx,
+    ) {
+        Some(Ok(returned)) => {
+            store_or_recycle_h3_slot(
+                cached_slots,
+                cached_len,
+                shared_wire_slab,
+                standby_wire_slab,
+                returned,
+            );
+        }
+        Some(Err((slow_slot, panic))) => {
+            extra_reqs
+                .get_or_insert_with(FuturesUnordered::new)
+                .push(Box::pin(h3_finish_slow_or_panic(
+                    conn_ctx.0, slow_slot, panic,
+                )));
+        }
+        None => {
+            *active_mask |= 1u16 << idx;
+        }
+    }
+}
+
+/// Completes a slow-path HTTP/3 request after an initial accept+read step yielded pending, partial, or error state.
+///
+/// # Arguments
+///
+/// - `&ConnectionShared` - Shared server state, compiled pipeline, and request limits.
+/// - `StreamPeers` - Local and remote addresses of the QUIC connection.
+/// - `&H3QuicConn` - Active QUIC connection.
+/// - `StreamId` - Bidirectional stream identifier.
+/// - `Option<Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>>` - Prefetched fast-read outcome.
+/// - `(Option<Vec<u8>>, usize)` - Optional leftover read buffer and cursor from the initial read.
+/// - `Box<H3ReusableSlot>` - Reusable request slot.
+///
+/// # Returns
+///
+/// - `Box<H3ReusableSlot>` - Cleaned slot ready for connection-local reuse.
+#[cold]
+async fn h3_request_task_prefetched(
+    shared: &ConnectionShared,
+    peers: StreamPeers,
+    connection: &H3QuicConn,
+    stream_id: StreamId,
+    fast_read: Option<Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>>,
+    read_state: (Option<Vec<u8>>, usize),
+    mut slot: Box<H3ReusableSlot>,
+) -> Box<H3ReusableSlot> {
+    let server: &Server = &shared.server;
+    let request_config: RequestConfig = shared.request_config;
+    let (mut read_buf, mut read_pos): (Option<Vec<u8>>, usize) = read_state;
+    let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = match fast_read {
+        Some(Ok(Some((meta, true)))) => Ok(Some(meta)),
+        Some(Ok(None)) => Ok(None),
+        Some(Err(error)) => Err(error),
+        Some(Ok(Some((meta, false)))) => {
+            let mut recv_stream: H3QuicRecvStream = connection.recv_stream(stream_id);
+            Box::pin(read_h3_request_slow(
+                connection,
+                stream_id,
+                &mut recv_stream,
+                (&mut read_buf, &mut read_pos),
+                &request_config,
+                Some(meta),
+                &mut slot,
+            ))
+            .await
+        }
+        None => {
+            let mut recv_stream: H3QuicRecvStream = connection.recv_stream(stream_id);
+            Box::pin(read_h3_request_slow(
+                connection,
+                stream_id,
+                &mut recv_stream,
+                (&mut read_buf, &mut read_pos),
+                &request_config,
+                None,
+                &mut slot,
+            ))
+            .await
+        }
+    };
+    if let Some(buf) = read_buf {
+        return_h3_buffer(buf);
+    }
+    if slot.huffman_name.capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        slot.huffman_name = Vec::new();
+    }
+    if slot.huffman_val.capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        slot.huffman_val = Vec::new();
+    }
+    let meta: H3DecodedRequestMeta = match read_result {
+        Ok(Some(meta)) => {
+            if let Some(declared) = meta.declared_content_length
+                && slot.ctx.get_request().get_body().len() != declared
+            {
+                connection.stop_recv_id(stream_id, VarInt::from_u32(H3_NO_ERROR));
+                slot.target.clear();
+                Box::pin(h3_fail_request(
+                    shared,
+                    peers,
+                    connection,
+                    stream_id,
+                    &mut slot,
+                    HttpVersion::Http3,
+                    RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()),
+                ))
+                .await;
+                let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+                return slot;
+            }
+            meta
+        }
+        Ok(None) => {
+            slot.target.clear();
+            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+            return slot;
+        }
+        Err(error) => {
+            connection.stop_recv_id(stream_id, VarInt::from_u32(H3_NO_ERROR));
+            slot.target.clear();
+            Box::pin(h3_fail_request(
+                shared,
+                peers,
+                connection,
+                stream_id,
+                &mut slot,
+                HttpVersion::Http3,
+                error,
+            ))
+            .await;
+            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+            return slot;
+        }
+    };
+    let target: String = mem::take(&mut slot.target);
+    let H3ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        wire_slab,
+        ..
+    } = &mut *slot;
+    let stream: &mut Stream = H3StreamGuard::bind_slot_id_with_slab(
+        stream_slot,
+        connection,
+        stream_id,
+        peers,
+        request_config,
+        meta.is_head,
+        wire_slab,
+    );
+    server
+        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
+        .await;
+    if !H3StreamGuard::finish_bound_sync_with_slab(stream, wire_slab) {
+        Box::pin(H3StreamGuard::finish_bound_slow(stream)).await;
+        H3StreamGuard::swap_wire_slab(stream, wire_slab);
+    }
+    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    slot
+}
+
 /// Serves one direct `quinn-proto` QUIC connection speaking HTTP/3 until it closes.
 ///
 /// Opens the server unidirectional control stream with a pre-encoded empty
@@ -253,28 +609,29 @@ pub(crate) async fn serve_h3_connection(
     let control_state: H3ControlState = H3ControlState::default();
     let mut uni_driver: Pin<&mut _> = pin!(drive_h3_uni_streams(&connection, &control_state));
     let mut uni_primed: bool = false;
-    let slot0: Pin<&mut Option<_>> = pin!(None);
-    let slot1: Pin<&mut Option<_>> = pin!(None);
-    let slot2: Pin<&mut Option<_>> = pin!(None);
-    let slot3: Pin<&mut Option<_>> = pin!(None);
-    let slot4: Pin<&mut Option<_>> = pin!(None);
-    let slot5: Pin<&mut Option<_>> = pin!(None);
-    let slot6: Pin<&mut Option<_>> = pin!(None);
-    let slot7: Pin<&mut Option<_>> = pin!(None);
-    let slot8: Pin<&mut Option<_>> = pin!(None);
-    let slot9: Pin<&mut Option<_>> = pin!(None);
-    let slot10: Pin<&mut Option<_>> = pin!(None);
-    let slot11: Pin<&mut Option<_>> = pin!(None);
-    let slot12: Pin<&mut Option<_>> = pin!(None);
-    let slot13: Pin<&mut Option<_>> = pin!(None);
-    let slot14: Pin<&mut Option<_>> = pin!(None);
-    let slot15: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 16] = [
+    let mut slot_boxes: [Option<Box<H3ReusableSlot>>; 16] = [const { None }; 16];
+    let slot0: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot1: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot2: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot3: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot4: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot5: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot6: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot7: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot8: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot9: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot10: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot11: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot12: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot13: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot14: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot15: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<InlineRequestFuture<'_>>>; 16] = [
         slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
         slot12, slot13, slot14, slot15,
     ];
     let mut active_mask: u16 = 0;
-    let mut extra_reqs: Option<FuturesUnordered<_>> = None;
+    let mut extra_reqs: Option<H3SlowTaskQueue<'_>> = None;
     let mut cached_slots: [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS] =
         [const { None }; H3_CONN_CACHED_SLOTS];
     let mut cached_len: usize = 0;
@@ -294,30 +651,67 @@ pub(crate) async fn serve_h3_connection(
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
-                let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                let completed: Option<Box<H3ReusableSlot>> =
-                    slot.as_mut().as_pin_mut().and_then(|fut: Pin<&mut _>| {
-                        match Future::poll(fut, cx) {
-                            Poll::Ready(returned) => Some(returned),
-                            Poll::Pending => None,
-                        }
-                    });
-                if let Some(returned) = completed {
-                    slot.set(None);
-                    active_mask &= !(1u16 << idx);
-                    store_or_recycle_h3_slot(
-                        &mut cached_slots,
-                        &mut cached_len,
-                        &mut shared_wire_slab,
-                        &mut standby_wire_slab,
-                        returned,
-                    );
-                    completed_inline += 1;
+                let slot: &mut Pin<&mut Option<InlineRequestFuture<'_>>> = &mut inline_slots[idx];
+                let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
+                    catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
+                        slot.as_mut().as_pin_mut().map_or(
+                            Poll::Ready(false),
+                            |fut: Pin<&mut InlineRequestFuture<'_>>| Future::poll(fut, cx),
+                        )
+                    }));
+                match poll_res {
+                    Ok(Poll::Ready(_)) => {
+                        slot.set(None);
+                        active_mask &= !(1u16 << idx);
+                        let _: Option<()> =
+                            slot_boxes[idx]
+                                .take()
+                                .map(|done_slot: Box<H3ReusableSlot>| {
+                                    match finalize_h3_fast_slot_sync(done_slot) {
+                                        Ok(clean) => {
+                                            store_or_recycle_h3_slot(
+                                                &mut cached_slots,
+                                                &mut cached_len,
+                                                &mut shared_wire_slab,
+                                                &mut standby_wire_slab,
+                                                clean,
+                                            );
+                                        }
+                                        Err(slow_slot) => {
+                                            extra_reqs
+                                                .get_or_insert_with(FuturesUnordered::new)
+                                                .push(Box::pin(h3_finish_slow_or_panic(
+                                                    shared, slow_slot, None,
+                                                )));
+                                        }
+                                    }
+                                });
+                        completed_inline += 1;
+                    }
+                    Ok(Poll::Pending) => {}
+                    Err(payload) => {
+                        slot.set(None);
+                        active_mask &= !(1u16 << idx);
+                        let _: Option<()> =
+                            slot_boxes[idx]
+                                .take()
+                                .map(|done_slot: Box<H3ReusableSlot>| {
+                                    let panic_data: PanicData = panic_data_from_payload(payload);
+                                    extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
+                                        Box::pin(h3_finish_slow_or_panic(
+                                            shared,
+                                            done_slot,
+                                            Some(panic_data),
+                                        )),
+                                    );
+                                });
+                        completed_inline += 1;
+                    }
                 }
             }
             let mut completed_reqs: usize = 0;
             if let Some(queue) = extra_reqs.as_mut() {
-                while !queue.is_empty() && completed_reqs < 64 {
+                while !queue.is_empty() {
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(returned)) => {
                             store_or_recycle_h3_slot(
@@ -335,61 +729,95 @@ pub(crate) async fn serve_h3_connection(
             }
             let mut accepted_bi: usize = 0;
             let mut pushed_extra: bool = false;
-            while accepted_bi < 64 {
-                match connection.poll_accept_bi_id(cx) {
-                    Poll::Ready(Ok(stream_id)) => {
-                        let req_slot: Box<H3ReusableSlot> =
+            loop {
+                let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
+                match connection.poll_accept_bi_and_read_fast(cx, &mut chunks) {
+                    Poll::Ready(Ok((stream_id, read_res))) => {
+                        let mut req_slot: Box<H3ReusableSlot> =
                             take_h3_slot(&mut cached_slots, &mut cached_len, &mut shared_wire_slab);
-                        if active_mask != u16::MAX {
-                            let idx: usize = (!active_mask).trailing_zeros() as usize;
-                            let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                            slot.set(Some(h3_request_task_with_slot(
-                                shared,
-                                peers,
-                                &connection,
-                                stream_id,
-                                req_slot,
-                            )));
-                            let completed: Option<Box<H3ReusableSlot>> = slot
-                                .as_mut()
-                                .as_pin_mut()
-                                .and_then(|fut: Pin<&mut _>| match Future::poll(fut, cx) {
-                                    Poll::Ready(returned) => Some(returned),
-                                    Poll::Pending => None,
-                                });
-                            if let Some(returned) = completed {
-                                slot.set(None);
+                        let mut read_buf: Option<Vec<u8>> = None;
+                        let mut read_pos: usize = 0;
+                        let fast_step: Poll<H3FastReadResult> = {
+                            let H3ReusableSlot {
+                                ctx,
+                                target,
+                                huffman_name,
+                                huffman_val,
+                                recycled_headers,
+                                last_valid_authority,
+                                ..
+                            } = &mut *req_slot;
+                            poll_read_h3_head_fast_step_chunks(
+                                read_res,
+                                &chunks,
+                                (&mut read_buf, &mut read_pos),
+                                &shared.request_config,
+                                (ctx.get_mut_request(), target, recycled_headers),
+                                (huffman_name, huffman_val),
+                                last_valid_authority,
+                            )
+                        };
+                        match fast_step {
+                            Poll::Ready(Ok(Some(Some((meta, true)))))
+                                if meta.declared_content_length.is_none_or(
+                                    |declared: usize| {
+                                        req_slot.ctx.get_request().get_body().len() == declared
+                                    },
+                                ) && active_mask != u16::MAX =>
+                            {
+                                dispatch_h3_direct_slot(
+                                    (shared, peers, &connection),
+                                    (stream_id, meta.is_head),
+                                    req_slot,
+                                    (&mut slot_boxes, &mut inline_slots, &mut active_mask),
+                                    (
+                                        &mut cached_slots,
+                                        &mut cached_len,
+                                        &mut shared_wire_slab,
+                                        &mut standby_wire_slab,
+                                        &mut extra_reqs,
+                                    ),
+                                    cx,
+                                );
+                            }
+                            Poll::Ready(Ok(Some(None))) => {
+                                req_slot.target.clear();
+                                let _: Option<String> = reset_pooled_context(&mut req_slot.ctx);
                                 store_or_recycle_h3_slot(
                                     &mut cached_slots,
                                     &mut cached_len,
                                     &mut shared_wire_slab,
                                     &mut standby_wire_slab,
-                                    returned,
-                                );
-                            } else {
-                                active_mask |= 1u16 << idx;
-                            }
-                        } else {
-                            extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
-                                h3_request_task_with_slot(
-                                    shared,
-                                    peers,
-                                    &connection,
-                                    stream_id,
                                     req_slot,
-                                ),
-                            );
-                            pushed_extra = true;
+                                );
+                            }
+                            other => {
+                                let prefetched: Option<
+                                    Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>,
+                                > = match other {
+                                    Poll::Ready(Ok(Some(done))) => Some(Ok(done)),
+                                    Poll::Ready(Err(error)) => Some(Err(error)),
+                                    Poll::Ready(Ok(None)) | Poll::Pending => None,
+                                };
+                                extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
+                                    Box::pin(h3_request_task_prefetched(
+                                        shared,
+                                        peers,
+                                        &connection,
+                                        stream_id,
+                                        prefetched,
+                                        (read_buf, read_pos),
+                                        req_slot,
+                                    )),
+                                );
+                                pushed_extra = true;
+                            }
                         }
                         accepted_bi += 1;
                     }
                     Poll::Ready(Err(_)) => return Poll::Ready(()),
                     Poll::Pending => break,
                 }
-            }
-            if accepted_bi == 64 || completed_reqs == 64 {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
             }
             let need_loop: bool = completed_reqs > 0
                 || completed_inline > 0
@@ -1385,6 +1813,7 @@ pub(crate) async fn h3_request_task(
 /// # Returns
 ///
 /// - `Box<H3ReusableSlot>` - Cleaned slot ready for immediate reuse on the connection.
+#[cfg(test)]
 pub(crate) async fn h3_request_task_with_slot(
     shared: &ConnectionShared,
     peers: StreamPeers,
@@ -1392,7 +1821,6 @@ pub(crate) async fn h3_request_task_with_slot(
     stream_id: StreamId,
     mut slot: Box<H3ReusableSlot>,
 ) -> Box<H3ReusableSlot> {
-    let server: &Server = &shared.server;
     let request_config: RequestConfig = shared.request_config;
     let mut read_buf: Option<Vec<u8>> = None;
     let mut read_pos: usize = 0;
@@ -1426,118 +1854,16 @@ pub(crate) async fn h3_request_task_with_slot(
         })
         .await
     };
-    let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = match fast_read {
-        Some(Ok(Some((meta, true)))) => Ok(Some(meta)),
-        Some(Ok(None)) => Ok(None),
-        Some(Err(error)) => Err(error),
-        Some(Ok(Some((meta, false)))) => {
-            let mut recv_stream: H3QuicRecvStream = connection.recv_stream(stream_id);
-            Box::pin(read_h3_request_slow(
-                connection,
-                stream_id,
-                &mut recv_stream,
-                (&mut read_buf, &mut read_pos),
-                &request_config,
-                Some(meta),
-                &mut slot,
-            ))
-            .await
-        }
-        None => {
-            let mut recv_stream: H3QuicRecvStream = connection.recv_stream(stream_id);
-            Box::pin(read_h3_request_slow(
-                connection,
-                stream_id,
-                &mut recv_stream,
-                (&mut read_buf, &mut read_pos),
-                &request_config,
-                None,
-                &mut slot,
-            ))
-            .await
-        }
-    };
-    if let Some(buf) = read_buf {
-        return_h3_buffer(buf);
-    }
-    if slot.huffman_name.capacity() > MAX_POOLED_BUFFER_CAPACITY {
-        slot.huffman_name = Vec::new();
-    }
-    if slot.huffman_val.capacity() > MAX_POOLED_BUFFER_CAPACITY {
-        slot.huffman_val = Vec::new();
-    }
-    let meta: H3DecodedRequestMeta = match read_result {
-        Ok(Some(meta)) => {
-            if let Some(declared) = meta.declared_content_length
-                && slot.ctx.get_request().get_body().len() != declared
-            {
-                connection.stop_recv_id(stream_id, VarInt::from_u32(H3_NO_ERROR));
-                slot.target.clear();
-                Box::pin(h3_fail_request(
-                    shared,
-                    peers,
-                    connection,
-                    stream_id,
-                    &mut slot,
-                    HttpVersion::Http3,
-                    RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()),
-                ))
-                .await;
-                let _: Option<String> = reset_pooled_context(&mut slot.ctx);
-                return slot;
-            }
-            meta
-        }
-        Ok(None) => {
-            slot.target.clear();
-            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
-            return slot;
-        }
-        Err(error) => {
-            connection.stop_recv_id(stream_id, VarInt::from_u32(H3_NO_ERROR));
-            slot.target.clear();
-            Box::pin(h3_fail_request(
-                shared,
-                peers,
-                connection,
-                stream_id,
-                &mut slot,
-                HttpVersion::Http3,
-                error,
-            ))
-            .await;
-            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
-            return slot;
-        }
-    };
-    let target: String = mem::take(&mut slot.target);
-    let H3ReusableSlot {
-        ctx,
-        stream: stream_slot,
-        recycled_headers: slot_header_pool,
-        wire_slab,
-        ..
-    } = &mut *slot;
-    let stream: &mut Stream = H3StreamGuard::bind_slot_id_with_slab(
-        stream_slot,
+    h3_request_task_prefetched(
+        shared,
+        peers,
         connection,
         stream_id,
-        peers,
-        request_config,
-        meta.is_head,
-        wire_slab,
-    );
-    server
-        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
-        .await;
-    if !H3StreamGuard::finish_bound_sync_with_slab(stream, wire_slab) {
-        Box::pin(H3StreamGuard::finish_bound_slow(stream)).await;
-        H3StreamGuard::swap_wire_slab(stream, wire_slab);
-    }
-    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
-        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
-        .unwrap_or_default();
-    slot
+        fast_read,
+        (read_buf, read_pos),
+        slot,
+    )
+    .await
 }
 
 /// Outlined slow path finishing multi-packet HTTP/3 headers, body collection, and read timeout enforcement.

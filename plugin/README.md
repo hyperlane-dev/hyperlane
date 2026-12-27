@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**88 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**89 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -34,6 +34,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                      |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-cross-origin-isolation`](./cross_origin_isolation/README.md) | `plugin/cross_origin_isolation` | `-133` / `-33`          | Zero-alloc W3C/WHATWG `COOP`/`COEP`/`CORP`/`Origin-Agent-Cluster` & `-Report-Only` middleware, SIMD `report-to` validation, SAB presets, HTML gating & 32-stripe telemetry        |
+| [`hyperlane-plugin-referrer-policy`](./referrer_policy/README.md)               | `plugin/referrer_policy`        | `-132` / `-34`          | Zero-alloc W3C `Referrer-Policy` multi-token chains, segment path overrides, SIMD `Referer` origin/hotlink guard, frozen H1.1 `403` wire, keep-alive slot reuse & 32-stripe stats |
 | [`hyperlane-plugin-b3-propagation`](./b3_propagation/README.md)                 | `plugin/b3_propagation`         | `-131` / `-35`          | Zero-alloc Zipkin B3 (`b3`/`X-B3-*`) distributed trace propagation & bidirectional W3C `traceparent` bridge, 16B SIMD hex validation, bps sampling, frozen `400` wire & telemetry |
 | [`hyperlane-plugin-tracing`](./tracing/README.md)                               | `plugin/tracing`                | `-130` / `90`           | Lock-free 128-bit W3C `traceparent`/`tracestate`, `X-Request-Id`, `Server-Timing`, pluggable `SpanExporter`                                                                       |
 | [`hyperlane-plugin-baggage`](./baggage/README.md)                               | `plugin/baggage`                | `-129` / `-36`          | Zero-alloc W3C Baggage (`baggage`) context propagation, 16B NEON/SSE2 (+ SWAR) token/%XX validator, 512B stack serializer, allow/deny filters, frozen `400` wire & telemetry      |

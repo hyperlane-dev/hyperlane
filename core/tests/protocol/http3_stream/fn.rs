@@ -3758,3 +3758,310 @@ async fn h3_stream_reinit_standby_slab_and_uni_done_coverage() {
     c_ep.close(VarInt::from_u32(0), b"done");
     s_ep.close(VarInt::from_u32(0), b"done");
 }
+
+#[tokio::test]
+async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
+    let waker: &'static Waker = Waker::noop();
+    let mut cx: task::Context<'_> = task::Context::from_waker(waker);
+    let peers: StreamPeers = h3_test_peers();
+    let (s_ep_closed, s_conn_closed, c_ep_closed, c_conn_closed): (
+        H3TestServerEndpoint,
+        H3QuicConn,
+        quinn::Endpoint,
+        quinn::Connection,
+    ) = make_quic_pair(65_536).await;
+    let (mut cs_c1, _cr_c1): (quinn::SendStream, quinn::RecvStream) =
+        c_conn_closed.open_bi().await.unwrap();
+    cs_c1.write_all(&[0u8]).await.unwrap();
+    let (ss_c1, _sr_c1): (H3QuicSendStream, H3QuicRecvStream) =
+        s_conn_closed.accept_bi().await.unwrap();
+    let (mut cs_c2, _cr_c2): (quinn::SendStream, quinn::RecvStream) =
+        c_conn_closed.open_bi().await.unwrap();
+    cs_c2.write_all(&[0u8]).await.unwrap();
+    let (ss_c2, _sr_c2): (H3QuicSendStream, H3QuicRecvStream) =
+        s_conn_closed.accept_bi().await.unwrap();
+    let (mut cs_c3, _cr_c3): (quinn::SendStream, quinn::RecvStream) =
+        c_conn_closed.open_bi().await.unwrap();
+    cs_c3.write_all(&[0u8]).await.unwrap();
+    let (ss_c3, _sr_c3): (H3QuicSendStream, H3QuicRecvStream) =
+        s_conn_closed.accept_bi().await.unwrap();
+    s_conn_closed.close(VarInt::from_u32(0), b"closed-direct");
+    let mut tr_closed_resp: H3DirectTransport = H3DirectTransport::new(
+        peers,
+        H3DirectState {
+            send_stream: Some(ss_c1),
+            pending_wire: Vec::new(),
+            pending_wire_offset: 0,
+            pending_head: Vec::new(),
+            head_sent: false,
+            suppress_body: false,
+            is_head: false,
+            announced_len: None,
+            body_len: 0,
+            finished: false,
+            failed: false,
+            direct_inflight: false,
+            direct_complete: false,
+            pending_chunks: [Bytes::new(), Bytes::new()],
+            pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+            wire_slab: BytesMut::new(),
+        },
+    );
+    let mut ok_resp: Response = Response::default();
+    ok_resp.set_status_code(HttpStatus::Ok.code());
+    ok_resp.set_body(b"ok");
+    assert!(matches!(
+        Pin::new(&mut tr_closed_resp).poll_write_response(&mut cx, &mut ok_resp, false),
+        Some(Poll::Ready(Err(_)))
+    ));
+    let mut tr_closed_slab: H3DirectTransport = H3DirectTransport::new(
+        peers,
+        H3DirectState {
+            send_stream: Some(ss_c2),
+            pending_wire: Vec::new(),
+            pending_wire_offset: 0,
+            pending_head: Vec::new(),
+            head_sent: false,
+            suppress_body: false,
+            is_head: false,
+            announced_len: None,
+            body_len: 0,
+            finished: false,
+            failed: false,
+            direct_inflight: false,
+            direct_complete: false,
+            pending_chunks: [Bytes::new(), Bytes::new()],
+            pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+            wire_slab: BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY),
+        },
+    );
+    let mut fast_h1_wire: Vec<u8> = Vec::new();
+    fast_h1_wire.extend_from_slice(FAST_PROTOCOL_H11_200_PREFIX);
+    fast_h1_wire.extend_from_slice(b"2");
+    fast_h1_wire.extend_from_slice(FAST_PROTOCOL_DEFAULT_SUFFIX);
+    fast_h1_wire.extend_from_slice(b"ok");
+    assert!(matches!(
+        Pin::new(&mut tr_closed_slab).poll_write(&mut cx, &fast_h1_wire),
+        Poll::Ready(Err(_))
+    ));
+    let mut tr_closed_partial: H3DirectTransport = H3DirectTransport::new(
+        peers,
+        H3DirectState {
+            send_stream: Some(ss_c3),
+            pending_wire: Vec::new(),
+            pending_wire_offset: 0,
+            pending_head: Vec::new(),
+            head_sent: false,
+            suppress_body: false,
+            is_head: false,
+            announced_len: None,
+            body_len: 0,
+            finished: false,
+            failed: false,
+            direct_inflight: false,
+            direct_complete: false,
+            pending_chunks: [Bytes::new(), Bytes::new()],
+            pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+            wire_slab: BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY),
+        },
+    );
+    let mut fast_h1_partial: Vec<u8> = Vec::new();
+    fast_h1_partial.extend_from_slice(FAST_PROTOCOL_H11_200_PREFIX);
+    fast_h1_partial.extend_from_slice(b"4");
+    fast_h1_partial.extend_from_slice(FAST_PROTOCOL_DEFAULT_SUFFIX);
+    fast_h1_partial.extend_from_slice(b"ok");
+    assert!(matches!(
+        Pin::new(&mut tr_closed_partial).poll_write(&mut cx, &fast_h1_partial),
+        Poll::Ready(Err(_))
+    ));
+    let mut srv: Server = Server::default();
+    srv.route::<SyncPanicH3Route>("/sync-panic");
+    srv.route::<AsyncPanicH3Route>("/async-panic");
+    srv.route::<AsyncBackpressureH3Route>("/slow-bp");
+    srv.route::<FastH3Route>("/fast");
+    let env: ConnectionEnv = build_h3_env(srv, RequestConfig::default());
+    let empty_slot: Box<H3ReusableSlot> = Box::new(H3ReusableSlot {
+        ctx: Context::default(),
+        target: String::new(),
+        stream: None,
+        huffman_name: Vec::new(),
+        huffman_val: Vec::new(),
+        recycled_headers: Vec::new(),
+        read_timer: None,
+        last_valid_authority: String::new(),
+        wire_slab: BytesMut::new(),
+    });
+    let cleaned_empty: Box<H3ReusableSlot> =
+        h3_finish_slow_or_panic(&env.shared, empty_slot, None).await;
+    recycle_h3_slot(cleaned_empty);
+    {
+        let finished_stream: Stream = Stream::from_transport(
+            H3DirectTransport::new(
+                peers,
+                H3DirectState {
+                    send_stream: None,
+                    pending_wire: Vec::new(),
+                    pending_wire_offset: 0,
+                    pending_head: Vec::new(),
+                    head_sent: true,
+                    suppress_body: false,
+                    is_head: false,
+                    announced_len: None,
+                    body_len: 0,
+                    finished: true,
+                    failed: false,
+                    direct_inflight: false,
+                    direct_complete: true,
+                    pending_chunks: [Bytes::new(), Bytes::new()],
+                    pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                    wire_slab: BytesMut::new(),
+                },
+            ),
+            RequestConfig::default(),
+            false,
+        );
+        let done_sync_slot: Box<H3ReusableSlot> = Box::new(H3ReusableSlot {
+            ctx: Context::default(),
+            target: String::new(),
+            stream: Some(finished_stream),
+            huffman_name: Vec::new(),
+            huffman_val: Vec::new(),
+            recycled_headers: Vec::new(),
+            read_timer: None,
+            last_valid_authority: String::new(),
+            wire_slab: BytesMut::new(),
+        });
+        let cleaned_sync: Box<H3ReusableSlot> =
+            h3_finish_slow_or_panic(&env.shared, done_sync_slot, None).await;
+        recycle_h3_slot(cleaned_sync);
+    }
+    {
+        let mut oversized: Box<H3ReusableSlot> = Box::new(H3ReusableSlot {
+            ctx: Context::default(),
+            target: "/sync-panic".to_owned(),
+            stream: None,
+            huffman_name: Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 1),
+            huffman_val: Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 1),
+            recycled_headers: Vec::new(),
+            read_timer: None,
+            last_valid_authority: String::new(),
+            wire_slab: BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY),
+        });
+        oversized
+            .ctx
+            .get_mut_request()
+            .set_method(Method::Get)
+            .set_path("/sync-panic".to_owned());
+        let mut slot_box: Option<Box<H3ReusableSlot>> = None;
+        let mut fast_slot: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+        let outcome: H3DirectPollOutcome = start_h3_direct_slot(
+            (&env.shared, peers, &s_conn_closed),
+            (StreamId::from(VarInt::from_u32(0)), false),
+            oversized,
+            &mut slot_box,
+            &mut fast_slot,
+            &mut cx,
+        );
+        match outcome {
+            Some(Err((done_slot, Some(panic_data)))) => {
+                assert_eq!(done_slot.huffman_name.capacity(), 0);
+                assert_eq!(done_slot.huffman_val.capacity(), 0);
+                let finished: Box<H3ReusableSlot> =
+                    h3_finish_slow_or_panic(&env.shared, done_slot, Some(panic_data)).await;
+                recycle_h3_slot(finished);
+            }
+            _ => panic!("expected sync panic Err outcome"),
+        }
+    }
+    c_conn_closed.close(VarInt::from_u32(0), b"done");
+    c_ep_closed.close(VarInt::from_u32(0), b"done");
+    s_ep_closed.close(VarInt::from_u32(0), b"done");
+    let (s_ep, s_conn, c_ep, c_conn): (
+        H3TestServerEndpoint,
+        H3QuicConn,
+        quinn::Endpoint,
+        quinn::Connection,
+    ) = make_quic_pair(512).await;
+    let driver: JoinHandle<()> = spawn(serve_h3_connection(env, peers, s_conn));
+    let (mut empty_s, _empty_r): (quinn::SendStream, quinn::RecvStream) =
+        c_conn.open_bi().await.unwrap();
+    empty_s.finish().unwrap();
+    let hdr_cl_mismatch: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/fast"),
+        (":authority", "localhost"),
+        ("content-length", "10"),
+    ]);
+    let (mut cl_s, mut cl_r): (quinn::SendStream, quinn::RecvStream) =
+        c_conn.open_bi().await.unwrap();
+    cl_s.write_all(&hdr_cl_mismatch).await.unwrap();
+    cl_s.finish().unwrap();
+    let _cl_wire: Vec<u8> = cl_r.read_to_end(65_536).await.unwrap();
+    let hdr_async_panic: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/async-panic"),
+        (":authority", "localhost"),
+    ]);
+    let (mut ap_s, mut ap_r): (quinn::SendStream, quinn::RecvStream) =
+        c_conn.open_bi().await.unwrap();
+    ap_s.write_all(&hdr_async_panic).await.unwrap();
+    ap_s.finish().unwrap();
+    assert!(ap_r.read_to_end(65_536).await.is_err());
+    let hdr_bp: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/slow-bp"),
+        (":authority", "localhost"),
+    ]);
+    let (mut bp_s, mut bp_r): (quinn::SendStream, quinn::RecvStream) =
+        c_conn.open_bi().await.unwrap();
+    bp_s.write_all(&hdr_bp).await.unwrap();
+    bp_s.finish().unwrap();
+    sleep(Duration::from_millis(30)).await;
+    let bp_wire: Vec<u8> = bp_r.read_to_end(65_536).await.unwrap();
+    assert!(bp_wire.len() >= 4096);
+    c_conn.close(VarInt::from_u32(0), b"done");
+    driver.await.unwrap();
+    c_ep.close(VarInt::from_u32(0), b"done");
+    s_ep.close(VarInt::from_u32(0), b"done");
+    {
+        let (s_ep_err, s_conn_err, c_ep_err, c_conn_err): (
+            H3TestServerEndpoint,
+            H3QuicConn,
+            quinn::Endpoint,
+            quinn::Connection,
+        ) = make_quic_pair(65_536).await;
+        let (mut bad_cs, _bad_cr): (quinn::SendStream, quinn::RecvStream) =
+            c_conn_err.open_bi().await.unwrap();
+        bad_cs
+            .write_all(&encode_h3_frame(H3_FRAME_HEADERS, &[0x00, 0x00, 0xFF]))
+            .await
+            .unwrap();
+        bad_cs.finish().unwrap();
+        let (mut bad_ss, mut bad_sr): (H3QuicSendStream, H3QuicRecvStream) =
+            s_conn_err.accept_bi().await.unwrap();
+        let bad_sid: StreamId = bad_ss.id;
+        bad_ss.finished = true;
+        bad_sr.finished = true;
+        let env_err: ConnectionEnv = build_h3_env(Server::default(), RequestConfig::default());
+        let err_slot: Box<H3ReusableSlot> = Box::new(H3ReusableSlot {
+            ctx: Context::default(),
+            target: String::new(),
+            stream: None,
+            huffman_name: Vec::new(),
+            huffman_val: Vec::new(),
+            recycled_headers: Vec::new(),
+            read_timer: None,
+            last_valid_authority: String::new(),
+            wire_slab: BytesMut::new(),
+        });
+        let returned_err: Box<H3ReusableSlot> =
+            h3_request_task_with_slot(&env_err.shared, peers, &s_conn_err, bad_sid, err_slot).await;
+        recycle_h3_slot(returned_err);
+        c_conn_err.close(VarInt::from_u32(0), b"done");
+        c_ep_err.close(VarInt::from_u32(0), b"done");
+        s_ep_err.close(VarInt::from_u32(0), b"done");
+    }
+}

@@ -79,7 +79,7 @@ use {
     quinn_proto::{
         self, Chunk, Connection, ConnectionEvent, ConnectionHandle, DatagramEvent, Dir,
         EcnCodepoint, Endpoint, EndpointConfig, EndpointEvent, Event, ReadError, ReadableError,
-        StreamEvent, StreamId, Transmit, TransportConfig, VarInt, WriteError, Written,
+        SendStream, StreamEvent, StreamId, Transmit, TransportConfig, VarInt, WriteError, Written,
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
     },
     quinn_udp::{self, RecvMeta, UdpSocketState},
@@ -149,8 +149,11 @@ use std::arch::x86_64::{
     __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
 };
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+#[cfg(all(test, not(target_os = "macos")))]
+use std::net::IpAddr;
 
 #[cfg(any(target_os = "linux", test))]
 use std::fs;
@@ -166,7 +169,7 @@ use {
     rustls::{
         ClientConfig, RootCertStore, client::UnbufferedClientConnection, pki_types::ServerName,
     },
-    std::{env::temp_dir, net::IpAddr, path::PathBuf, process},
+    std::{env::temp_dir, path::PathBuf, process},
     tokio::{
         io::{DuplexStream, duplex},
         runtime,
@@ -179,6 +182,12 @@ use {
 use {
     libc::{c_int, c_uint, c_void, iovec, socklen_t},
     std::os::fd::AsRawFd,
+};
+
+#[cfg(target_os = "macos")]
+use {
+    libc::{AF_INET, AF_INET6, sockaddr_in, sockaddr_in6, sockaddr_storage},
+    std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
 };
 
 #[cfg(target_os = "linux")]

@@ -212,6 +212,44 @@ impl H3DirectState {
         Poll::Ready(Ok(()))
     }
 
+    /// Writes a single slab-backed `Bytes` chunk and sends QUIC `FIN` under one lock,
+    /// spilling to `pending_chunks` only under QUIC flow-control backpressure.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `Bytes` - Encoded HTTP/3 wire chunk completing the response.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` once accepted and finished, or `Pending` under backpressure.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn poll_write_single_chunk_and_finish(
+        &mut self,
+        context: &mut task::Context<'_>,
+        chunk: Bytes,
+    ) -> Poll<io::Result<()>> {
+        let mut single: [Bytes; 1] = [chunk];
+        let Self { send_stream, .. } = self;
+        let Some(stream) = send_stream.as_mut() else {
+            return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+        };
+        match stream.poll_write_single_chunk_and_finish(context, &mut single) {
+            Poll::Ready(Ok(())) => {
+                self.set_finished(true);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => {
+                let [rem]: [Bytes; 1] = single;
+                self.set_pending_chunks([Bytes::new(), rem]);
+                self.set_pending_chunks_start(1);
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(self.fail(&error.to_string()))),
+        }
+    }
+
     /// Writes a single slab-backed `Bytes` chunk directly via `SendStream::write_chunks`, spilling to
     /// `pending_chunks` only under QUIC flow-control backpressure.
     ///
@@ -223,7 +261,8 @@ impl H3DirectState {
     /// # Returns
     ///
     /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` once accepted, or `Pending` under backpressure.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(super) fn poll_write_single_chunk(
         &mut self,
         context: &mut task::Context<'_>,
@@ -506,14 +545,16 @@ impl H3DirectState {
         }
         let is_complete: bool = is_head || body_slice.len() == length;
         let caller_len: usize = bytes.len();
+        if is_complete {
+            return Some(
+                match self.poll_write_single_chunk_and_finish(context, chunk) {
+                    Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(caller_len)),
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                },
+            );
+        }
         Some(match self.poll_write_single_chunk(context, chunk) {
-            Poll::Ready(Ok(())) => {
-                if is_complete {
-                    self.mark_finished();
-                }
-                Poll::Ready(Ok(caller_len))
-            }
-            Poll::Pending => Poll::Ready(Ok(caller_len)),
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(caller_len)),
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
         })
     }
@@ -1154,18 +1195,17 @@ impl Transport for H3DirectTransport {
             state.announced_len = if req_is_head { None } else { Some(body_len) };
             state.suppress_body = req_is_head;
             state.head_sent = true;
-            return Some(match state.poll_write_single_chunk(context, chunk) {
-                Poll::Ready(Ok(())) => {
-                    state.mark_finished();
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Pending => {
-                    state.direct_inflight = true;
-                    state.direct_complete = true;
-                    Poll::Pending
-                }
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            });
+            return Some(
+                match state.poll_write_single_chunk_and_finish(context, chunk) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+                    Poll::Pending => {
+                        state.direct_inflight = true;
+                        state.direct_complete = true;
+                        Poll::Pending
+                    }
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                },
+            );
         }
         let wire: &mut Vec<u8> = state.get_mut_pending_wire();
         wire.clear();

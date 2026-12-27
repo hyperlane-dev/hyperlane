@@ -23,12 +23,10 @@ pub(crate) struct H3ConnInner {
 }
 
 /// Lock-free single-task owner cell protecting [`H3ConnInner`] with zero atomic RMWs
-/// while the endpoint driver holds [`H3ConnOwnerGuard`], and atomic CAS fallback otherwise.
+/// while the connection driver holds [`H3ConnOwnerGuard`], and atomic CAS fallback otherwise.
 pub(crate) struct H3ConnCell {
     /// Non-zero per-thread tag of the exclusive owner, or `0` when unowned.
     pub(super) owner_thread: AtomicUsize,
-    /// Reentrancy marker accessed exclusively while owning `owner_thread`.
-    pub(super) borrowed: UnsafeCell<bool>,
     /// Protected QUIC connection protocol state.
     pub(super) inner: UnsafeCell<H3ConnInner>,
 }
@@ -86,6 +84,8 @@ pub(crate) struct H3TxQueued {
 pub(crate) struct H3ConnTxScratch {
     /// Temporary single-transmit output buffer passed to `Connection::poll_transmit`.
     pub(crate) send_buf: Vec<u8>,
+    /// Secondary probe buffer allowing single-packet turns to transmit directly without copying.
+    pub(crate) second_buf: Vec<u8>,
     /// Staged transmit descriptors collected during one connection turn.
     pub(crate) metas: Vec<H3TxQueued>,
     /// Contiguous staged payload bytes for [`H3ConnTxScratch::metas`].
