@@ -616,6 +616,8 @@ impl EarlyHintsEngine {
                 .map(|token: &String| token.to_ascii_lowercase())
                 .collect()
         };
+        #[cfg(target_arch = "aarch64")]
+        let bot_teddy: Option<BotTeddyFilter> = compile_bot_teddy(&bot_tokens);
         let telemetry: Box<[EarlyHintsTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| EarlyHintsTelemetryStripe::default()));
         Ok(Self {
@@ -632,6 +634,8 @@ impl EarlyHintsEngine {
                 skip_xhr: config.get_skip_xhr(),
                 skip_bots: config.get_skip_bots(),
                 bot_tokens,
+                #[cfg(target_arch = "aarch64")]
+                bot_teddy,
                 inject_response_link: config.get_inject_response_link(),
                 telemetry,
             }),
@@ -660,7 +664,9 @@ impl EarlyHintsEngine {
         } else {
             path
         };
-        if let Some(&idx) = inner.exact_map.get(normalized) {
+        if !inner.exact_map.is_empty()
+            && let Some(&idx) = inner.exact_map.get(normalized)
+        {
             return Some(idx);
         }
         if inner.has_prefixes {
@@ -747,7 +753,12 @@ impl EarlyHintsEngine {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
-        if inner.skip_bots && is_bot_user_agent(request, &inner.bot_tokens) {
+        #[cfg(target_arch = "aarch64")]
+        let is_bot: bool = inner.skip_bots
+            && is_bot_user_agent(request, &inner.bot_tokens, inner.bot_teddy.as_ref());
+        #[cfg(not(target_arch = "aarch64"))]
+        let is_bot: bool = inner.skip_bots && is_bot_user_agent(request, &inner.bot_tokens);
+        if is_bot {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }

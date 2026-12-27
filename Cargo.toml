@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.58.0"
+version = "24.61.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -68,6 +68,7 @@ members = [
     "plugin/compression",
     "plugin/concurrency",
     "plugin/content_negotiation",
+    "plugin/content_type_guard",
     "plugin/cors",
     "plugin/cross_origin_isolation",
     "plugin/csp",
@@ -143,13 +144,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.58.0" }
-http-type = { path = "type", version = "24.58.0" }
-hyperlane-core = { path = "core", version = "24.58.0" }
-http-request = { path = "request", version = "24.58.0" }
-http-compress = { path = "compress", version = "24.58.0" }
-http-constant = { path = "constant", version = "24.58.0" }
-hyperlane-macros = { path = "macros", version = "24.58.0" }
+hyperlane = { path = ".", version = "24.61.0" }
+http-type = { path = "type", version = "24.61.0" }
+hyperlane-core = { path = "core", version = "24.61.0" }
+http-request = { path = "request", version = "24.61.0" }
+http-compress = { path = "compress", version = "24.61.0" }
+http-constant = { path = "constant", version = "24.61.0" }
+hyperlane-macros = { path = "macros", version = "24.61.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"

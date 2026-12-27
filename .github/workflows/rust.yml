@@ -503,6 +503,7 @@ jobs:
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"
             "hyperlane-plugin-content-negotiation"
+            "hyperlane-plugin-content-type-guard"
             "hyperlane-plugin-cors"
             "hyperlane-plugin-cross-origin-isolation"
             "hyperlane-plugin-csp"

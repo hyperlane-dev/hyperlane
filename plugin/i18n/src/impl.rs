@@ -560,8 +560,20 @@ impl I18nCatalogBuilder {
             };
             let _: Option<String> = message_maps[loc_idx].insert(key, msg);
         }
+        let mut canonical_pairs: Vec<CanonicalLocaleEntry> =
+            if parsed_locales.len() <= LOCALE_SMALL_TABLE_MAX {
+                Vec::with_capacity(parsed_locales.len())
+            } else {
+                Vec::new()
+            };
         let mut compiled: Vec<CompiledCatalogLocale> = Vec::with_capacity(parsed_locales.len());
         for (idx, (parsed, messages)) in parsed_locales.into_iter().zip(message_maps).enumerate() {
+            if canonical_pairs.capacity() > 0 {
+                canonical_pairs.push(CanonicalLocaleEntry {
+                    canonical: Box::from(parsed.canonical.as_str()),
+                    idx,
+                });
+            }
             let mut chain: Vec<usize> = Vec::with_capacity(5);
             chain.push(idx);
             if let Some(ref ls) = parsed.lang_script_key {
@@ -594,9 +606,11 @@ impl I18nCatalogBuilder {
                 fallback_chain: chain.into_boxed_slice(),
             });
         }
+        let canonical_small: Box<[CanonicalLocaleEntry]> = canonical_pairs.into_boxed_slice();
         Ok(I18nCatalog {
             inner: Arc::new(I18nCatalogInner {
                 locales: compiled.into_boxed_slice(),
+                canonical_small,
                 exact_map,
                 lang_script_map,
                 lang_region_map,
@@ -621,6 +635,14 @@ impl I18nCatalog {
     #[inline]
     fn resolve_locale_index(&self, locale: &str) -> usize {
         let Self { inner } = self;
+        let lb: &[u8] = locale.as_bytes();
+        let llen: usize = lb.len();
+        for entry in &inner.canonical_small {
+            let eb: &[u8] = entry.canonical.as_bytes();
+            if eb.len() == llen && eb == lb {
+                return entry.idx;
+            }
+        }
         let mut norm_buf: MaybeUninit<[u8; MAX_BCP47_TAG_BYTES]> = MaybeUninit::uninit();
         let Some(norm) = normalize_tag_stack(locale.as_bytes(), &mut norm_buf) else {
             return inner.default_idx;
@@ -903,6 +925,22 @@ impl I18nEngineInner {
         let bytes: &[u8] = header.as_bytes();
         if bytes.len() > *max_header_bytes {
             return (None, true);
+        }
+        if !has_comma_or_semi_simd(bytes) {
+            let trimmed: &[u8] = trim_ows(bytes);
+            if trimmed.is_empty() {
+                return (None, false);
+            }
+            if trimmed == WILDCARD_TOKEN.as_bytes() {
+                return (
+                    Some((*default_idx, LocaleMatchKind::Fallback, MAX_QUALITY_VALUE)),
+                    false,
+                );
+            }
+            if let Some((idx, kind)) = self.match_tag_bytes(trimmed) {
+                return (Some((idx, kind, MAX_QUALITY_VALUE)), false);
+            }
+            return (None, false);
         }
         let mut best: Option<(usize, LocaleMatchKind, u16)> = None;
         let mut had_invalid: bool = false;

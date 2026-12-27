@@ -67,6 +67,9 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Exact-path exclusion count threshold switching from linear scan to `HashSetXxHash3_64`.
 pub(crate) const EXCLUDE_HASH_THRESHOLD: usize = 8;
 
+/// Maximum locale map size using a flat length-prefiltered linear table instead of `XxHash3_64`.
+pub(crate) const LOCALE_SMALL_TABLE_MAX: usize = 16;
+
 /// Maximum BCP-47 tag byte length accepted onto stack normalization buffers (`64`).
 pub(crate) const MAX_BCP47_TAG_BYTES: usize = 64;
 

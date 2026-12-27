@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**90 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**91 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (90)
+## Official Plugins (91)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                      |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-content-type-guard`](./content_type_guard/README.md)         | `plugin/content_type_guard`     | `-136` / `-30`          | Zero-alloc RFC 9110 `Content-Type` media-type/charset enforcement & `X-Content-Type-Options: nosniff`, SIMD parser, path overrides, frozen H1.1 `415` (`Accept-Post`) & telemetry |
 | [`hyperlane-plugin-server-timing`](./server_timing/README.md)                   | `plugin/server_timing`          | `-134` / `-32`          | Zero-alloc W3C `Server-Timing` & `Timing-Allow-Origin`, fixed-point stack `MaybeUninit` ms formatter, SIMD token/desc scanner, path/opt-in gates, keep-alive reuse & telemetry    |
 | [`hyperlane-plugin-cross-origin-isolation`](./cross_origin_isolation/README.md) | `plugin/cross_origin_isolation` | `-133` / `-33`          | Zero-alloc W3C/WHATWG `COOP`/`COEP`/`CORP`/`Origin-Agent-Cluster` & `-Report-Only` middleware, SIMD `report-to` validation, SAB presets, HTML gating & 32-stripe telemetry        |
 | [`hyperlane-plugin-referrer-policy`](./referrer_policy/README.md)               | `plugin/referrer_policy`        | `-132` / `-34`          | Zero-alloc W3C `Referrer-Policy` multi-token chains, segment path overrides, SIMD `Referer` origin/hotlink guard, frozen H1.1 `403` wire, keep-alive slot reuse & 32-stripe stats |

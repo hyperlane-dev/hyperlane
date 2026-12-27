@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-content-type-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9110 Content-Type media-type and charset enforcement plus X-Content-Type-Options: nosniff protection middleware plugin for Hyperlane with 16-byte NEON/SSE2 and 8-byte SWAR media-type parsing, segment-bounded path overrides, frozen HTTP/1.1 415 Unsupported Media Type wire frames with Accept-Post/Accept-Patch hints, keep-alive Context slot reuse, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "content-type", "nosniff", "mime", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

@@ -800,6 +800,9 @@ impl WebSocketFrame {
 
     /// Encodes the input data as a base64 string, returning an `Option<String>`.
     ///
+    /// Uses 12-to-16 byte SIMD vectorization (ARM64 NEON `vqtbl4q_u8` / x86_64 SSE2) and
+    /// direct uninitialized buffer writes to avoid per-byte bounds checks.
+    ///
     /// # Arguments
     ///
     /// - `D` - The data to encode in base64, which requires the `AsRef<[u8]>` bound.
@@ -812,34 +815,119 @@ impl WebSocketFrame {
         D: AsRef<[u8]>,
     {
         let data_ref: &[u8] = data.as_ref();
-        let out_len: usize = data_ref.len().div_ceil(3) * 4;
+        let len: usize = data_ref.len();
+        let out_len: usize = len.div_ceil(3) * 4;
         let mut encoded_data: Vec<u8> = Vec::with_capacity(out_len);
-        let (chunks, remainder): (&[[u8; 3]], &[u8]) = data_ref.as_chunks::<3>();
-        for &[b0, b1, b2] in chunks {
-            encoded_data.push(BASE64_CHARSET_TABLE[(b0 >> 2) as usize]);
-            encoded_data.push(BASE64_CHARSET_TABLE[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize]);
-            encoded_data.push(BASE64_CHARSET_TABLE[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize]);
-            encoded_data.push(BASE64_CHARSET_TABLE[(b2 & 0b11_1111) as usize]);
-        }
-        let pad: u8 = EQUAL_BYTES[0];
-        match remainder {
-            [b0] => {
-                encoded_data.push(BASE64_CHARSET_TABLE[(*b0 >> 2) as usize]);
-                encoded_data.push(BASE64_CHARSET_TABLE[((*b0 & 0b11) << 4) as usize]);
-                encoded_data.push(pad);
-                encoded_data.push(pad);
+        let src_ptr: *const u8 = data_ref.as_ptr();
+        let dst_ptr: *mut u8 = encoded_data.as_mut_ptr();
+        let mut in_idx: usize = 0;
+        let mut out_idx: usize = 0;
+        // SAFETY: `encoded_data` has capacity `out_len`, every SIMD read stays within `0..len`,
+        // every write stays within `0..out_len`, and all written bytes are valid ASCII Base64.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            if len >= 16 {
+                let shuf: uint8x16_t = vld1q_u8(WS_BASE64_SHUFFLE_NEON.as_ptr());
+                let lut_ptr: *const u8 = BASE64_CHARSET_TABLE.as_ptr();
+                let tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(lut_ptr),
+                    vld1q_u8(lut_ptr.add(16)),
+                    vld1q_u8(lut_ptr.add(32)),
+                    vld1q_u8(lut_ptr.add(48)),
+                );
+                let mask_a: uint32x4_t = vdupq_n_u32(0x0000_003F);
+                let mask_b: uint32x4_t = vdupq_n_u32(0x0000_3F00);
+                let mask_c: uint32x4_t = vdupq_n_u32(0x003F_0000);
+                let mask_d: uint32x4_t = vdupq_n_u32(0x3F00_0000);
+                while in_idx + 16 <= len {
+                    let raw: uint8x16_t = vld1q_u8(src_ptr.add(in_idx));
+                    let w: uint32x4_t = vreinterpretq_u32_u8(vqtbl1q_u8(raw, shuf));
+                    let a: uint32x4_t = vandq_u32(vshrq_n_u32::<10>(w), mask_a);
+                    let b: uint32x4_t = vandq_u32(vshlq_n_u32::<4>(w), mask_b);
+                    let c: uint32x4_t = vandq_u32(vshrq_n_u32::<6>(w), mask_c);
+                    let d: uint32x4_t = vandq_u32(vshlq_n_u32::<8>(w), mask_d);
+                    let indices: uint8x16_t =
+                        vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(a, b), vorrq_u32(c, d)));
+                    vst1q_u8(dst_ptr.add(out_idx), vqtbl4q_u8(tbl, indices));
+                    in_idx += 12;
+                    out_idx += 16;
+                }
             }
-            [b0, b1] => {
-                encoded_data.push(BASE64_CHARSET_TABLE[(*b0 >> 2) as usize]);
-                encoded_data
-                    .push(BASE64_CHARSET_TABLE[(((*b0 & 0b11) << 4) | (*b1 >> 4)) as usize]);
-                encoded_data.push(BASE64_CHARSET_TABLE[((*b1 & 0b1111) << 2) as usize]);
-                encoded_data.push(pad);
+            #[cfg(target_arch = "x86_64")]
+            if len >= 16 {
+                let m_a: __m128i = _mm_set1_epi32(0x0000_003F);
+                let m_b0: __m128i = _mm_set1_epi32(0x0000_0003);
+                let m_b1: __m128i = _mm_set1_epi32(0x0000_F000u32 as i32);
+                let m_c0: __m128i = _mm_set1_epi32(0x0000_0F00);
+                let m_c1: __m128i = _mm_set1_epi32(0x00C0_0000u32 as i32);
+                let m_d: __m128i = _mm_set1_epi32(0x003F_0000);
+                let v25: __m128i = _mm_set1_epi8(25);
+                let v51: __m128i = _mm_set1_epi8(51);
+                let v62: __m128i = _mm_set1_epi8(62);
+                let v63: __m128i = _mm_set1_epi8(63);
+                let off_base: __m128i = _mm_set1_epi8(65);
+                let off_lo: __m128i = _mm_set1_epi8(6);
+                let off_dig: __m128i = _mm_set1_epi8(-75);
+                let off_plus: __m128i = _mm_set1_epi8(-15);
+                let off_slash: __m128i = _mm_set1_epi8(-12);
+                while in_idx + 16 <= len {
+                    let p: *const u8 = src_ptr.add(in_idx);
+                    let w0: i32 = ptr::read_unaligned(p.cast::<i32>());
+                    let w1: i32 = ptr::read_unaligned(p.add(3).cast::<i32>());
+                    let w2: i32 = ptr::read_unaligned(p.add(6).cast::<i32>());
+                    let w3: i32 = ptr::read_unaligned(p.add(9).cast::<i32>());
+                    let v: __m128i = _mm_set_epi32(w3, w2, w1, w0);
+                    let a: __m128i = _mm_and_si128(_mm_srli_epi32::<2>(v), m_a);
+                    let b: __m128i = _mm_or_si128(
+                        _mm_slli_epi32::<12>(_mm_and_si128(v, m_b0)),
+                        _mm_srli_epi32::<4>(_mm_and_si128(v, m_b1)),
+                    );
+                    let c: __m128i = _mm_or_si128(
+                        _mm_slli_epi32::<10>(_mm_and_si128(v, m_c0)),
+                        _mm_srli_epi32::<6>(_mm_and_si128(v, m_c1)),
+                    );
+                    let d: __m128i = _mm_slli_epi32::<8>(_mm_and_si128(v, m_d));
+                    let idx: __m128i = _mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d));
+                    let mut ascii: __m128i = _mm_add_epi8(idx, off_base);
+                    ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpgt_epi8(idx, v25), off_lo));
+                    ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpgt_epi8(idx, v51), off_dig));
+                    ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpeq_epi8(idx, v62), off_plus));
+                    ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpeq_epi8(idx, v63), off_slash));
+                    _mm_storeu_si128(dst_ptr.add(out_idx).cast::<__m128i>(), ascii);
+                    in_idx += 12;
+                    out_idx += 16;
+                }
             }
-            _ => {}
+            while in_idx + 3 <= len {
+                let b0: usize = usize::from(*src_ptr.add(in_idx));
+                let b1: usize = usize::from(*src_ptr.add(in_idx + 1));
+                let b2: usize = usize::from(*src_ptr.add(in_idx + 2));
+                *dst_ptr.add(out_idx) = BASE64_CHARSET_TABLE[b0 >> 2];
+                *dst_ptr.add(out_idx + 1) = BASE64_CHARSET_TABLE[((b0 & 0b11) << 4) | (b1 >> 4)];
+                *dst_ptr.add(out_idx + 2) = BASE64_CHARSET_TABLE[((b1 & 0b1111) << 2) | (b2 >> 6)];
+                *dst_ptr.add(out_idx + 3) = BASE64_CHARSET_TABLE[b2 & 0b11_1111];
+                in_idx += 3;
+                out_idx += 4;
+            }
+            let pad: u8 = EQUAL_BYTES[0];
+            let rem: usize = len - in_idx;
+            if rem == 1 {
+                let b0: usize = usize::from(*src_ptr.add(in_idx));
+                *dst_ptr.add(out_idx) = BASE64_CHARSET_TABLE[b0 >> 2];
+                *dst_ptr.add(out_idx + 1) = BASE64_CHARSET_TABLE[(b0 & 0b11) << 4];
+                *dst_ptr.add(out_idx + 2) = pad;
+                *dst_ptr.add(out_idx + 3) = pad;
+            } else if rem == 2 {
+                let b0: usize = usize::from(*src_ptr.add(in_idx));
+                let b1: usize = usize::from(*src_ptr.add(in_idx + 1));
+                *dst_ptr.add(out_idx) = BASE64_CHARSET_TABLE[b0 >> 2];
+                *dst_ptr.add(out_idx + 1) = BASE64_CHARSET_TABLE[((b0 & 0b11) << 4) | (b1 >> 4)];
+                *dst_ptr.add(out_idx + 2) = BASE64_CHARSET_TABLE[(b1 & 0b1111) << 2];
+                *dst_ptr.add(out_idx + 3) = pad;
+            }
+            encoded_data.set_len(out_len);
+            Some(String::from_utf8_unchecked(encoded_data))
         }
-        // SAFETY: Every byte pushed comes from `BASE64_CHARSET_TABLE` or `'='`, all valid ASCII.
-        Some(unsafe { String::from_utf8_unchecked(encoded_data) })
     }
 
     /// Encodes the input data as a base64 string.

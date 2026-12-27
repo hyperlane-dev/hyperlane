@@ -119,8 +119,23 @@ pub(crate) struct CompiledHintRule {
 pub(crate) struct PrefixTrieNode {
     /// Compiled rule index if a prefix rule terminates at this segment.
     pub(crate) rule_idx: Option<usize>,
+    /// Flat child transitions used when `children.len() <= PREFIX_SMALL_CHILDREN_MAX`.
+    pub(crate) small_children: Vec<(Box<str>, usize)>,
     /// Child segment transitions (`segment -> child node index`).
     pub(crate) children: HashMapXxHash3_64<String, usize>,
+}
+
+/// Compiled 2-byte Teddy nibble-mask prefilter accelerating multi-token bot User-Agent scans on ARM64 NEON.
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct BotTeddyFilter {
+    /// Low-nibble bucket mask for byte 0 of each bot token.
+    pub(crate) lo0: [u8; 16],
+    /// High-nibble bucket mask for byte 0 of each bot token.
+    pub(crate) hi0: [u8; 16],
+    /// Low-nibble bucket mask for byte 1 of each bot token.
+    pub(crate) lo1: [u8; 16],
+    /// High-nibble bucket mask for byte 1 of each bot token.
+    pub(crate) hi1: [u8; 16],
 }
 
 /// Cache-line-aligned atomic telemetry stripe eliminating false sharing across worker cores.
@@ -167,6 +182,9 @@ pub(crate) struct EarlyHintsEngineInner {
     pub(crate) skip_bots: bool,
     /// Normalized lowercase bot substrings to match against `User-Agent`.
     pub(crate) bot_tokens: Vec<String>,
+    /// Optional compiled 2-byte NEON Teddy prefilter when all bot tokens have length `>= 2`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) bot_teddy: Option<BotTeddyFilter>,
     /// Whether [`EarlyHintsResponseHook`] injects `Link` headers on final `2xx` responses.
     pub(crate) inject_response_link: bool,
     /// 32-stripe cache-line-aligned atomic telemetry counters.

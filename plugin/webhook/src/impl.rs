@@ -851,7 +851,7 @@ impl CompiledEndpoint {
                                 if ts_str.is_none() {
                                     let val: &str = val_raw.trim();
                                     ts_str = Some(val);
-                                    parsed_ts = val.parse::<u64>().ok();
+                                    parsed_ts = parse_ascii_u64(val.as_bytes());
                                 }
                             } else if key == version_str
                                 && let Some(provided) = WebhookVerifier::decode_hex_32(val_raw)
@@ -1030,8 +1030,51 @@ impl WebhookVerifier {
     /// - `bool` - `true` iff both slices have identical length and contents.
     #[inline]
     pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
+        let len: usize = a.len();
+        if len != b.len() {
             return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16 {
+            let a_ptr: *const u8 = a.as_ptr();
+            let b_ptr: *const u8 = b.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load lies within `0..len`.
+            unsafe {
+                let mut acc: uint8x16_t = vdupq_n_u8(0);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let va: uint8x16_t = vld1q_u8(a_ptr.add(idx));
+                    let vb: uint8x16_t = vld1q_u8(b_ptr.add(idx));
+                    acc = vorrq_u8(acc, veorq_u8(va, vb));
+                    idx += 16;
+                }
+                let tail: usize = len - 16;
+                let va: uint8x16_t = vld1q_u8(a_ptr.add(tail));
+                let vb: uint8x16_t = vld1q_u8(b_ptr.add(tail));
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+                return vmaxvq_u8(acc) == 0;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            let a_ptr: *const u8 = a.as_ptr();
+            let b_ptr: *const u8 = b.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64` and every unaligned 16-byte load lies within `0..len`.
+            unsafe {
+                let mut acc: __m128i = _mm_set1_epi8(0);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let va: __m128i = _mm_loadu_si128(a_ptr.add(idx).cast::<__m128i>());
+                    let vb: __m128i = _mm_loadu_si128(b_ptr.add(idx).cast::<__m128i>());
+                    acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                    idx += 16;
+                }
+                let tail: usize = len - 16;
+                let va: __m128i = _mm_loadu_si128(a_ptr.add(tail).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(b_ptr.add(tail).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_set1_epi8(0))) == 0xFFFF;
+            }
         }
         let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
         let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
@@ -1239,7 +1282,7 @@ impl WebhookVerifier {
         }
     }
 
-    /// Decodes a 32-byte RFC 4648 base64 digest (44-char padded or 43-char unpadded) using a branchless LUT and `MaybeUninit`.
+    /// Decodes a 32-byte RFC 4648 base64 digest (44-char padded or 43-char unpadded) using SIMD and `MaybeUninit`.
     ///
     /// # Arguments
     ///
@@ -1259,9 +1302,18 @@ impl WebhookVerifier {
         let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
         let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
         let mut err: u8 = 0;
-        let mut out_idx: usize = 0;
-        let mut i: usize = 0;
         unsafe {
+            #[cfg(target_arch = "aarch64")]
+            let (mut i, mut out_idx): (usize, usize) = {
+                let src: *const u8 = unpadded.as_ptr();
+                let b0: uint8x16_t = decode_base64_16_neon(src)?;
+                let b1: uint8x16_t = decode_base64_16_neon(src.add(16))?;
+                vst1q_u8(dst, b0);
+                vst1q_u8(dst.add(12), b1);
+                (32, 24)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (mut i, mut out_idx): (usize, usize) = (0, 0);
             while i < 40 {
                 let a: u8 = BASE64_DECODE_LUT[unpadded[i] as usize];
                 let b: u8 = BASE64_DECODE_LUT[unpadded[i + 1] as usize];

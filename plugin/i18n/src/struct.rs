@@ -119,10 +119,20 @@ pub(crate) struct CompiledCatalogLocale {
     pub(crate) fallback_chain: Box<[usize]>,
 }
 
+/// Flat canonical-tag entry used for fast small-table lookup in [`I18nCatalog`].
+pub(crate) struct CanonicalLocaleEntry {
+    /// Canonical BCP-47 locale tag.
+    pub(crate) canonical: Box<str>,
+    /// Locale index into `I18nCatalogInner::locales`.
+    pub(crate) idx: usize,
+}
+
 /// Shared immutable state backing [`I18nCatalog`].
 pub(crate) struct I18nCatalogInner {
     /// Compiled per-locale message tables and precomputed fallback chains.
     pub(crate) locales: Box<[CompiledCatalogLocale]>,
+    /// Flat canonical-cased lookup bypassing stack normalization when `locales.len() <= LOCALE_SMALL_TABLE_MAX`.
+    pub(crate) canonical_small: Box<[CanonicalLocaleEntry]>,
     /// `O(1)` exact lowercased BCP-47 tag lookup (`lowercased_tag -> locale_idx`).
     pub(crate) exact_map: HashMapXxHash3_64<String, usize>,
     /// `O(1)` lowercased `language-script` lookup (`lang-script -> locale_idx`).

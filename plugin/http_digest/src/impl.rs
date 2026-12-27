@@ -848,8 +848,11 @@ impl HttpDigestEngine {
                 if cd_512 { s512 } else { None },
                 &mut stack,
             );
-            ctx.get_mut_response()
-                .set_header(HEADER_CONTENT_DIGEST, val);
+            set_response_header_reusing_slot(
+                ctx.get_mut_response().get_mut_headers(),
+                HEADER_CONTENT_DIGEST,
+                val,
+            );
             emitted += 1;
         }
         if rd_256 || rd_512 {
@@ -858,7 +861,11 @@ impl HttpDigestEngine {
                 if rd_512 { s512 } else { None },
                 &mut stack,
             );
-            ctx.get_mut_response().set_header(HEADER_REPR_DIGEST, val);
+            set_response_header_reusing_slot(
+                ctx.get_mut_response().get_mut_headers(),
+                HEADER_REPR_DIGEST,
+                val,
+            );
             emitted += 1;
         }
         stripe.signed.fetch_add(emitted as u64, Ordering::Relaxed);

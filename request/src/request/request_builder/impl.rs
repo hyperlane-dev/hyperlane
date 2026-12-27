@@ -328,9 +328,11 @@ impl RequestBuilder {
         U: AsRef<str>,
         P: AsRef<str>,
     {
-        let raw: String = format!("{}:{}", username.as_ref(), password.as_ref());
-        let encoded: String = crate::utils::base64_encode(raw.as_bytes());
-        let value: String = format!("{BASIC_PREFIX}{encoded}");
+        let value: String = crate::utils::format_basic_auth_header(
+            BASIC_PREFIX,
+            username.as_ref(),
+            password.as_ref(),
+        );
         self.get_mut_request()
             .set_header(HEADER_AUTHORIZATION, value);
         self

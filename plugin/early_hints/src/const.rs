@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_LINKS_PER_RULE: usize = 32;
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 
+/// Maximum prefix trie node child count scanned via a flat array before using `HashMapXxHash3_64`.
+pub(crate) const PREFIX_SMALL_CHILDREN_MAX: usize = 8;
+
 /// Frozen HTTP/1.1 `103 Early Hints` status line prefix.
 pub(crate) const WIRE_103_STATUS_LINE: &str = "HTTP/1.1 103 Early Hints\r\n";
 

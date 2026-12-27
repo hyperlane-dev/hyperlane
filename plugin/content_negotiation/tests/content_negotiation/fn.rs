@@ -1024,4 +1024,133 @@ fn wave9_fast_path_and_branch_coverage() {
         Some("application/json")
     );
     assert!(mon_res.try_get_language().is_none());
+
+    let mut wide_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default();
+    for i in 0..10usize {
+        wide_cfg = wide_cfg.with_prefix_profile(
+            NegotiationProfile::for_path(format!("/seg{i}")).with_media_types(["application/json"]),
+        );
+    }
+    let wide_engine: ContentNegotiationEngine =
+        ContentNegotiationEngine::compile(wide_cfg).unwrap();
+    let mut wide_ctx: Context = make_ctx(Method::Get, "/seg9/item", HttpVersion::Http1_1);
+    set_req_header(&mut wide_ctx, ACCEPT, "application/json");
+    assert_eq!(
+        wide_engine.evaluate_context(&mut wide_ctx),
+        Ok(Status::Continue)
+    );
+
+    let single_lang_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/").with_languages(["en-US", "fr-FR"]),
+        ),
+    )
+    .unwrap();
+    let mut sl_ctx: Context = make_ctx(Method::Get, "/lang", HttpVersion::Http1_1);
+    set_req_header(&mut sl_ctx, ACCEPT_LANGUAGE, "fr-FR");
+    assert_eq!(
+        single_lang_engine.evaluate_context(&mut sl_ctx),
+        Ok(Status::Continue)
+    );
+    assert_eq!(
+        ContentNegotiationPlugin::get_result(&sl_ctx)
+            .unwrap()
+            .try_get_language()
+            .as_deref(),
+        Some("fr-FR")
+    );
+    let mut sl_q_ctx: Context = make_ctx(Method::Get, "/lang", HttpVersion::Http1_1);
+    set_req_header(&mut sl_q_ctx, ACCEPT_LANGUAGE, "fr-FR;q=0.7");
+    assert_eq!(
+        single_lang_engine.evaluate_context(&mut sl_q_ctx),
+        Ok(Status::Continue)
+    );
+
+    let single_enc_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default()
+            .with_default_profile(NegotiationProfile::for_path("/").with_encodings(["br", "gzip"])),
+    )
+    .unwrap();
+    let mut se_ctx: Context = make_ctx(Method::Get, "/enc", HttpVersion::Http1_1);
+    set_req_header(&mut se_ctx, ACCEPT_ENCODING, "gzip");
+    assert_eq!(
+        single_enc_engine.evaluate_context(&mut se_ctx),
+        Ok(Status::Continue)
+    );
+    assert_eq!(
+        ContentNegotiationPlugin::get_result(&se_ctx)
+            .unwrap()
+            .try_get_encoding()
+            .as_deref(),
+        Some("gzip")
+    );
+
+    let single_cs_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/").with_charsets(["utf-8", "iso-8859-1"]),
+        ),
+    )
+    .unwrap();
+    let mut sc_ctx: Context = make_ctx(Method::Get, "/cs", HttpVersion::Http1_1);
+    set_req_header(&mut sc_ctx, ACCEPT_CHARSET, "iso-8859-1");
+    assert_eq!(
+        single_cs_engine.evaluate_context(&mut sc_ctx),
+        Ok(Status::Continue)
+    );
+    assert_eq!(
+        ContentNegotiationPlugin::get_result(&sc_ctx)
+            .unwrap()
+            .try_get_charset()
+            .as_deref(),
+        Some("iso-8859-1")
+    );
+
+    let dual_me_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/")
+                .with_media_types(["application/json", "text/html"])
+                .with_encodings(["br", "gzip"]),
+        ),
+    )
+    .unwrap();
+    let mut dual_ctx: Context = make_ctx(Method::Get, "/dual", HttpVersion::Http1_1);
+    set_req_header(&mut dual_ctx, ACCEPT, "text/html");
+    set_req_header(&mut dual_ctx, ACCEPT_ENCODING, "gzip");
+    assert_eq!(
+        dual_me_engine.evaluate_context(&mut dual_ctx),
+        Ok(Status::Continue)
+    );
+    let dual_res: NegotiationResult = ContentNegotiationPlugin::get_result(&dual_ctx).unwrap();
+    assert_eq!(dual_res.try_get_media_type().as_deref(), Some("text/html"));
+    assert_eq!(dual_res.try_get_encoding().as_deref(), Some("gzip"));
+
+    let mut dual_q_ctx: Context = make_ctx(Method::Get, "/dual", HttpVersion::Http1_1);
+    set_req_header(&mut dual_q_ctx, ACCEPT, "text/html;q=0.8");
+    set_req_header(&mut dual_q_ctx, ACCEPT_ENCODING, "gzip");
+    assert_eq!(
+        dual_me_engine.evaluate_context(&mut dual_q_ctx),
+        Ok(Status::Continue)
+    );
+
+    let big_dual_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/")
+                .with_media_types([
+                    "application/json",
+                    "text/html",
+                    "text/plain",
+                    "application/xml",
+                    "application/cbor",
+                ])
+                .with_encodings(["br", "gzip", "zstd", "deflate"]),
+        ),
+    )
+    .unwrap();
+    let mut big_dual_ctx: Context = make_ctx(Method::Get, "/dual", HttpVersion::Http1_1);
+    set_req_header(&mut big_dual_ctx, ACCEPT, "application/cbor");
+    set_req_header(&mut big_dual_ctx, ACCEPT_ENCODING, "deflate");
+    assert_eq!(
+        big_dual_engine.evaluate_context(&mut big_dual_ctx),
+        Ok(Status::Continue)
+    );
 }

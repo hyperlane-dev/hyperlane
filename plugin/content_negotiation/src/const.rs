@@ -79,6 +79,12 @@ pub const DEFAULT_REJECT_CONTENT_TYPE: &str = "application/problem+json; charset
 pub(crate) const NEGOTIATION_ATTR_MAP_KEY: &str =
     "External(\"hyperlane_content_negotiation_result\")";
 
+/// Maximum trie node child count using a flat linear array before switching to `HashMapXxHash3_64`.
+pub(crate) const PREFIX_SMALL_CHILDREN_MAX: usize = 8;
+
+/// Maximum pre-allocated `(media_idx, encoding_idx)` result matrix entries per dual-dimension profile.
+pub(crate) const DUAL_CACHE_MAX_ENTRIES: usize = 16;
+
 /// Preformatted external context attribute map key passing frozen HTTP/1.1 `406` wire bytes from `try_handle_sync` to `new`.
 pub(crate) const PENDING_406_ATTR_MAP_KEY: &str =
     "External(\"hyperlane_content_negotiation_pending_406\")";
