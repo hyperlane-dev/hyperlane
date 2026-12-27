@@ -111,8 +111,16 @@ pub(crate) const BYTE_DEL: u8 = 0x7F;
 /// Maximum map capacity scanned linearly to avoid hashing on small header and attribute tables.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
-/// Maximum shard entry count scanned linearly to avoid `XxHash3_64` on lightly populated shards.
-pub(crate) const SHARD_LINEAR_SCAN_LIMIT: usize = 4;
+/// Maximum shard entry count stored in a contiguous small vector before promoting to a hash map.
+pub(crate) const SHARD_SMALL_VEC_LIMIT: usize = 8;
+
+/// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// HTTP/1.1 status line prefix (`HTTP/1.1 `).
 pub(crate) const CACHE_WIRE_HTTP11_PREFIX: &[u8] = b"HTTP/1.1 ";

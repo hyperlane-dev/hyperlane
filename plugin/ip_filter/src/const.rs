@@ -23,8 +23,23 @@ pub(crate) const ATTR_IP_FILTER_REJECT_MAP_KEY: &str =
 /// Length of the CSR `/8` bucket offset table (`CIDR_BUCKET_COUNT + 1`).
 pub(crate) const CIDR_OFFSET_LEN: usize = CIDR_BUCKET_COUNT + 1;
 
-/// Maximum merged interval count stored inline inside [`CidrTable`] without heap allocation.
+/// Maximum merged IPv4 interval count stored inline in SoA SIMD arrays inside [`CidrTable`].
+pub(crate) const CIDR_V4_INLINE_LIMIT: usize = 8;
+
+/// Maximum merged IPv6 interval count stored inline inside [`CidrTable`] without heap allocation.
 pub(crate) const CIDR_INLINE_LIMIT: usize = 4;
+
+/// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// Sign-bit bias converting unsigned 32-bit IPv4 integers into order-preserving signed 32-bit lanes for SSE2.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_U32_SIGN_BIAS: i32 = i32::MIN;
 
 /// Maximum per-bucket interval count scanned linearly before binary searching.
 pub(crate) const CIDR_BUCKET_LINEAR_LIMIT: usize = 4;

@@ -30,7 +30,7 @@ fn find_keys_in_shard(target_shard: usize, count: usize, prefix: &str) -> Vec<St
 
 fn poison_shard_rwlock(cache: &ShardedMemoryCache, shard_idx: usize) {
     let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-        let _guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
+        let _guard: RwLockWriteGuard<'_, ShardTable> =
             cache.inner.shards[shard_idx].map.write().unwrap();
         panic!("poison shard");
     }));
@@ -469,9 +469,13 @@ async fn test_sharded_memory_cache_eviction_poison_and_singleflight_edges() {
         9_000,
     );
     let ordered_keys: Vec<String> = {
-        let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
+        let guard: RwLockReadGuard<'_, ShardTable> =
             evict_cache.inner.shards[0].map.read().unwrap();
-        guard.keys().cloned().collect()
+        guard
+            .small
+            .iter()
+            .map(|(_, k, _): &(u64, String, Arc<CacheEntry>)| k.clone())
+            .collect()
     };
     let middle_key: String = ordered_keys[1].clone();
     evict_cache.put_sync(
@@ -565,12 +569,14 @@ async fn test_sharded_memory_cache_eviction_poison_and_singleflight_edges() {
     ShardedMemoryCache::evict_expired_in_shard(
         &exp_entry_cache.inner.shards[0],
         &exp_entry_cache.inner.counters,
+        0,
         &shard0_keys[1],
         0,
     );
     ShardedMemoryCache::evict_expired_in_shard(
         &exp_entry_cache.inner.shards[0],
         &exp_entry_cache.inner.counters,
+        0,
         "absent-in-shard",
         u64::MAX,
     );
@@ -588,6 +594,7 @@ async fn test_sharded_memory_cache_eviction_poison_and_singleflight_edges() {
     ShardedMemoryCache::evict_expired_in_shard(
         &exp_entry_cache.inner.shards[0],
         &exp_entry_cache.inner.counters,
+        0,
         &shard0_keys[1],
         u64::MAX,
     );
@@ -1414,4 +1421,163 @@ fn test_cache_wave15_large_maps_simd_and_shard_edges() {
         CacheResponseHook::try_handle_sync_with(&local_p, &mut ctx_hdr_lens),
         Some(Status::Continue)
     );
+}
+
+#[test]
+fn test_cache_wave19_shard_promotion_and_slots() {
+    let mut table: ShardTable = ShardTable::new();
+    assert!(table.is_empty());
+    let mut keys: Vec<(u64, String)> = Vec::new();
+    for i in 0..12usize {
+        let k: String = format!("/shard0/key/{i}");
+        let h: u64 = cache_shard_hash(&k).1;
+        let entry: Arc<CacheEntry> = Arc::new(CacheEntry {
+            value: CachedValue::bytes(vec![b'x'; 8]),
+            expires_at_ms: 1_000 + (i as u64) * 100,
+            footprint_bytes: 32,
+            wire_cache: OnceLock::new(),
+        });
+        table.insert_new(h, k.clone(), entry);
+        keys.push((h, k));
+    }
+    assert!(!table.is_empty());
+    assert!(table.large.is_some());
+    assert!(table.get(&keys[0].1, keys[0].0).is_some());
+    assert!(table.get_mut(&keys[1].1, keys[1].0).is_some());
+    assert!(table.get("/missing", 0).is_none());
+    let removed: Option<Arc<CacheEntry>> = table.remove(&keys[11].1, keys[11].0);
+    assert!(removed.is_some());
+    let evicted_bytes: usize = table.evict_oldest();
+    assert_eq!(evicted_bytes, 32);
+    let (evicted, freed, next_min): (usize, usize, u64) = table.purge_expired(1_350);
+    assert!(evicted >= 2);
+    assert!(freed >= 64);
+    assert!(next_min >= 1_400);
+
+    let mut resp_small: Response = Response::default();
+    let _: Option<VecDeque<String>> = resp_small
+        .get_mut_headers()
+        .insert("x-empty-hdr".to_owned(), VecDeque::new());
+    upsert_response_header_fast(&mut resp_small, "x-empty-hdr", "v1");
+    upsert_response_header_fast(&mut resp_small, "x-empty-hdr", "v1");
+    upsert_response_header_fast(&mut resp_small, "x-empty-hdr", "v2");
+    assert_eq!(
+        resp_small.try_get_header_front("x-empty-hdr"),
+        Some("v2".to_owned())
+    );
+    let mut resp_big: Response = Response::default();
+    for i in 0..24usize {
+        resp_big.set_header(format!("x-h-{i}"), "1");
+    }
+    upsert_response_header_fast(&mut resp_big, "x-h-3", "2");
+    assert_eq!(resp_big.try_get_header_front("x-h-3"), Some("2".to_owned()));
+
+    let mut ctx_shared: Context = Context::default();
+    put_cache_key(&mut ctx_shared, Cow::Borrowed("/shared-key"));
+    let cloned_arc: ArcAnySendSync = ctx_shared
+        .get_attributes()
+        .get(ATTR_HTTP_CACHE_KEY_MAP_KEY)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        take_cache_key(&mut ctx_shared).as_deref(),
+        Some("/shared-key")
+    );
+    assert_eq!(
+        deactivate_and_borrow_cache_key(&mut ctx_shared),
+        Some("/shared-key")
+    );
+    drop(cloned_arc);
+    assert_eq!(
+        deactivate_and_borrow_cache_key(&mut ctx_shared),
+        Some("/shared-key")
+    );
+    assert!(deactivate_and_borrow_cache_key(&mut ctx_shared).is_none());
+    let cloned_inactive: ArcAnySendSync = ctx_shared
+        .get_attributes()
+        .get(ATTR_HTTP_CACHE_KEY_MAP_KEY)
+        .unwrap()
+        .clone();
+    assert!(deactivate_and_borrow_cache_key(&mut ctx_shared).is_none());
+    assert!(take_cache_key(&mut ctx_shared).is_none());
+    drop(cloned_inactive);
+    let _: Option<ArcAnySendSync> = ctx_shared
+        .get_mut_attributes()
+        .insert(ATTR_HTTP_CACHE_KEY_MAP_KEY.to_owned(), Arc::new(99u32));
+    assert!(deactivate_and_borrow_cache_key(&mut ctx_shared).is_none());
+
+    let mut small_tbl: ShardTable = ShardTable::new();
+    let h1: u64 = cache_shard_hash("k1").1;
+    let h2: u64 = cache_shard_hash("k2").1;
+    let mk_entry: fn(u64) -> Arc<CacheEntry> = |exp: u64| {
+        Arc::new(CacheEntry {
+            value: CachedValue::bytes(vec![b'a'; 4]),
+            expires_at_ms: exp,
+            footprint_bytes: 16,
+            wire_cache: OnceLock::new(),
+        })
+    };
+    small_tbl.insert_new(h1, "k1".to_owned(), mk_entry(100));
+    small_tbl.insert_new(h2, "k2".to_owned(), mk_entry(200));
+    small_tbl
+        .small
+        .push((h1, "k1_coll".to_owned(), mk_entry(150)));
+    assert!(small_tbl.get("k1_other", h1).is_none());
+    assert!(small_tbl.get_mut("k1_other", h1).is_none());
+    assert!(small_tbl.remove("k1_other", h1).is_none());
+    assert!(small_tbl.remove("missing", 0).is_none());
+    assert!(small_tbl.remove("k2", h2).is_some());
+
+    let single_c: ShardedMemoryCache = ShardedMemoryCache::new(
+        CacheConfig::default()
+            .with_max_entries(4)
+            .with_max_bytes(4_096),
+    );
+    let shard_one: usize = cache_shard_index("/one");
+    let k_same: String = (0..4_096usize)
+        .map(|i: usize| format!("/same-shard-{i}"))
+        .find(|k: &String| cache_shard_index(k) == shard_one)
+        .unwrap();
+    single_c.put_sync("/one".to_owned(), CachedValue::bytes(vec![b'a'; 60]), 10);
+    single_c.put_sync(k_same.clone(), CachedValue::bytes(vec![b'b'; 60]), 10);
+    ShardedMemoryCache::evict_expired_in_shard(
+        &single_c.inner.shards[shard_one],
+        &single_c.inner.counters,
+        shard_one,
+        "/one",
+        u64::MAX,
+    );
+    ShardedMemoryCache::evict_expired_in_shard(
+        &single_c.inner.shards[shard_one],
+        &single_c.inner.counters,
+        shard_one,
+        &k_same,
+        u64::MAX,
+    );
+    let over_c: ShardedMemoryCache = ShardedMemoryCache::new(
+        CacheConfig::default()
+            .with_max_entries(4)
+            .with_max_bytes(320),
+    );
+    let k_other: String = (0..128usize)
+        .map(|i: usize| format!("/k{i}"))
+        .find(|k: &String| cache_shard_index(k) != shard_one)
+        .unwrap();
+    over_c.put_sync("/one".to_owned(), CachedValue::bytes(vec![b'a'; 80]), 5_000);
+    over_c.put_sync(k_other, CachedValue::bytes(vec![b'b'; 80]), 5_000);
+    over_c.put_sync(
+        "/one".to_owned(),
+        CachedValue::bytes(vec![b'c'; 180]),
+        5_000,
+    );
+    assert!(over_c.get_sync("/one").is_none());
+    let rt_rem: ShardedMemoryCache = ShardedMemoryCache::default();
+    rt_rem.put_sync(
+        "/rem-only".to_owned(),
+        CachedValue::bytes(b"v".to_vec()),
+        5_000,
+    );
+    let removed_fut: CacheFuture<'_, bool> = rt_rem.remove("/rem-only");
+    drop(removed_fut);
+    assert!(rt_rem.is_empty());
 }

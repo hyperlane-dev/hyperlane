@@ -1064,6 +1064,7 @@ fn test_sticky_session_remaining_branch_edges() {
     )
     .unwrap();
     let mut ctx_mv: Context = Context::default();
+    ctx_mv.set_attribute("unrelated_sticky_attr", 1u8);
     ctx_mv.get_mut_request().set_path("/api".to_owned());
     eng_mon_vary.apply_request_with_peer_at(None, &mut ctx_mv, now);
     eng_mon_vary.apply_response(&mut ctx_mv);

@@ -1234,3 +1234,133 @@ fn bench_rewrite_fast_path_unchanged_and_exact_lookup() {
         ops_per_sec / 1e6
     );
 }
+
+#[test]
+fn test_rewrite_wave19_prefilters_and_slots() {
+    assert_eq!(path_mix_bit(b"/a", 2), usize::from(b'a'));
+    let empty_mask: [u64; 4] = [0; 4];
+    assert!(path_mix_may_match(b"/", &empty_mask, 3, true));
+    assert!(!path_mix_may_match(b"/a", &empty_mask, 3, false));
+
+    let mut hdrs_small: RequestHeaders = RequestHeaders::default();
+    hdrs_small.insert("x-aa".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(find_header_back_ref(&hdrs_small, "x-bb"), None);
+
+    let mut hdrs_big: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        hdrs_big.insert(format!("x-rw-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert_eq!(find_header_back_ref(&hdrs_big, "x-rw-4"), Some("v"));
+    assert_eq!(find_header_back_ref(&hdrs_big, "x-missing"), None);
+
+    assert_eq!(
+        find_first_dup_slash_simd(b"/a//bbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        2
+    );
+    let cross_no_dup: &[u8] = b"aaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbb";
+    assert_eq!(find_first_dup_slash_simd(cross_no_dup), cross_no_dup.len());
+    assert_eq!(
+        find_first_dup_slash_simd(b"/aaaaaaaaaaaaaaaa//bbbbbbbbbbbbbbbb"),
+        17
+    );
+    let no_dup: &[u8] = b"/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb/";
+    assert_eq!(find_first_dup_slash_simd(no_dup), no_dup.len());
+
+    let compiled_short_ex: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_exact_rewrite("/", "/home")
+            .with_exact_rewrite("/a", "/b")
+            .with_prefix_rule("/", "/root", RewriteAction::InternalRewrite)
+            .with_regex_rule("^/$", "/r", RewriteAction::InternalRewrite),
+    )
+    .unwrap();
+    let mut ctx_r1: Context = Context::default();
+    ctx_r1.get_mut_request().set_path("/z/miss".to_owned());
+    let _: RewriteOutcome = compiled_short_ex.apply(&mut ctx_r1);
+
+    let compiled_no_slash_re: CompiledRewrite =
+        CompiledRewrite::compile(RewriteConfig::default().with_regex_rule(
+            "^noslash$",
+            "/ok",
+            RewriteAction::InternalRewrite,
+        ))
+        .unwrap();
+    let mut ctx_ns: Context = Context::default();
+    ctx_ns.get_mut_request().set_path("/other".to_owned());
+    assert_eq!(
+        compiled_no_slash_re.apply(&mut ctx_ns),
+        RewriteOutcome::Unchanged
+    );
+
+    let compiled_ex_miss: CompiledRewrite =
+        CompiledRewrite::compile(RewriteConfig::default().with_exact_redirect(
+            "/exact/0",
+            "/target",
+            RedirectStatus::MovedPermanently301,
+        ))
+        .unwrap();
+    let mut ctx_em1: Context = Context::default();
+    ctx_em1.get_mut_request().set_path("/exact/9".to_owned());
+    assert_eq!(
+        compiled_ex_miss.apply(&mut ctx_em1),
+        RewriteOutcome::Unchanged
+    );
+    assert!(compiled_ex_miss.evaluate_hook_sync(&mut ctx_em1).is_none());
+    let mut ctx_q_overflow: Context = Context::default();
+    ctx_q_overflow
+        .get_mut_request()
+        .set_version(HttpVersion::Http1_1)
+        .set_path("/exact/0".to_owned())
+        .get_mut_querys()
+        .insert("big".to_owned(), VecDeque::from(["a".repeat(600)]));
+    ctx_q_overflow
+        .get_mut_response()
+        .set_version(HttpVersion::Http1_1);
+    assert!(
+        compiled_ex_miss
+            .evaluate_hook_sync(&mut ctx_q_overflow)
+            .is_some()
+    );
+
+    let compiled_regex_prefixed: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_regex_rule("^/legacy$", "/modern", RewriteAction::InternalRewrite)
+            .with_regex_rule("^/old/(.*)$", "/new/$1", RewriteAction::InternalRewrite),
+    )
+    .unwrap();
+    let mut ctx_rmiss: Context = Context::default();
+    ctx_rmiss
+        .get_mut_request()
+        .set_path("/unrelated".to_owned());
+    assert_eq!(
+        compiled_regex_prefixed.apply(&mut ctx_rmiss),
+        RewriteOutcome::Unchanged
+    );
+    let mut ctx_rhit: Context = Context::default();
+    ctx_rhit.get_mut_request().set_path("/legacy".to_owned());
+    assert_eq!(
+        compiled_regex_prefixed.apply(&mut ctx_rhit),
+        RewriteOutcome::Rewritten("/modern".to_owned())
+    );
+
+    let mut ctx_slot: Context = Context::default();
+    assert!(take_pending_redirect(&mut ctx_slot).is_none());
+    stash_pending_redirect(&mut ctx_slot, PendingRedirect::PrebuiltExact(0));
+    let cloned_slot: ArcAnySendSync = ctx_slot
+        .get_attributes()
+        .get(ATTR_REWRITE_REDIRECT_MAP_KEY)
+        .unwrap()
+        .clone();
+    assert!(take_pending_redirect(&mut ctx_slot).is_some());
+    stash_pending_redirect(&mut ctx_slot, PendingRedirect::PrebuiltExact(1));
+    drop(cloned_slot);
+    assert!(take_pending_redirect(&mut ctx_slot).is_some());
+
+    let mut ctx_big_slot: Context = Context::default();
+    for i in 0..24usize {
+        ctx_big_slot.set_attribute(format!("k{i}"), i);
+    }
+    assert!(take_pending_redirect(&mut ctx_big_slot).is_none());
+    stash_pending_redirect(&mut ctx_big_slot, PendingRedirect::PrebuiltExact(0));
+    assert!(take_pending_redirect(&mut ctx_big_slot).is_some());
+}

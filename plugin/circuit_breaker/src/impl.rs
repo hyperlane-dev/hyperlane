@@ -411,6 +411,11 @@ impl CompiledBreaker {
         let total_buckets: usize = stripe_count * bucket_count;
         let bucket_ms: u64 = (rule.get_window_ms() / (bucket_count as u64)).max(1);
         let is_one_sec_bucket: bool = bucket_ms == MILLIS_PER_SECOND;
+        let bucket_mask: usize = if bucket_count.is_power_of_two() {
+            bucket_count - 1
+        } else {
+            usize::MAX
+        };
         let bucket_ms_div: FastDiv64 = FastDiv64::new(bucket_ms);
         let bucket_len_div: FastDiv64 = FastDiv64::new(bucket_count as u64);
         let mut buckets_vec: Vec<WindowBucket> = Vec::with_capacity(total_buckets);
@@ -436,12 +441,15 @@ impl CompiledBreaker {
             is_catch_all,
             is_one_sec_bucket,
             bucket_count,
+            bucket_mask,
             stripe_mask,
             bucket_ms_div,
             bucket_len_div,
             epoch: Instant::now(),
             counters: AlignedBreakerCounters {
                 opened_at_ms: AtomicU64::new(0),
+                active_window_stripes: AtomicU64::new(0),
+                active_reject_stripes: AtomicU64::new(0),
                 half_open_in_flight: AtomicU32::new(0),
                 half_open_successes: AtomicU32::new(0),
                 rejected_stripes: Box::new(from_fn(|_: usize| BreakerRejectStripe::default())),
@@ -514,17 +522,29 @@ impl CompiledBreaker {
         }
     }
 
-    /// Clears all sliding-window buckets atomically when closing after `HalfOpen` recovery.
+    /// Clears all touched sliding-window buckets atomically when closing after `HalfOpen` recovery.
     pub(crate) fn reset_window(&self) {
-        let Self { buckets, .. } = self;
-        for bucket in buckets.iter() {
-            bucket.epoch_slot.store(0, Ordering::Release);
-            bucket.total.store(0, Ordering::Relaxed);
-            bucket.failures.store(0, Ordering::Relaxed);
+        let Self {
+            buckets,
+            bucket_count,
+            counters,
+            ..
+        } = self;
+        let mut mask: u64 = counters.active_window_stripes.swap(0, Ordering::AcqRel);
+        let bcount: usize = *bucket_count;
+        while mask != 0 {
+            let stripe: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base: usize = stripe * bcount;
+            for bucket in &buckets[base..base + bcount] {
+                bucket.epoch_slot.store(0, Ordering::Release);
+                bucket.total.store(0, Ordering::Relaxed);
+                bucket.failures.store(0, Ordering::Relaxed);
+            }
         }
     }
 
-    /// Sums live `(total, failures)` counts across all non-expired sliding-window buckets.
+    /// Sums live `(total, failures)` counts across all touched sliding-window stripes.
     ///
     /// # Arguments
     ///
@@ -538,16 +558,24 @@ impl CompiledBreaker {
         let Self {
             buckets,
             bucket_count,
+            counters,
             ..
         } = self;
-        let min_live_slot: u64 = current_slot.saturating_sub((*bucket_count as u64) - 1);
+        let bcount: usize = *bucket_count;
+        let min_live_slot: u64 = current_slot.saturating_sub((bcount as u64) - 1);
+        let mut mask: u64 = counters.active_window_stripes.load(Ordering::Acquire);
         let mut total: u64 = 0;
         let mut failures: u64 = 0;
-        for bucket in buckets.iter() {
-            let slot: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
-            if slot >= min_live_slot && slot <= current_slot {
-                total = total.wrapping_add(bucket.total.load(Ordering::Relaxed));
-                failures = failures.wrapping_add(bucket.failures.load(Ordering::Relaxed));
+        while mask != 0 {
+            let stripe: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base: usize = stripe * bcount;
+            for bucket in &buckets[base..base + bcount] {
+                let slot: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
+                if slot >= min_live_slot && slot <= current_slot {
+                    total = total.wrapping_add(bucket.total.load(Ordering::Relaxed));
+                    failures = failures.wrapping_add(bucket.failures.load(Ordering::Relaxed));
+                }
             }
         }
         (total, failures)
@@ -602,12 +630,19 @@ impl CompiledBreaker {
         let Self {
             buckets,
             bucket_count,
+            bucket_mask,
             stripe_mask,
             bucket_len_div,
+            counters,
             ..
         } = self;
         let stripe: usize = current_thread_stripe() & *stripe_mask;
-        let idx: usize = bucket_len_div.rem(current_slot);
+        mark_stripe_active(&counters.active_window_stripes, stripe);
+        let idx: usize = if *bucket_mask != usize::MAX {
+            (current_slot as usize) & *bucket_mask
+        } else {
+            bucket_len_div.rem(current_slot)
+        };
         let bucket: &WindowBucket = &buckets[stripe * (*bucket_count) + idx];
         let observed: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
         Self::record_bucket_sample(bucket, observed, current_slot, is_failure);
@@ -713,8 +748,9 @@ impl CompiledBreaker {
                 if live_state == STATE_CLOSED {
                     return Some(BreakerPermit::Closed { slot_idx });
                 }
-                breaker.counters.rejected_stripes
-                    [current_thread_stripe() & (WINDOW_MAX_STRIPES - 1)]
+                let r_stripe: usize = current_thread_stripe() & (WINDOW_MAX_STRIPES - 1);
+                mark_stripe_active(&breaker.counters.active_reject_stripes, r_stripe);
+                breaker.counters.rejected_stripes[r_stripe]
                     .rejected_count
                     .fetch_add(1, Ordering::Relaxed);
                 None
@@ -746,8 +782,9 @@ impl CompiledBreaker {
             let now_ms: u64 = breaker.now_ms();
             let opened: u64 = breaker.counters.opened_at_ms.load(Ordering::Acquire);
             if now_ms.saturating_sub(opened) < breaker.rule.get_open_duration_ms() {
-                breaker.counters.rejected_stripes
-                    [current_thread_stripe() & (WINDOW_MAX_STRIPES - 1)]
+                let r_stripe: usize = current_thread_stripe() & (WINDOW_MAX_STRIPES - 1);
+                mark_stripe_active(&breaker.counters.active_reject_stripes, r_stripe);
+                breaker.counters.rejected_stripes[r_stripe]
                     .rejected_count
                     .fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -856,8 +893,13 @@ impl CompiledBreaker {
         let (window_total, window_failures): (u64, u64) =
             self.read_window_totals_for_slot(current_slot);
         let mut rejected_count: u64 = 0;
-        for stripe in counters.rejected_stripes.iter() {
-            rejected_count += stripe.rejected_count.load(Ordering::Relaxed);
+        let mut r_mask: u64 = counters.active_reject_stripes.load(Ordering::Acquire);
+        while r_mask != 0 {
+            let stripe: usize = r_mask.trailing_zeros() as usize;
+            r_mask &= r_mask - 1;
+            rejected_count += counters.rejected_stripes[stripe]
+                .rejected_count
+                .load(Ordering::Relaxed);
         }
         BreakerSnapshot {
             state: decode_state(state.load(Ordering::Acquire)),
@@ -949,9 +991,38 @@ impl CircuitBreakerEngine {
                 prefix_first_mask[bit >> 6] |= 1u64 << (bit & 63);
             }
         }
+        let (final_entries, prefix_csr_offsets): (
+            Arc<[CompactPrefixEntry]>,
+            Option<Arc<[u16; PREFIX_CSR_OFFSETS_LEN]>>,
+        ) = if prefix_entries.len() > PREFIX_CSR_THRESHOLD {
+            let mut counts: [u16; 256] = [0u16; 256];
+            for entry in &prefix_entries {
+                let b: usize = usize::from(entry.prefix[1]);
+                counts[b] += 1;
+            }
+            let mut offsets: [u16; PREFIX_CSR_OFFSETS_LEN] = [0u16; PREFIX_CSR_OFFSETS_LEN];
+            for b in 0..256 {
+                offsets[b + 1] = offsets[b] + counts[b];
+            }
+            let mut buckets_by_byte: Vec<Vec<CompactPrefixEntry>> = (0..256)
+                .map(|b: usize| Vec::with_capacity(usize::from(counts[b])))
+                .collect();
+            for entry in prefix_entries {
+                let b: usize = usize::from(entry.prefix[1]);
+                buckets_by_byte[b].push(entry);
+            }
+            let mut flat: Vec<CompactPrefixEntry> = Vec::with_capacity(usize::from(offsets[256]));
+            for mut bucket in buckets_by_byte {
+                flat.append(&mut bucket);
+            }
+            (Arc::from(flat), Some(Arc::new(offsets)))
+        } else {
+            (Arc::from(prefix_entries), None)
+        };
         Self {
             breakers: Arc::from(compiled),
-            prefix_entries: Arc::from(prefix_entries),
+            prefix_entries: final_entries,
+            prefix_csr_offsets,
             active_probes: Arc::new(PaddedHalfOpenProbes::default()),
             single_catch_all,
             prefix_first_mask,
@@ -987,6 +1058,7 @@ impl CircuitBreakerEngine {
     pub(crate) fn match_slot(&self, path: &str) -> Option<usize> {
         let Self {
             prefix_entries,
+            prefix_csr_offsets,
             single_catch_all,
             prefix_first_mask,
             prefix_min_len,
@@ -1001,7 +1073,15 @@ impl CircuitBreakerEngine {
         if *non_root_count > 0
             && prefix_mask_may_match(path_bytes, prefix_first_mask, *prefix_min_len)
         {
-            for entry in prefix_entries.iter() {
+            let slice: &[CompactPrefixEntry] = if let Some(offsets) = prefix_csr_offsets {
+                let b: usize = usize::from(path_bytes[1]);
+                let start: usize = usize::from(offsets[b]);
+                let end: usize = usize::from(offsets[b + 1]);
+                &prefix_entries[start..end]
+            } else {
+                prefix_entries
+            };
+            for entry in slice.iter() {
                 if path_matches_non_root_prefix(path_bytes, &entry.prefix) {
                     return Some(entry.slot_idx);
                 }

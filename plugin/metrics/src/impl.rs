@@ -173,49 +173,6 @@ impl Histogram {
         }
     }
 
-    /// Loads the bucket count for `bucket_idx` aggregated across all active worker shards.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Bucket index in `0..=bounds.len()`.
-    ///
-    /// # Returns
-    ///
-    /// - `u64` - Aggregated bucket observation count.
-    #[inline(always)]
-    fn load_bucket_total(&self, bucket_idx: usize) -> u64 {
-        let Self {
-            active_shard_mask,
-            shard_stride_blocks,
-            shard_blocks,
-            ..
-        } = self;
-        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
-        let stride: usize = *shard_stride_blocks;
-        let slot_offset: usize = bucket_idx + 1;
-        let mut total: u64 = 0;
-        if stride == 1 {
-            while mask != 0 {
-                let shard_idx: usize = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                total = total.wrapping_add(
-                    shard_blocks[shard_idx].slots[slot_offset].load(Ordering::Relaxed),
-                );
-            }
-            return total;
-        }
-        let block_off: usize = slot_offset >> HISTOGRAM_BLOCK_SHIFT;
-        let lane: usize = slot_offset & HISTOGRAM_BLOCK_MASK;
-        while mask != 0 {
-            let shard_idx: usize = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            total = total.wrapping_add(
-                shard_blocks[shard_idx * stride + block_off].slots[lane].load(Ordering::Relaxed),
-            );
-        }
-        total
-    }
-
     /// Records a single floating-point observation without locks or cross-core contention.
     ///
     /// # Arguments
@@ -338,37 +295,94 @@ impl Histogram {
         total
     }
 
-    /// Appends Prometheus cumulative `_bucket`, `_sum`, and `_count` lines using pre-formatted prefixes.
+    /// Appends Prometheus cumulative `_bucket`, `_sum`, and `_count` lines from a contiguous template buffer.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Pre-formatted `# HELP` and `# TYPE` header.
-    /// - `&[String]` - Pre-formatted finite bucket line prefixes matching `bounds`.
-    /// - `&str` - Pre-formatted `+Inf` bucket line prefix.
-    /// - `&str` - Pre-formatted `_sum ` line prefix.
-    /// - `&str` - Pre-formatted `_count ` line prefix.
+    /// - `&str` - Contiguous Prometheus template string.
+    /// - `&[usize]` - Segment boundary offsets (`finite_buckets + 4` entries).
+    /// - `usize` - Upper-bound byte reservation for this histogram.
     /// - `&mut String` - Destination Prometheus exposition buffer.
     #[inline]
-    pub(crate) fn write_prometheus_preformatted(
+    pub(crate) fn write_prometheus_template(
         &self,
-        header: &str,
-        bucket_prefixes: &[String],
-        inf_prefix: &str,
-        sum_prefix: &str,
-        count_prefix: &str,
+        tpl: &str,
+        off: &[usize],
+        est_bytes: usize,
         out: &mut String,
     ) {
-        out.push_str(header);
+        let Self {
+            active_shard_mask,
+            shard_stride_blocks,
+            shard_blocks,
+            ..
+        } = self;
+        let finite_count: usize = off.len() - 4;
+        let total_slots: usize = finite_count + 1;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
+        let stride: usize = *shard_stride_blocks;
+        let mut stack_buckets: [u64; HISTOGRAM_STACK_BUCKETS] = [0; HISTOGRAM_STACK_BUCKETS];
+        let mut heap_buckets: Vec<u64> = if total_slots > HISTOGRAM_STACK_BUCKETS {
+            vec![0; total_slots]
+        } else {
+            Vec::new()
+        };
+        let bucket_totals: &mut [u64] = if total_slots <= HISTOGRAM_STACK_BUCKETS {
+            &mut stack_buckets[..total_slots]
+        } else {
+            heap_buckets.as_mut_slice()
+        };
+        let mut sum_total: f64 = 0.0;
+        if stride == 1 {
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let slots: &[AtomicU64; HISTOGRAM_BLOCK_SLOTS] = &shard_blocks[shard_idx].slots;
+                sum_total += f64::from_bits(slots[0].load(Ordering::Relaxed));
+                let mut b: usize = 0;
+                while b < total_slots {
+                    bucket_totals[b] =
+                        bucket_totals[b].wrapping_add(slots[b + 1].load(Ordering::Relaxed));
+                    b += 1;
+                }
+            }
+        } else {
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let base: usize = shard_idx * stride;
+                sum_total += f64::from_bits(shard_blocks[base].slots[0].load(Ordering::Relaxed));
+                let mut b: usize = 0;
+                while b < total_slots {
+                    let slot_offset: usize = b + 1;
+                    let block_idx: usize = base + (slot_offset >> HISTOGRAM_BLOCK_SHIFT);
+                    let lane: usize = slot_offset & HISTOGRAM_BLOCK_MASK;
+                    bucket_totals[b] = bucket_totals[b]
+                        .wrapping_add(shard_blocks[block_idx].slots[lane].load(Ordering::Relaxed));
+                    b += 1;
+                }
+            }
+        }
+        let tpl_b: &[u8] = tpl.as_bytes();
+        let vec: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if vec.capacity() - vec.len() < est_bytes {
+            vec.reserve(est_bytes);
+        }
+        let mut cursor: *mut u8 = unsafe { vec.as_mut_ptr().add(vec.len()) };
         let mut cumulative: u64 = 0;
         let mut num_buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] =
             [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
         let mut num_start: usize = INT_STACK_BUF_LEN;
         let mut formatted_val: u64 = 0;
-        for (bucket_idx, bucket_prefix) in bucket_prefixes.iter().enumerate() {
-            cumulative = cumulative.wrapping_add(self.load_bucket_total(bucket_idx));
-            out.push_str(bucket_prefix);
+        let mut bucket_idx: usize = 0;
+        while bucket_idx < finite_count {
+            cumulative = cumulative.wrapping_add(bucket_totals[bucket_idx]);
+            cursor =
+                unsafe { write_bytes_raw(cursor, &tpl_b[off[bucket_idx]..off[bucket_idx + 1]]) };
             if cumulative < 100 {
-                out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
+                cursor = unsafe {
+                    write_bytes_raw(cursor, PROM_DEC_0_99_NL[cumulative as usize].as_bytes())
+                };
             } else {
                 if cumulative != formatted_val {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
@@ -380,18 +394,32 @@ impl Histogram {
                         INT_STACK_BUF_LEN - num_start,
                     )
                 };
-                out.push_str(unsafe { from_utf8_unchecked(formatted) });
+                cursor = unsafe { write_bytes_raw(cursor, formatted) };
             }
+            bucket_idx += 1;
         }
-        let total: u64 = cumulative.wrapping_add(self.load_bucket_total(bucket_prefixes.len()));
-        out.push_str(inf_prefix);
+        let total: u64 = cumulative.wrapping_add(bucket_totals[finite_count]);
+        cursor =
+            unsafe { write_bytes_raw(cursor, &tpl_b[off[finite_count]..off[finite_count + 1]]) };
+        let sum_seg: &[u8] = &tpl_b[off[finite_count + 1]..off[finite_count + 2]];
+        let count_seg: &[u8] = &tpl_b[off[finite_count + 2]..off[finite_count + 3]];
         if total < 100 {
-            let total_str: &str = PROM_DEC_0_99_NL[total as usize];
-            out.push_str(total_str);
-            out.push_str(sum_prefix);
-            push_f64_nl(self.sum(), out);
-            out.push_str(count_prefix);
-            out.push_str(total_str);
+            let total_bytes: &[u8] = PROM_DEC_0_99_NL[total as usize].as_bytes();
+            cursor = unsafe { write_bytes_raw(cursor, total_bytes) };
+            cursor = unsafe { write_bytes_raw(cursor, sum_seg) };
+            let new_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
+            unsafe {
+                vec.set_len(new_len);
+            }
+            push_f64_nl(sum_total, out);
+            let vec_t: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+            let mut cur_t: *mut u8 = unsafe { vec_t.as_mut_ptr().add(vec_t.len()) };
+            cur_t = unsafe { write_bytes_raw(cur_t, count_seg) };
+            cur_t = unsafe { write_bytes_raw(cur_t, total_bytes) };
+            let fin_len: usize = unsafe { cur_t.offset_from(vec_t.as_ptr()) as usize };
+            unsafe {
+                vec_t.set_len(fin_len);
+            }
         } else {
             if total != formatted_val {
                 num_start = format_u64_nl_into(total, &mut num_buf);
@@ -402,12 +430,21 @@ impl Histogram {
                     INT_STACK_BUF_LEN - num_start,
                 )
             };
-            let text: &str = unsafe { from_utf8_unchecked(formatted) };
-            out.push_str(text);
-            out.push_str(sum_prefix);
-            push_f64_nl(self.sum(), out);
-            out.push_str(count_prefix);
-            out.push_str(text);
+            cursor = unsafe { write_bytes_raw(cursor, formatted) };
+            cursor = unsafe { write_bytes_raw(cursor, sum_seg) };
+            let new_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
+            unsafe {
+                vec.set_len(new_len);
+            }
+            push_f64_nl(sum_total, out);
+            let vec_t: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+            let mut cur_t: *mut u8 = unsafe { vec_t.as_mut_ptr().add(vec_t.len()) };
+            cur_t = unsafe { write_bytes_raw(cur_t, count_seg) };
+            cur_t = unsafe { write_bytes_raw(cur_t, formatted) };
+            let fin_len: usize = unsafe { cur_t.offset_from(vec_t.as_ptr()) as usize };
+            unsafe {
+                vec_t.set_len(fin_len);
+            }
         }
     }
 }
@@ -583,8 +620,7 @@ impl MetricsRegistry {
         let _: fmt::Result = write!(prom_template, "{dur_name}_count ");
         seg_idx += 1;
         prom_offsets[seg_idx] = prom_template.len();
-        let builtin_est_bytes: usize =
-            prom_template.len() + PROM_BUILTIN_SEGMENT_COUNT * PROM_EST_DIGITS_PER_LINE + 8;
+        let builtin_est_bytes: usize = prom_template.len() + PROM_BUILTIN_NUMS_MAX_BYTES;
         let builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| BuiltinMetricsShard::new()));
         Self {
@@ -720,36 +756,40 @@ impl MetricsRegistry {
             let entry: &mut RegisteredHistogram =
                 write_map.entry(key.clone()).or_insert_with(|| {
                     let help_str: String = help.into();
-                    let prom_header: String =
-                        format!("# HELP {key} {help_str}\n# TYPE {key} histogram\n");
-                    let prom_bucket_prefixes: Box<[String]> = metric
-                        .bound_labels
-                        .iter()
-                        .map(|label: &String| format!("{key}_bucket{{le=\"{label}\"}} "))
-                        .collect::<Vec<String>>()
-                        .into_boxed_slice();
-                    let prom_inf_prefix: String = format!("{key}_bucket{{le=\"+Inf\"}} ");
-                    let prom_sum_prefix: String = format!("{key}_sum ");
-                    let prom_count_prefix: String = format!("{key}_count ");
-                    let mut est: usize = prom_header.len()
-                        + prom_inf_prefix.len()
-                        + PROM_EST_DIGITS_PER_LINE
-                        + prom_sum_prefix.len()
-                        + PROM_EST_DIGITS_PER_LINE
-                        + 8
-                        + prom_count_prefix.len()
-                        + PROM_EST_DIGITS_PER_LINE;
-                    for bucket_prefix in prom_bucket_prefixes.iter() {
-                        est += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
+                    let finite_n: usize = metric.bound_labels.len();
+                    let mut tpl: String =
+                        String::with_capacity(help_str.len() + (finite_n + 4) * (key.len() + 32));
+                    let mut offs: Vec<usize> = Vec::with_capacity(finite_n + 4);
+                    offs.push(0);
+                    let _: fmt::Result =
+                        write!(tpl, "# HELP {key} {help_str}\n# TYPE {key} histogram\n");
+                    if let Some((first, rest)) = metric.bound_labels.split_first() {
+                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"{first}\"}} ");
+                        offs.push(tpl.len());
+                        for label in rest {
+                            let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"{label}\"}} ");
+                            offs.push(tpl.len());
+                        }
+                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"+Inf\"}} ");
+                        offs.push(tpl.len());
+                    } else {
+                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"+Inf\"}} ");
+                        offs.push(tpl.len());
                     }
+                    let _: fmt::Result = write!(tpl, "{key}_sum ");
+                    offs.push(tpl.len());
+                    let _: fmt::Result = write!(tpl, "{key}_count ");
+                    offs.push(tpl.len());
+                    let tpl_len: usize = tpl.len();
+                    let est_bytes: usize = tpl_len + finite_n * 12 + 48;
                     inner.custom_histogram_count.fetch_add(1, Ordering::Release);
-                    inner.custom_est_bytes.fetch_add(est, Ordering::Relaxed);
+                    inner
+                        .custom_est_bytes
+                        .fetch_add(est_bytes, Ordering::Relaxed);
                     RegisteredHistogram {
-                        prom_header,
-                        prom_bucket_prefixes,
-                        prom_inf_prefix,
-                        prom_sum_prefix,
-                        prom_count_prefix,
+                        prom_template: tpl.into_boxed_str(),
+                        prom_offsets: offs.into_boxed_slice(),
+                        est_bytes: tpl_len + finite_n * 24 + 96,
                         metric: Arc::clone(&metric),
                     }
                 });
@@ -788,14 +828,7 @@ impl MetricsRegistry {
         mark_shard_active(&inner.active_shard_mask, idx);
         let shard: &BuiltinMetricsShard = &inner.builtin_shards[idx];
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
-        let class_idx: usize = match status_code / 100 {
-            2 => 1,
-            4 => 3,
-            3 => 2,
-            5 => 4,
-            1 => 0,
-            _ => 5,
-        };
+        let class_idx: usize = status_code_class_idx(status_code);
         shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
         shard
             .response_bytes_total
@@ -830,14 +863,7 @@ impl MetricsRegistry {
         mark_shard_active(&inner.active_shard_mask, idx);
         let shard: &BuiltinMetricsShard = &inner.builtin_shards[idx];
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
-        let class_idx: usize = match status_code / 100 {
-            2 => 1,
-            4 => 3,
-            3 => 2,
-            5 => 4,
-            1 => 0,
-            _ => 5,
-        };
+        let class_idx: usize = status_code_class_idx(status_code);
         shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
         shard
             .response_bytes_total
@@ -943,26 +969,37 @@ impl MetricsRegistry {
             dur_count_total = dur_count_total.wrapping_add(count);
         }
         let extra_bits: u64 = inner.duration_extra_sum_bits.load(Ordering::Relaxed);
-        let tpl: &str = &inner.prom_template;
+        let tpl: &[u8] = inner.prom_template.as_bytes();
         let off: &[usize; PROM_BUILTIN_SEGMENT_COUNT + 1] = &inner.prom_offsets;
-        for (idx, count) in status_totals.iter().enumerate() {
-            out.push_str(&tpl[off[idx]..off[idx + 1]]);
-            push_u64_nl(*count, out);
+        let est_reserve: usize = tpl.len() + 23 * 24 + 48;
+        let vec: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if vec.capacity() - vec.len() < est_reserve {
+            vec.reserve(est_reserve);
         }
-        out.push_str(&tpl[off[6]..off[7]]);
-        push_i64_nl(in_flight_total, out);
-        out.push_str(&tpl[off[7]..off[8]]);
-        push_u64_nl(resp_bytes_total, out);
+        let mut cursor: *mut u8 = unsafe { vec.as_mut_ptr().add(vec.len()) };
+        let mut idx: usize = 0;
+        while idx < 6 {
+            cursor = unsafe { write_bytes_raw(cursor, &tpl[off[idx]..off[idx + 1]]) };
+            cursor = unsafe { write_u64_nl_raw(cursor, status_totals[idx]) };
+            idx += 1;
+        }
+        cursor = unsafe { write_bytes_raw(cursor, &tpl[off[6]..off[7]]) };
+        cursor = unsafe { write_i64_nl_raw(cursor, in_flight_total) };
+        cursor = unsafe { write_bytes_raw(cursor, &tpl[off[7]..off[8]]) };
+        cursor = unsafe { write_u64_nl_raw(cursor, resp_bytes_total) };
         let mut cumulative: u64 = 0;
         let mut num_buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] =
             [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
         let mut num_start: usize = INT_STACK_BUF_LEN;
         let mut formatted_val: u64 = 0;
-        for (idx, bucket_count) in bucket_totals.iter().enumerate() {
-            cumulative = cumulative.wrapping_add(*bucket_count);
-            out.push_str(&tpl[off[8 + idx]..off[9 + idx]]);
+        let mut b_idx: usize = 0;
+        while b_idx < 12 {
+            cumulative = cumulative.wrapping_add(bucket_totals[b_idx]);
+            cursor = unsafe { write_bytes_raw(cursor, &tpl[off[8 + b_idx]..off[9 + b_idx]]) };
             if cumulative < 100 {
-                out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
+                cursor = unsafe {
+                    write_bytes_raw(cursor, PROM_DEC_0_99_NL[cumulative as usize].as_bytes())
+                };
             } else {
                 if cumulative != formatted_val {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
@@ -974,17 +1011,30 @@ impl MetricsRegistry {
                         INT_STACK_BUF_LEN - num_start,
                     )
                 };
-                out.push_str(unsafe { from_utf8_unchecked(formatted) });
+                cursor = unsafe { write_bytes_raw(cursor, formatted) };
             }
+            b_idx += 1;
         }
-        out.push_str(&tpl[off[20]..off[21]]);
+        cursor = unsafe { write_bytes_raw(cursor, &tpl[off[20]..off[21]]) };
         if dur_count_total < 100 {
             let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
-            out.push_str(total_str);
-            out.push_str(&tpl[off[21]..off[22]]);
+            cursor = unsafe { write_bytes_raw(cursor, total_str.as_bytes()) };
+            cursor = unsafe { write_bytes_raw(cursor, &tpl[off[21]..off[22]]) };
+            let new_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
+            unsafe {
+                vec.set_len(new_len);
+            }
             push_duration_sum_nl(dur_nanos_total, extra_bits, out);
-            out.push_str(&tpl[off[22]..off[23]]);
-            out.push_str(total_str);
+            let vec_tail: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+            let tail_seg: &[u8] = &tpl[off[22]..off[23]];
+            vec_tail.reserve(tail_seg.len() + total_str.len());
+            let mut tail_cur: *mut u8 = unsafe { vec_tail.as_mut_ptr().add(vec_tail.len()) };
+            tail_cur = unsafe { write_bytes_raw(tail_cur, tail_seg) };
+            tail_cur = unsafe { write_bytes_raw(tail_cur, total_str.as_bytes()) };
+            let final_len: usize = unsafe { tail_cur.offset_from(vec_tail.as_ptr()) as usize };
+            unsafe {
+                vec_tail.set_len(final_len);
+            }
         } else {
             if dur_count_total != formatted_val {
                 num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
@@ -995,12 +1045,23 @@ impl MetricsRegistry {
                     INT_STACK_BUF_LEN - num_start,
                 )
             };
-            let text: &str = unsafe { from_utf8_unchecked(formatted) };
-            out.push_str(text);
-            out.push_str(&tpl[off[21]..off[22]]);
+            cursor = unsafe { write_bytes_raw(cursor, formatted) };
+            cursor = unsafe { write_bytes_raw(cursor, &tpl[off[21]..off[22]]) };
+            let new_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
+            unsafe {
+                vec.set_len(new_len);
+            }
             push_duration_sum_nl(dur_nanos_total, extra_bits, out);
-            out.push_str(&tpl[off[22]..off[23]]);
-            out.push_str(text);
+            let vec_tail: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+            let tail_seg: &[u8] = &tpl[off[22]..off[23]];
+            vec_tail.reserve(tail_seg.len() + formatted.len());
+            let mut tail_cur: *mut u8 = unsafe { vec_tail.as_mut_ptr().add(vec_tail.len()) };
+            tail_cur = unsafe { write_bytes_raw(tail_cur, tail_seg) };
+            tail_cur = unsafe { write_bytes_raw(tail_cur, formatted) };
+            let final_len: usize = unsafe { tail_cur.offset_from(vec_tail.as_ptr()) as usize };
+            unsafe {
+                vec_tail.set_len(final_len);
+            }
         }
         if inner.custom_counter_count.load(Ordering::Acquire) != 0
             && let Ok(counters) = inner.custom_counters.read()
@@ -1022,12 +1083,10 @@ impl MetricsRegistry {
             && let Ok(histograms) = inner.custom_histograms.read()
         {
             for entry in histograms.values() {
-                entry.metric.write_prometheus_preformatted(
-                    &entry.prom_header,
-                    &entry.prom_bucket_prefixes,
-                    &entry.prom_inf_prefix,
-                    &entry.prom_sum_prefix,
-                    &entry.prom_count_prefix,
+                entry.metric.write_prometheus_template(
+                    &entry.prom_template,
+                    &entry.prom_offsets,
+                    entry.est_bytes,
                     out,
                 );
             }

@@ -266,14 +266,14 @@ impl CidrTable {
                 } else {
                     V4CidrIndex::Single { lo, hi }
                 }
-            } else if v4_raw.len() <= CIDR_INLINE_LIMIT {
-                let mut items: [(u32, u32); CIDR_INLINE_LIMIT] = [(0, 0); CIDR_INLINE_LIMIT];
-                let count: usize = v4_raw.len();
-                items[..count].copy_from_slice(&v4_raw);
-                V4CidrIndex::Inline {
-                    len: count as u8,
-                    items,
+            } else if v4_raw.len() <= CIDR_V4_INLINE_LIMIT {
+                let mut los: [u32; CIDR_V4_INLINE_LIMIT] = [u32::MAX; CIDR_V4_INLINE_LIMIT];
+                let mut his: [u32; CIDR_V4_INLINE_LIMIT] = [0; CIDR_V4_INLINE_LIMIT];
+                for (i, &(lo, hi)) in v4_raw.iter().enumerate() {
+                    los[i] = lo;
+                    his[i] = hi;
                 }
+                V4CidrIndex::Inline { los, his }
             } else {
                 let mut full_slash8: [u64; 4] = [0u64; 4];
                 let mut offsets: Box<[u32; CIDR_OFFSET_LEN]> = Box::new([0u32; CIDR_OFFSET_LEN]);
@@ -436,22 +436,7 @@ impl CidrTable {
             V4CidrIndex::Empty => false,
             V4CidrIndex::Any => true,
             V4CidrIndex::Single { lo, hi } => u32::from(ip).wrapping_sub(*lo) <= *hi - *lo,
-            V4CidrIndex::Inline { len, items } => {
-                let bits: u32 = u32::from(ip);
-                let count: usize = *len as usize;
-                let mut i: usize = 0;
-                while i < count {
-                    let (lo, hi): (u32, u32) = items[i];
-                    if bits < lo {
-                        return false;
-                    }
-                    if bits <= hi {
-                        return true;
-                    }
-                    i += 1;
-                }
-                false
-            }
+            V4CidrIndex::Inline { los, his } => inline_v4_contains_simd(los, his, u32::from(ip)),
             V4CidrIndex::Radix(csr) => {
                 let bits: u32 = u32::from(ip);
                 let bucket: usize = (bits >> 24) as usize;
@@ -735,19 +720,28 @@ impl CompiledIpFilter {
             .collect();
         unique_exempt.sort_unstable();
         unique_exempt.dedup();
-        let mut exempt_first_mask: u64 = 0;
+        let mut exempt_first_mask: [u64; 4] = [0u64; 4];
         let mut min_exempt_len: usize = usize::MAX;
         let mut max_exempt_len: usize = 0;
+        let mut has_root_exact: bool = false;
         for path in &unique_exempt {
             let pb: &[u8] = path.as_bytes();
-            if pb.len() < min_exempt_len {
-                min_exempt_len = pb.len();
+            if pb.len() == 1 && pb[0] == ASCII_SLASH {
+                has_root_exact = true;
+            } else if pb.len() >= 2 {
+                if pb.len() < min_exempt_len {
+                    min_exempt_len = pb.len();
+                }
+                if pb.len() > max_exempt_len {
+                    max_exempt_len = pb.len();
+                }
             }
-            if pb.len() > max_exempt_len {
-                max_exempt_len = pb.len();
-            }
+        }
+        for path in &unique_exempt {
+            let pb: &[u8] = path.as_bytes();
             if pb.len() >= 2 {
-                exempt_first_mask |= mask64_bit(pb[1]);
+                let bit: usize = path_mix_bit(pb, min_exempt_len);
+                exempt_first_mask[bit >> 6] |= 1u64 << (bit & 63);
             }
         }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
@@ -768,16 +762,22 @@ impl CompiledIpFilter {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
-        let mut prefix_first_mask: u64 = 0;
+        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
         let mut has_root_prefix: bool = false;
         let mut min_prefix_len: usize = usize::MAX;
         for prefix in exempt_prefixes.iter() {
             let pb: &[u8] = prefix.as_bytes();
-            min_prefix_len = min_prefix_len.min(pb.len());
             if pb.len() == 1 {
                 has_root_prefix = true;
-            } else {
-                prefix_first_mask |= mask64_bit(pb[1]);
+            } else if pb.len() < min_prefix_len {
+                min_prefix_len = pb.len();
+            }
+        }
+        for prefix in exempt_prefixes.iter() {
+            let pb: &[u8] = prefix.as_bytes();
+            if pb.len() >= 2 {
+                let bit: usize = path_mix_bit(pb, min_prefix_len);
+                prefix_first_mask[bit >> 6] |= 1u64 << (bit & 63);
             }
         }
         let has_exemptions: bool =
@@ -794,6 +794,7 @@ impl CompiledIpFilter {
         Self {
             has_exemptions,
             has_root_prefix,
+            has_root_exact,
             trust_forwarded_header,
             trust_x_real_ip,
             max_trusted_hops,
@@ -857,6 +858,7 @@ impl CompiledIpFilter {
             exempt_prefixes,
             prefix_first_mask,
             has_root_prefix,
+            has_root_exact,
             min_prefix_len,
             has_exemptions,
             ..
@@ -864,30 +866,37 @@ impl CompiledIpFilter {
         if !*has_exemptions {
             return false;
         }
+        if *has_root_prefix {
+            return true;
+        }
         let pb: &[u8] = path.as_bytes();
         let plen: usize = pb.len();
-        if plen >= *min_exempt_len
-            && plen <= *max_exempt_len
-            && (plen < 2 || (*exempt_first_mask & mask64_bit(pb[1])) != 0)
-        {
-            if let Some(set) = exempt_set {
-                if set.contains(path) {
-                    return true;
-                }
-            } else {
-                for exact in exempt_small.iter() {
-                    if exact.len() == plen && exact.as_bytes() == pb {
+        if *has_root_exact && plen == 1 && pb[0] == ASCII_SLASH {
+            return true;
+        }
+        if plen >= *min_exempt_len && plen <= *max_exempt_len {
+            let bit: usize = path_mix_bit(pb, *min_exempt_len);
+            if (exempt_first_mask[bit >> 6] & (1u64 << (bit & 63))) != 0 {
+                if let Some(set) = exempt_set {
+                    if set.contains(path) {
                         return true;
+                    }
+                } else {
+                    for exact in exempt_small.iter() {
+                        if exact.len() == plen && exact.as_bytes() == pb {
+                            return true;
+                        }
                     }
                 }
             }
         }
-        if plen >= *min_prefix_len
-            && (*has_root_prefix || (*prefix_first_mask & mask64_bit(pb[1])) != 0)
-        {
-            for prefix in exempt_prefixes.iter() {
-                if path_matches_prefix(path, prefix) {
-                    return true;
+        if plen >= *min_prefix_len {
+            let bit: usize = path_mix_bit(pb, *min_prefix_len);
+            if (prefix_first_mask[bit >> 6] & (1u64 << (bit & 63))) != 0 {
+                for prefix in exempt_prefixes.iter() {
+                    if path_matches_prefix(path, prefix) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1041,24 +1050,31 @@ impl CompiledIpFilter {
         attrs.insert(ATTR_CLIENT_IP_MAP_KEY.to_owned(), Arc::new(resolved));
     }
 
-    /// Records a synchronous IP rejection decision in `ctx` so async `handle` skips re-evaluation.
+    /// Records a synchronous IP rejection decision in `ctx` reusing any existing keep-alive slot in place.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active request context.
     #[inline(always)]
     pub(crate) fn mark_rejected(ctx: &mut Context) {
-        let marker: ArcAnySendSync =
-            Arc::clone(IP_FILTER_REJECTED_MARKER.get_or_init(|| Arc::new(true)));
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if let Some(slot) = find_attr_slot_mut(attrs, ATTR_IP_FILTER_REJECT_MAP_KEY) {
-            *slot = marker;
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(state) = any_mut.downcast_mut::<IpFilterRejectSlot>()
+            {
+                state.rejected = true;
+                return;
+            }
+            *slot = Arc::new(IpFilterRejectSlot { rejected: true });
             return;
         }
-        attrs.insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), marker);
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(),
+            Arc::new(IpFilterRejectSlot { rejected: true }),
+        );
     }
 
-    /// Pops a previously recorded synchronous IP rejection marker from `ctx`, if present.
+    /// Consumes a previously recorded synchronous IP rejection marker from `ctx` without dropping the slot.
     ///
     /// # Arguments
     ///
@@ -1069,12 +1085,16 @@ impl CompiledIpFilter {
     /// - `bool` - `true` when `try_handle_sync` already rejected this request.
     #[inline(always)]
     pub(crate) fn take_rejected(ctx: &mut Context) -> bool {
-        if ctx.get_attributes().is_empty() {
-            return false;
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_IP_FILTER_REJECT_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(state) = any_mut.downcast_mut::<IpFilterRejectSlot>()
+            && state.rejected
+        {
+            state.rejected = false;
+            return true;
         }
-        ctx.get_mut_attributes()
-            .remove(ATTR_IP_FILTER_REJECT_MAP_KEY)
-            .is_some()
+        false
     }
 
     /// Resolves `ClientIp`, stores it in `ctx` under [`ATTR_CLIENT_IP`], and enforces allow/deny rules.

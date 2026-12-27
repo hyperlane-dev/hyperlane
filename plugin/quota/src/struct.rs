@@ -193,11 +193,19 @@ pub(crate) struct QuotaSlot {
     pub(crate) last_seen_ms: AtomicU64,
 }
 
+/// Hybrid small-slice / hash-map shard table eliminating redundant `XxHash3_64` probing on sparse shards.
+pub(crate) struct QuotaShardTable {
+    /// Contiguous key-slot pairs used while `len <= QUOTA_SHARD_SMALL_LIMIT`.
+    pub(crate) small: Vec<(String, Arc<QuotaSlot>)>,
+    /// Promoted hash map used once a shard holds more than [`QUOTA_SHARD_SMALL_LIMIT`] keys.
+    pub(crate) large: Option<HashMapXxHash3_64<String, Arc<QuotaSlot>>>,
+}
+
 /// Cache-line-isolated shard inside the 64-way quota store.
 #[repr(align(128))]
 pub(crate) struct QuotaShard {
-    /// Read-mostly per-shard key map.
-    pub(crate) map: RwLock<HashMapXxHash3_64<String, Arc<QuotaSlot>>>,
+    /// Read-mostly per-shard key table.
+    pub(crate) map: RwLock<QuotaShardTable>,
 }
 
 /// Cache-line-isolated atomic key counter.
@@ -291,8 +299,12 @@ pub(crate) struct CompiledQuota {
     pub(crate) exact_min_len: usize,
     /// Whether a root `"/"` exact route is configured.
     pub(crate) has_root_exact: bool,
-    /// Longest-first sorted segment-bounded prefix route cost list.
+    /// Longest-first sorted segment-bounded prefix route cost list (or CSR-bucketed when `prefix_csr_offsets` is `Some`).
     pub(crate) prefix_routes: Box<[CompiledRouteCost]>,
+    /// Optional 256-bucket CSR boundary offsets partitioning non-root `prefix_routes` by `prefix[1]`.
+    pub(crate) prefix_csr_offsets: Option<Box<[u16; QUOTA_PREFIX_CSR_OFFSETS_LEN]>>,
+    /// Root `"/"` prefix route cost rules evaluated after CSR-bucketed rules when `prefix_csr_offsets` is `Some`.
+    pub(crate) root_prefix_routes: Box<[CompiledRouteCost]>,
     /// 256-bit mixed prefilter mask over non-root prefix routes.
     pub(crate) prefix_first_mask: [u64; 4],
     /// Minimum normalized byte length across non-root prefix routes.

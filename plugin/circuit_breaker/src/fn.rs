@@ -205,6 +205,20 @@ pub(crate) fn take_rejected_slot(ctx: &mut Context) -> Option<usize> {
     None
 }
 
+/// Marks `stripe_idx` active in `mask` using a read-only fast path avoiding shared cache-line writes.
+///
+/// # Arguments
+///
+/// - `&AtomicU64` - Shared active-stripe bitmask.
+/// - `usize` - Stripe index in `0..64`.
+#[inline(always)]
+pub(crate) fn mark_stripe_active(mask: &AtomicU64, stripe_idx: usize) {
+    let bit: u64 = 1u64 << stripe_idx;
+    if (mask.load(Ordering::Relaxed) & bit) == 0 {
+        let _: u64 = mask.fetch_or(bit, Ordering::Release);
+    }
+}
+
 /// Default failure predicate treating HTTP `5xx` status codes (`>= 500`) as circuit failures.
 ///
 /// # Arguments

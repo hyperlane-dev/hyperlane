@@ -499,6 +499,7 @@ jobs:
             "hyperlane-plugin-cache"
             "hyperlane-plugin-cache-status"
             "hyperlane-plugin-canary"
+            "hyperlane-plugin-canary-header"
             "hyperlane-plugin-chaos"
             "hyperlane-plugin-circuit-breaker"
             "hyperlane-plugin-clear-site-data"

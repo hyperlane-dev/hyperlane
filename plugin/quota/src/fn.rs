@@ -10,7 +10,7 @@ pub(crate) fn current_quota_stripe() -> usize {
     QUOTA_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Hashes a partition key onto one of 64 cache-line-isolated quota shards using 8-byte word mixing.
+/// Hashes a partition key onto one of 64 cache-line-isolated quota shards using overlapping 8-byte word mixing.
 ///
 /// # Arguments
 ///
@@ -22,19 +22,30 @@ pub(crate) fn current_quota_stripe() -> usize {
 #[inline(always)]
 pub(crate) fn quota_shard_idx(key: &str) -> usize {
     let bytes: &[u8] = key.as_bytes();
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    let mut hash: u64 = QUOTA_FNV_OFFSET ^ (bytes.len() as u64);
-    for chunk in chunks {
-        hash = (hash ^ u64::from_ne_bytes(*chunk)).wrapping_mul(QUOTA_FNV_PRIME);
-    }
-    if !rem.is_empty() {
+    let len: usize = bytes.len();
+    let mut hash: u64 = QUOTA_FNV_OFFSET ^ (len as u64);
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut idx: usize = 0;
+        // SAFETY: `idx + 8 < len` and `len - 8` stays inside `bytes`.
+        unsafe {
+            while idx + 8 < len {
+                let word: u64 = ptr.add(idx).cast::<u64>().read_unaligned();
+                hash = (hash ^ word).wrapping_mul(QUOTA_FNV_PRIME);
+                idx += 8;
+            }
+            let tail: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
+            hash = (hash ^ tail).wrapping_mul(QUOTA_FNV_PRIME);
+        }
+    } else if len > 0 {
         let mut tail: u64 = 0;
-        for &byte in rem {
+        for &byte in bytes {
             tail = (tail << 8) | u64::from(byte);
         }
         hash = (hash ^ tail).wrapping_mul(QUOTA_FNV_PRIME);
     }
-    ((hash ^ (hash >> 32)) as usize) & (QUOTA_SHARD_COUNT - 1)
+    let av: u64 = (hash ^ (hash >> 33)).wrapping_mul(QUOTA_FNV_PRIME);
+    ((av ^ (av >> 32)) as usize) & (QUOTA_SHARD_COUNT - 1)
 }
 
 /// Maps a Hyperlane [`Method`] onto its compact quota method bitmask.
@@ -148,6 +159,9 @@ pub(crate) fn div_ceil_1000_fast(ms: u64) -> u64 {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_u64_uninit(mut value: u64, buf: &mut [MaybeUninit<u8>; 20]) -> &str {
+    if value < 100 {
+        return QUOTA_DEC_0_99[value as usize];
+    }
     let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = 20;
     unsafe {
@@ -390,6 +404,26 @@ pub(crate) fn upsert_quota_headers_single_pass(
                 }
             }
         }
+        if !set_limit && !set_rem && !set_reset {
+            match warning {
+                Some(warn) if !set_warn => {
+                    response.set_headers_batch(&[
+                        (HEADER_X_QUOTA_LIMIT, limit),
+                        (HEADER_X_QUOTA_REMAINING, remaining),
+                        (HEADER_X_QUOTA_RESET, reset),
+                        (HEADER_X_QUOTA_WARNING, warn),
+                    ]);
+                }
+                _ => {
+                    response.set_headers_batch(&[
+                        (HEADER_X_QUOTA_LIMIT, limit),
+                        (HEADER_X_QUOTA_REMAINING, remaining),
+                        (HEADER_X_QUOTA_RESET, reset),
+                    ]);
+                }
+            }
+            return;
+        }
         if !set_limit {
             response.set_header(HEADER_X_QUOTA_LIMIT, limit);
         }
@@ -623,6 +657,99 @@ pub(crate) fn store_quota_state_in_place(
     meter_info: Option<(&str, usize)>,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT && !attrs.is_empty() {
+        let mut updated_decision: bool = false;
+        let mut updated_key: bool = meter_info.is_none();
+        let mut updated_plan: bool = meter_info.is_none();
+        for (k, slot) in attrs.iter_mut() {
+            let ks: &str = k.as_str();
+            if ks == ATTR_QUOTA_DECISION_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<QuotaDecision>()
+                {
+                    existing.outcome = summary.outcome;
+                    if existing.plan.as_str() != plan_name {
+                        existing.plan.clear();
+                        existing.plan.push_str(plan_name);
+                    }
+                    existing.cost = summary.cost;
+                    existing.limit = summary.limit;
+                    existing.used = summary.used;
+                    existing.remaining = summary.remaining;
+                    existing.reset_after_secs = summary.reset_after_secs;
+                    existing.retry_after_secs = summary.retry_after_secs;
+                } else {
+                    *slot = Arc::new(QuotaDecision {
+                        outcome: summary.outcome,
+                        plan: plan_name.to_owned(),
+                        cost: summary.cost,
+                        limit: summary.limit,
+                        used: summary.used,
+                        remaining: summary.remaining,
+                        reset_after_secs: summary.reset_after_secs,
+                        retry_after_secs: summary.retry_after_secs,
+                    });
+                }
+                updated_decision = true;
+            } else if let Some((mkey, _)) = meter_info
+                && ks == ATTR_QUOTA_RESOLVED_KEY_MAP_KEY
+            {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing_key) = any_mut.downcast_mut::<String>()
+                {
+                    if existing_key.as_str() != mkey {
+                        existing_key.clear();
+                        existing_key.push_str(mkey);
+                    }
+                } else {
+                    *slot = Arc::new(mkey.to_owned());
+                }
+                updated_key = true;
+            } else if let Some((_, pidx)) = meter_info
+                && ks == ATTR_QUOTA_PLAN_IDX_MAP_KEY
+            {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing_idx) = any_mut.downcast_mut::<usize>()
+                {
+                    *existing_idx = pidx;
+                } else {
+                    *slot = Arc::new(pidx);
+                }
+                updated_plan = true;
+            }
+            if updated_decision && updated_key && updated_plan {
+                return;
+            }
+        }
+        if !updated_decision {
+            let _: Option<ArcAnySendSync> = attrs.insert(
+                ATTR_QUOTA_DECISION_MAP_KEY.to_owned(),
+                Arc::new(QuotaDecision {
+                    outcome: summary.outcome,
+                    plan: plan_name.to_owned(),
+                    cost: summary.cost,
+                    limit: summary.limit,
+                    used: summary.used,
+                    remaining: summary.remaining,
+                    reset_after_secs: summary.reset_after_secs,
+                    retry_after_secs: summary.retry_after_secs,
+                }),
+            );
+        }
+        if let Some((mkey, pidx)) = meter_info {
+            if !updated_key {
+                let _: Option<ArcAnySendSync> = attrs.insert(
+                    ATTR_QUOTA_RESOLVED_KEY_MAP_KEY.to_owned(),
+                    Arc::new(mkey.to_owned()),
+                );
+            }
+            if !updated_plan {
+                let _: Option<ArcAnySendSync> =
+                    attrs.insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(pidx));
+            }
+        }
+        return;
+    }
     if let Some(slot) = find_attr_mut(attrs, ATTR_QUOTA_DECISION_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<QuotaDecision>()
@@ -696,6 +823,47 @@ pub(crate) fn store_quota_state_in_place(
                 attrs.insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(pidx));
         }
     }
+}
+
+/// Extracts `(resolved_key, plan_idx)` in a single pass over small attribute maps for response metering.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Active context attribute map.
+///
+/// # Returns
+///
+/// - `Option<(&'a str, usize)>` - Borrowed caller partition key and plan index when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_meter_attrs_single_pass<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+) -> Option<(&'a str, usize)> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut found_key: Option<&'a str> = None;
+        let mut found_plan: Option<usize> = None;
+        for (k, slot) in attrs.iter() {
+            let ks: &str = k.as_str();
+            if ks == ATTR_QUOTA_RESOLVED_KEY_MAP_KEY {
+                found_key = slot.downcast_ref::<String>().map(String::as_str);
+            } else if ks == ATTR_QUOTA_PLAN_IDX_MAP_KEY {
+                found_plan = slot.downcast_ref::<usize>().copied();
+            }
+        }
+        return found_key.map(|k: &'a str| (k, found_plan.unwrap_or(0)));
+    }
+    let key: &'a str = attrs
+        .get(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+        .map(String::as_str)?;
+    let plan_idx: usize = attrs
+        .get(ATTR_QUOTA_PLAN_IDX_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<usize>().copied())
+        .unwrap_or(0);
+    Some((key, plan_idx))
 }
 
 /// Stashes a pending quota `429` rejection in `ctx`, reusing any existing unique slot in place on keep-alive.

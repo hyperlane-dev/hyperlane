@@ -89,6 +89,12 @@ pub struct CidrTable {
     pub(crate) entry_count: usize,
 }
 
+/// Keep-alive reusable attribute slot staging a synchronous IP-filter rejection decision.
+pub(crate) struct IpFilterRejectSlot {
+    /// `true` when `try_handle_sync` rejected the request pending async wire flush.
+    pub(crate) rejected: bool,
+}
+
 /// Precompiled zero-allocation IP filter engine backing [`IpFilterPlugin`].
 #[derive(Clone, Debug)]
 pub struct CompiledIpFilter {
@@ -96,6 +102,8 @@ pub struct CompiledIpFilter {
     pub(crate) has_exemptions: bool,
     /// Whether a root `"/"` exempt prefix exists.
     pub(crate) has_root_prefix: bool,
+    /// Whether an exact root `"/"` exempt path exists.
+    pub(crate) has_root_exact: bool,
     /// Cached `trust_forwarded_header` flag avoiding cold `config` reads.
     pub(crate) trust_forwarded_header: bool,
     /// Cached `trust_x_real_ip` flag avoiding cold `config` reads.
@@ -108,15 +116,15 @@ pub struct CompiledIpFilter {
     pub(crate) denylist: CidrTable,
     /// Compiled CIDR allowlist (`is_empty()` means allow-all).
     pub(crate) allowlist: CidrTable,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exact exempt paths.
-    pub(crate) exempt_first_mask: u64,
-    /// Minimum byte length among exact exempt paths.
+    /// 256-bit 2-byte mixed prefilter mask over non-root exact exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Minimum byte length among non-root exact exempt paths.
     pub(crate) min_exempt_len: usize,
     /// Maximum byte length among exact exempt paths.
     pub(crate) max_exempt_len: usize,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
-    pub(crate) prefix_first_mask: u64,
-    /// Minimum byte length among exempt prefixes.
+    /// 256-bit 2-byte mixed prefilter mask over non-root exempt prefixes.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum byte length among non-root exempt prefixes.
     pub(crate) min_prefix_len: usize,
     /// Small inline exact exempt path list used when `len <= EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_small: Box<[String]>,

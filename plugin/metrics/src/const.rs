@@ -120,3 +120,9 @@ pub(crate) const METRICS_WIRE_POOL_MAX_CAP: usize = 64 * 1024;
 
 /// Leading ASCII space padding string written at the front of pooled scrape buffers.
 pub(crate) const METRICS_WIRE_RESERVE_PAD: &str = "                                                                                                                                                                     ";
+
+/// Maximum histogram bucket count aggregated on the stack without heap allocation.
+pub(crate) const HISTOGRAM_STACK_BUCKETS: usize = 32;
+
+/// Upper bound on formatted bytes appended for the 23 built-in Prometheus numeric values.
+pub(crate) const PROM_BUILTIN_NUMS_MAX_BYTES: usize = 23 * 12 + 32;

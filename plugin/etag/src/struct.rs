@@ -16,6 +16,12 @@ pub struct EtagConfig {
     pub(crate) enforce_if_match: bool,
 }
 
+/// Keep-alive reusable attribute slot tracking synchronous `If-Match` precondition rejections.
+pub(crate) struct IfMatchRejectSlot {
+    /// `true` when `try_handle_sync` staged a `412 Precondition Failed` rejection.
+    pub(crate) rejected: bool,
+}
+
 /// Precompiled ETag engine backing [`EtagRequestHook`] and [`EtagResponseHook`].
 pub struct EtagPlugin {
     /// Cached generated tag strength.
@@ -28,8 +34,10 @@ pub struct EtagPlugin {
     pub(crate) has_root_exempt: bool,
     /// Cached `If-Match` enforcement toggle.
     pub(crate) enforce_if_match: bool,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    /// 256-bit 2-byte mixed prefilter mask over non-root exempt prefixes.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root exempt prefixes (`usize::MAX` when none).
+    pub(crate) exempt_min_len: usize,
     /// Normalized exempt prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
     /// Optional optimistic-locking validator for `If-Match` requests.

@@ -152,6 +152,39 @@ pub(crate) fn parse_entity_tag_opaque(raw: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     let body: &[u8] = &tag[1..];
     let len: usize = body.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 17 && body[16] == BYTE_QUOTE {
+        let ptr: *const u8 = body.as_ptr();
+        unsafe {
+            let chunk: uint8x16_t = vld1q_u8(ptr);
+            let is_quote: uint8x16_t = vceqq_u8(chunk, vdupq_n_u8(BYTE_QUOTE));
+            let is_bad: uint8x16_t = vorrq_u8(
+                vcltq_u8(chunk, vdupq_n_u8(0x21)),
+                vceqq_u8(chunk, vdupq_n_u8(0x7F)),
+            );
+            if vmaxvq_u8(vorrq_u8(is_quote, is_bad)) == 0 {
+                return Some((&tag[..18], &tag[18..]));
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 17 && body[16] == BYTE_QUOTE {
+        let ptr: *const u8 = body.as_ptr();
+        unsafe {
+            let chunk: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let is_quote: __m128i = _mm_cmpeq_epi8(chunk, _mm_set1_epi8(BYTE_QUOTE as i8));
+            let is_le_space: __m128i = _mm_andnot_si128(
+                _mm_cmplt_epi8(chunk, vzero),
+                _mm_cmplt_epi8(chunk, _mm_set1_epi8(BYTE_AFTER_SPACE_I8)),
+            );
+            let is_bad: __m128i =
+                _mm_or_si128(is_le_space, _mm_cmpeq_epi8(chunk, _mm_set1_epi8(0x7F)));
+            if _mm_movemask_epi8(_mm_or_si128(is_quote, is_bad)) == 0 {
+                return Some((&tag[..18], &tag[18..]));
+            }
+        }
+    }
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -274,6 +307,13 @@ pub(crate) fn matches_if_none_match_opaque(request: &Request, current: &[u8]) ->
                 matched = true;
             }
             remaining = suffix;
+            if remaining.is_empty() {
+                break;
+            }
+            if remaining.len() >= 2 && remaining[0] == BYTE_COMMA && remaining[1] == BYTE_SPACE {
+                remaining = &remaining[2..];
+                continue;
+            }
             while let Some(&first) = remaining.first() {
                 if first == BYTE_SPACE || first == BYTE_TAB {
                     remaining = &remaining[1..];
@@ -466,7 +506,30 @@ pub(crate) fn find_resp_header_back<'a>(
         .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask and root flag over normalized exempt prefixes.
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate or configured path bytes.
+/// - `usize` - Minimum normalized length across non-root prefixes (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn exempt_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds a 256-bit 2-byte mixed prefilter mask, minimum length, and root flag over normalized exempt prefixes.
 ///
 /// # Arguments
 ///
@@ -474,28 +537,36 @@ pub(crate) fn find_resp_header_back<'a>(
 ///
 /// # Returns
 ///
-/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_exempt)`.
-pub(crate) fn build_exempt_mask(prefixes: &[String]) -> ([u64; 4], bool) {
-    let mut mask: [u64; 4] = [0u64; 4];
+/// - `([u64; 4], usize, bool)` - `(mixed_mask, min_non_root_len, has_root_exempt)`.
+pub(crate) fn build_exempt_mask(prefixes: &[String]) -> ([u64; 4], usize, bool) {
+    let mut min_len: usize = usize::MAX;
     let mut has_root: bool = false;
     for prefix in prefixes {
-        let bytes: &[u8] = prefix.as_bytes();
-        if bytes.len() <= 1 {
+        let len: usize = prefix.len();
+        if len <= 1 {
             has_root = true;
-        } else {
-            let b: u8 = bytes[1];
-            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        } else if len < min_len {
+            min_len = len;
         }
     }
-    (mask, has_root)
+    let mut mask: [u64; 4] = [0u64; 4];
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() > 1 {
+            let bit: usize = exempt_mix_bit(bytes, min_len);
+            mask[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    (mask, min_len, has_root)
 }
 
-/// Reports whether `path` may match any configured exempt prefix using the 256-bit prefilter mask.
+/// Reports whether `path` may match any configured exempt prefix using the 256-bit 2-byte mixed prefilter mask.
 ///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
-/// - `&[u64; 4]` - 256-bit mask over byte 1 of non-root exempt prefixes.
+/// - `&[u64; 4]` - 256-bit mixed mask over non-root exempt prefixes.
+/// - `usize` - Minimum normalized byte length across non-root exempt prefixes.
 /// - `bool` - Whether a root `"/"` exempt prefix is configured.
 ///
 /// # Returns
@@ -503,15 +574,68 @@ pub(crate) fn build_exempt_mask(prefixes: &[String]) -> ([u64; 4], bool) {
 /// - `bool` - `true` when full prefix matching must run.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn exempt_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+pub(crate) fn exempt_mask_may_match(
+    path: &str,
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+) -> bool {
     if has_root {
         return true;
     }
     let bytes: &[u8] = path.as_bytes();
-    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+    if bytes.len() < min_len {
+        return false;
+    }
+    let bit: usize = exempt_mix_bit(bytes, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
 }
 
-/// Stashes the cached `If-Match` rejection marker into `ctx`, reusing any existing keep-alive key slot.
+/// Inserts or updates the `ETag` response header in place on small response maps avoiding SipHash.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Formatted `ETag` header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_etag_header_fast(response: &mut Response, tag: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if !headers.is_empty() {
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            for (k, vals) in headers.iter_mut() {
+                if k.as_str() == ETAG {
+                    if let Some(slot) = vals.front_mut() {
+                        if slot.as_str() != tag {
+                            slot.clear();
+                            slot.push_str(tag);
+                        }
+                        vals.truncate(1);
+                    } else {
+                        vals.push_back(tag.to_owned());
+                    }
+                    return;
+                }
+            }
+        } else if let Some(vals) = headers.get_mut(ETAG) {
+            if let Some(slot) = vals.front_mut() {
+                if slot.as_str() != tag {
+                    slot.clear();
+                    slot.push_str(tag);
+                }
+                vals.truncate(1);
+            } else {
+                vals.push_back(tag.to_owned());
+            }
+            return;
+        }
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(tag.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(ETAG.to_owned(), vals);
+}
+
+/// Stashes a synchronous `If-Match` rejection into `ctx`, reusing any existing keep-alive slot in place.
 ///
 /// # Arguments
 ///
@@ -519,20 +643,74 @@ pub(crate) fn exempt_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool)
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_if_match_reject(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(ETAG_REJECT_MARKER.get_or_init(|| Arc::new(true)));
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
         for (k, slot) in attrs.iter_mut() {
             if k.as_str() == ATTR_MAP_KEY_IF_MATCH_REJECT {
-                *slot = marker;
-                return;
+                found = Some(slot);
+                break;
             }
         }
-    } else if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_IF_MATCH_REJECT) {
-        *slot = marker;
+        found
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_IF_MATCH_REJECT)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(state) = any_mut.downcast_mut::<IfMatchRejectSlot>()
+        {
+            state.rejected = true;
+            return;
+        }
+        *slot = Arc::new(IfMatchRejectSlot { rejected: true });
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MAP_KEY_IF_MATCH_REJECT.to_owned(), marker);
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_MAP_KEY_IF_MATCH_REJECT.to_owned(),
+        Arc::new(IfMatchRejectSlot { rejected: true }),
+    );
+}
+
+/// Consumes any staged `If-Match` rejection from `ctx` without removing or reallocating the keep-alive slot.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `try_handle_sync` staged a `412 Precondition Failed` rejection.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_if_match_reject(ctx: &mut Context) -> bool {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return false;
+    }
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_MAP_KEY_IF_MATCH_REJECT {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_IF_MATCH_REJECT)
+    };
+    if let Some(slot) = existing_slot
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(state) = any_mut.downcast_mut::<IfMatchRejectSlot>()
+        && state.rejected
+    {
+        state.rejected = false;
+        return true;
+    }
+    false
 }
 
 /// Reports whether `status` carries no body (`1xx`, `204`, `304`).

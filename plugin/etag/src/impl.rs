@@ -168,7 +168,7 @@ impl EtagPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
-        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+        let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
             build_exempt_mask(&exempt_prefixes);
         let mut r412: Response = Response::default();
         r412.set_status_code(HttpStatus::PreconditionFailed.code())
@@ -187,6 +187,7 @@ impl EtagPlugin {
             has_root_exempt,
             enforce_if_match,
             exempt_first_mask,
+            exempt_min_len,
             exempt_prefixes,
             validator,
             empty_etag,
@@ -301,6 +302,7 @@ impl EtagPlugin {
         let Self {
             exempt_prefixes,
             exempt_first_mask,
+            exempt_min_len,
             has_root_exempt,
             ..
         } = self;
@@ -310,7 +312,12 @@ impl EtagPlugin {
             return true;
         };
         if !exempt_prefixes.is_empty()
-            && exempt_mask_may_match(request.get_path(), exempt_first_mask, *has_root_exempt)
+            && exempt_mask_may_match(
+                request.get_path(),
+                exempt_first_mask,
+                *exempt_min_len,
+                *has_root_exempt,
+            )
             && exempt_prefixes
                 .iter()
                 .any(|p: &String| path_matches_prefix(request.get_path(), p))
@@ -338,6 +345,7 @@ impl EtagPlugin {
             has_exempt,
             exempt_prefixes,
             exempt_first_mask,
+            exempt_min_len,
             has_root_exempt,
             empty_etag,
             ..
@@ -348,7 +356,12 @@ impl EtagPlugin {
             return false;
         }
         if *has_exempt
-            && exempt_mask_may_match(request.get_path(), exempt_first_mask, *has_root_exempt)
+            && exempt_mask_may_match(
+                request.get_path(),
+                exempt_first_mask,
+                *exempt_min_len,
+                *has_root_exempt,
+            )
             && exempt_prefixes
                 .iter()
                 .any(|p: &String| path_matches_prefix(request.get_path(), p))
@@ -378,7 +391,7 @@ impl EtagPlugin {
                 };
                 let is_match: bool =
                     has_req_headers && matches_if_none_match_opaque(request, opaque);
-                ctx.get_mut_response().set_header(ETAG, tag);
+                upsert_etag_header_fast(ctx.get_mut_response(), tag);
                 is_match
             } else {
                 let digest: u64 = EtagPlugin::hash_entity_bytes(body);
@@ -388,7 +401,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf);
-                        ctx.get_mut_response().set_header(ETAG, tag);
+                        upsert_etag_header_fast(ctx.get_mut_response(), tag);
                         is_match
                     }
                     EtagStrength::Weak => {
@@ -396,7 +409,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf[2..]);
-                        ctx.get_mut_response().set_header(ETAG, tag);
+                        upsert_etag_header_fast(ctx.get_mut_response(), tag);
                         is_match
                     }
                 }
@@ -467,11 +480,7 @@ impl ServerHook for EtagRequestHook {
         let Some(plugin) = EtagPlugin::get() else {
             return Status::Continue;
         };
-        let stashed_reject: bool = !ctx.get_attributes().is_empty()
-            && ctx
-                .get_mut_attributes()
-                .remove(ATTR_MAP_KEY_IF_MATCH_REJECT)
-                .is_some();
+        let stashed_reject: bool = take_if_match_reject(ctx);
         let rejected: bool = if stashed_reject {
             true
         } else {

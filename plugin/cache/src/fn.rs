@@ -212,7 +212,47 @@ pub(crate) fn format_u64_stack(
     }
 }
 
-/// Computes the shard index for `key` using fast inline 8-byte word mixing.
+/// Computes `(shard_idx, mixed_hash)` for `key` using fast inline 8-byte word mixing with overlapping tail load.
+///
+/// # Arguments
+///
+/// - `&str` - Cache key.
+///
+/// # Returns
+///
+/// - `(usize, u64)` - `(shard_idx, 64-bit mixed hash)`.
+#[inline(always)]
+pub(crate) fn cache_shard_hash(key: &str) -> (usize, u64) {
+    let bytes: &[u8] = key.as_bytes();
+    let len: usize = bytes.len();
+    let mut hash: u64 = CACHE_FNV1A_OFFSET_BASIS ^ (len as u64);
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut idx: usize = 0;
+        // SAFETY: `idx + 8 <= len` and `len - 8` stays inside `bytes`.
+        unsafe {
+            while idx + 8 < len {
+                let word: u64 = ptr.add(idx).cast::<u64>().read_unaligned();
+                hash = (hash ^ word).wrapping_mul(CACHE_SHARD_MUL1);
+                idx += 8;
+            }
+            let tail: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
+            hash = (hash ^ tail).wrapping_mul(CACHE_SHARD_MUL2);
+        }
+    } else if len > 0 {
+        let mut tail: u64 = 0;
+        for &b in bytes {
+            tail = (tail << 8) | u64::from(b);
+        }
+        hash = (hash ^ tail).wrapping_mul(CACHE_SHARD_MUL2);
+    }
+    let av: u64 = (hash ^ (hash >> 33)).wrapping_mul(CACHE_SHARD_MUL1);
+    let mixed: u64 = av ^ (av >> 32);
+    let shard_idx: usize = (mixed as usize) & (CACHE_SHARD_COUNT - 1);
+    (shard_idx, mixed)
+}
+
+/// Computes the shard index for `key` using fast inline 8-byte word mixing with overlapping tail load.
 ///
 /// # Arguments
 ///
@@ -223,49 +263,10 @@ pub(crate) fn format_u64_stack(
 /// - `usize` - Shard index in `0..CACHE_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn cache_shard_index(key: &str) -> usize {
-    let bytes: &[u8] = key.as_bytes();
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    let mut hash: u64 = CACHE_FNV1A_OFFSET_BASIS ^ (bytes.len() as u64);
-    for chunk in chunks {
-        hash = (hash ^ u64::from_ne_bytes(*chunk)).wrapping_mul(CACHE_SHARD_MUL1);
-    }
-    if !rem.is_empty() {
-        let mut tail: u64 = 0;
-        for &b in rem {
-            tail = (tail << 8) | u64::from(b);
-        }
-        hash = (hash ^ tail).wrapping_mul(CACHE_SHARD_MUL2);
-    }
-    ((hash ^ (hash >> 32)) as usize) & (CACHE_SHARD_COUNT - 1)
+    cache_shard_hash(key).0
 }
 
-/// Looks up `key` inside a shard map, bypassing `XxHash3_64` when the shard holds a single entry.
-///
-/// # Arguments
-///
-/// - `&'a HashMapXxHash3_64<String, Arc<CacheEntry>>` - Locked shard table.
-/// - `&str` - Cache key to locate.
-///
-/// # Returns
-///
-/// - `Option<&'a Arc<CacheEntry>>` - Matching cache entry reference, if present.
-#[inline(always)]
-pub(crate) fn shard_map_get<'a>(
-    map: &'a HashMapXxHash3_64<String, Arc<CacheEntry>>,
-    key: &str,
-) -> Option<&'a Arc<CacheEntry>> {
-    if map.len() <= SHARD_LINEAR_SCAN_LIMIT {
-        for (k, v) in map {
-            if k.as_str() == key {
-                return Some(v);
-            }
-        }
-        return None;
-    }
-    map.get(key)
-}
-
-/// Finds the first occurrence of `BYTE_COMMA` inside `bytes` using 16-byte NEON/SSE2 SIMD scanning.
+/// Finds the first occurrence of `BYTE_COMMA` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -277,44 +278,96 @@ pub(crate) fn shard_map_get<'a>(
 #[inline(always)]
 pub(crate) fn find_comma_simd(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vcomma: uint8x16_t = vdupq_n_u8(BYTE_COMMA);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vcomma);
-            if vmaxvq_u8(eq) != 0 {
-                let nibbles: u64 = vget_lane_u64(
-                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
-                    0,
-                );
-                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vcomma: uint8x16_t = vdupq_n_u8(BYTE_COMMA);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vcomma);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq_tail: uint8x16_t = vceqq_u8(tail, vcomma);
+                if vmaxvq_u8(eq_tail) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_tail), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
             }
-            idx += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vcomma: __m128i = _mm_set1_epi8(BYTE_COMMA as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcomma));
-            if mask != 0 {
-                return Some(idx + (mask.trailing_zeros() as usize));
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vcomma: __m128i = _mm_set1_epi8(BYTE_COMMA as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcomma));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vcomma));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
-            idx += 16;
         }
     }
-    while idx < len {
-        if bytes[idx] == BYTE_COMMA {
-            return Some(idx);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let spread: u64 = SWAR_LO_ONES * u64::from(BYTE_COMMA);
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        let mut idx: usize = 0;
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ spread;
+            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if has_match != 0 {
+                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
         }
-        idx += 1;
+        for (offset, &byte) in tail.iter().enumerate() {
+            if byte == BYTE_COMMA {
+                return Some(idx + offset);
+            }
+        }
+        return None;
     }
-    None
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let mut idx: usize = 0;
+        while idx < len {
+            if bytes[idx] == BYTE_COMMA {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
 }
 
 /// Evaluates RFC 9110 §13.1.2 `If-None-Match` weak comparison against `cached_etag` with zero heap allocation.
@@ -960,7 +1013,37 @@ pub(crate) fn take_stashed_cache_hit(ctx: &mut Context) -> Option<StashedCacheHi
     None
 }
 
-/// Stores the computed cache key in `ctx`, reusing any existing unique `String` capacity in place.
+/// Updates an existing response header in place on small response maps, avoiding SipHash and reallocation.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Header value to assign.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_response_header_fast(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == name {
+                if let Some(slot) = vals.front_mut() {
+                    if slot.as_str() != value {
+                        slot.clear();
+                        slot.push_str(value);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(value.to_owned());
+                }
+                return;
+            }
+        }
+    }
+    response.set_header(name, value);
+}
+
+/// Stores the computed cache key in `ctx`, reusing any existing unique [`CacheKeySlot`] buffer in place.
 ///
 /// # Arguments
 ///
@@ -970,29 +1053,31 @@ pub(crate) fn take_stashed_cache_hit(ctx: &mut Context) -> Option<StashedCacheHi
 pub(crate) fn put_cache_key(ctx: &mut Context, key: Cow<'_, str>) {
     if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_KEY_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<Option<String>>()
+            && let Some(existing) = any_mut.downcast_mut::<CacheKeySlot>()
         {
-            match existing {
-                Some(buf) => {
-                    buf.clear();
-                    buf.push_str(&key);
-                }
-                None => {
-                    *existing = Some(key.into_owned());
-                }
+            if existing.key.as_str() != key.as_ref() {
+                existing.key.clear();
+                existing.key.push_str(&key);
             }
+            existing.active = true;
             return;
         }
-        *slot = Arc::new(Some(key.into_owned()));
+        *slot = Arc::new(CacheKeySlot {
+            active: true,
+            key: key.into_owned(),
+        });
         return;
     }
     ctx.get_mut_attributes().insert(
         ATTR_HTTP_CACHE_KEY_MAP_KEY.to_owned(),
-        Arc::new(Some(key.into_owned())),
+        Arc::new(CacheKeySlot {
+            active: true,
+            key: key.into_owned(),
+        }),
     );
 }
 
-/// Takes the computed cache key from `ctx` without cloning and clears the slot for keep-alive reuse.
+/// Takes the computed cache key from `ctx` for async stores, retaining the slot buffer when possible.
 ///
 /// # Arguments
 ///
@@ -1000,20 +1085,56 @@ pub(crate) fn put_cache_key(ctx: &mut Context, key: Cow<'_, str>) {
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Owned cache key if set by [`CacheRequestHook`].
+/// - `Option<String>` - Owned cache key if active.
 #[inline(always)]
 pub(crate) fn take_cache_key(ctx: &mut Context) -> Option<String> {
     if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_KEY_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<Option<String>>()
+            && let Some(existing) = any_mut.downcast_mut::<CacheKeySlot>()
         {
-            return existing.take();
+            if !existing.active {
+                return None;
+            }
+            existing.active = false;
+            return Some(take(&mut existing.key));
         }
-        if let Some(existing) = slot.downcast_ref::<Option<String>>() {
-            return existing.clone();
+        if let Some(existing) = slot.downcast_ref::<CacheKeySlot>()
+            && existing.active
+        {
+            return Some(existing.key.clone());
         }
     }
     None
+}
+
+/// Deactivates an active cache key slot on `ctx` and borrows its key slice, keeping heap capacity alive.
+///
+/// # Arguments
+///
+/// - `&'a mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed cache key if active after marking the slot inactive.
+#[inline(always)]
+pub(crate) fn deactivate_and_borrow_cache_key<'a>(ctx: &'a mut Context) -> Option<&'a str> {
+    let slot: &'a mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_KEY_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<CacheKeySlot>()
+    {
+        if !existing.active {
+            return None;
+        }
+        existing.active = false;
+    } else {
+        let existing: &CacheKeySlot = slot.downcast_ref::<CacheKeySlot>()?;
+        if !existing.active {
+            return None;
+        }
+    }
+    slot.downcast_ref::<CacheKeySlot>()
+        .map(|existing: &CacheKeySlot| existing.key.as_str())
 }
 
 /// Returns a cloned empty-checked string taken out of `Option` only if needed.

@@ -628,6 +628,148 @@ impl QuotaSlot {
     }
 }
 
+/// Hybrid small-slice / hash-map operations for [`QuotaShardTable`].
+impl QuotaShardTable {
+    /// Creates an empty [`QuotaShardTable`] without heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty shard table.
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            small: Vec::new(),
+            large: None,
+        }
+    }
+
+    /// Returns the number of tracked keys inside this shard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Live key count.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        let Self { small, large } = self;
+        match large {
+            Some(map) => map.len(),
+            None => small.len(),
+        }
+    }
+
+    /// Looks up `key` using contiguous slice scan when small or `XxHash3_64` when large.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Caller partition key.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Arc<QuotaSlot>>` - Matching quota slot, if present.
+    #[inline(always)]
+    pub(crate) fn get(&self, key: &str) -> Option<&Arc<QuotaSlot>> {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            return map.get(key);
+        }
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in small.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Inserts a fresh `(key, slot)` pair, promoting to `HashMapXxHash3_64` once exceeding [`QUOTA_SHARD_SMALL_LIMIT`].
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Partition key.
+    /// - `Arc<QuotaSlot>` - Atomic quota slot.
+    #[inline]
+    pub(crate) fn insert_new(&mut self, key: String, slot: Arc<QuotaSlot>) {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            let _: Option<Arc<QuotaSlot>> = map.insert(key, slot);
+            return;
+        }
+        if small.len() < QUOTA_SHARD_SMALL_LIMIT {
+            small.push((key, slot));
+            return;
+        }
+        let mut map: HashMapXxHash3_64<String, Arc<QuotaSlot>> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        map.reserve(small.len() + 1);
+        for (k, v) in small.drain(..) {
+            let _: Option<Arc<QuotaSlot>> = map.insert(k, v);
+        }
+        let _: Option<Arc<QuotaSlot>> = map.insert(key, slot);
+        *large = Some(map);
+    }
+
+    /// Evicts stale keys and, if still at or above `max_per_shard`, evicts the oldest key.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    /// - `u64` - Staleness horizon in milliseconds.
+    /// - `usize` - Per-shard capacity cap.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total keys evicted.
+    pub(crate) fn evict_stale_or_oldest(
+        &mut self,
+        now_ms: u64,
+        stale_after_ms: u64,
+        max_per_shard: usize,
+    ) -> usize {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            let before_len: usize = map.len();
+            map.retain(|_: &String, slot: &mut Arc<QuotaSlot>| {
+                now_ms.saturating_sub(slot.last_seen_ms.load(Ordering::Relaxed)) < stale_after_ms
+            });
+            let mut evicted: usize = before_len - map.len();
+            if map.len() >= max_per_shard {
+                let victim: String = map
+                    .iter()
+                    .min_by_key(|(_, slot): &(&String, &Arc<QuotaSlot>)| {
+                        slot.last_seen_ms.load(Ordering::Relaxed)
+                    })
+                    .map(|(k, _): (&String, &Arc<QuotaSlot>)| k.clone())
+                    .unwrap_or_default();
+                let _: Option<Arc<QuotaSlot>> = map.remove(&victim);
+                evicted += 1;
+            }
+            return evicted;
+        }
+        let before_len: usize = small.len();
+        small.retain(|(_, slot): &(String, Arc<QuotaSlot>)| {
+            now_ms.saturating_sub(slot.last_seen_ms.load(Ordering::Relaxed)) < stale_after_ms
+        });
+        let mut evicted: usize = before_len - small.len();
+        if small.len() >= max_per_shard {
+            let mut min_idx: usize = 0;
+            let mut min_seen: u64 = small[0].1.last_seen_ms.load(Ordering::Relaxed);
+            let mut i: usize = 1;
+            while i < small.len() {
+                let seen: u64 = small[i].1.last_seen_ms.load(Ordering::Relaxed);
+                if seen < min_seen {
+                    min_seen = seen;
+                    min_idx = i;
+                }
+                i += 1;
+            }
+            let _: (String, Arc<QuotaSlot>) = small.swap_remove(min_idx);
+            evicted += 1;
+        }
+        evicted
+    }
+}
+
 /// Inherent 64-way sharded bounded lookup and eviction for [`ShardedQuotaStore`].
 impl ShardedQuotaStore {
     /// Creates a new 64-way cache-line-isolated quota store bounded to `max_keys`.
@@ -651,7 +793,7 @@ impl ShardedQuotaStore {
                 value: AtomicUsize::new(0),
             },
             shards: Box::new(from_fn(|_: usize| QuotaShard {
-                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                map: RwLock::new(QuotaShardTable::new()),
             })),
         }
     }
@@ -680,7 +822,7 @@ impl ShardedQuotaStore {
         let shard_idx: usize = quota_shard_idx(key);
         let shard: &QuotaShard = &shards[shard_idx];
         {
-            let read_guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
+            let read_guard: RwLockReadGuard<'_, QuotaShardTable> =
                 shard.map.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = read_guard.get(key) {
                 return slot.evaluate_and_charge(plan, cost, now_ms);
@@ -710,7 +852,7 @@ impl ShardedQuotaStore {
         let shard_idx: usize = quota_shard_idx(key);
         let shard: &QuotaShard = &shards[shard_idx];
         {
-            let read_guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
+            let read_guard: RwLockReadGuard<'_, QuotaShardTable> =
                 shard.map.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = read_guard.get(key) {
                 slot.charge_unconditional(plan, extra_cost, now_ms);
@@ -746,7 +888,7 @@ impl ShardedQuotaStore {
             shards,
         } = self;
         let shard: &QuotaShard = &shards[shard_idx];
-        let mut write_guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
+        let mut write_guard: RwLockWriteGuard<'_, QuotaShardTable> =
             shard.map.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = write_guard.get(key) {
             return Arc::clone(slot);
@@ -754,26 +896,12 @@ impl ShardedQuotaStore {
         let at_cap: bool = write_guard.len() >= *max_per_shard
             || key_count.value.load(Ordering::Relaxed) >= *max_keys;
         if at_cap {
-            let before_len: usize = write_guard.len();
-            write_guard.retain(|_: &String, slot: &mut Arc<QuotaSlot>| {
-                now_ms.saturating_sub(slot.last_seen_ms.load(Ordering::Relaxed)) < *stale_after_ms
-            });
-            let mut evicted: usize = before_len - write_guard.len();
-            if write_guard.len() >= *max_per_shard {
-                let victim: String = write_guard
-                    .iter()
-                    .min_by_key(|(_, slot): &(&String, &Arc<QuotaSlot>)| {
-                        slot.last_seen_ms.load(Ordering::Relaxed)
-                    })
-                    .map(|(k, _): (&String, &Arc<QuotaSlot>)| k.clone())
-                    .unwrap_or_default();
-                let _: Option<Arc<QuotaSlot>> = write_guard.remove(&victim);
-                evicted += 1;
-            }
+            let evicted: usize =
+                write_guard.evict_stale_or_oldest(now_ms, *stale_after_ms, *max_per_shard);
             key_count.value.fetch_sub(evicted, Ordering::Relaxed);
         }
         let fresh: Arc<QuotaSlot> = Arc::new(QuotaSlot::new(now_ms));
-        write_guard.insert(key.to_owned(), Arc::clone(&fresh));
+        write_guard.insert_new(key.to_owned(), Arc::clone(&fresh));
         key_count.value.fetch_add(1, Ordering::Relaxed);
         fresh
     }
@@ -945,7 +1073,45 @@ impl CompiledQuota {
             .collect();
         let (prefix_first_mask, prefix_min_len, has_root_prefix): ([u64; 4], usize, bool) =
             build_path_mix_mask(&prefix_refs);
-        let has_routes: bool = !exact_routes.is_empty() || !prefix_list.is_empty();
+        let mut root_prefix_vec: Vec<CompiledRouteCost> = Vec::new();
+        let (final_prefix_routes, prefix_csr_offsets): (
+            Box<[CompiledRouteCost]>,
+            Option<Box<[u16; QUOTA_PREFIX_CSR_OFFSETS_LEN]>>,
+        ) = if prefix_list.len() > QUOTA_PREFIX_CSR_THRESHOLD {
+            let mut counts: [u16; 256] = [0u16; 256];
+            for rule in &prefix_list {
+                let pb: &[u8] = rule.prefix.as_bytes();
+                if pb.len() >= 2 {
+                    counts[usize::from(pb[1])] += 1;
+                }
+            }
+            let mut offsets: [u16; QUOTA_PREFIX_CSR_OFFSETS_LEN] =
+                [0u16; QUOTA_PREFIX_CSR_OFFSETS_LEN];
+            for b in 0..256 {
+                offsets[b + 1] = offsets[b] + counts[b];
+            }
+            let mut buckets: Vec<Vec<CompiledRouteCost>> = (0..256)
+                .map(|b: usize| Vec::with_capacity(usize::from(counts[b])))
+                .collect();
+            for rule in prefix_list {
+                let pb: &[u8] = rule.prefix.as_bytes();
+                if pb.len() >= 2 {
+                    buckets[usize::from(pb[1])].push(rule);
+                } else {
+                    root_prefix_vec.push(rule);
+                }
+            }
+            let mut flat: Vec<CompiledRouteCost> = Vec::with_capacity(usize::from(offsets[256]));
+            for mut bucket in buckets {
+                flat.append(&mut bucket);
+            }
+            (flat.into_boxed_slice(), Some(Box::new(offsets)))
+        } else {
+            (prefix_list.into_boxed_slice(), None)
+        };
+        let has_routes: bool = !exact_routes.is_empty()
+            || !final_prefix_routes.is_empty()
+            || !root_prefix_vec.is_empty();
         let exempt_prefixes: Box<[String]> = config
             .get_exempt_prefixes()
             .iter()
@@ -968,7 +1134,9 @@ impl CompiledQuota {
             exact_first_mask,
             exact_min_len,
             has_root_exact,
-            prefix_routes: prefix_list.into_boxed_slice(),
+            prefix_routes: final_prefix_routes,
+            prefix_csr_offsets,
+            root_prefix_routes: root_prefix_vec.into_boxed_slice(),
             prefix_first_mask,
             prefix_min_len,
             has_root_prefix,
@@ -1021,6 +1189,8 @@ impl CompiledQuota {
             exact_min_len,
             has_root_exact,
             prefix_routes,
+            prefix_csr_offsets,
+            root_prefix_routes,
             prefix_first_mask,
             prefix_min_len,
             has_root_prefix,
@@ -1037,14 +1207,38 @@ impl CompiledQuota {
                 }
             }
         }
-        if !prefix_routes.is_empty()
+        if (!prefix_routes.is_empty() || !root_prefix_routes.is_empty())
             && path_mix_may_match(path, prefix_first_mask, *prefix_min_len, *has_root_prefix)
-            && let Some(rule) = prefix_routes.iter().find(|rule: &&CompiledRouteCost| {
+        {
+            if let Some(offsets) = prefix_csr_offsets {
+                let pb: &[u8] = path.as_bytes();
+                if pb.len() >= 2 {
+                    let b: usize = usize::from(pb[1]);
+                    let start: usize = usize::from(offsets[b]);
+                    let end: usize = usize::from(offsets[b + 1]);
+                    for rule in &prefix_routes[start..end] {
+                        if (rule.method_mask == QUOTA_METHOD_ANY
+                            || (rule.method_mask & method_bit) != 0)
+                            && path_matches_prefix(path, &rule.prefix)
+                        {
+                            return rule.cost;
+                        }
+                    }
+                }
+                for rule in root_prefix_routes.iter() {
+                    if (rule.method_mask == QUOTA_METHOD_ANY
+                        || (rule.method_mask & method_bit) != 0)
+                        && path_matches_prefix(path, &rule.prefix)
+                    {
+                        return rule.cost;
+                    }
+                }
+            } else if let Some(rule) = prefix_routes.iter().find(|rule: &&CompiledRouteCost| {
                 (rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0)
                     && path_matches_prefix(path, &rule.prefix)
-            })
-        {
-            return rule.cost;
+            }) {
+                return rule.cost;
+            }
         }
         *default_cost
     }
@@ -1306,19 +1500,13 @@ impl CompiledQuota {
         if body_len == 0 {
             return 0;
         }
-        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
-        let Some(key) = find_attr_ref(attrs, ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
-        else {
+        let Some((key, plan_idx)) = find_meter_attrs_single_pass(ctx.get_attributes()) else {
             return 0;
         };
-        let plan_idx: usize = find_attr_ref(attrs, ATTR_QUOTA_PLAN_IDX_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<usize>().copied())
-            .unwrap_or(0);
         let plan: &CompiledPlan = &plans[plan_idx];
         let extra_units: u64 = body_len.div_ceil(*response_bytes_per_unit) as u64;
         let now_ms: u64 = self.now_ms();
-        store.charge_unconditional(key.as_str(), plan, extra_units, now_ms);
+        store.charge_unconditional(key, plan, extra_units, now_ms);
         extra_units
     }
 

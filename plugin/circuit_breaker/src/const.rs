@@ -83,3 +83,9 @@ pub(crate) const ASCII_SLASH: u8 = b'/';
 
 /// Maximum attribute map capacity scanned linearly to avoid SipHash overhead.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum non-root prefix count scanned linearly before enabling 256-bucket CSR first-byte indexing.
+pub(crate) const PREFIX_CSR_THRESHOLD: usize = 4;
+
+/// Number of CSR bucket boundary offsets (`256 + 1`).
+pub(crate) const PREFIX_CSR_OFFSETS_LEN: usize = 257;

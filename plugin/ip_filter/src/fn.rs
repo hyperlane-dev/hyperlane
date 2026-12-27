@@ -246,6 +246,318 @@ pub(crate) fn parse_forwarded_ip_token(raw: &str) -> Option<IpAddr> {
     parse_forwarded_ip_bytes(trim_ascii_bytes(raw.as_bytes()))
 }
 
+/// Finds the first occurrence of `needle` inside `bytes` using overlapping-tail 16-byte SIMD or SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(idx)), vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let eq_tail: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(tail_start)), vneedle);
+                if vmaxvq_u8(eq_tail) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_tail), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        let mut idx: usize = 0;
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ spread;
+            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if has_match != 0 {
+                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+        let mut i: usize = 0;
+        while i < tail.len() {
+            if tail[i] == needle {
+                return Some(idx + i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let mut i: usize = 0;
+        while i < len {
+            if bytes[i] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Finds the last occurrence of `needle` inside `bytes` using overlapping-head 16-byte SIMD or SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the last match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn rfind_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut end: usize = len;
+                while end > 16 {
+                    let start: usize = end - 16;
+                    let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(start)), vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        let lane: usize = 15 - ((nibbles.leading_zeros() as usize) >> 2);
+                        return Some(start + lane);
+                    }
+                    end = start;
+                }
+                let eq_head: uint8x16_t = vceqq_u8(vld1q_u8(ptr), vneedle);
+                if vmaxvq_u8(eq_head) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_head), 4)),
+                        0,
+                    );
+                    let lane: usize = 15 - ((nibbles.leading_zeros() as usize) >> 2);
+                    return Some(lane);
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut end: usize = len;
+                while end > 16 {
+                    let start: usize = end - 16;
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(start).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        let lane: usize = 31 - ((mask as u32).leading_zeros() as usize);
+                        return Some(start + lane);
+                    }
+                    end = start;
+                }
+                let head: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(head, vneedle));
+                if mask != 0 {
+                    let lane: usize = 31 - ((mask as u32).leading_zeros() as usize);
+                    return Some(lane);
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        let mut end: usize = len;
+        while end >= 8 {
+            let start: usize = end - 8;
+            let block: [u8; 8] = [
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+                bytes[start + 4],
+                bytes[start + 5],
+                bytes[start + 6],
+                bytes[start + 7],
+            ];
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ spread;
+            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if has_match != 0 {
+                let lane: usize = 7 - ((has_match.leading_zeros() as usize) >> 3);
+                return Some(start + lane);
+            }
+            end = start;
+        }
+        let mut i: usize = end;
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == needle {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let mut i: usize = len;
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == needle {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+/// Tests whether `bits` lies inside any of up to 8 SoA `(los, his)` IPv4 intervals using 4-wide SIMD.
+///
+/// Unused lanes must be padded with `(u32::MAX, 0)`.
+///
+/// # Arguments
+///
+/// - `&[u32; CIDR_V4_INLINE_LIMIT]` - Inclusive lower bounds.
+/// - `&[u32; CIDR_V4_INLINE_LIMIT]` - Inclusive upper bounds.
+/// - `u32` - Candidate IPv4 address bits.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `bits` matches at least one interval.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn inline_v4_contains_simd(
+    los: &[u32; CIDR_V4_INLINE_LIMIT],
+    his: &[u32; CIDR_V4_INLINE_LIMIT],
+    bits: u32,
+) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let vbits: uint32x4_t = vdupq_n_u32(bits);
+        let lo0: uint32x4_t = vld1q_u32(los.as_ptr());
+        let hi0: uint32x4_t = vld1q_u32(his.as_ptr());
+        let hit0: uint32x4_t = vandq_u32(vcleq_u32(lo0, vbits), vcgeq_u32(hi0, vbits));
+        let lo1: uint32x4_t = vld1q_u32(los.as_ptr().add(4));
+        let hi1: uint32x4_t = vld1q_u32(his.as_ptr().add(4));
+        let hit1: uint32x4_t = vandq_u32(vcleq_u32(lo1, vbits), vcgeq_u32(hi1, vbits));
+        vmaxvq_u32(vorrq_u32(hit0, hit1)) != 0
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let bias: __m128i = _mm_set1_epi32(SSE2_U32_SIGN_BIAS);
+        let vbits: __m128i = _mm_xor_si128(_mm_set1_epi32(bits as i32), bias);
+        let lo0: __m128i = _mm_xor_si128(_mm_loadu_si128(los.as_ptr().cast::<__m128i>()), bias);
+        let hi0: __m128i = _mm_xor_si128(_mm_loadu_si128(his.as_ptr().cast::<__m128i>()), bias);
+        let not_below0: __m128i = _mm_andnot_si128(_mm_cmpgt_epi32(lo0, vbits), _mm_set1_epi32(-1));
+        let not_above0: __m128i = _mm_andnot_si128(_mm_cmpgt_epi32(vbits, hi0), _mm_set1_epi32(-1));
+        let hit0: __m128i = _mm_and_si128(not_below0, not_above0);
+        let lo1: __m128i =
+            _mm_xor_si128(_mm_loadu_si128(los.as_ptr().add(4).cast::<__m128i>()), bias);
+        let hi1: __m128i =
+            _mm_xor_si128(_mm_loadu_si128(his.as_ptr().add(4).cast::<__m128i>()), bias);
+        let not_below1: __m128i = _mm_andnot_si128(_mm_cmpgt_epi32(lo1, vbits), _mm_set1_epi32(-1));
+        let not_above1: __m128i = _mm_andnot_si128(_mm_cmpgt_epi32(vbits, hi1), _mm_set1_epi32(-1));
+        let hit1: __m128i = _mm_and_si128(not_below1, not_above1);
+        _mm_movemask_epi8(_mm_or_si128(hit0, hit1)) != 0
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut i: usize = 0;
+        while i < CIDR_V4_INLINE_LIMIT {
+            if bits >= los[i] && bits <= his[i] {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes starting with `'/'`.
+/// - `usize` - Minimum normalized length across non-root entries (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
 /// Extracts the `for=` value from a single RFC 7239 `Forwarded` element (semicolon-delimited parameters).
 ///
 /// # Arguments
@@ -257,53 +569,29 @@ pub(crate) fn parse_forwarded_ip_token(raw: &str) -> Option<IpAddr> {
 /// - `Option<IpAddr>` - Parsed canonicalized IP address from the `for=` directive.
 #[inline]
 pub(crate) fn parse_rfc7239_element_for(element: &str) -> Option<IpAddr> {
-    let bytes: &[u8] = element.as_bytes();
-    let len: usize = bytes.len();
-    let mut start: usize = 0;
+    let mut rest: &[u8] = element.as_bytes();
     loop {
-        let mut end: usize = start;
-        while end < len && bytes[end] != ASCII_SEMICOLON {
-            end += 1;
-        }
-        let mut p_start: usize = start;
-        let mut p_end: usize = end;
-        while p_start < p_end && bytes[p_start].is_ascii_whitespace() {
-            p_start += 1;
-        }
-        while p_end > p_start && bytes[p_end - 1].is_ascii_whitespace() {
-            p_end -= 1;
-        }
-        let plen: usize = p_end - p_start;
-        if plen > FORWARDED_FOR_PREFIX.len()
-            && (bytes[p_start] | 0x20) == ASCII_LOWER_F
-            && (bytes[p_start + 1] | 0x20) == ASCII_LOWER_O
-            && (bytes[p_start + 2] | 0x20) == ASCII_LOWER_R
-            && bytes[p_start + 3] == ASCII_EQUALS
+        let (param, next): (&[u8], &[u8]) = match find_byte_simd(rest, ASCII_SEMICOLON) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &[u8] = trim_ascii_bytes(param);
+        if trimmed.len() > FORWARDED_FOR_PREFIX.len()
+            && (trimmed[0] | 0x20) == ASCII_LOWER_F
+            && (trimmed[1] | 0x20) == ASCII_LOWER_O
+            && (trimmed[2] | 0x20) == ASCII_LOWER_R
+            && trimmed[3] == ASCII_EQUALS
         {
             return parse_forwarded_ip_bytes(trim_ascii_bytes(
-                &bytes[p_start + FORWARDED_FOR_PREFIX.len()..p_end],
+                &trimmed[FORWARDED_FOR_PREFIX.len()..],
             ));
         }
-        if end == len {
+        if next.is_empty() {
             break;
         }
-        start = end + 1;
+        rest = next;
     }
     None
-}
-
-/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
-///
-/// # Arguments
-///
-/// - `u8` - Byte value to map.
-///
-/// # Returns
-///
-/// - `u64` - Single-bit 64-bit mask.
-#[inline(always)]
-pub(crate) fn mask64_bit(byte: u8) -> u64 {
-    1u64 << (byte & 63)
 }
 
 /// Looks up a request header's values slice using linear scan on small maps to avoid SipHash.
@@ -416,23 +704,15 @@ pub(crate) fn peel_xff_right_to_left(
     let mut last_valid: Option<IpAddr> = None;
     let mut peeled: usize = 0;
     for header_val in values.iter().rev() {
-        let bytes: &[u8] = header_val.as_bytes();
-        let mut end: usize = bytes.len();
-        while end > 0 {
-            let mut start: usize = end;
-            while start > 0 && bytes[start - 1] != ASCII_COMMA {
-                start -= 1;
-            }
-            let mut lo: usize = start;
-            let mut hi: usize = end;
-            while lo < hi && bytes[lo].is_ascii_whitespace() {
-                lo += 1;
-            }
-            while hi > lo && bytes[hi - 1].is_ascii_whitespace() {
-                hi -= 1;
-            }
-            if lo < hi {
-                let Some(ip) = parse_forwarded_ip_bytes(&bytes[lo..hi]) else {
+        let mut rest: &[u8] = header_val.as_bytes();
+        while !rest.is_empty() {
+            let (token, next_rest): (&[u8], &[u8]) = match rfind_byte_simd(rest, ASCII_COMMA) {
+                Some(pos) => (&rest[pos + 1..], &rest[..pos]),
+                None => (rest, &[]),
+            };
+            let trimmed: &[u8] = trim_ascii_bytes(token);
+            if !trimmed.is_empty() {
+                let Some(ip) = parse_forwarded_ip_bytes(trimmed) else {
                     return last_valid;
                 };
                 last_valid = Some(ip);
@@ -442,7 +722,7 @@ pub(crate) fn peel_xff_right_to_left(
                     return Some(ip);
                 }
             }
-            end = start.saturating_sub(1);
+            rest = next_rest;
         }
     }
     last_valid
@@ -467,20 +747,27 @@ pub(crate) fn peel_forwarded_right_to_left(
     let mut last_valid: Option<IpAddr> = None;
     let mut peeled: usize = 0;
     for header_val in values.iter().rev() {
-        for element in header_val.rsplit(',') {
-            let trimmed: &str = element.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some(ip) = parse_rfc7239_element_for(trimmed) else {
-                return last_valid;
+        let mut rest: &[u8] = header_val.as_bytes();
+        while !rest.is_empty() {
+            let (elem_bytes, next_rest): (&[u8], &[u8]) = match rfind_byte_simd(rest, ASCII_COMMA) {
+                Some(pos) => (&rest[pos + 1..], &rest[..pos]),
+                None => (rest, &[]),
             };
-            last_valid = Some(ip);
-            if trusted_proxies.contains_canonical(ip) && peeled < max_hops {
-                peeled += 1;
-                continue;
+            let trimmed_bytes: &[u8] = trim_ascii_bytes(elem_bytes);
+            if !trimmed_bytes.is_empty() {
+                // SAFETY: `header_val` is valid UTF-8 split only on ASCII comma and ASCII whitespace.
+                let trimmed: &str = unsafe { from_utf8_unchecked(trimmed_bytes) };
+                let Some(ip) = parse_rfc7239_element_for(trimmed) else {
+                    return last_valid;
+                };
+                last_valid = Some(ip);
+                if trusted_proxies.contains_canonical(ip) && peeled < max_hops {
+                    peeled += 1;
+                } else {
+                    return Some(ip);
+                }
             }
-            return Some(ip);
+            rest = next_rest;
         }
     }
     last_valid

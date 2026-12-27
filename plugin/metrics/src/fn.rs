@@ -17,7 +17,7 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
     if headers.is_empty() {
         return None;
     }
-    if headers.capacity() <= 7 {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let klen: usize = lower_key.len();
         for (k, v) in headers.iter() {
             if k.len() == klen && k == lower_key {
@@ -194,6 +194,97 @@ pub(crate) fn mark_shard_active(mask: &AtomicU32, shard_idx: usize) {
     if (mask.load(Ordering::Relaxed) & bit) == 0 {
         let _: u32 = mask.fetch_or(bit, Ordering::Release);
     }
+}
+
+/// Maps an HTTP status code to its built-in status class index without hardware division.
+///
+/// # Arguments
+///
+/// - `usize` - HTTP status code.
+///
+/// # Returns
+///
+/// - `usize` - Class index (`0`=1xx, `1`=2xx, `2`=3xx, `3`=4xx, `4`=5xx, `5`=other).
+#[inline(always)]
+pub(crate) fn status_code_class_idx(status_code: usize) -> usize {
+    if (200..300).contains(&status_code) {
+        1
+    } else if (400..500).contains(&status_code) {
+        3
+    } else if (300..400).contains(&status_code) {
+        2
+    } else if (500..600).contains(&status_code) {
+        4
+    } else if (100..200).contains(&status_code) {
+        0
+    } else {
+        5
+    }
+}
+
+/// Copies `src` bytes directly to `dst` and returns the advanced cursor pointer.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination raw buffer cursor with sufficient remaining capacity.
+/// - `&[u8]` - Source byte slice to copy.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced cursor pointer (`dst.add(src.len())`).
+#[inline(always)]
+pub(crate) unsafe fn write_bytes_raw(dst: *mut u8, src: &[u8]) -> *mut u8 {
+    let len: usize = src.len();
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), dst, len);
+        dst.add(len)
+    }
+}
+
+/// Formats `value` followed by `'\n'` directly to `dst` and returns the advanced cursor pointer.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination raw buffer cursor with at least `24` bytes available.
+/// - `u64` - Unsigned integer to format.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced cursor pointer.
+#[inline(always)]
+pub(crate) unsafe fn write_u64_nl_raw(dst: *mut u8, value: u64) -> *mut u8 {
+    if value < 100 {
+        let s: &[u8] = PROM_DEC_0_99_NL[value as usize].as_bytes();
+        return unsafe { write_bytes_raw(dst, s) };
+    }
+    let mut buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] = [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
+    let pos: usize = format_u64_nl_into(value, &mut buf);
+    let len: usize = INT_STACK_BUF_LEN - pos;
+    unsafe {
+        copy_nonoverlapping(buf.as_ptr().add(pos).cast::<u8>(), dst, len);
+        dst.add(len)
+    }
+}
+
+/// Formats signed `value` followed by `'\n'` directly to `dst` and returns the advanced cursor pointer.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination raw buffer cursor with at least `24` bytes available.
+/// - `i64` - Signed integer to format.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced cursor pointer.
+#[inline(always)]
+pub(crate) unsafe fn write_i64_nl_raw(mut dst: *mut u8, value: i64) -> *mut u8 {
+    if value < 0 {
+        unsafe {
+            dst.write(b'-');
+            dst = dst.add(1);
+        }
+    }
+    unsafe { write_u64_nl_raw(dst, value.unsigned_abs()) }
 }
 
 /// Appends an unsigned 64-bit integer followed by `'\n'` to `out` using LUT fast paths.

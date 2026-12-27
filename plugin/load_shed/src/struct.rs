@@ -139,11 +139,15 @@ pub(crate) struct PaddedInFlight {
     pub(crate) count: AtomicUsize,
 }
 
-/// Compiled segment-bounded prefix priority rule sorted longest-prefix first.
-#[derive(Debug)]
-pub(crate) struct CompiledPriorityRule {
-    /// Normalized route prefix (without trailing slash except `"/"`).
-    pub(crate) prefix: String,
+/// Compact 16-byte arena-backed route priority rule with inline 8-byte tail signature.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlatRouteRule {
+    /// Last 8 bytes of the normalized prefix (`0` when `len < 8`) for single-register rejection.
+    pub(crate) tail8: u64,
+    /// Byte offset into [`LoadShedEngineInner::route_bytes`].
+    pub(crate) offset: u32,
+    /// Byte length of the normalized prefix.
+    pub(crate) len: u16,
     /// Assigned request priority class.
     pub(crate) priority: LoadPriority,
 }
@@ -176,8 +180,10 @@ pub(crate) struct LoadShedEngineInner {
     pub(crate) fixed_default_priority: bool,
     /// Lowercased inbound priority header name for zero-alloc lookup.
     pub(crate) priority_header_lower: String,
-    /// Normalized longest-prefix-first route priority rules.
-    pub(crate) route_rules: Box<[CompiledPriorityRule]>,
+    /// Contiguous byte arena storing all normalized route priority prefixes without per-rule heap pointers.
+    pub(crate) route_bytes: Box<[u8]>,
+    /// Compact longest-prefix-first route priority descriptors indexing `route_bytes`.
+    pub(crate) route_rules: Box<[FlatRouteRule]>,
     /// 256-bit mixed prefilter mask over non-root route priority rules.
     pub(crate) route_first_mask: [u64; 4],
     /// Minimum byte length across non-root route priority rules (`usize::MAX` when none).
@@ -192,8 +198,20 @@ pub(crate) struct LoadShedEngineInner {
     pub(crate) exempt_first_mask: [u64; 4],
     /// Minimum byte length across non-root exempt paths (`usize::MAX` when none).
     pub(crate) exempt_min_len: usize,
+    /// Maximum byte length across all exempt paths (`0` when none).
+    pub(crate) exempt_max_len: usize,
     /// Whether a root `"/"` exempt path is configured.
     pub(crate) has_root_exempt: bool,
+    /// Cached soft in-flight concurrency threshold avoiding cold `config` reads.
+    pub(crate) soft_inflight: usize,
+    /// Cached hard in-flight concurrency ceiling avoiding cold `config` reads.
+    pub(crate) hard_inflight: usize,
+    /// Cached critical-traffic protection toggle avoiding cold `config` reads.
+    pub(crate) protect_critical: bool,
+    /// Cached priority-header honor flag avoiding cold `config` reads.
+    pub(crate) honor_priority_header: bool,
+    /// Cached fallback priority class avoiding cold `config` reads.
+    pub(crate) default_priority: LoadPriority,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` `HEAD` wire bytes (headers only).

@@ -63,18 +63,14 @@ pub(crate) struct RegisteredGauge {
     pub(crate) metric: Arc<Gauge>,
 }
 
-/// Registered custom histogram entry with pre-formatted Prometheus line prefixes.
+/// Registered custom histogram entry with a single contiguous Prometheus template buffer.
 pub(crate) struct RegisteredHistogram {
-    /// Pre-formatted `# HELP ... # TYPE ... histogram\n` header.
-    pub(crate) prom_header: String,
-    /// Pre-formatted `<name>_bucket{le="<bound>"} ` prefix for each finite bucket.
-    pub(crate) prom_bucket_prefixes: Box<[String]>,
-    /// Pre-formatted `<name>_bucket{le="+Inf"} ` prefix.
-    pub(crate) prom_inf_prefix: String,
-    /// Pre-formatted `<name>_sum ` prefix.
-    pub(crate) prom_sum_prefix: String,
-    /// Pre-formatted `<name>_count ` prefix.
-    pub(crate) prom_count_prefix: String,
+    /// Single contiguous template holding `# HELP`, `# TYPE`, bucket, `+Inf`, `_sum`, and `_count` prefixes.
+    pub(crate) prom_template: Box<str>,
+    /// Segment boundary offsets partitioning `prom_template` (`bounds.len() + 4` entries).
+    pub(crate) prom_offsets: Box<[usize]>,
+    /// Precomputed byte reservation upper bound for zero-reallocation rendering.
+    pub(crate) est_bytes: usize,
     /// Lock-free atomic histogram handle.
     pub(crate) metric: Arc<Histogram>,
 }

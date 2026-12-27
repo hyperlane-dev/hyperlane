@@ -583,11 +583,13 @@ impl LoadShedEngineInner {
             exempt_set,
             exempt_first_mask,
             exempt_min_len,
+            exempt_max_len,
             has_root_exempt,
             has_exempt_paths,
             ..
         } = self;
         if !*has_exempt_paths
+            || path.len() > *exempt_max_len
             || !path_mix_may_match(path, exempt_first_mask, *exempt_min_len, *has_root_exempt)
         {
             return false;
@@ -595,9 +597,10 @@ impl LoadShedEngineInner {
         if let Some(set) = exempt_set {
             return set.contains(path);
         }
+        let plen: usize = path.len();
         exempt_small
             .iter()
-            .any(|exact: &String| exact.as_str() == path)
+            .any(|exact: &String| exact.len() == plen && exact.as_str() == path)
     }
 
     /// Classifies `request` into a [`LoadPriority`] using authoritative route rules first, then optional header.
@@ -613,37 +616,40 @@ impl LoadShedEngineInner {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn classify_priority(&self, request: &Request) -> LoadPriority {
         let Self {
-            config,
             fixed_default_priority,
             priority_header_lower,
+            route_bytes,
             route_rules,
             route_first_mask,
             route_min_len,
             has_root_route,
             has_route_rules,
+            honor_priority_header,
+            default_priority,
             ..
         } = self;
         if *fixed_default_priority {
-            return config.get_default_priority();
+            return *default_priority;
         }
         if *has_route_rules {
             let path: &str = request.get_path().as_str();
             if path_mix_may_match(path, route_first_mask, *route_min_len, *has_root_route) {
+                let path_bytes: &[u8] = path.as_bytes();
                 for rule in route_rules.iter() {
-                    if prefix_matches(path, rule.prefix.as_str()) {
+                    if flat_rule_matches(path_bytes, rule, route_bytes) {
                         return rule.priority;
                     }
                 }
             }
         }
-        if config.get_honor_priority_header()
+        if *honor_priority_header
             && let Some(first) =
                 find_req_header_front(request.get_headers(), priority_header_lower.as_str())
             && let Some(parsed) = LoadPriority::from_header_value(first)
         {
             return parsed;
         }
-        config.get_default_priority()
+        *default_priority
     }
 
     /// Evaluates admission for `priority` with an optional caller-supplied RED roll (`None` draws lazily on pressure).
@@ -664,22 +670,24 @@ impl LoadShedEngineInner {
         roll_bp_opt: Option<u64>,
     ) -> LoadShedDecision {
         let Self {
-            config,
+            soft_inflight,
+            hard_inflight,
+            protect_critical,
             red_span_div,
             in_flight,
             codel,
             ..
         } = self;
         let current_inflight: usize = in_flight.count.load(Ordering::Relaxed);
-        let soft_inflight: usize = config.get_soft_inflight();
+        let soft_inflight: usize = *soft_inflight;
         if current_inflight < soft_inflight && !codel.drop_state.dropping.load(Ordering::Relaxed) {
             return LoadShedDecision::Admit {
                 priority,
                 protected_critical: false,
             };
         }
-        let protect_critical: bool = config.get_protect_critical();
-        let hard_inflight: usize = config.get_hard_inflight();
+        let protect_critical: bool = *protect_critical;
+        let hard_inflight: usize = *hard_inflight;
         if current_inflight >= hard_inflight {
             if priority == LoadPriority::Critical && protect_critical {
                 return LoadShedDecision::Admit {
@@ -823,10 +831,7 @@ impl LoadShedTicketInner {
             released,
             ..
         } = self;
-        if released
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if released.swap(true, Ordering::Relaxed) {
             return;
         }
         let now_us: u64 = engine.now_us();
@@ -892,23 +897,47 @@ impl LoadShedEngine {
             .saturating_mul(MICROS_PER_MS);
         let priority_header_lower: String =
             config.get_priority_header().trim().to_ascii_lowercase();
-        let mut route_rules: Vec<CompiledPriorityRule> = config
+        let mut normalized_rules: Vec<(String, LoadPriority)> = config
             .get_route_priorities()
             .iter()
-            .map(|rule: &PriorityRouteRule| CompiledPriorityRule {
-                prefix: normalize_prefix(rule.get_prefix()),
-                priority: rule.get_priority(),
+            .map(|rule: &PriorityRouteRule| {
+                (normalize_prefix(rule.get_prefix()), rule.get_priority())
             })
             .collect();
-        route_rules.sort_by(|a: &CompiledPriorityRule, b: &CompiledPriorityRule| {
-            b.prefix.len().cmp(&a.prefix.len())
+        normalized_rules.sort_by(|a: &(String, LoadPriority), b: &(String, LoadPriority)| {
+            b.0.len().cmp(&a.0.len())
         });
-        let route_refs: Vec<&str> = route_rules
+        let route_refs: Vec<&str> = normalized_rules
             .iter()
-            .map(|r: &CompiledPriorityRule| r.prefix.as_str())
+            .map(|r: &(String, LoadPriority)| r.0.as_str())
             .collect();
         let (route_first_mask, route_min_len, has_root_route): ([u64; 4], usize, bool) =
             build_path_mix_mask(&route_refs);
+        let total_route_bytes: usize = normalized_rules
+            .iter()
+            .map(|r: &(String, LoadPriority)| r.0.len())
+            .sum();
+        let mut route_bytes_vec: Vec<u8> = Vec::with_capacity(total_route_bytes);
+        let mut route_rules_vec: Vec<FlatRouteRule> = Vec::with_capacity(normalized_rules.len());
+        for (prefix, priority) in &normalized_rules {
+            let pb: &[u8] = prefix.as_bytes();
+            let offset: u32 = route_bytes_vec.len() as u32;
+            let len: u16 = pb.len() as u16;
+            let tail8: u64 = if pb.len() >= 8 {
+                read_u64_unaligned_at(pb, pb.len() - 8)
+            } else {
+                0
+            };
+            route_bytes_vec.extend_from_slice(pb);
+            route_rules_vec.push(FlatRouteRule {
+                tail8,
+                offset,
+                len,
+                priority: *priority,
+            });
+        }
+        let route_bytes: Box<[u8]> = route_bytes_vec.into_boxed_slice();
+        let route_rules: Box<[FlatRouteRule]> = route_rules_vec.into_boxed_slice();
         let exempt_clean: Vec<String> = config
             .get_exempt_paths()
             .iter()
@@ -916,15 +945,18 @@ impl LoadShedEngine {
             .filter(|p: &String| !p.is_empty())
             .collect();
         let has_exempt_paths: bool = !exempt_clean.is_empty();
+        let exempt_max_len: usize = exempt_clean.iter().map(String::len).max().unwrap_or(0);
         let exempt_refs: Vec<&str> = exempt_clean.iter().map(String::as_str).collect();
         let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
             build_path_mix_mask(&exempt_refs);
         let has_route_rules: bool = !route_rules.is_empty();
         let fixed_default_priority: bool = !has_route_rules && !config.get_honor_priority_header();
-        let red_span: u64 = config
-            .get_hard_inflight()
-            .saturating_sub(config.get_soft_inflight())
-            .max(1) as u64;
+        let soft_inflight: usize = config.get_soft_inflight();
+        let hard_inflight: usize = config.get_hard_inflight();
+        let protect_critical: bool = config.get_protect_critical();
+        let honor_priority_header: bool = config.get_honor_priority_header();
+        let default_priority: LoadPriority = config.get_default_priority();
+        let red_span: u64 = hard_inflight.saturating_sub(soft_inflight).max(1) as u64;
         let red_span_div: FastDiv64 = FastDiv64::new(red_span);
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_clean.len() > EXEMPT_HASH_THRESHOLD {
@@ -949,7 +981,8 @@ impl LoadShedEngine {
                 red_span_div,
                 fixed_default_priority,
                 priority_header_lower,
-                route_rules: route_rules.into_boxed_slice(),
+                route_bytes,
+                route_rules,
                 route_first_mask,
                 route_min_len,
                 has_root_route,
@@ -957,7 +990,13 @@ impl LoadShedEngine {
                 exempt_set,
                 exempt_first_mask,
                 exempt_min_len,
+                exempt_max_len,
                 has_root_exempt,
+                soft_inflight,
+                hard_inflight,
+                protect_critical,
+                honor_priority_header,
+                default_priority,
                 prebuilt_reject_wire,
                 prebuilt_reject_head_wire,
                 retry_after_header,
@@ -1246,16 +1285,7 @@ impl LoadShedEngine {
             } else {
                 STATE_LABEL_NORMAL
             };
-            let resp: &mut Response = ctx.get_mut_response();
-            if resp.get_headers().is_empty() {
-                resp.set_headers_batch(&[
-                    (HEADER_X_LOAD_PRIORITY, priority.as_str()),
-                    (HEADER_X_LOAD_SHED_STATE, state_label),
-                ]);
-            } else {
-                upsert_response_header_fast(resp, HEADER_X_LOAD_PRIORITY, priority.as_str());
-                upsert_response_header_fast(resp, HEADER_X_LOAD_SHED_STATE, state_label);
-            }
+            upsert_load_shed_headers_fast(ctx.get_mut_response(), priority.as_str(), state_label);
         }
     }
 
