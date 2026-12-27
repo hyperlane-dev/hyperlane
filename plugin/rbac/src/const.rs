@@ -103,3 +103,9 @@ pub(crate) const SLASH_BYTE: u8 = b'/';
 
 /// ASCII comma byte separating roles in CSV headers.
 pub(crate) const COMMA_BYTE: u8 = b',';
+
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum role table size scanned linearly in flat cache-friendly slice without hashing.
+pub(crate) const SMALL_ROLE_LINEAR_LIMIT: usize = 8;

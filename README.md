@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/hello/hyperlane
 
 ## Workspace Architecture
 
-All 102 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
+All 105 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
@@ -155,7 +155,7 @@ All 102 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rus
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (95)
+### Opt-In Plugin Ecosystem (96)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -200,6 +200,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-geoip`](./plugin/geoip/README.md)                                   | `plugin/geoip/`                  | Zero-alloc DIR-16 IPv4/IPv6 CIDR GeoIP & ASN policy/enrichment engine, 88-byte L1 country bitset & frozen `451`/`403`              |
 | [`hyperlane-plugin-graphql`](./plugin/graphql/README.md)                               | `plugin/graphql/`                | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` resolver registry                   |
 | [`hyperlane-plugin-grpc`](./plugin/grpc/README.md)                                     | `plugin/grpc/`                   | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`                                        |
+| [`hyperlane-plugin-header-size-guard`](./plugin/header_size_guard/README.md)           | `plugin/header_size_guard/`      | Zero-alloc RFC 9110/OWASP header, cookie, URI & query budget guard, SIMD CTL smuggling defense, frozen `431`/`414`/`400` & metrics |
 | [`hyperlane-plugin-header-transform`](./plugin/header_transform/README.md)             | `plugin/header_transform/`       | Zero-alloc request/response header transformation, normalization & redaction, `O(1)` scoping, SIMD validation & telemetry          |
 | [`hyperlane-plugin-health`](./plugin/health/README.md)                                 | `plugin/health/`                 | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                                  |
 | [`hyperlane-plugin-hsts`](./plugin/hsts/README.md)                                     | `plugin/hsts/`                   | Zero-alloc RFC 6797 HSTS & Preload, HTTP-to-HTTPS redirect (`301`/`308`), SIMD CRLF guard, frozen H1.1 wire & `Alt-Svc` H3         |

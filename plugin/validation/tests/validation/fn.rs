@@ -850,3 +850,47 @@ async fn test_validation_wave7_problem_wire_custom_status_and_fallbacks() {
         .send_problem_response(&mut stream, &mut ctx_hdr, &custom_fail)
         .await;
 }
+
+#[test]
+fn test_wave14_branch_coverage() {
+    assert!(!is_valid_email(b"0123456789abcdef0123456789abcdef"));
+    assert!(is_valid_email(b"0123456789abcdef@example.com"));
+    let mut large_req: Request = Request::default();
+    for i in 0..20usize {
+        large_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+        large_req
+            .get_mut_querys()
+            .insert(format!("q-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(
+        find_req_header_front(large_req.get_headers(), "x-h-5"),
+        Some("1")
+    );
+    assert_eq!(
+        find_req_query_front(large_req.get_querys(), "q-5"),
+        Some("1")
+    );
+    let mut cfg: ValidationConfig = ValidationConfig::default();
+    for i in 0..10usize {
+        cfg = cfg
+            .with_route(RouteSchema::exact(format!("/route-{i}")).with_methods(vec![Method::Get]));
+    }
+    let plugin: ValidationPlugin = ValidationPlugin::new(cfg);
+    let mut r_hit: Request = Request::default();
+    r_hit
+        .set_method(Method::Get)
+        .set_path("/route-5".to_owned());
+    assert_eq!(plugin.validate_request(&r_hit), Ok(true));
+    let mut r_method_miss: Request = Request::default();
+    r_method_miss
+        .set_method(Method::Post)
+        .set_path("/route-5".to_owned());
+    assert_eq!(plugin.validate_request(&r_method_miss), Ok(false));
+    let mut r_path_miss: Request = Request::default();
+    r_path_miss
+        .set_method(Method::Get)
+        .set_path("/unknown".to_owned());
+    assert_eq!(plugin.validate_request(&r_path_miss), Ok(false));
+}

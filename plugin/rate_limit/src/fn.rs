@@ -77,6 +77,141 @@ pub(crate) fn format_u64_stack(
     unsafe { from_utf8_unchecked(slice) }
 }
 
+/// Finds the first comma byte inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Header value byte slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first `,`, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_comma_simd(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vcomma: uint8x16_t = vdupq_n_u8(BYTE_COMMA);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vcomma);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vcomma: __m128i = _mm_set1_epi8(BYTE_COMMA as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcomma));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if bytes[idx] == BYTE_COMMA {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Reports whether `bytes` contains any ASCII uppercase byte (`A..=Z`) using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate header name byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any byte is in `b'A'..=b'Z'`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_ascii_uppercase_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va: uint8x16_t = vdupq_n_u8(ASCII_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(ASCII_UPPER_Z);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            if vmaxvq_u8(is_upper) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            if _mm_movemask_epi8(is_upper) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if bytes[idx].is_ascii_uppercase() {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Borrows the last value of a lowercased request header key, avoiding SipHash on small header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request headers.
+/// - `&str` - Already lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_req_header_back_lower<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, values) in headers {
+            if k.as_str() == lower_key {
+                return values.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_key)
+        .and_then(|values: &VecDeque<String>| values.back())
+        .map(String::as_str)
+}
+
 /// Borrows the last value of request header `name` case-insensitively without heap allocation.
 ///
 /// # Arguments
@@ -89,13 +224,13 @@ pub(crate) fn format_u64_stack(
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline]
 pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let headers: &'a RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
     let bytes: &[u8] = name.as_bytes();
-    if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
-        return request
-            .get_headers()
-            .get(name)
-            .and_then(|values: &VecDeque<String>| values.back())
-            .map(String::as_str);
+    if !has_ascii_uppercase_simd(bytes) {
+        return find_req_header_back_lower(headers, name);
     }
     if bytes.len() <= STACK_HEADER_NAME_LEN {
         let mut stack_key: [MaybeUninit<u8>; STACK_HEADER_NAME_LEN] =
@@ -106,17 +241,10 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
         let lowered_bytes: &[u8] =
             unsafe { from_raw_parts(stack_key.as_ptr().cast::<u8>(), bytes.len()) };
         let lower: &str = from_utf8(lowered_bytes).unwrap_or_default();
-        return request
-            .get_headers()
-            .get(lower)
-            .and_then(|values: &VecDeque<String>| values.back())
-            .map(String::as_str);
+        return find_req_header_back_lower(headers, lower);
     }
-    request
-        .get_headers()
-        .get(&name.to_ascii_lowercase())
-        .and_then(|values: &VecDeque<String>| values.back())
-        .map(String::as_str)
+    let lowered: String = name.to_ascii_lowercase();
+    find_req_header_back_lower(headers, lowered.as_str())
 }
 
 /// Appends one decimal octet (`0..=255`) into `buf` at `pos` using the 2-digit lookup table.
@@ -183,6 +311,64 @@ pub(crate) fn format_ip_stack(ip: IpAddr, buf: &mut [u8; IP_STACK_BUF_LEN]) -> &
     }
 }
 
+/// Extracts the first trimmed non-empty IP token from `X-Forwarded-For` or `X-Real-Ip` in a single pass on small maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request headers.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed proxy-forwarded client IP, if present and non-empty.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_forwarded_ip_ref<'a>(headers: &'a RequestHeaders) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    let (xff_opt, real_ip_opt): (Option<&'a str>, Option<&'a str>) =
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut xff: Option<&'a str> = None;
+            let mut real_ip: Option<&'a str> = None;
+            for (k, values) in headers {
+                if k.as_str() == X_FORWARDED_FOR {
+                    xff = values.back().map(String::as_str);
+                } else if k.as_str() == X_REAL_IP {
+                    real_ip = values.back().map(String::as_str);
+                }
+            }
+            (xff, real_ip)
+        } else {
+            let xff: Option<&'a str> = headers
+                .get(X_FORWARDED_FOR)
+                .and_then(|values: &VecDeque<String>| values.back())
+                .map(String::as_str);
+            let real_ip: Option<&'a str> = headers
+                .get(X_REAL_IP)
+                .and_then(|values: &VecDeque<String>| values.back())
+                .map(String::as_str);
+            (xff, real_ip)
+        };
+    if let Some(xff) = xff_opt {
+        let xff_bytes: &[u8] = xff.as_bytes();
+        let first: &'a str = match find_comma_simd(xff_bytes) {
+            Some(pos) => &xff[..pos],
+            None => xff,
+        };
+        let trimmed: &'a str = first.trim_ascii();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(real_ip) = real_ip_opt {
+        let trimmed: &'a str = real_ip.trim_ascii();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
 /// Resolves the client IP key directly as a borrowed slice without heap allocation.
 ///
 /// # Arguments
@@ -202,32 +388,8 @@ pub(crate) fn resolve_client_ip_ref<'a>(
     trust_proxy: bool,
     buf: &'a mut [u8; IP_STACK_BUF_LEN],
 ) -> &'a str {
-    if trust_proxy {
-        let request: &'a Request = ctx.get_request();
-        if let Some(xff) = request
-            .get_headers()
-            .get(X_FORWARDED_FOR)
-            .and_then(|values: &VecDeque<String>| values.back())
-        {
-            let first: &'a str = xff
-                .split(XFF_COMMA_DELIMITER)
-                .next()
-                .unwrap_or(xff.as_str());
-            let trimmed: &'a str = first.trim();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
-        }
-        if let Some(real_ip) = request
-            .get_headers()
-            .get(X_REAL_IP)
-            .and_then(|values: &VecDeque<String>| values.back())
-        {
-            let trimmed: &'a str = real_ip.trim();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
-        }
+    if trust_proxy && let Some(forwarded) = find_forwarded_ip_ref(ctx.get_request().get_headers()) {
+        return forwarded;
     }
     if let Ok(addr) = stream.get_peer_addr() {
         let peer: SocketAddr = addr;
@@ -249,32 +411,8 @@ pub(crate) fn resolve_client_ip_ref<'a>(
 /// - `String` - Resolved client key.
 #[inline]
 pub(crate) fn resolve_client_ip(stream: &Stream, ctx: &Context, trust_proxy: bool) -> String {
-    if trust_proxy {
-        let request: &Request = ctx.get_request();
-        if let Some(xff) = request
-            .get_headers()
-            .get(X_FORWARDED_FOR)
-            .and_then(|values: &VecDeque<String>| values.back())
-        {
-            let first: &str = xff
-                .split(XFF_COMMA_DELIMITER)
-                .next()
-                .unwrap_or(xff.as_str());
-            let trimmed: &str = first.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-        if let Some(real_ip) = request
-            .get_headers()
-            .get(X_REAL_IP)
-            .and_then(|values: &VecDeque<String>| values.back())
-        {
-            let trimmed: &str = real_ip.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
+    if trust_proxy && let Some(forwarded) = find_forwarded_ip_ref(ctx.get_request().get_headers()) {
+        return forwarded.to_owned();
     }
     if let Ok(addr) = stream.get_peer_addr() {
         let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
@@ -316,6 +454,36 @@ pub(crate) fn apply_rate_limit_response(
             };
             let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
             let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+            let resp_headers: &mut ResponseHeaders = response.get_mut_headers();
+            if resp_headers.len() >= 3 && resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                let mut updated: u8 = 0;
+                for (k, vals) in resp_headers.iter_mut() {
+                    let k_str: &str = k.as_str();
+                    let val_opt: Option<&str> = if k_str == HEADER_RATE_LIMIT_LIMIT {
+                        updated |= 1;
+                        Some(limit_str)
+                    } else if k_str == HEADER_RATE_LIMIT_REMAINING {
+                        updated |= 2;
+                        Some(rem_str)
+                    } else if k_str == HEADER_RATE_LIMIT_RESET {
+                        updated |= 4;
+                        Some(reset_str)
+                    } else {
+                        None
+                    };
+                    if let Some(val) = val_opt {
+                        if let Some(slot) = vals.back_mut() {
+                            slot.clear();
+                            slot.push_str(val);
+                        } else {
+                            vals.push_back(val.to_owned());
+                        }
+                    }
+                }
+                if updated == 7 {
+                    return;
+                }
+            }
             response.set_headers_batch(&[
                 (HEADER_RATE_LIMIT_LIMIT, limit_str),
                 (HEADER_RATE_LIMIT_REMAINING, rem_str),
@@ -529,9 +697,18 @@ pub(crate) fn format_rate_limit_429_wire<'a>(
 /// - `Option<RateLimitDecision>` - Optional HTTP/1.1 decision (`None` for H2/H3).
 #[inline(always)]
 pub(crate) fn stash_rate_limit_slot(ctx: &mut Context, decision: Option<RateLimitDecision>) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_RATE_LIMIT_REJECTED_MAP_KEY
+            })
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RateLimitStagedSlot>()
     {
@@ -539,7 +716,7 @@ pub(crate) fn stash_rate_limit_slot(ctx: &mut Context, decision: Option<RateLimi
         existing.decision = decision;
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+    let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(),
         Arc::new(RateLimitStagedSlot {
             pending: true,
@@ -583,9 +760,17 @@ pub(crate) fn take_rate_limit_staged(ctx: &mut Context) -> Option<Option<RateLim
     if ctx.get_attributes().is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)?;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_RATE_LIMIT_REJECTED_MAP_KEY
+            })
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)?
+    } else {
+        attrs.get_mut(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)?
+    };
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RateLimitStagedSlot>()
         && existing.pending

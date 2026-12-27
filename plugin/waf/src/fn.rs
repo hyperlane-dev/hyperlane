@@ -212,6 +212,94 @@ pub(crate) fn build_reject_wire(config: &WafConfig) -> Arc<[u8]> {
     Arc::from(resp.build())
 }
 
+/// Builds a 256-bit first-segment byte prefilter mask covering all exact exempt paths and prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Raw exact exempt paths.
+/// - `&[String]` - Normalized exempt prefixes.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_short_or_root_entry)`.
+pub(crate) fn build_exempt_first_mask(
+    exact_paths: &[String],
+    prefixes: &[String],
+) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for path in exact_paths.iter().chain(prefixes.iter()) {
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Borrows a mutable attribute entry from `attrs`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Attribute key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
+/// Borrows an immutable attribute entry from `attrs`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Request context attributes.
+/// - `&str` - Attribute key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute slot reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(key)
+}
+
 /// Stashes a synchronous WAF rejection marker in `ctx`, reusing any unique slot in place for keep-alive connections.
 ///
 /// # Arguments
@@ -219,7 +307,7 @@ pub(crate) fn build_reject_wire(config: &WafConfig) -> Arc<[u8]> {
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn mark_waf_rejected(ctx: &mut Context) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WAF_REJECTED_MARKER)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_WAF_REJECTED_MARKER)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<WafRejectPending>()
     {
@@ -243,10 +331,7 @@ pub(crate) fn mark_waf_rejected(ctx: &mut Context) {
 /// - `bool` - `true` if a synchronous rejection marker was present.
 #[inline(always)]
 pub(crate) fn take_waf_rejected(ctx: &mut Context) -> bool {
-    if ctx.get_attributes().is_empty() {
-        return false;
-    }
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WAF_REJECTED_MARKER)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_WAF_REJECTED_MARKER)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<WafRejectPending>()
         && existing.pending

@@ -13,13 +13,12 @@ use super::*;
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
     let headers: &RequestHeaders = req.get_headers();
-    let len: usize = headers.len();
-    if len == 0 {
+    if headers.is_empty() {
         return None;
     }
-    if len == 1 {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (key, values) in headers {
-            if key == lower_key {
+            if key.as_str() == lower_key {
                 return values.back().map(String::as_str);
             }
         }
@@ -43,12 +42,14 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 /// - `bool` - `true` when `haystack` ends with `suffix` ignoring ASCII case.
 #[inline(always)]
 pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
-    let h_len: usize = haystack.len();
-    let s_len: usize = suffix.len();
+    let h_bytes: &[u8] = haystack.as_bytes();
+    let s_bytes: &[u8] = suffix.as_bytes();
+    let h_len: usize = h_bytes.len();
+    let s_len: usize = s_bytes.len();
     if h_len < s_len {
         return false;
     }
-    haystack.as_bytes()[h_len - s_len..].eq_ignore_ascii_case(suffix.as_bytes())
+    h_bytes[h_len - s_len..].eq_ignore_ascii_case(s_bytes)
 }
 
 /// Extracts the lowercased scheme+host authority or host portion of an `Origin` URL for suffix checks.
@@ -63,19 +64,28 @@ pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool 
 #[inline]
 pub(crate) fn extract_origin_host(origin: &str) -> &str {
     let trimmed: &str = origin.trim_ascii();
-    let without_scheme: &str = match trimmed.split_once(ORIGIN_SCHEME_SEP) {
-        Some((_, rest)) => rest,
-        None => return "",
+    let bytes: &[u8] = trimmed.as_bytes();
+    let Some(colon_pos) = find_byte_simd(bytes, BYTE_COLON) else {
+        return "";
     };
-    let authority: &str = without_scheme.split('/').next().unwrap_or(without_scheme);
-    if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => &authority[..=end],
-            None => "",
+    let rest: &[u8] = bytes[colon_pos + 1..].strip_prefix(b"//").unwrap_or(&[]);
+    if rest.is_empty() {
+        return "";
+    }
+    let auth_len: usize = find_byte_simd(rest, BYTE_SLASH).unwrap_or(rest.len());
+    let auth_bytes: &[u8] = &rest[..auth_len];
+    let host_bytes: &[u8] = if auth_bytes.first() == Some(&BYTE_LBRACKET) {
+        match find_byte_simd(auth_bytes, BYTE_RBRACKET) {
+            Some(end) => &auth_bytes[..=end],
+            None => return "",
         }
     } else {
-        authority.split(':').next().unwrap_or(authority)
-    }
+        match find_byte_simd(auth_bytes, BYTE_COLON) {
+            Some(port_colon) => &auth_bytes[..port_colon],
+            None => auth_bytes,
+        }
+    };
+    unsafe { from_utf8_unchecked(host_bytes) }
 }
 
 /// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
@@ -138,7 +148,16 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 /// - `&str` - Header token to add to `Vary`.
 #[inline]
 pub(crate) fn merge_vary_header(response: &mut Response, token: &str) {
-    if let Some(values) = response.get_mut_headers().get_mut(VARY)
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let values_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    if let Some(values) = values_opt
         && let Some(last) = values.back_mut()
     {
         let token_bytes: &[u8] = token.as_bytes();

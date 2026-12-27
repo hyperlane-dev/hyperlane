@@ -92,6 +92,116 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
 }
 
+/// Builds a 256-bit first-segment byte prefilter mask and root-slash flag over normalized bypass prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized bypass path prefixes starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_prefix)`.
+pub(crate) fn build_bypass_prefix_mask(prefixes: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Checks whether `headers` contains `Authorization` or `Cookie` in a single pass on small maps.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming HTTP request headers.
+///
+/// # Returns
+///
+/// - `bool` - `true` when either `Authorization` or `Cookie` is present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_auth_or_cookie_header(headers: &RequestHeaders) -> bool {
+    if headers.is_empty() {
+        return false;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for key in headers.keys() {
+            if key.as_str() == AUTHORIZATION || key.as_str() == COOKIE {
+                return true;
+            }
+        }
+        return false;
+    }
+    headers.contains_key(AUTHORIZATION) || headers.contains_key(COOKIE)
+}
+
+/// Borrows the value deque for lowercased header `lower_name`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request headers.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Header value deque when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_values<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (key, vals) in headers {
+            if key.as_str() == lower_name {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    headers.get(lower_name)
+}
+
+/// Borrows a mutable attribute entry from `attrs`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
 /// Stores the active leader RAII guard inside `ctx` for pickup by [`DedupResponseHook`], reusing any existing unique slot in place.
 ///
 /// # Arguments
@@ -100,7 +210,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// - `DedupLeaderGuard` - Active leader flight guard.
 #[inline(always)]
 pub(crate) fn put_leader_guard(ctx: &mut Context, guard: DedupLeaderGuard) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_LEADER_GUARD) {
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_DEDUP_LEADER_GUARD) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<Mutex<Option<DedupLeaderGuard>>>()
         {
@@ -127,10 +237,8 @@ pub(crate) fn put_leader_guard(ctx: &mut Context, guard: DedupLeaderGuard) {
 /// - `Option<DedupLeaderGuard>` - Leader guard owned by this request, if any.
 #[inline(always)]
 pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_LEADER_GUARD)?;
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), ATTR_DEDUP_LEADER_GUARD)?;
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<Mutex<Option<DedupLeaderGuard>>>()
     {
@@ -150,7 +258,7 @@ pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn mark_bypassed(ctx: &mut Context) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_BYPASSED) {
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_DEDUP_BYPASSED) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(flag) = any_mut.downcast_mut::<bool>()
         {
@@ -176,10 +284,7 @@ pub(crate) fn mark_bypassed(ctx: &mut Context) {
 /// - `bool` - `true` when the request was marked bypassed.
 #[inline(always)]
 pub(crate) fn take_bypassed(ctx: &mut Context) -> bool {
-    if ctx.get_attributes().is_empty() {
-        return false;
-    }
-    let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_BYPASSED) else {
+    let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_DEDUP_BYPASSED) else {
         return false;
     };
     if let Some(any_mut) = Arc::get_mut(slot)
@@ -247,7 +352,7 @@ pub(crate) fn is_valid_wire_header_name(name: &str) -> bool {
     !bytes.is_empty() && bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
 }
 
-/// Reports whether `value` contains only valid RFC 9110 HTTP header field-value bytes.
+/// Reports whether `value` contains only valid RFC 9110 HTTP header field-value bytes using 16-byte NEON/SSE2 scanning.
 ///
 /// # Arguments
 ///
@@ -258,9 +363,52 @@ pub(crate) fn is_valid_wire_header_name(name: &str) -> bool {
 /// - `bool` - `true` when safe for direct HTTP/1.1 wire emission.
 #[inline(always)]
 pub(crate) fn is_valid_wire_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b: u8| b == BYTE_TAB || (b >= BYTE_SPACE && b != BYTE_DEL))
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+        let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+            if vmaxvq_u8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vzero: __m128i = _mm_set1_epi8(0);
+        let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+        let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let is_low: __m128i =
+                _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+            let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+            let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+            if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }
 
 /// Serializes a captured [`CoalescedResponse`] into a reusable HTTP/1.1 wire buffer via direct unchecked framing.

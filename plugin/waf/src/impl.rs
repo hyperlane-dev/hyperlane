@@ -956,9 +956,18 @@ impl WafEngine {
             .iter()
             .map(|p: &String| normalize_prefix(p))
             .collect();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_exempt_first_mask(raw_exempt_paths, &exempt_prefixes);
         let has_exemptions: bool = exempt_path_set.is_some()
             || !exempt_paths_small.is_empty()
             || !exempt_prefixes.is_empty();
+        let mode: WafMode = config.get_mode();
+        let inspect_path: bool = config.get_inspect_path();
+        let inspect_query: bool = config.get_inspect_query();
+        let inspect_headers: bool = config.get_inspect_headers();
+        let inspect_body: bool = config.get_inspect_body();
+        let has_ua_dfa: bool = !ua_dfa.is_empty();
+        let max_body_inspect_bytes: usize = config.get_max_body_inspect_bytes();
         let prebuilt_reject_wire: Arc<[u8]> = build_reject_wire(&config);
         Self {
             config,
@@ -967,7 +976,16 @@ impl WafEngine {
             exempt_path_set,
             exempt_paths_small,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             has_exemptions,
+            mode,
+            inspect_path,
+            inspect_query,
+            inspect_headers,
+            inspect_body,
+            has_ua_dfa,
+            max_body_inspect_bytes,
             prebuilt_reject_wire,
             metrics: WafMetrics::default(),
         }
@@ -1055,11 +1073,22 @@ impl WafEngine {
             exempt_path_set,
             exempt_paths_small,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             has_exemptions,
             ..
         } = self;
         if !*has_exemptions {
             return false;
+        }
+        if !*has_root_exempt {
+            let p_bytes: &[u8] = path.as_bytes();
+            if p_bytes.len() < 2
+                || (exempt_first_mask[(p_bytes[1] >> 6) as usize] & (1u64 << (p_bytes[1] & 63)))
+                    == 0
+            {
+                return false;
+            }
         }
         if let Some(set) = exempt_path_set
             && set.contains(path)
@@ -1089,12 +1118,17 @@ impl WafEngine {
     #[inline]
     fn find_first_match(&self, request: &Request) -> Option<WafMatch> {
         let Self {
-            config,
             payload_dfa,
             ua_dfa,
+            inspect_path,
+            inspect_query,
+            inspect_headers,
+            inspect_body,
+            has_ua_dfa,
+            max_body_inspect_bytes,
             ..
         } = self;
-        if config.get_inspect_path()
+        if *inspect_path
             && let Some(meta) = payload_dfa.find_decoded(request.get_path().as_bytes(), false)
         {
             return Some(WafMatch {
@@ -1103,7 +1137,7 @@ impl WafEngine {
                 location: WafLocation::Path,
             });
         }
-        if config.get_inspect_query() && !request.get_querys().is_empty() {
+        if *inspect_query && !request.get_querys().is_empty() {
             for (key, values) in request.get_querys().iter() {
                 if let Some(meta) = payload_dfa.find_decoded(key.as_bytes(), true) {
                     return Some(WafMatch {
@@ -1123,12 +1157,14 @@ impl WafEngine {
                 }
             }
         }
-        if config.get_inspect_headers() && !request.get_headers().is_empty() {
-            let check_ua: bool = !ua_dfa.is_empty();
+        if *inspect_headers && !request.get_headers().is_empty() {
+            let check_ua: bool = *has_ua_dfa;
+            let ua_bytes: &[u8] = USER_AGENT.as_bytes();
+            let ua_len: usize = ua_bytes.len();
             for (key, values) in request.get_headers().iter() {
                 let is_ua: bool = check_ua
-                    && key.len() == USER_AGENT.len()
-                    && key.eq_ignore_ascii_case(USER_AGENT);
+                    && key.len() == ua_len
+                    && (key.as_bytes() == ua_bytes || key.eq_ignore_ascii_case(USER_AGENT));
                 for val in values.iter() {
                     if is_ua && let Some(meta) = ua_dfa.find_raw(val.as_bytes()) {
                         return Some(WafMatch {
@@ -1147,10 +1183,10 @@ impl WafEngine {
                 }
             }
         }
-        if config.get_inspect_body() {
+        if *inspect_body {
             let body: &[u8] = request.get_body();
             if !body.is_empty() {
-                let limit: usize = config.get_max_body_inspect_bytes();
+                let limit: usize = *max_body_inspect_bytes;
                 let slice: &[u8] = if limit > 0 && body.len() > limit {
                     &body[..limit]
                 } else {
@@ -1179,9 +1215,7 @@ impl WafEngine {
     /// - `WafDecision` - Enforcement action and optional match diagnostics.
     #[inline]
     pub fn evaluate(&self, request: &Request) -> WafDecision {
-        let Self {
-            config, metrics, ..
-        } = self;
+        let Self { mode, metrics, .. } = self;
         let stripe: &WafMetricStripe = &metrics.stripes[current_waf_stripe()];
         if self.is_path_exempt(request.get_path()) {
             let _: u64 = stripe.exempt_total.fetch_add(1, Ordering::Relaxed);
@@ -1197,7 +1231,7 @@ impl WafEngine {
                 matched: None,
             };
         };
-        match config.get_mode() {
+        match *mode {
             WafMode::Block => {
                 let _: u64 = stripe.blocked_total.fetch_add(1, Ordering::Relaxed);
                 WafDecision {
@@ -1223,7 +1257,7 @@ impl WafEngine {
     /// - `WafMatch` - Match metadata to attach.
     #[inline]
     pub fn put_match(ctx: &mut Context, waf_match: WafMatch) {
-        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WAF_MATCH)
+        if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_WAF_MATCH)
             && let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<WafMatch>()
         {
@@ -1246,8 +1280,7 @@ impl WafEngine {
     /// - `Option<WafMatch>` - Cloned match metadata when a WAF rule fired.
     #[inline]
     pub fn get_match(ctx: &Context) -> Option<WafMatch> {
-        ctx.get_attributes()
-            .get(ATTR_WAF_MATCH)
+        find_attr_ref(ctx.get_attributes(), ATTR_WAF_MATCH)
             .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<WafMatch>().cloned())
     }
 

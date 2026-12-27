@@ -767,3 +767,129 @@ fn test_cors_single_header_and_origin_trim_fast_paths() {
         Some("Accept, Host, Origin")
     );
 }
+
+#[test]
+fn test_wave14_branch_coverage() {
+    assert_eq!(extract_origin_host("http:"), "");
+    let origin_a: String = format!("https:{}{}a.com", '/', '/');
+    let empty_exact: AllowOrigin = AllowOrigin::exact([""]);
+    assert!(!empty_exact.is_allowed(&origin_a));
+    let mut large_req: Request = Request::default();
+    for i in 0..20usize {
+        large_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(request_header_back(&large_req, ORIGIN), None);
+    large_req
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([origin_a.clone()]));
+    assert_eq!(
+        request_header_back(&large_req, ORIGIN),
+        Some(origin_a.as_str())
+    );
+    let mut large_vary_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_vary_resp.set_header(format!("x-r-{i}"), "1");
+    }
+    large_vary_resp.set_header(VARY, "Accept-Encoding");
+    merge_vary_header(&mut large_vary_resp, VARY_ORIGIN);
+    assert_eq!(
+        large_vary_resp.try_get_header_back(VARY).as_deref(),
+        Some("Accept-Encoding, Origin")
+    );
+    let cors_pna: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::Any)
+            .with_allow_headers(["*"])
+            .with_allow_private_network(true),
+    );
+    let mut ctx_opts_small_pna: Context = Context::default();
+    ctx_opts_small_pna
+        .get_mut_request()
+        .set_method(Method::Options);
+    ctx_opts_small_pna
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            "host".to_owned(),
+            VecDeque::from(["example.com".to_owned()]),
+        );
+    ctx_opts_small_pna
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([origin_a.clone()]));
+    ctx_opts_small_pna
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+            VecDeque::from(["POST".to_owned()]),
+        );
+    assert!(cors_pna.apply_request(&mut ctx_opts_small_pna));
+    let mut ctx_opts_no_acrm: Context = Context::default();
+    ctx_opts_no_acrm
+        .get_mut_request()
+        .set_method(Method::Options);
+    ctx_opts_no_acrm
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([origin_a.clone()]));
+    assert!(!cors_pna.apply_request(&mut ctx_opts_no_acrm));
+    let mut ctx_large_no_acrm: Context = Context::default();
+    ctx_large_no_acrm
+        .get_mut_request()
+        .set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_no_acrm
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert!(!cors_pna.apply_request(&mut ctx_large_no_acrm));
+    let mut ctx_large_pre: Context = Context::default();
+    ctx_large_pre.get_mut_request().set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_pre
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    let long_acrh: String = "x-custom-hdr,".repeat(25);
+    ctx_large_pre
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([origin_a]));
+    ctx_large_pre.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    ctx_large_pre.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_HEADERS.to_owned(),
+        VecDeque::from([long_acrh]),
+    );
+    ctx_large_pre.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK.to_owned(),
+        VecDeque::from(["true".to_owned()]),
+    );
+    assert!(cors_pna.apply_request(&mut ctx_large_pre));
+    let cors_fixed: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::Any)
+            .with_allow_headers(["content-type"])
+            .with_allow_private_network(false),
+    );
+    ctx_large_pre.get_mut_response().get_mut_headers().clear();
+    assert!(cors_fixed.apply_request(&mut ctx_large_pre));
+    let mut ctx_large_resp: Context = Context::default();
+    for i in 0..20usize {
+        ctx_large_resp
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "1");
+    }
+    cors_fixed.ensure_response_headers(&mut ctx_large_resp);
+    ctx_large_resp
+        .get_mut_response()
+        .set_header(ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    cors_fixed.ensure_response_headers(&mut ctx_large_resp);
+}
