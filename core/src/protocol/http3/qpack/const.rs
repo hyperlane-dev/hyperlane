@@ -1,5 +1,8 @@
 use super::*;
 
+/// Bitmask of byte lengths belonging to special QPACK regular headers (`2, 4, 6, 7, 10, 14, 16, 17`).
+pub(crate) const QPACK_SPECIAL_LEN_MASK: u32 = 0x0003_44D4;
+
 /// Number of direct-mapped slots in the per-connection HTTP/3 QPACK Huffman decode cache.
 pub(crate) const H3_HUFFMAN_CACHE_SLOTS: usize = 16;
 

@@ -302,6 +302,23 @@ fn hpack_dynamic_table_and_request_codec_full_coverage() {
         )
         .is_ok()
     );
+    let mut b_long_scheme: Vec<u8> = Vec::new();
+    let long_scheme: String = "a".repeat(65);
+    encode_hpack_lit_raw(&mut b_long_scheme, ":method", "GET", false);
+    encode_hpack_lit_raw(&mut b_long_scheme, ":scheme", &long_scheme, false);
+    encode_hpack_lit_raw(&mut b_long_scheme, ":path", "/", false);
+    encode_hpack_lit_raw(&mut b_long_scheme, ":authority", "example.com", false);
+    assert!(matches!(
+        decode_hpack_request(
+            &b_long_scheme,
+            &cfg,
+            4096,
+            &mut t_req,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth
+        ),
+        Err(HpackDecodeError::Request(_))
+    ));
     let mut b_host_only: Vec<u8> = vec![0x82, 0x87, 0x84];
     encode_hpack_lit_raw(&mut b_host_only, "host", "only.example.com", false);
     encode_hpack_lit_raw(&mut b_host_only, "expect", "not-continue", false);

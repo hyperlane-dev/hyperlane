@@ -78,8 +78,9 @@ use {
     lombok_macros::*,
     quinn_proto::{
         self, Chunk, Connection, ConnectionEvent, ConnectionHandle, DatagramEvent, Dir,
-        EcnCodepoint, Endpoint, EndpointConfig, EndpointEvent, Event, ReadError, ReadableError,
-        SendStream, StreamEvent, StreamId, Transmit, TransportConfig, VarInt, WriteError, Written,
+        EcnCodepoint, Endpoint, EndpointConfig, EndpointEvent, Event, Incoming, ReadError,
+        ReadableError, SendStream, StreamEvent, StreamId, Transmit, TransportConfig, VarInt,
+        WriteError, Written,
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
     },
     quinn_udp::{self, RecvMeta, UdpSocketState},

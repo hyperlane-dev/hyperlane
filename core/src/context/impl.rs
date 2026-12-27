@@ -246,6 +246,19 @@ impl Lifetime for Context {
 
 /// Implementation of methods for `Context` structure.
 impl Context {
+    /// Copies the incoming request [`HttpVersion`] onto the response when the two differ.
+    ///
+    /// Outlined cold so keep-alive and multiplexed pipelines skip `HttpVersion::clone`
+    /// and `Option<HttpVersion>` stack drop-glue on steady-state requests.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sync_response_version_from_request(&mut self) {
+        let Self {
+            request, response, ..
+        } = self;
+        response.set_version(request.get_version().clone());
+    }
+
     /// Clears the attributes the application set for the previous request.
     ///
     /// The original request target lives in its own field, so every attribute

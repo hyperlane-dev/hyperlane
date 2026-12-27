@@ -1509,6 +1509,60 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
     .await;
 }
 
+/// Outlined cold path accepting a new QUIC connection and spawning its driver task.
+///
+/// # Arguments
+///
+/// - `&mut Endpoint` - Active `quinn-proto` endpoint.
+/// - `Incoming` - Incoming QUIC handshake state.
+/// - `time::Instant` - Current monotonic timestamp.
+/// - `&mut Vec<u8>` - Reusable response buffer for immediate error/retry packets.
+/// - `H3NewConnState<'_>` - Shared server env, UDP handle, endpoint inbox, and connection tables.
+#[cold]
+#[inline(never)]
+fn handle_h3_new_connection(
+    endpoint: &mut Endpoint,
+    incoming: Incoming,
+    now: time::Instant,
+    response_buf: &mut Vec<u8>,
+    state: H3NewConnState<'_>,
+) {
+    let (env, udp, ep_inbox, connections, conn_tasks): H3NewConnState<'_> = state;
+    let remote: SocketAddr = incoming.remote_address();
+    response_buf.clear();
+    match endpoint.accept(incoming, now, response_buf, None) {
+        Ok((ch, proto_conn)) => {
+            let inbox: Arc<H3ConnInbox> = Arc::new(H3ConnInbox {
+                state: Mutex::new(H3ConnInboxState {
+                    events: Vec::with_capacity(16),
+                    force_close: false,
+                    notified: false,
+                    waker: None,
+                    last_recv_time: None,
+                }),
+            });
+            insert_endpoint_conn(connections, ch, Arc::clone(&inbox));
+            let spawn_args: H3ProtoConnSpawn = H3ProtoConnSpawn {
+                env: env.clone(),
+                udp: Arc::clone(udp),
+                handle: ch,
+                peers: StreamPeers {
+                    local: udp.local_addr,
+                    remote,
+                },
+                proto: proto_conn,
+                inbox,
+                ep_inbox: Arc::clone(ep_inbox),
+            };
+            conn_tasks.retain(|h: &JoinHandle<()>| !h.is_finished());
+            conn_tasks.push(spawn(drive_h3_proto_connection(spawn_args)));
+        }
+        Err(err) => {
+            send_optional_udp(udp, err.response.as_ref(), response_buf);
+        }
+    }
+}
+
 /// Extracts the next UDP datagram segment from `data`, taking ownership without atomic refcount
 /// splitting when `stride >= data.len()`.
 ///
@@ -1660,39 +1714,13 @@ pub(crate) async fn drive_h3_proto_endpoint(
                         &mut response_buf,
                     ) {
                         Some(DatagramEvent::NewConnection(incoming)) => {
-                            let remote: SocketAddr = incoming.remote_address();
-                            response_buf.clear();
-                            match endpoint.accept(incoming, now, &mut response_buf, None) {
-                                Ok((ch, proto_conn)) => {
-                                    let inbox: Arc<H3ConnInbox> = Arc::new(H3ConnInbox {
-                                        state: Mutex::new(H3ConnInboxState {
-                                            events: Vec::with_capacity(16),
-                                            force_close: false,
-                                            notified: false,
-                                            waker: None,
-                                            last_recv_time: None,
-                                        }),
-                                    });
-                                    insert_endpoint_conn(&mut connections, ch, Arc::clone(&inbox));
-                                    let spawn_args: H3ProtoConnSpawn = H3ProtoConnSpawn {
-                                        env: env.clone(),
-                                        udp: Arc::clone(&udp),
-                                        handle: ch,
-                                        peers: StreamPeers {
-                                            local: udp.local_addr,
-                                            remote,
-                                        },
-                                        proto: proto_conn,
-                                        inbox,
-                                        ep_inbox: Arc::clone(&ep_inbox),
-                                    };
-                                    conn_tasks.retain(|h: &JoinHandle<()>| !h.is_finished());
-                                    conn_tasks.push(spawn(drive_h3_proto_connection(spawn_args)));
-                                }
-                                Err(err) => {
-                                    send_optional_udp(&udp, err.response.as_ref(), &response_buf);
-                                }
-                            }
+                            handle_h3_new_connection(
+                                &mut endpoint,
+                                incoming,
+                                now,
+                                &mut response_buf,
+                                (&env, &udp, &ep_inbox, &mut connections, &mut conn_tasks),
+                            );
                         }
                         Some(DatagramEvent::ConnectionEvent(ch, conn_ev)) => {
                             stage_conn_event(&mut connections, &mut dirty_conns, ch, conn_ev);
