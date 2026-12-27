@@ -40,7 +40,7 @@ pub(crate) fn prefix_mix_bit(bytes: &[u8], min_len: usize) -> usize {
     if min_len >= 3 {
         (usize::from(bytes[1])
             .wrapping_mul(31)
-            .wrapping_add(usize::from(bytes[2])))
+            .wrapping_add(usize::from(bytes[min_len - 1])))
             & 0xFF
     } else {
         usize::from(bytes[1])
@@ -108,7 +108,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     &path_bytes[..plen] == p_bytes
 }
 
-/// Parses a non-empty ASCII unsigned decimal integer without `fmt`/`ParseIntError` overhead.
+/// Parses a non-empty ASCII unsigned decimal integer with SWAR 4-digit fast path and zero `ParseIntError` overhead.
 ///
 /// # Arguments
 ///
@@ -128,6 +128,18 @@ pub(crate) fn parse_ascii_u64(raw: &[u8]) -> Option<u64> {
     let len: usize = bytes.len();
     if len == 0 {
         return None;
+    }
+    if len == 4 {
+        let word: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let valid: u32 =
+            ((word.wrapping_sub(0x3030_3030)) | (0x3939_3939u32.wrapping_sub(word))) & 0x8080_8080;
+        if valid != 0 {
+            return None;
+        }
+        let d: u32 = word.wrapping_sub(0x3030_3030);
+        let pairs: u32 =
+            ((d & 0x00FF_00FF).wrapping_mul(10) + ((d >> 8) & 0x00FF_00FF)) & 0x00FF_00FF;
+        return Some(u64::from((pairs & 0xFF) * 100 + (pairs >> 16)));
     }
     if len <= FAST_U64_DIGITS_MAX {
         let mut acc: u64 = 0;
@@ -167,9 +179,10 @@ pub(crate) fn find_deadline_ref(ctx: &Context) -> Option<RequestDeadline> {
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = ATTR_REQUEST_DEADLINE_MAP_KEY.len();
         for (k, v) in attrs.iter() {
-            if k.as_str() == ATTR_REQUEST_DEADLINE_MAP_KEY {
+            if k.len() == key_len && k.as_str() == ATTR_REQUEST_DEADLINE_MAP_KEY {
                 return v.downcast_ref::<RequestDeadline>().copied();
             }
         }

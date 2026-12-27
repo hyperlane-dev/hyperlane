@@ -1,5 +1,35 @@
 use super::*;
 
+/// Computes the 64-bit `FxHasher` digest of `topic` with zero heap allocations.
+///
+/// # Arguments
+///
+/// - `&str` - Topic name to hash.
+///
+/// # Returns
+///
+/// - `u64` - 64-bit topic hash.
+#[inline(always)]
+pub(crate) fn sse_topic_hash(topic: &str) -> u64 {
+    let mut hasher: FxHasher = FxHasher::default();
+    hasher.write(topic.as_bytes());
+    hasher.finish()
+}
+
+/// Derives the shard index in `0..SSE_SHARD_COUNT` from an already-computed 64-bit topic hash.
+///
+/// # Arguments
+///
+/// - `u64` - Precomputed 64-bit topic hash from [`sse_topic_hash`].
+///
+/// # Returns
+///
+/// - `usize` - Shard slot in `0..SSE_SHARD_COUNT`.
+#[inline(always)]
+pub(crate) fn sse_shard_index_from_hash(hash: u64) -> usize {
+    (((hash >> 32) ^ hash) as usize) & (SSE_SHARD_COUNT - 1)
+}
+
 /// Computes the shard index for `topic` with zero allocations.
 ///
 /// # Arguments
@@ -9,12 +39,10 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Shard slot in `0..SSE_SHARD_COUNT`.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn sse_shard_index(topic: &str) -> usize {
-    let mut hasher: FxHasher = FxHasher::default();
-    hasher.write(topic.as_bytes());
-    let h: u64 = hasher.finish();
-    (((h >> 32) ^ h) as usize) & (SSE_SHARD_COUNT - 1)
+    sse_shard_index_from_hash(sse_topic_hash(topic))
 }
 
 /// Checks whether an 8-byte native word contains `\0`, `\n`, or `\r` via SWAR bit arithmetic.
@@ -776,9 +804,10 @@ pub(crate) async fn drive_sse_heartbeat_wheel(
 /// - `&str` - Topic name.
 /// - `&Arc<TopicState>` - Disconnecting topic state handle.
 pub(crate) fn evict_topic_if_idle(hub: &SseHubInner, topic: &str, state: &Arc<TopicState>) {
-    let shard_idx: usize = sse_shard_index(topic);
+    let hash: u64 = sse_topic_hash(topic);
+    let shard_idx: usize = sse_shard_index_from_hash(hash);
     if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
-        && let Some(current) = write_map.get(topic)
+        && let Some(current) = write_map.get(hash, topic)
         && Arc::ptr_eq(current, state)
         && current.subscribers.load(Ordering::Acquire) == 0
         && current
@@ -786,7 +815,7 @@ pub(crate) fn evict_topic_if_idle(hub: &SseHubInner, topic: &str, state: &Arc<To
             .lock()
             .is_ok_and(|ring: MutexGuard<'_, SseTopicRing>| ring.replay.is_empty())
     {
-        let _: Option<Arc<TopicState>> = write_map.remove(topic);
+        let _: Option<Arc<TopicState>> = write_map.remove(hash, topic);
         hub.active_topics.fetch_sub(1, Ordering::AcqRel);
     }
 }

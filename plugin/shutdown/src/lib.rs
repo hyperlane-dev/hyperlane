@@ -27,6 +27,7 @@ use std::{
     future::{Future, pending},
     io,
     pin::{Pin, pin},
+    ptr::NonNull,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering, fence},

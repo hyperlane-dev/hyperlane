@@ -527,6 +527,46 @@ pub(crate) fn strip_host_port(raw_host: &str) -> &str {
     }
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Maps a byte length into its saturating 64-bit length bitmask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
+}
+
 /// Borrows the last value of a lowercased request header in `O(1)` time without allocating.
 ///
 /// # Arguments
@@ -545,9 +585,10 @@ pub(crate) fn request_header_back<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+    if headers.len() <= SMALL_MAP_CAPACITY_LIMIT {
+        let target_len: usize = lower_name.len();
         for (k, vals) in headers.iter() {
-            if k.as_str() == lower_name {
+            if k.len() == target_len && k.as_str() == lower_name {
                 return vals.back().map(String::as_str);
             }
         }
@@ -576,9 +617,10 @@ pub(crate) fn find_attr_ref<'a>(ctx: &'a Context, map_key: &str) -> Option<&'a A
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAPACITY_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter() {
-            if k.as_str() == map_key {
+            if k.len() == key_len && k.as_str() == map_key {
                 return Some(v);
             }
         }
@@ -1003,13 +1045,13 @@ pub(crate) fn build_403_wire(body: &[u8]) -> Box<[u8]> {
 pub(crate) fn compile_agent_prefilter(groups: &[CompiledGroup]) -> CompiledAgentPrefilter {
     let mut first_mask: [u8; 256] = [0u8; 256];
     let mut second_mask: [u8; 256] = [0u8; 256];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     let mut b0_lo: [u8; 16] = [0u8; 16];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     let mut b0_hi: [u8; 16] = [0u8; 16];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     let mut b1_lo: [u8; 16] = [0u8; 16];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     let mut b1_hi: [u8; 16] = [0u8; 16];
     let mut bucket_vecs: [Vec<CompiledAgentEntry>; TEDDY_BUCKETS] = from_fn(|_: usize| Vec::new());
     let mut short_entries: Vec<CompiledAgentEntry> = Vec::new();
@@ -1037,7 +1079,7 @@ pub(crate) fn compile_agent_prefilter(groups: &[CompiledGroup]) -> CompiledAgent
             let c1: u8 = agent_bytes[1] | ASCII_CASE_BIT;
             first_mask[c0 as usize] |= bit;
             second_mask[c1 as usize] |= bit;
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
             {
                 b0_lo[(c0 & NIBBLE_LOW_MASK) as usize] |= bit;
                 b0_hi[(c0 >> 4) as usize] |= bit;
@@ -1055,13 +1097,13 @@ pub(crate) fn compile_agent_prefilter(groups: &[CompiledGroup]) -> CompiledAgent
     CompiledAgentPrefilter {
         first_mask,
         second_mask,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
         b0_lo,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
         b0_hi,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
         b1_lo,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
         b1_hi,
         buckets,
         short_entries: short_entries.into_boxed_slice(),
@@ -1117,6 +1159,72 @@ fn verify_agent_buckets<'a>(
     }
 }
 
+/// Scans 16-byte chunks of `ua_bytes` using x86_64 SSSE3 `pshufb` 2-byte Teddy filtering.
+///
+/// # Safety
+///
+/// Caller must compile with `target_feature = "ssse3"` enabled.
+///
+/// # Arguments
+///
+/// - `&'a CompiledPolicyDoc` - Active compiled policy document.
+/// - `&[u8]` - Raw incoming `User-Agent` bytes (`len >= 17`).
+/// - `usize` - Upper exclusive index limit (`ua_bytes.len() - 1`).
+/// - `&mut AgentMatchState<'a>` - Mutable RFC 9309 longest-match accumulator.
+///
+/// # Returns
+///
+/// - `usize` - Next unvisited byte offset after the SIMD scan.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn scan_teddy_ssse3<'a>(
+    policy: &'a CompiledPolicyDoc,
+    ua_bytes: &[u8],
+    limit: usize,
+    state: &mut AgentMatchState<'a>,
+) -> usize {
+    let pre: &CompiledAgentPrefilter = &policy.prefilter;
+    let ptr: *const u8 = ua_bytes.as_ptr();
+    let mut idx: usize = 0;
+    unsafe {
+        let v_case: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+        let v_0f: __m128i = _mm_set1_epi8(NIBBLE_LOW_MASK as i8);
+        let v_zero: __m128i = _mm_setzero_si128();
+        let v_b0_lo: __m128i = _mm_loadu_si128(pre.b0_lo.as_ptr().cast::<__m128i>());
+        let v_b0_hi: __m128i = _mm_loadu_si128(pre.b0_hi.as_ptr().cast::<__m128i>());
+        let v_b1_lo: __m128i = _mm_loadu_si128(pre.b1_lo.as_ptr().cast::<__m128i>());
+        let v_b1_hi: __m128i = _mm_loadu_si128(pre.b1_hi.as_ptr().cast::<__m128i>());
+        while idx + 16 <= limit {
+            let f0: __m128i = _mm_or_si128(_mm_loadu_si128(ptr.add(idx).cast::<__m128i>()), v_case);
+            let f1: __m128i =
+                _mm_or_si128(_mm_loadu_si128(ptr.add(idx + 1).cast::<__m128i>()), v_case);
+            let m0: __m128i = _mm_and_si128(
+                _mm_shuffle_epi8(v_b0_lo, _mm_and_si128(f0, v_0f)),
+                _mm_shuffle_epi8(v_b0_hi, _mm_and_si128(_mm_srli_epi16(f0, 4), v_0f)),
+            );
+            let m1: __m128i = _mm_and_si128(
+                _mm_shuffle_epi8(v_b1_lo, _mm_and_si128(f1, v_0f)),
+                _mm_shuffle_epi8(v_b1_hi, _mm_and_si128(_mm_srli_epi16(f1, 4), v_0f)),
+            );
+            let hit: __m128i = _mm_and_si128(m0, m1);
+            let mut non_zero_mask: u32 =
+                (!_mm_movemask_epi8(_mm_cmpeq_epi8(hit, v_zero)) & 0xFFFF) as u32;
+            while non_zero_mask != 0 {
+                let k: usize = non_zero_mask.trailing_zeros() as usize;
+                non_zero_mask &= non_zero_mask - 1;
+                let pos: usize = idx + k;
+                let exact: u8 = pre.first_mask[(ua_bytes[pos] | ASCII_CASE_BIT) as usize]
+                    & pre.second_mask[(ua_bytes[pos + 1] | ASCII_CASE_BIT) as usize];
+                if exact != 0 {
+                    verify_agent_buckets(policy, ua_bytes, pos, exact, state);
+                }
+            }
+            idx += 16;
+        }
+    }
+    idx
+}
+
 /// Evaluates `user_agent` and `path` against a compiled [`CompiledPolicyDoc`] following RFC 9309 precedence.
 ///
 /// Uses a single-pass 2-byte SIMD Teddy / LUT prefilter to skip non-matching crawler tokens in one scan.
@@ -1157,6 +1265,7 @@ pub(crate) fn evaluate_policy_doc(
                     unsafe {
                         let v_case: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
                         let v_0f: uint8x16_t = vdupq_n_u8(NIBBLE_LOW_MASK);
+                        let v_zero: uint8x16_t = vdupq_n_u8(0);
                         let v_b0_lo: uint8x16_t = vld1q_u8(pre.b0_lo.as_ptr());
                         let v_b0_hi: uint8x16_t = vld1q_u8(pre.b0_hi.as_ptr());
                         let v_b1_lo: uint8x16_t = vld1q_u8(pre.b1_lo.as_ptr());
@@ -1174,28 +1283,39 @@ pub(crate) fn evaluate_policy_doc(
                             );
                             let hit: uint8x16_t = vandq_u8(m0, m1);
                             if vmaxvq_u8(hit) != 0 {
-                                let mut lanes: [u8; 16] = [0u8; 16];
-                                vst1q_u8(lanes.as_mut_ptr(), hit);
-                                let mut k: usize = 0;
-                                while k < 16 {
-                                    if lanes[k] != 0 {
-                                        let pos: usize = idx + k;
-                                        let exact: u8 = pre.first_mask
-                                            [(ua_bytes[pos] | ASCII_CASE_BIT) as usize]
-                                            & pre.second_mask
-                                                [(ua_bytes[pos + 1] | ASCII_CASE_BIT) as usize];
-                                        if exact != 0 {
-                                            verify_agent_buckets(
-                                                policy, ua_bytes, pos, exact, &mut state,
-                                            );
-                                        }
+                                let mask_vec: uint8x16_t = vcgtq_u8(hit, v_zero);
+                                let mut nibbles: u64 = vget_lane_u64(
+                                    vreinterpret_u64_u8(vshrn_n_u16(
+                                        vreinterpretq_u16_u8(mask_vec),
+                                        4,
+                                    )),
+                                    0,
+                                );
+                                while nibbles != 0 {
+                                    let k: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                                    nibbles &= !(0xFu64 << (k * 4));
+                                    let pos: usize = idx + k;
+                                    let exact: u8 = pre.first_mask
+                                        [(ua_bytes[pos] | ASCII_CASE_BIT) as usize]
+                                        & pre.second_mask
+                                            [(ua_bytes[pos + 1] | ASCII_CASE_BIT) as usize];
+                                    if exact != 0 {
+                                        verify_agent_buckets(
+                                            policy, ua_bytes, pos, exact, &mut state,
+                                        );
                                     }
-                                    k += 1;
                                 }
                             }
                             idx += 16;
                         }
                     }
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            {
+                if limit >= 16 {
+                    // SAFETY: `ssse3` target feature is guaranteed enabled at compile time.
+                    idx = unsafe { scan_teddy_ssse3(policy, ua_bytes, limit, &mut state) };
                 }
             }
             while idx < limit {
@@ -1329,11 +1449,58 @@ pub(crate) fn set_context_attr_reusing_slot(
     value: ArcAnySendSync,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    if attrs.len() <= SMALL_MAP_CAPACITY_LIMIT {
+        let key_len: usize = map_key.len();
+        for (k, slot) in attrs.iter_mut() {
+            if k.len() == key_len && k.as_str() == map_key {
+                *slot = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
         *slot = value;
-    } else {
-        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+        return;
     }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Stores a [`RobotsEvaluation`] inside `ctx`, mutating any unique existing `Arc` slot in place on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `RobotsEvaluation` - Evaluated crawler rule decision.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_evaluation_attr_reusing_slot(ctx: &mut Context, eval: RobotsEvaluation) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_CAPACITY_LIMIT {
+        let key_len: usize = ROBOTS_EVALUATION_MAP_KEY.len();
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, slot) in attrs.iter_mut() {
+            if k.len() == key_len && k.as_str() == ROBOTS_EVALUATION_MAP_KEY {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ROBOTS_EVALUATION_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<RobotsEvaluation>()
+        {
+            *existing = eval;
+            return;
+        }
+        *slot = Arc::new(eval);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ROBOTS_EVALUATION_MAP_KEY.to_owned(), Arc::new(eval));
 }
 
 /// Stores a [`RobotsDecision`] inside `ctx` using a pre-allocated static [`ArcAnySendSync`] slot.

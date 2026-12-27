@@ -141,3 +141,6 @@ pub(crate) const SSE_FAST_DIV100_MAX: u64 = u32::MAX as u64;
 
 /// Maximum drained `VecDeque` slot capacity retained inside an active [`SseTopicRing`] to avoid per-message reallocations.
 pub(crate) const SSE_RING_MAX_RETAIN_CAP: usize = 64;
+
+/// Maximum topic entries per shard using inline hash-prechecked linear scan before promoting to `HashMap`.
+pub(crate) const SSE_SMALL_SHARD_LIMIT: usize = 8;

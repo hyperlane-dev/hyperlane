@@ -31,6 +31,52 @@ pub(crate) fn notify_drained_cold(core: &ShutdownCore) {
     core.drained_notify.notify_waiters();
 }
 
+/// Handles cold-path [`ShutdownGuard`] drops when shutdown is active or the coordinator has been dropped.
+///
+/// # Arguments
+///
+/// - `NonNull<ShutdownShard>` - Pointer to the intrusively reference-counted shard.
+#[cold]
+#[inline(never)]
+pub(crate) fn drop_guard_cold(shard: NonNull<ShutdownShard>) {
+    // SAFETY: Caller still holds 1 in-flight count on `shard`, preventing deallocation until `fetch_sub(1)`.
+    let core: Arc<ShutdownCore> = unsafe { Arc::clone(&shard.as_ref().core) };
+    let prev: usize = unsafe { shard.as_ref().state.fetch_sub(1, Ordering::Release) };
+    if (prev & (SHUTDOWN_BIT | IN_FLIGHT_MASK)) == (SHUTDOWN_BIT | 1) {
+        notify_drained_cold(&core);
+    }
+    if (prev & (COORDINATOR_ALIVE_BIT | IN_FLIGHT_MASK)) == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: Coordinator cleared `COORDINATOR_ALIVE_BIT` and this drop released the final guard.
+        unsafe {
+            let _: Box<ShutdownShard> = Box::from_raw(shard.as_ptr());
+        }
+    }
+}
+
+/// Allocates a cache-line-aligned intrusive [`ShutdownShard`] pointer initialized with `initial_state`.
+///
+/// # Arguments
+///
+/// - `usize` - Initial packed atomic shard state (must include [`COORDINATOR_ALIVE_BIT`]).
+/// - `Arc<ShutdownCore>` - Shared coordinator core handle.
+///
+/// # Returns
+///
+/// - `NonNull<ShutdownShard>` - Owned intrusive shard pointer.
+#[inline]
+pub(crate) fn alloc_shutdown_shard(
+    initial_state: usize,
+    core: Arc<ShutdownCore>,
+) -> NonNull<ShutdownShard> {
+    let boxed: Box<ShutdownShard> = Box::new(ShutdownShard {
+        state: AtomicUsize::new(initial_state),
+        core,
+    });
+    // SAFETY: `Box::into_raw` always returns a non-null heap pointer.
+    Box::into_non_null(boxed)
+}
+
 /// Awaits a registered Unix signal stream or remains pending on registration error.
 ///
 /// # Arguments

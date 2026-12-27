@@ -39,8 +39,28 @@ pub(crate) const HSTS_TLS_ATTR_MAP_KEY: &str = "External(\"hsts_is_tls\")";
 pub(crate) const HSTS_REDIRECT_TARGET_MAP_KEY: &str =
     "External(\"hyperlane.hsts.redirect_target\")";
 
-/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+/// Maximum map length for linear scan avoiding SipHash/XxHash3 on compact header and attribute maps.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack buffer capacity for zero-allocation lowercase host normalization.
+pub(crate) const STACK_LOWER_HOST_CAP: usize = 256;
+
+/// Single-byte lookup table marking unsafe host bytes (control `<= 0x20`, `0x7F`, and `/ \ @ ? #`).
+pub(crate) const UNSAFE_HOST_BYTE_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0u8; 256];
+    let mut i: usize = 0;
+    while i <= 0x20 {
+        lut[i] = 1;
+        i += 1;
+    }
+    lut[0x7F] = 1;
+    lut[b'/' as usize] = 1;
+    lut[b'\\' as usize] = 1;
+    lut[b'@' as usize] = 1;
+    lut[b'?' as usize] = 1;
+    lut[b'#' as usize] = 1;
+    lut
+};
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
@@ -104,9 +124,6 @@ pub(crate) const DEFAULT_DEV_EXCLUDED_HOSTS: [&str; 3] = ["localhost", "127.0.0.
 
 /// ACME HTTP-01 challenge path prefix excluded via [`crate::HstsConfig::with_acme_challenge_exclusion`].
 pub(crate) const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge";
-
-/// Forbidden URI authority delimiter bytes disallowed inside HTTP `Host` values.
-pub(crate) const FORBIDDEN_HOST_BYTES: [u8; 5] = *b"/\\@?#";
 
 /// Root path literal.
 pub(crate) const SLASH_STR: &str = "/";

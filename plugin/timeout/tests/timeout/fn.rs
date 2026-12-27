@@ -32,6 +32,13 @@ fn test_timeout_budget_resolution_and_clamping() {
     assert_eq!(plugin.resolve_budget_ms(&stream_req), 0);
 }
 
+async fn test_sleep_u32(delay_ms: u64, value: u32) -> u32 {
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    value
+}
+
 #[tokio::test]
 async fn test_timeout_future_helper() {
     let mut ctx: Context = Context::default();
@@ -40,17 +47,14 @@ async fn test_timeout_future_helper() {
         RequestDeadline::from_instant(Instant::now(), 25),
     );
     let fast: Result<u32, TimeoutError> =
-        TimeoutPlugin::timeout_future(&ctx, async { 42u32 }).await;
+        TimeoutPlugin::timeout_future(&ctx, test_sleep_u32(0, 42)).await;
     assert_eq!(fast, Ok(42));
-    let slow: Result<u32, TimeoutError> = TimeoutPlugin::timeout_future(&ctx, async {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        7u32
-    })
-    .await;
+    let slow: Result<u32, TimeoutError> =
+        TimeoutPlugin::timeout_future(&ctx, test_sleep_u32(120, 7)).await;
     assert_eq!(slow, Err(TimeoutError::DeadlineExceeded));
     let empty_ctx: Context = Context::default();
     let no_deadline: Result<u32, TimeoutError> =
-        TimeoutPlugin::timeout_future(&empty_ctx, async { 9u32 }).await;
+        TimeoutPlugin::timeout_future(&empty_ctx, test_sleep_u32(0, 9)).await;
     assert_eq!(no_deadline, Ok(9));
     let mut expired_ctx: Context = Context::default();
     expired_ctx.set_attribute(
@@ -58,7 +62,7 @@ async fn test_timeout_future_helper() {
         RequestDeadline::from_instant(Instant::now(), 0),
     );
     let immediate_err: Result<u32, TimeoutError> =
-        TimeoutPlugin::timeout_future(&expired_ctx, async { 1u32 }).await;
+        TimeoutPlugin::timeout_future(&expired_ctx, test_sleep_u32(0, 1)).await;
     assert_eq!(immediate_err, Err(TimeoutError::DeadlineExceeded));
 }
 
@@ -441,4 +445,42 @@ fn test_wave14_branch_coverage() {
     let mut req_c: Request = Request::default();
     req_c.set_path("/c/item".to_owned());
     assert_eq!(two_char_plugin.resolve_budget_ms(&req_c), 5_000);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("12a4"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("12/4"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("1000 "), Some(1_000));
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("ms"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("10 ms"), Some(10));
+    let no_hdr_plugin: TimeoutPlugin = TimeoutPlugin::new(
+        TimeoutConfig::default()
+            .with_default_timeout_ms(5_000)
+            .with_prefix_timeout("/api", 2_000)
+            .with_honor_client_header(false),
+    );
+    let mut req_same_len: Request = Request::default();
+    req_same_len.set_path("/other".to_owned());
+    let same_len_hdr: String = "z".repeat(DEFAULT_TIMEOUT_HEADER.len());
+    req_same_len
+        .get_mut_headers()
+        .insert(same_len_hdr, VecDeque::from(["100ms".to_owned()]));
+    assert_eq!(no_hdr_plugin.resolve_budget_ms(&req_same_len), 5_000);
+    assert_eq!(two_char_plugin.resolve_budget_ms(&req_same_len), 5_000);
+    let mut same_len_ctx: Context = Context::default();
+    let same_len_attr: String = "z".repeat(ATTR_REQUEST_DEADLINE_MAP_KEY.len());
+    same_len_ctx
+        .get_mut_attributes()
+        .insert(same_len_attr, Arc::new(1u8));
+    assert_eq!(find_deadline_ref(&same_len_ctx), None);
+    TimeoutPlugin::put_deadline(&mut same_len_ctx, d1);
+    let same_len_resp_hdr: String = "z".repeat(HEADER_TIMEOUT_REMAINING_MS.len());
+    same_len_ctx
+        .get_mut_response()
+        .set_header("x-short", "1")
+        .set_header(same_len_resp_hdr, "1");
+    short_plugin.apply_response_hook(&mut same_len_ctx);
+    assert!(
+        same_len_ctx
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_some()
+    );
 }

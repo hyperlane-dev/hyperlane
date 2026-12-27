@@ -99,7 +99,8 @@ async fn test_sse_shared_heartbeat_wheel_and_sparse_burst_coalescing() {
     let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(17);
     for idx in 0..16usize {
         let (server_io, client_io): (DuplexStream, DuplexStream) = duplex(1024);
-        let sub: SseSubscription = hub.subscribe(format!("idle:{idx}"), None).unwrap();
+        let topic_name: String = format!("idle:{idx}");
+        let sub: SseSubscription = hub.subscribe(topic_name.as_str(), None).unwrap();
         let cfg_clone: Arc<SseConfig> = Arc::clone(&cfg_arc);
         handles.push(spawn(async move {
             let mut stream: Stream = Stream::from_transport(
@@ -538,7 +539,8 @@ fn test_sse_ring_hub_publish_and_poison_edges() {
     let shard_idx: usize = sse_shard_index("sp");
     let sp_inner: Arc<SseHubInner> = Arc::clone(&shard_poison_hub.inner);
     let _: Result<(), Box<dyn Any + Send>> = thread::spawn(move || {
-        let _w: RwLockWriteGuard<'_, SseShardMap> = sp_inner.shards[shard_idx].map.write().unwrap();
+        let _w: RwLockWriteGuard<'_, SseShardBucket> =
+            sp_inner.shards[shard_idx].map.write().unwrap();
         panic!("poison shard");
     })
     .join();
@@ -547,7 +549,7 @@ fn test_sse_ring_hub_publish_and_poison_edges() {
         Err(SseError::ChannelClosed)
     );
     assert_eq!(
-        shard_poison_hub.publish_many("sp", [SseEvent::new("y")]),
+        shard_poison_hub.publish_many("sp", vec![SseEvent::new("y")]),
         Err(SseError::ChannelClosed)
     );
     assert!(shard_poison_hub.subscribe("sp", None).is_err());
@@ -967,10 +969,10 @@ async fn test_sse_stream_actions_heartbeats_errors_and_plugin() {
     );
     let _pm_sub: SseSubscription = pm_hub.subscribe("pm-with-sub", None).unwrap();
     let _: Option<u64> = pm_hub
-        .publish_many("pm-with-sub", [SseEvent::new("1"), SseEvent::new("2")])
+        .publish_many("pm-with-sub", vec![SseEvent::new("1"), SseEvent::new("2")])
         .unwrap();
     let _: Option<u64> = pm_hub
-        .publish_many("pm-no-sub", [SseEvent::new("a"), SseEvent::new("b")])
+        .publish_many("pm-no-sub", vec![SseEvent::new("a"), SseEvent::new("b")])
         .unwrap();
     let (_, pm_p_state): (Arc<str>, Arc<TopicState>) =
         pm_hub.get_or_create_topic_write("pm-poison").unwrap();
@@ -981,7 +983,7 @@ async fn test_sse_stream_actions_heartbeats_errors_and_plugin() {
     })
     .join();
     let _: Option<u64> = pm_hub
-        .publish_many("pm-poison", [SseEvent::new("z")])
+        .publish_many("pm-poison", vec![SseEvent::new("z")])
         .unwrap();
     let drain_lag_hub: SseHub = SseHub::new(
         SseConfig::default()
@@ -1124,4 +1126,52 @@ fn sse_wave14_swar_and_last_event_id_branch_coverage() {
     assert_eq!(parse_last_event_id(Some("18446744073709551616")), None);
     assert_eq!(parse_last_event_id(Some("1844674407370955161x")), None);
     assert_eq!(parse_last_event_id(Some("999999999999999999999")), None);
+    let mut ring: SseTopicRing = SseTopicRing::new(SSE_RING_MAX_RETAIN_CAP + 32);
+    let mut cursor: u64 = ring.subscribe();
+    let cursor_two: u64 = ring.subscribe();
+    let shared_ev: Arc<SharedSseEvent> = Arc::new(SharedSseEvent {
+        event: SseEvent::new("p"),
+        encoded: OnceLock::new(),
+    });
+    for _ in 0..(SSE_RING_MAX_RETAIN_CAP + 16) {
+        let _: bool = ring.push(Arc::clone(&shared_ev));
+    }
+    while let Some(Ok(_)) = ring.try_pop(&mut cursor) {}
+    ring.unsubscribe(cursor_two);
+    assert!(ring.entries.capacity() <= SSE_RING_MAX_RETAIN_CAP);
+    let mut bucket: SseShardBucket = SseShardBucket::default();
+    let dummy_state: Arc<TopicState> = Arc::new(TopicState {
+        subscribers: AtomicUsize::new(0),
+        next_seq: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+        notify: Notify::new(),
+        ring: Mutex::new(SseTopicRing::new(4)),
+    });
+    let t0: Arc<str> = Arc::from("topic-0");
+    bucket.insert(42, Arc::clone(&t0), Arc::clone(&dummy_state));
+    assert!(bucket.get(42, "topic-0").is_some());
+    assert!(bucket.get(42, "topic-collision").is_none());
+    assert!(bucket.get(99, "topic-0").is_none());
+    assert!(bucket.get_key_value(42, "topic-0").is_some());
+    assert!(bucket.get_key_value(42, "topic-collision").is_none());
+    assert!(bucket.get_key_value(99, "topic-0").is_none());
+    assert!(bucket.remove(42, "topic-collision").is_none());
+    for i in 1..=(SSE_SMALL_SHARD_LIMIT + 2) {
+        let name: Arc<str> = Arc::from(format!("topic-{i}"));
+        bucket.insert(100 + (i as u64), name, Arc::clone(&dummy_state));
+    }
+    assert!(bucket.get(101, "topic-1").is_some());
+    assert!(bucket.get_key_value(101, "topic-1").is_some());
+    let mut collected: Vec<String> = Vec::new();
+    bucket.collect_keys(&mut collected);
+    assert!(collected.len() > SSE_SMALL_SHARD_LIMIT);
+    assert!(bucket.remove(101, "topic-1").is_some());
+    let extra_ev: SseEvent = SseEvent::new("hi").with_retry(250);
+    let mut extra_buf: Vec<u8> = Vec::new();
+    extra_ev.encode_into(&mut extra_buf);
+    assert!(extra_buf.starts_with(b"retry: 250\n"));
+    let huge_comment: SseEvent = SseEvent::comment_only("c".repeat(SSE_EVENT_STACK_CAP + 32));
+    let mut stack_buf: [MaybeUninit<u8>; SSE_EVENT_STACK_CAP] =
+        [MaybeUninit::uninit(); SSE_EVENT_STACK_CAP];
+    assert!(huge_comment.encode_into_stack(&mut stack_buf).is_none());
 }

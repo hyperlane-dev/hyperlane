@@ -174,17 +174,17 @@ pub(crate) struct CompiledAgentPrefilter {
     pub(crate) first_mask: [u8; 256],
     /// Exact 256-entry second-byte bucket mask indexed by `(byte | 0x20)`.
     pub(crate) second_mask: [u8; 256],
-    /// NEON low-nibble lookup table for the first folded token byte.
-    #[cfg(target_arch = "aarch64")]
+    /// SIMD low-nibble lookup table for the first folded token byte.
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     pub(crate) b0_lo: [u8; 16],
-    /// NEON high-nibble lookup table for the first folded token byte.
-    #[cfg(target_arch = "aarch64")]
+    /// SIMD high-nibble lookup table for the first folded token byte.
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     pub(crate) b0_hi: [u8; 16],
-    /// NEON low-nibble lookup table for the second folded token byte.
-    #[cfg(target_arch = "aarch64")]
+    /// SIMD low-nibble lookup table for the second folded token byte.
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     pub(crate) b1_lo: [u8; 16],
-    /// NEON high-nibble lookup table for the second folded token byte.
-    #[cfg(target_arch = "aarch64")]
+    /// SIMD high-nibble lookup table for the second folded token byte.
+    #[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
     pub(crate) b1_hi: [u8; 16],
     /// Eight candidate buckets sorted descending by token length for longest-match pruning.
     pub(crate) buckets: [Box<[CompiledAgentEntry]>; TEDDY_BUCKETS],
@@ -262,10 +262,26 @@ pub(crate) struct RobotsEngineInner {
     pub(crate) default_policy: CompiledPolicyDoc,
     /// Host-specific compiled policy overrides indexed by lowercased hostname.
     pub(crate) host_policies: Box<[CompiledPolicyDoc]>,
+    /// Compact linear host-override index used when `host_policies.len() <= SMALL_HOST_OVERRIDE_LIMIT`.
+    pub(crate) host_small: Box<[(Box<str>, usize)]>,
     /// `O(1)` lowercased hostname -> index into `host_policies`.
     pub(crate) host_index: HashMapXxHash3_64<String, usize>,
     /// Compiled `X-Robots-Tag` path rules evaluated in declaration order.
     pub(crate) tag_rules: Box<[CompiledTagRule]>,
+    /// 256-bit first-byte mask over non-root exact `X-Robots-Tag` rules.
+    pub(crate) tag_exact_first_mask: [u64; 4],
+    /// 64-bit length bitmask over exact `X-Robots-Tag` rules.
+    pub(crate) tag_exact_len_mask: u64,
+    /// 256-bit first-byte mask over non-root prefix `X-Robots-Tag` rules.
+    pub(crate) tag_prefix_first_mask: [u64; 4],
+    /// Whether any prefix `X-Robots-Tag` rule targets root `"/"`.
+    pub(crate) tag_has_root_prefix: bool,
+    /// Minimum non-root prefix `X-Robots-Tag` byte length.
+    pub(crate) tag_min_prefix_len: usize,
+    /// 256-bit last-byte mask over suffix `X-Robots-Tag` rules.
+    pub(crate) tag_suffix_last_mask: [u64; 4],
+    /// Minimum suffix `X-Robots-Tag` byte length.
+    pub(crate) tag_min_suffix_len: usize,
     /// Optional pre-formatted fallback `X-Robots-Tag` value when no specific rule matches.
     pub(crate) default_tag_value: Option<String>,
     /// Bitmask of excluded HTTP methods for `O(1)` bit-test.
@@ -274,6 +290,8 @@ pub(crate) struct RobotsEngineInner {
     pub(crate) excluded_paths_small: Box<[String]>,
     /// Hash set of excluded exact paths (`> EXCLUDE_HASH_THRESHOLD`).
     pub(crate) excluded_paths_set: Option<HashSetXxHash3_64<String>>,
+    /// 64-bit length bitmask over exact excluded paths.
+    pub(crate) excluded_path_len_mask: u64,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[String]>,
     /// Minimum byte length across non-root `excluded_prefixes`.

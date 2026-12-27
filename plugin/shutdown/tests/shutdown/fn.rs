@@ -170,6 +170,39 @@ async fn test_shutdown_edge_cases_timeouts_signals_and_plugin() {
     });
     let (s1, s2): (usize, usize) = shard_thread.join().unwrap();
     assert_eq!(s1, s2);
+    let multi_coord: ShutdownCoordinator = ShutdownCoordinator::default();
+    let g1: ShutdownGuard = multi_coord.enter().unwrap();
+    let g2: ShutdownGuard = multi_coord.enter().unwrap();
+    multi_coord.trigger();
+    drop(g1);
+    drop(g2);
+    let orphan_coord: ShutdownCoordinator = ShutdownCoordinator::default();
+    let orphan_guard: ShutdownGuard = orphan_coord.enter().unwrap();
+    drop(orphan_coord);
+    drop(orphan_guard);
+    let contend_coord: ShutdownCoordinator = ShutdownCoordinator::default();
+    let mut batch_a: Vec<ShutdownGuard> = Vec::with_capacity(8192);
+    let mut batch_b: Vec<ShutdownGuard> = Vec::with_capacity(8192);
+    for _ in 0..8192usize {
+        batch_a.push(contend_coord.enter().unwrap());
+        batch_b.push(contend_coord.enter().unwrap());
+    }
+    let go: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let go_worker: Arc<AtomicBool> = Arc::clone(&go);
+    let dropper: thread::JoinHandle<()> = thread::spawn(move || {
+        while !go_worker.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        for g in batch_a {
+            drop(g);
+        }
+    });
+    go.store(true, Ordering::Release);
+    for g in batch_b {
+        drop(g);
+    }
+    dropper.join().unwrap();
+    assert_eq!(contend_coord.in_flight(), 0);
     #[cfg(unix)]
     {
         let err_res: Result<(), Elapsed> = timeout(

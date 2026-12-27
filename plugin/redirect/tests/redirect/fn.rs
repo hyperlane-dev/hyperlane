@@ -1531,4 +1531,244 @@ fn test_redirect_large_maps_and_hop_parser_coverage() {
             RedirectReason::None
         );
     }
+    let mut attr_sl_ctx: Context = Context::default();
+    attr_sl_ctx.set_attribute("s", 1u8);
+    let sl_dec_key: String = "z".repeat(ATTR_REDIRECT_DECISION_MAP_KEY.len());
+    attr_sl_ctx
+        .get_mut_attributes()
+        .insert(sl_dec_key, Arc::new(1u8));
+    assert!(find_attr_ref(attr_sl_ctx.get_attributes(), ATTR_REDIRECT_DECISION_MAP_KEY).is_none());
+    let miss_same_len_key: String = "y".repeat(ATTR_REDIRECT_DECISION_MAP_KEY.len());
+    set_attr_reuse(&mut attr_sl_ctx, &miss_same_len_key, Arc::new(1u8));
+    let dyn_dec: RedirectDecision = RedirectDecision {
+        reason: RedirectReason::ExactRule,
+        status: Some(RedirectStatus::Found302),
+        location: Some("/new".to_owned()),
+        enforced: true,
+    };
+    store_decision_attr(&mut attr_sl_ctx, dyn_dec.clone());
+    set_attr_reuse(
+        &mut attr_sl_ctx,
+        ATTR_REDIRECT_DECISION_MAP_KEY,
+        Arc::new(1u8),
+    );
+    store_decision_attr(&mut attr_sl_ctx, dyn_dec.clone());
+    store_decision_attr(&mut attr_sl_ctx, dyn_dec.clone());
+    for i in 0..20usize {
+        attr_sl_ctx.set_attribute(format!("rd-{i}"), i);
+    }
+    store_decision_attr(&mut attr_sl_ctx, dyn_dec.clone());
+    let mut big_scan_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        big_scan_hdrs.insert(format!("x-bh-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    big_scan_hdrs.insert(HOST.to_owned(), VecDeque::from(["big.io".to_owned()]));
+    big_scan_hdrs.insert(
+        HEADER_REDIRECT_HOPS.to_owned(),
+        VecDeque::from(["2".to_owned()]),
+    );
+    assert!(
+        scan_redirect_headers(&big_scan_hdrs, false)
+            .x_forwarded_proto
+            .is_none()
+    );
+    big_scan_hdrs.insert(
+        FORWARDED.to_owned(),
+        VecDeque::from(["proto=https".to_owned()]),
+    );
+    assert_eq!(
+        scan_redirect_headers(&big_scan_hdrs, true).forwarded,
+        Some("proto=https")
+    );
+    big_scan_hdrs.insert(
+        X_FORWARDED_PROTO.to_owned(),
+        VecDeque::from(["https".to_owned()]),
+    );
+    assert_eq!(
+        scan_redirect_headers(&big_scan_hdrs, true).x_forwarded_proto,
+        Some("https")
+    );
+    let mut cfg_big_exact: RedirectConfig = RedirectConfig::default()
+        .with_mode(RedirectMode::Monitor)
+        .with_allow_external_targets(true)
+        .with_exact_rule(RedirectRule::found("/with-q", "/dst?fixed=1").with_preserve_query(true))
+        .with_exact_rule(RedirectRule::found("/no-q", "/dst2").with_preserve_query(false))
+        .with_exact_rule(
+            RedirectRule::found("/host-only", "/h-dst").with_host("scoped.example.com"),
+        );
+    for i in 0..20usize {
+        cfg_big_exact = cfg_big_exact.with_exact_rule(RedirectRule::found(
+            format!("/r{i:02}"),
+            format!("/t{i:02}"),
+        ));
+    }
+    for i in 0..10usize {
+        cfg_big_exact = cfg_big_exact.with_excluded_host(format!("ex{i}.example.com"));
+    }
+    let eng_big_exact: RedirectEngine = RedirectEngine::compile(cfg_big_exact).unwrap();
+    let mut ctx_be: Context = Context::default();
+    ctx_be.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/r05",
+        &[(HOST, "EX0.EXAMPLE.COM")],
+        &[],
+    ));
+    assert_eq!(
+        eng_big_exact.evaluate(&mut ctx_be).get_reason(),
+        RedirectReason::Skipped
+    );
+    ctx_be.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/r05",
+        &[(HOST, "NOTEX.EXAMPLE.COM")],
+        &[],
+    ));
+    assert_eq!(
+        eng_big_exact.evaluate(&mut ctx_be).get_reason(),
+        RedirectReason::ExactRule
+    );
+    ctx_be.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/host-only",
+        &[(HOST, "SCOPED.EXAMPLE.COM")],
+        &[],
+    ));
+    assert_eq!(
+        eng_big_exact.evaluate(&mut ctx_be).get_reason(),
+        RedirectReason::ExactRule
+    );
+    ctx_be.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/r05",
+        &[(HOST, "scoped.example.com")],
+        &[],
+    ));
+    assert_eq!(
+        eng_big_exact.evaluate(&mut ctx_be).get_reason(),
+        RedirectReason::ExactRule
+    );
+    ctx_be.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/r05",
+        &[(HOST, "SCOPED.EXAMPLE.COM")],
+        &[],
+    ));
+    assert_eq!(
+        eng_big_exact.evaluate(&mut ctx_be).get_reason(),
+        RedirectReason::ExactRule
+    );
+    let eng_gap_exact: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default()
+            .with_allow_external_targets(true)
+            .with_exact_rule(RedirectRule::found("/aa", "/bb"))
+            .with_exact_rule(RedirectRule::found("/bx", "/bb2"))
+            .with_exact_rule(RedirectRule::found("/aaaaaaaaa", "/cc"))
+            .with_exact_rule(
+                RedirectRule::found("/self-q", "http://example.com/self-q?a=1")
+                    .with_preserve_query(true),
+            )
+            .with_exact_rule(RedirectRule::found("/plain", "/dst").with_preserve_query(true)),
+    )
+    .unwrap();
+    let mut ctx_ge: Context = Context::default();
+    for path_case in ["/a", "/aaaa", "/ax", "/ab", "/ba"] {
+        ctx_ge.get_mut_request().set_path(path_case.to_owned());
+        assert_eq!(
+            eng_gap_exact.evaluate(&mut ctx_ge).get_reason(),
+            RedirectReason::None
+        );
+    }
+    let req_self: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/self-q",
+        &[(HOST, "example.com")],
+        &[("a", "1")],
+    );
+    assert!(!is_self_redirect(
+        &req_self,
+        "http://ex",
+        false,
+        Some("example.com")
+    ));
+    assert!(!is_self_redirect(
+        &req_self,
+        "ftp://example.com/self-q?a=1",
+        false,
+        Some("example.com")
+    ));
+    assert!(!is_self_redirect(
+        &req_self,
+        "https://example.com/self-q?a=1",
+        false,
+        Some("example.com")
+    ));
+    assert!(!is_self_redirect(
+        &req_self,
+        "http://other.com/self-q?a=1",
+        false,
+        Some("example.com")
+    ));
+    assert!(is_self_redirect(
+        &req_self,
+        "http://example.com/self-q?a=1",
+        false,
+        Some("example.com")
+    ));
+    let req_plain: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/plain",
+        &[(HOST, "example.com")],
+        &[],
+    );
+    assert_eq!(
+        build_exact_location(&eng_gap_exact.inner.rules[4], req_plain.get_querys()),
+        "/dst"
+    );
+    assert_eq!(
+        build_exact_location(&eng_big_exact.inner.rules[0], req_self.get_querys()),
+        "/dst?fixed=1"
+    );
+    assert_eq!(
+        build_exact_location(&eng_big_exact.inner.rules[1], req_self.get_querys()),
+        "/dst2"
+    );
+    ctx_be.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/r05",
+        &[(HOST, "example.com")],
+        &[("k", "1")],
+    ));
+    assert_eq!(
+        eng_big_exact.evaluate(&mut ctx_be).get_reason(),
+        RedirectReason::ExactRule
+    );
+    let eng_canon_loop: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default()
+            .with_allow_external_targets(true)
+            .with_exact_rule(
+                RedirectRule::found("/loop-q", "http://example.com/loop-q")
+                    .with_preserve_query(true),
+            ),
+    )
+    .unwrap();
+    let mut ctx_cl: Context = Context::default();
+    ctx_cl.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/loop-q",
+        &[(HOST, "example.com")],
+        &[("k", "1")],
+    ));
+    assert_eq!(
+        eng_canon_loop.evaluate(&mut ctx_cl).get_reason(),
+        RedirectReason::LoopPrevented
+    );
 }

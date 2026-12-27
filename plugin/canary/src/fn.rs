@@ -1,5 +1,173 @@
 use super::*;
 
+/// Reads a little-endian `u32` from `slice` at `offset`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u32` - Decoded little-endian 32-bit word.
+#[inline(always)]
+fn read_le_u32(slice: &[u8], offset: usize) -> u32 {
+    let mut buf: [u8; 4] = [0u8; 4];
+    buf.copy_from_slice(&slice[offset..offset + 4]);
+    u32::from_le_bytes(buf)
+}
+
+/// Reads a little-endian `u64` from `slice` at `offset`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u64` - Decoded little-endian 64-bit word.
+#[inline(always)]
+fn read_le_u64(slice: &[u8], offset: usize) -> u64 {
+    let mut buf: [u8; 8] = [0u8; 8];
+    buf.copy_from_slice(&slice[offset..offset + 8]);
+    u64::from_le_bytes(buf)
+}
+
+/// Computes the 128-bit product of `lhs` and `rhs` folded by XOR into 64 bits.
+///
+/// # Arguments
+///
+/// - `u64` - First 64-bit factor.
+/// - `u64` - Second 64-bit factor.
+///
+/// # Returns
+///
+/// - `u64` - Folded 64-bit product.
+#[inline(always)]
+fn xxh3_mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let prod: u128 = u128::from(lhs).wrapping_mul(u128::from(rhs));
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+/// Applies the XXH3 64-bit primary avalanche finalizer.
+///
+/// # Arguments
+///
+/// - `u64` - Input 64-bit accumulator.
+///
+/// # Returns
+///
+/// - `u64` - Avalanched 64-bit digest.
+#[inline(always)]
+fn xxh3_avalanche(mut h: u64) -> u64 {
+    h ^= h >> 37;
+    h = h.wrapping_mul(XXH3_PRIME_MX1);
+    h ^ (h >> 32)
+}
+
+/// Applies the XXH3 `rrmxmx` finalizer used for 4..=8 byte inputs.
+///
+/// # Arguments
+///
+/// - `u64` - Input 64-bit word.
+/// - `u64` - Input byte length.
+///
+/// # Returns
+///
+/// - `u64` - Finalized 64-bit digest.
+#[inline(always)]
+fn xxh3_rrmxmx(mut h: u64, len: u64) -> u64 {
+    h ^= h.rotate_left(49) ^ h.rotate_left(24);
+    h = h.wrapping_mul(XXH3_PRIME_MX2);
+    h ^= (h >> 35).wrapping_add(len);
+    h = h.wrapping_mul(XXH3_PRIME_MX2);
+    h ^ (h >> 28)
+}
+
+/// Mixes a 16-byte input window against a 16-byte secret window per XXH3.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice of at least 16 bytes.
+/// - `&[u8]` - Secret slice of at least 16 bytes.
+///
+/// # Returns
+///
+/// - `u64` - Folded 64-bit mix value.
+#[inline(always)]
+fn xxh3_mix16b(input: &[u8], secret: &[u8]) -> u64 {
+    let lo: u64 = read_le_u64(input, 0) ^ read_le_u64(secret, 0);
+    let hi: u64 = read_le_u64(input, 8) ^ read_le_u64(secret, 8);
+    xxh3_mul128_fold64(lo, hi)
+}
+
+/// Computes the exact 64-bit XXH3 digest (seed `0`) for `data.len() <= 128` without initializing a streaming hasher.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice (`len <= 128`).
+///
+/// # Returns
+///
+/// - `u64` - Bit-exact 64-bit XXH3 digest matching `XxHash3_64::default()`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn xxh3_64_short_oneshot(data: &[u8]) -> u64 {
+    let len: usize = data.len();
+    if len <= 16 {
+        if len > 8 {
+            let bitflip1: u64 =
+                read_le_u64(&XXH3_DEFAULT_SECRET, 24) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 32);
+            let bitflip2: u64 =
+                read_le_u64(&XXH3_DEFAULT_SECRET, 40) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 48);
+            let input_lo: u64 = read_le_u64(data, 0) ^ bitflip1;
+            let input_hi: u64 = read_le_u64(data, len - 8) ^ bitflip2;
+            let acc: u64 = (len as u64)
+                .wrapping_add(input_lo.swap_bytes())
+                .wrapping_add(input_hi)
+                .wrapping_add(xxh3_mul128_fold64(input_lo, input_hi));
+            return xxh3_avalanche(acc);
+        }
+        if len >= 4 {
+            let input1: u32 = read_le_u32(data, 0);
+            let input2: u32 = read_le_u32(data, len - 4);
+            let bitflip: u64 =
+                read_le_u64(&XXH3_DEFAULT_SECRET, 8) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 16);
+            let input64: u64 = u64::from(input2).wrapping_add(u64::from(input1) << 32);
+            return xxh3_rrmxmx(input64 ^ bitflip, len as u64);
+        }
+        let c1: u32 = u32::from(data[0]);
+        let c2: u32 = u32::from(data[len >> 1]);
+        let c3: u32 = u32::from(data[len - 1]);
+        let combined: u32 = (c1 << 16) | (c2 << 24) | c3 | ((len as u32) << 8);
+        let bitflip: u64 =
+            u64::from(read_le_u32(&XXH3_DEFAULT_SECRET, 0) ^ read_le_u32(&XXH3_DEFAULT_SECRET, 4));
+        let mut h: u64 = u64::from(combined) ^ bitflip;
+        h ^= h >> 33;
+        h = h.wrapping_mul(XXH3_PRIME64_2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(XXH3_PRIME64_3);
+        return h ^ (h >> 32);
+    }
+    let mut acc: u64 = (len as u64).wrapping_mul(XXH3_PRIME64_1);
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc = acc.wrapping_add(xxh3_mix16b(&data[48..], &XXH3_DEFAULT_SECRET[96..]));
+                acc = acc.wrapping_add(xxh3_mix16b(&data[len - 64..], &XXH3_DEFAULT_SECRET[112..]));
+            }
+            acc = acc.wrapping_add(xxh3_mix16b(&data[32..], &XXH3_DEFAULT_SECRET[64..]));
+            acc = acc.wrapping_add(xxh3_mix16b(&data[len - 48..], &XXH3_DEFAULT_SECRET[80..]));
+        }
+        acc = acc.wrapping_add(xxh3_mix16b(&data[16..], &XXH3_DEFAULT_SECRET[32..]));
+        acc = acc.wrapping_add(xxh3_mix16b(&data[len - 32..], &XXH3_DEFAULT_SECRET[48..]));
+    }
+    acc = acc.wrapping_add(xxh3_mix16b(data, &XXH3_DEFAULT_SECRET));
+    acc = acc.wrapping_add(xxh3_mix16b(&data[len - 16..], &XXH3_DEFAULT_SECRET[16..]));
+    xxh3_avalanche(acc)
+}
+
 /// Computes a deterministic basis-point bucket using a pre-concatenated `experiment || 0xff` prefix.
 ///
 /// # Arguments
@@ -22,9 +190,7 @@ pub(crate) fn bucket_basis_points_prefixed(hash_prefix: &[u8], subject: &str) ->
         unsafe {
             copy_nonoverlapping(hash_prefix.as_ptr(), dst, hash_prefix.len());
             copy_nonoverlapping(subj.as_ptr(), dst.add(hash_prefix.len()), subj.len());
-            let mut hasher: XxHash3_64 = XxHash3_64::default();
-            hasher.write(slice::from_raw_parts(dst, total));
-            hasher.finish()
+            xxh3_64_short_oneshot(slice::from_raw_parts(dst, total))
         }
     } else {
         let mut hasher: XxHash3_64 = XxHash3_64::default();
@@ -35,7 +201,78 @@ pub(crate) fn bucket_basis_points_prefixed(hash_prefix: &[u8], subject: &str) ->
     (digest % u64::from(BASIS_POINTS_MAX)) as u16
 }
 
-/// Extracts a cookie value by `cookie_name` from a raw `Cookie` header without allocating.
+/// Finds the first occurrence of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        while idx + 8 <= len {
+            let mut block: [u8; 8] = [0u8; 8];
+            block.copy_from_slice(&bytes[idx..idx + 8]);
+            let xored: u64 = u64::from_le_bytes(block) ^ spread;
+            let hit: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if hit != 0 {
+                return Some(idx + ((hit.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Extracts a cookie value by `cookie_name` from a raw `Cookie` header using SIMD delimiter scanning without allocating.
 ///
 /// # Arguments
 ///
@@ -48,13 +285,22 @@ pub(crate) fn bucket_basis_points_prefixed(hash_prefix: &[u8], subject: &str) ->
 #[inline]
 pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> Option<&'a str> {
     let target: &[u8] = cookie_name.as_bytes();
-    for pair in raw_cookie.split(';') {
-        let trimmed: &'a str = pair.trim_ascii();
-        if let Some((k, v)) = trimmed.split_once('=')
-            && k.trim_ascii().as_bytes() == target
-        {
-            return Some(v.trim_ascii());
+    let tlen: usize = target.len();
+    let mut rest: &'a [u8] = raw_cookie.as_bytes();
+    while !rest.is_empty() {
+        let (pair, next_rest): (&'a [u8], &'a [u8]) = match find_byte_simd(rest, BYTE_SEMICOLON) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        if let Some(eq_pos) = find_byte_simd(pair, BYTE_EQ) {
+            let key: &[u8] = pair[..eq_pos].trim_ascii();
+            if key.len() == tlen && key == target {
+                let val: &'a [u8] = pair[eq_pos + 1..].trim_ascii();
+                // SAFETY: `val` is a subslice of valid UTF-8 `raw_cookie` bounded by ASCII bytes.
+                return Some(unsafe { from_utf8_unchecked(val) });
+            }
         }
+        rest = next_rest;
     }
     None
 }
@@ -104,9 +350,10 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter_mut() {
-            if k.as_str() == map_key {
+            if k.len() == key_len && k.as_str() == map_key {
                 return Some(v);
             }
         }
@@ -131,9 +378,10 @@ pub(crate) fn find_attr_ref<'a>(
     attrs: &'a HashMap<String, ArcAnySendSync>,
     map_key: &str,
 ) -> Option<&'a ArcAnySendSync> {
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter() {
-            if k.as_str() == map_key {
+            if k.len() == key_len && k.as_str() == map_key {
                 return Some(v);
             }
         }
@@ -169,7 +417,7 @@ pub(crate) fn resolve_canary_subject<'a>(
     if headers.is_empty() {
         return (path, false);
     }
-    if headers.len() <= 2 {
+    if headers.len() <= SMALL_HEADER_SCAN_LIMIT {
         let ov_len: usize = override_header_lower.map_or(usize::MAX, str::len);
         let sticky_len: usize = if sticky_header_lower.is_empty() {
             usize::MAX
@@ -310,10 +558,11 @@ pub(crate) fn set_response_header_reused(response: &mut Response, key: &str, val
     let headers: &mut ResponseHeaders = response.get_mut_headers();
     let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
         None
-    } else if headers.len() <= 2 {
+    } else if headers.len() <= SMALL_HEADER_SCAN_LIMIT {
+        let key_len: usize = key.len();
         let mut found: Option<&mut VecDeque<String>> = None;
         for (k, v) in headers.iter_mut() {
-            if k.as_str() == key {
+            if k.len() == key_len && k.as_str() == key {
                 found = Some(v);
                 break;
             }
@@ -352,10 +601,11 @@ pub(crate) fn merge_vary_header(response: &mut Response, header_name: &str) {
     let headers: &ResponseHeaders = response.get_headers();
     let slot_opt: Option<&VecDeque<String>> = if headers.is_empty() {
         None
-    } else if headers.len() <= 2 {
+    } else if headers.len() <= SMALL_HEADER_SCAN_LIMIT {
+        let vary_len: usize = VARY.len();
         let mut found: Option<&VecDeque<String>> = None;
         for (k, v) in headers.iter() {
-            if k.as_str() == VARY {
+            if k.len() == vary_len && k.as_str() == VARY {
                 found = Some(v);
                 break;
             }

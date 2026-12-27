@@ -517,9 +517,10 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter() {
-            if k == map_key {
+            if k.len() == key_len && k == map_key {
                 return Some(v);
             }
         }
@@ -539,9 +540,10 @@ pub(crate) fn find_attr_ref<'a>(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, slot) in attrs.iter_mut() {
-            if k == map_key {
+            if k.len() == key_len && k == map_key {
                 *slot = value;
                 return;
             }
@@ -553,7 +555,7 @@ pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySend
     let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
 }
 
-/// Stores `decision` in `ctx` under [`ATTR_REDIRECT_DECISION_MAP_KEY`], using zero-allocation static markers for non-redirect outcomes.
+/// Stores `decision` in `ctx` under [`ATTR_REDIRECT_DECISION_MAP_KEY`], using static markers for non-redirect outcomes and in-place keep-alive reuse for active redirects.
 ///
 /// # Arguments
 ///
@@ -562,31 +564,64 @@ pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySend
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_decision_attr(ctx: &mut Context, decision: RedirectDecision) {
-    let arc: ArcAnySendSync = match decision.reason {
-        RedirectReason::None => {
-            Arc::clone(DECISION_NONE_MARKER.get_or_init(|| Arc::new(RedirectDecision::default())))
-        }
-        RedirectReason::Skipped => Arc::clone(DECISION_SKIPPED_MARKER.get_or_init(|| {
+    let static_arc: Option<ArcAnySendSync> = match decision.reason {
+        RedirectReason::None => Some(Arc::clone(
+            DECISION_NONE_MARKER.get_or_init(|| Arc::new(RedirectDecision::default())),
+        )),
+        RedirectReason::Skipped => Some(Arc::clone(DECISION_SKIPPED_MARKER.get_or_init(|| {
             Arc::new(RedirectDecision {
                 reason: RedirectReason::Skipped,
                 status: None,
                 location: None,
                 enforced: false,
             })
-        })),
-        RedirectReason::LoopPrevented => {
-            Arc::clone(DECISION_LOOP_PREVENTED_MARKER.get_or_init(|| {
+        }))),
+        RedirectReason::LoopPrevented => Some(Arc::clone(
+            DECISION_LOOP_PREVENTED_MARKER.get_or_init(|| {
                 Arc::new(RedirectDecision {
                     reason: RedirectReason::LoopPrevented,
                     status: None,
                     location: None,
                     enforced: false,
                 })
-            }))
-        }
-        _ => Arc::new(decision),
+            }),
+        )),
+        _ => None,
     };
-    set_attr_reuse(ctx, ATTR_REDIRECT_DECISION_MAP_KEY, arc);
+    if let Some(arc) = static_arc {
+        set_attr_reuse(ctx, ATTR_REDIRECT_DECISION_MAP_KEY, arc);
+        return;
+    }
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = ATTR_REDIRECT_DECISION_MAP_KEY.len();
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, slot) in attrs.iter_mut() {
+            if k.len() == key_len && k == ATTR_REDIRECT_DECISION_MAP_KEY {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_REDIRECT_DECISION_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<RedirectDecision>()
+        {
+            *existing = decision;
+            return;
+        }
+        *slot = Arc::new(decision);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_REDIRECT_DECISION_MAP_KEY.to_owned(),
+        Arc::new(decision),
+    );
 }
 
 /// Borrows the last value of a lowercased request header without heap allocation or small-map SipHash.
@@ -646,6 +681,20 @@ pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
     (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
 }
 
+/// Maps a byte length into its saturating 64-bit length bitmask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
+}
+
 /// Builds a 256-bit first-byte prefilter mask and root flag over normalized paths.
 ///
 /// # Arguments
@@ -689,7 +738,7 @@ pub(crate) fn scan_redirect_headers<'a>(
     if headers.is_empty() {
         return out;
     }
-    if headers.len() <= 2 {
+    if headers.len() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter() {
             let kb: &[u8] = k.as_bytes();
             match kb.len() {
@@ -1271,6 +1320,23 @@ pub(crate) fn is_self_redirect(
         return false;
     };
     let cur_scheme: &str = if is_https { SCHEME_HTTPS } else { SCHEME_HTTP };
+    let scheme_len: usize = cur_scheme.len();
+    let sep_len: usize = SCHEME_SEPARATOR.len();
+    let host_len: usize = host.len();
+    let prefix_len: usize = scheme_len + sep_len + host_len;
+    if location.len() < prefix_len + cur_path.len() {
+        return false;
+    }
+    if !location[..scheme_len].eq_ignore_ascii_case(cur_scheme)
+        || &location[scheme_len..scheme_len + sep_len] != SCHEME_SEPARATOR
+        || !location[scheme_len + sep_len..prefix_len].eq_ignore_ascii_case(host)
+    {
+        return false;
+    }
+    let rest: &str = &location[prefix_len..];
+    if querys.is_empty() {
+        return rest.eq_ignore_ascii_case(cur_path);
+    }
     let cur_url: String =
         build_canonical_location(request, Some(cur_scheme), Some(host), cur_path, true);
     location.eq_ignore_ascii_case(&cur_url)

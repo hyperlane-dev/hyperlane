@@ -601,13 +601,26 @@ impl RobotsEngineInner {
     /// - `Option<usize>` - Index into `host_policies`, or `None` to use `default_policy`.
     #[inline]
     pub(crate) fn resolve_host_policy_idx(&self, host_header: Option<&str>) -> Option<usize> {
-        let Self { host_index, .. } = self;
-        if host_index.is_empty() {
+        let Self {
+            host_small,
+            host_index,
+            ..
+        } = self;
+        if host_small.is_empty() && host_index.is_empty() {
             return None;
         }
         let bare: &str = strip_host_port(host_header?);
         let bytes: &[u8] = bare.as_bytes();
         if bytes.is_empty() {
+            return None;
+        }
+        if !host_small.is_empty() {
+            let blen: usize = bytes.len();
+            for (h, idx) in host_small.iter() {
+                if h.len() == blen && h.eq_ignore_ascii_case(bare) {
+                    return Some(*idx);
+                }
+            }
             return None;
         }
         if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
@@ -666,6 +679,7 @@ impl RobotsEngineInner {
             excluded_methods_mask,
             excluded_paths_small,
             excluded_paths_set,
+            excluded_path_len_mask,
             excluded_prefixes,
             min_excluded_prefix_len,
             excluded_prefix_byte1_mask,
@@ -683,16 +697,17 @@ impl RobotsEngineInner {
         } else {
             path
         };
-        if let Some(set) = excluded_paths_set {
-            if set.contains(normalized) {
+        if (*excluded_path_len_mask & len_bit(normalized.len())) != 0 {
+            if let Some(set) = excluded_paths_set {
+                if set.contains(normalized) {
+                    return true;
+                }
+            } else if excluded_paths_small
+                .iter()
+                .any(|p: &String| p.len() == normalized.len() && p.as_str() == normalized)
+            {
                 return true;
             }
-        } else if !excluded_paths_small.is_empty()
-            && excluded_paths_small
-                .iter()
-                .any(|p: &String| p.as_str() == normalized)
-        {
-            return true;
         }
         if excluded_prefixes.is_empty() {
             return false;
@@ -841,6 +856,13 @@ impl RobotsEngine {
             let _: Option<usize> = host_index.insert(norm_host, idx);
         }
         let mut tag_rules: Vec<CompiledTagRule> = Vec::with_capacity(config.get_tag_rules().len());
+        let mut tag_exact_first_mask: [u64; 4] = [0u64; 4];
+        let mut tag_exact_len_mask: u64 = 0;
+        let mut tag_prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut tag_has_root_prefix: bool = false;
+        let mut tag_min_prefix_len: usize = usize::MAX;
+        let mut tag_suffix_last_mask: [u64; 4] = [0u64; 4];
+        let mut tag_min_suffix_len: usize = usize::MAX;
         for rule in config.get_tag_rules() {
             let pattern: String = match rule.get_match_kind() {
                 RobotsPathMatchKind::Exact | RobotsPathMatchKind::Prefix => {
@@ -855,6 +877,31 @@ impl RobotsEngine {
                     rule.get_pattern().trim().to_owned()
                 }
             };
+            let pb: &[u8] = pattern.as_bytes();
+            match rule.get_match_kind() {
+                RobotsPathMatchKind::Exact => {
+                    tag_exact_len_mask |= len_bit(pb.len());
+                    if pb.len() >= 2 {
+                        mask256_set(&mut tag_exact_first_mask, pb[1]);
+                    }
+                }
+                RobotsPathMatchKind::Prefix => {
+                    if pb.len() == 1 {
+                        tag_has_root_prefix = true;
+                    } else {
+                        mask256_set(&mut tag_prefix_first_mask, pb[1]);
+                        if pb.len() < tag_min_prefix_len {
+                            tag_min_prefix_len = pb.len();
+                        }
+                    }
+                }
+                RobotsPathMatchKind::Suffix => {
+                    mask256_set(&mut tag_suffix_last_mask, pb[pb.len() - 1]);
+                    if pb.len() < tag_min_suffix_len {
+                        tag_min_suffix_len = pb.len();
+                    }
+                }
+            }
             let header_value: String =
                 format_directives(rule.try_get_bot_name().as_deref(), rule.get_directives())?;
             tag_rules.push(CompiledTagRule {
@@ -876,9 +923,22 @@ impl RobotsEngine {
             excluded_methods_mask |= method_to_bit(method);
         }
         let mut excluded_paths: Vec<String> = Vec::with_capacity(config.get_excluded_paths().len());
+        let mut excluded_path_len_mask: u64 = 0;
         for path in config.get_excluded_paths() {
-            excluded_paths.push(normalize_path(path)?);
+            let norm: String = normalize_path(path)?;
+            excluded_path_len_mask |= len_bit(norm.len());
+            excluded_paths.push(norm);
         }
+        let host_small: Box<[(Box<str>, usize)]> = if host_index.len() <= SMALL_HOST_OVERRIDE_LIMIT
+        {
+            host_index
+                .iter()
+                .map(|(h, &i): (&String, &usize)| (h.clone().into_boxed_str(), i))
+                .collect::<Vec<(Box<str>, usize)>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
         let (excluded_paths_small, excluded_paths_set): (
             Box<[String]>,
             Option<HashSetXxHash3_64<String>>,
@@ -933,12 +993,21 @@ impl RobotsEngine {
                 emit_etag,
                 default_policy,
                 host_policies: host_policies.into_boxed_slice(),
+                host_small,
                 host_index,
                 tag_rules: tag_rules.into_boxed_slice(),
+                tag_exact_first_mask,
+                tag_exact_len_mask,
+                tag_prefix_first_mask,
+                tag_has_root_prefix,
+                tag_min_prefix_len,
+                tag_suffix_last_mask,
+                tag_min_suffix_len,
                 default_tag_value,
                 excluded_methods_mask,
                 excluded_paths_small,
                 excluded_paths_set,
+                excluded_path_len_mask,
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
                 min_excluded_prefix_len,
                 excluded_prefix_byte1_mask,
@@ -1088,7 +1157,7 @@ impl RobotsEngine {
             request_header_back(ctx.get_request().get_headers(), USER_AGENT).unwrap_or_default();
         let eval: RobotsEvaluation = evaluate_policy_doc(policy, user_agent, path);
         let allowed: bool = eval.get_allowed();
-        set_context_attr_reusing_slot(ctx, ROBOTS_EVALUATION_MAP_KEY, Arc::new(eval));
+        set_evaluation_attr_reusing_slot(ctx, eval);
         if allowed {
             set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
             return Ok(Status::Continue);
@@ -1148,21 +1217,33 @@ impl RobotsEngine {
         if inner.is_excluded(req.get_method(), path) {
             return 0;
         }
-        let normalized: &str = if path.len() > 1 {
+        let pb: &[u8] = path.as_bytes();
+        let normalized: &str = if pb.len() > 1 && pb[pb.len() - 1] == BYTE_SLASH {
             path.trim_end_matches('/')
         } else {
             path
         };
+        let nb: &[u8] = normalized.as_bytes();
+        let may_match_exact: bool = (inner.tag_exact_len_mask & len_bit(nb.len())) != 0
+            && (nb.len() == 1 || mask256_contains(&inner.tag_exact_first_mask, nb[1]));
+        let may_match_prefix: bool = inner.tag_has_root_prefix
+            || (pb.len() >= inner.tag_min_prefix_len
+                && mask256_contains(&inner.tag_prefix_first_mask, pb[1]));
+        let may_match_suffix: bool = pb.len() >= inner.tag_min_suffix_len
+            && mask256_contains(&inner.tag_suffix_last_mask, pb[pb.len() - 1]);
         let mut matched_indices: [usize; 16] = [0; 16];
         let mut matched_len: usize = 0;
         let mut extra_indices: Vec<usize> = Vec::new();
-        for (idx, rule) in inner.tag_rules.iter().enumerate() {
-            if matches_tag_rule(rule, path, normalized) {
-                if matched_len < matched_indices.len() {
-                    matched_indices[matched_len] = idx;
-                    matched_len += 1;
-                } else {
-                    extra_indices.push(idx);
+        let may_match_exact_or_prefix: bool = may_match_exact || may_match_prefix;
+        if may_match_exact_or_prefix || may_match_suffix {
+            for (idx, rule) in inner.tag_rules.iter().enumerate() {
+                if matches_tag_rule(rule, path, normalized) {
+                    if matched_len < matched_indices.len() {
+                        matched_indices[matched_len] = idx;
+                        matched_len += 1;
+                    } else {
+                        extra_indices.push(idx);
+                    }
                 }
             }
         }

@@ -44,16 +44,61 @@ impl ShutdownConfig {
     }
 }
 
+// SAFETY: `ShutdownGuard` synchronizes shard lifetime and state via atomic operations.
+unsafe impl Send for ShutdownGuard {}
+
+// SAFETY: `ShutdownGuard` holds an immutable pointer to an atomically synchronized `ShutdownShard`.
+unsafe impl Sync for ShutdownGuard {}
+
+// SAFETY: `ShutdownCoordinatorInner` synchronizes all shard accesses via atomics.
+unsafe impl Send for ShutdownCoordinatorInner {}
+
+// SAFETY: `ShutdownCoordinatorInner` synchronizes all shard accesses via atomics.
+unsafe impl Sync for ShutdownCoordinatorInner {}
+
+/// Releases coordinator ownership of every intrusive shard when the last [`ShutdownCoordinator`] drops.
+impl Drop for ShutdownCoordinatorInner {
+    /// Clears [`COORDINATOR_ALIVE_BIT`] on each shard and frees any shard with zero active guards.
+    fn drop(&mut self) {
+        let Self { shards, .. } = self;
+        for &ptr in shards.iter() {
+            // SAFETY: Coordinator owns `COORDINATOR_ALIVE_BIT` on `ptr` until this atomic clear.
+            let prev: usize = unsafe {
+                ptr.as_ref()
+                    .state
+                    .fetch_and(!COORDINATOR_ALIVE_BIT, Ordering::AcqRel)
+            };
+            if (prev & IN_FLIGHT_MASK) == 0 {
+                // SAFETY: No active `ShutdownGuard` references `ptr` and no new guards can be created.
+                unsafe {
+                    let _: Box<ShutdownShard> = Box::from_raw(ptr.as_ptr());
+                }
+            }
+        }
+    }
+}
+
 /// Drop implementation for [`ShutdownGuard`].
 impl Drop for ShutdownGuard {
-    /// Decrements the owning shard's lock-free in-flight counter and wakes drain waiters upon reaching zero.
+    /// Decrements the owning shard's lock-free in-flight counter with a single atomic on the active fast path.
     #[inline(always)]
     fn drop(&mut self) {
-        let Self { shard } = self;
-        let prev: usize = shard.state.fetch_sub(1, Ordering::Release);
-        if prev == (SHUTDOWN_BIT | 1) {
-            notify_drained_cold(&shard.core);
+        let Self { shard } = *self;
+        // SAFETY: Active `ShutdownGuard` keeps `shard` alive until its count is decremented.
+        let shard_ref: &ShutdownShard = unsafe { shard.as_ref() };
+        let mut cur: usize = shard_ref.state.load(Ordering::Relaxed);
+        while (cur & SHUTDOWN_BIT) == 0 && (cur & COORDINATOR_ALIVE_BIT) != 0 {
+            match shard_ref.state.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(next) => cur = next,
+            }
         }
+        drop_guard_cold(shard);
     }
 }
 
@@ -85,12 +130,9 @@ impl ShutdownCoordinator {
             drained_notify: Notify::new(),
             callbacks: Vec::new(),
         });
-        let shards: Box<[Arc<ShutdownShard>; SHUTDOWN_SHARD_COUNT]> =
+        let shards: Box<[NonNull<ShutdownShard>; SHUTDOWN_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| {
-                Arc::new(ShutdownShard {
-                    state: AtomicUsize::new(0),
-                    core: Arc::clone(&core),
-                })
+                alloc_shutdown_shard(COORDINATOR_ALIVE_BIT, Arc::clone(&core))
             }));
         Self {
             inner: Arc::new(ShutdownCoordinatorInner { core, shards }),
@@ -123,18 +165,16 @@ impl ShutdownCoordinator {
             drained_notify: Notify::new(),
             callbacks,
         });
-        let base_bits: usize = if already_triggered { SHUTDOWN_BIT } else { 0 };
-        let shards: Box<[Arc<ShutdownShard>; SHUTDOWN_SHARD_COUNT]> =
+        let base_bits: usize =
+            COORDINATOR_ALIVE_BIT | if already_triggered { SHUTDOWN_BIT } else { 0 };
+        let shards: Box<[NonNull<ShutdownShard>; SHUTDOWN_SHARD_COUNT]> =
             Box::new(from_fn(|idx: usize| {
                 let initial: usize = if idx == 0 {
                     base_bits | in_flight_count
                 } else {
                     base_bits
                 };
-                Arc::new(ShutdownShard {
-                    state: AtomicUsize::new(initial),
-                    core: Arc::clone(&core),
-                })
+                alloc_shutdown_shard(initial, Arc::clone(&core))
             }));
         Self {
             inner: Arc::new(ShutdownCoordinatorInner { core, shards }),
@@ -172,8 +212,10 @@ impl ShutdownCoordinator {
     pub fn in_flight(&self) -> usize {
         let Self { inner } = self;
         let mut total: usize = 0;
-        for shard in inner.shards.iter() {
-            total = total.saturating_add(shard.state.load(Ordering::Acquire) & IN_FLIGHT_MASK);
+        for &ptr in inner.shards.iter() {
+            // SAFETY: `self` keeps `COORDINATOR_ALIVE_BIT` set on all shards.
+            let state: usize = unsafe { ptr.as_ref().state.load(Ordering::Acquire) };
+            total = total.saturating_add(state & IN_FLIGHT_MASK);
         }
         total
     }
@@ -186,18 +228,18 @@ impl ShutdownCoordinator {
     #[inline(always)]
     pub fn enter(&self) -> Option<ShutdownGuard> {
         let Self { inner } = self;
-        let shard: &Arc<ShutdownShard> = &inner.shards[shutdown_shard_index()];
-        let prev: usize = shard.state.fetch_add(1, Ordering::Acquire);
+        let shard_ptr: NonNull<ShutdownShard> = inner.shards[shutdown_shard_index()];
+        // SAFETY: `&self` guarantees `COORDINATOR_ALIVE_BIT` keeps `shard_ptr` valid.
+        let shard: &ShutdownShard = unsafe { shard_ptr.as_ref() };
+        let prev: usize = shard.state.fetch_add(1, Ordering::Relaxed);
         if (prev & SHUTDOWN_BIT) != 0 {
             let undo: usize = shard.state.fetch_sub(1, Ordering::Release);
-            if undo == (SHUTDOWN_BIT | 1) {
+            if (undo & (SHUTDOWN_BIT | IN_FLIGHT_MASK)) == (SHUTDOWN_BIT | 1) {
                 notify_drained_cold(&shard.core);
             }
             return None;
         }
-        Some(ShutdownGuard {
-            shard: Arc::clone(shard),
-        })
+        Some(ShutdownGuard { shard: shard_ptr })
     }
 
     /// Triggers shutdown immediately across all shards and wakes all tasks awaiting [`ShutdownCoordinator::wait_triggered`].
@@ -207,8 +249,10 @@ impl ShutdownCoordinator {
             return;
         }
         let mut total_in_flight: usize = 0;
-        for shard in inner.shards.iter() {
-            let prev: usize = shard.state.fetch_or(SHUTDOWN_BIT, Ordering::AcqRel);
+        for &ptr in inner.shards.iter() {
+            // SAFETY: `&self` guarantees `COORDINATOR_ALIVE_BIT` keeps `ptr` valid.
+            let prev: usize =
+                unsafe { ptr.as_ref().state.fetch_or(SHUTDOWN_BIT, Ordering::AcqRel) };
             total_in_flight = total_in_flight.saturating_add(prev & IN_FLIGHT_MASK);
         }
         inner.core.shards_armed.store(true, Ordering::Release);

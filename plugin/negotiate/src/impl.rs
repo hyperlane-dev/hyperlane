@@ -120,12 +120,7 @@ impl CompressMiddleware {
     /// - `Option<Compress>` - The coding, or `None` when the client accepts none.
     #[inline(always)]
     fn negotiated_coding(request: &Request) -> Option<Compress> {
-        let headers: &RequestHeaders = request.get_headers();
-        if headers.is_empty() {
-            return None;
-        }
-        headers
-            .get(ACCEPT_ENCODING)
+        request_header_get_fast(request.get_headers(), ACCEPT_ENCODING)
             .and_then(parse_accept_encoding_values)
     }
 }
@@ -232,34 +227,20 @@ impl EntityTag {
     /// # Arguments
     ///
     /// - `u64` - 64-bit hash digest.
-    /// - `&mut [u8]` - Destination slice of at least 16 bytes.
+    /// - `*mut u8` - Destination pointer with capacity for at least 16 bytes.
     #[inline(always)]
-    fn write_hex_digest(digest: u64, dst: &mut [u8]) {
+    fn write_hex_digest(digest: u64, dst: *mut u8) {
         let bytes: [u8; 8] = digest.to_be_bytes();
-        let p0: [u8; 2] = HEX_ENCODE_PAIRS[bytes[0] as usize];
-        let p1: [u8; 2] = HEX_ENCODE_PAIRS[bytes[1] as usize];
-        let p2: [u8; 2] = HEX_ENCODE_PAIRS[bytes[2] as usize];
-        let p3: [u8; 2] = HEX_ENCODE_PAIRS[bytes[3] as usize];
-        let p4: [u8; 2] = HEX_ENCODE_PAIRS[bytes[4] as usize];
-        let p5: [u8; 2] = HEX_ENCODE_PAIRS[bytes[5] as usize];
-        let p6: [u8; 2] = HEX_ENCODE_PAIRS[bytes[6] as usize];
-        let p7: [u8; 2] = HEX_ENCODE_PAIRS[bytes[7] as usize];
-        dst[0] = p0[0];
-        dst[1] = p0[1];
-        dst[2] = p1[0];
-        dst[3] = p1[1];
-        dst[4] = p2[0];
-        dst[5] = p2[1];
-        dst[6] = p3[0];
-        dst[7] = p3[1];
-        dst[8] = p4[0];
-        dst[9] = p4[1];
-        dst[10] = p5[0];
-        dst[11] = p5[1];
-        dst[12] = p6[0];
-        dst[13] = p6[1];
-        dst[14] = p7[0];
-        dst[15] = p7[1];
+        unsafe {
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[0] as usize].as_ptr(), dst, 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[1] as usize].as_ptr(), dst.add(2), 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[2] as usize].as_ptr(), dst.add(4), 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[3] as usize].as_ptr(), dst.add(6), 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[4] as usize].as_ptr(), dst.add(8), 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[5] as usize].as_ptr(), dst.add(10), 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[6] as usize].as_ptr(), dst.add(12), 2);
+            copy_nonoverlapping(HEX_ENCODE_PAIRS[bytes[7] as usize].as_ptr(), dst.add(14), 2);
+        }
     }
 
     /// Formats a 64-bit digest into a quoted 18-byte ASCII strong tag without `format!`.
@@ -273,9 +254,14 @@ impl EntityTag {
     /// - `[u8; 18]` - ASCII bytes `\"<16 lowercase hex digits>\"`.
     #[inline(always)]
     fn format_strong_bytes(digest: u64) -> [u8; 18] {
-        let mut buf: [u8; 18] = [BYTE_QUOTE; 18];
-        Self::write_hex_digest(digest, &mut buf[1..17]);
-        buf
+        let mut buf: MaybeUninit<[u8; 18]> = MaybeUninit::uninit();
+        let ptr: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            ptr.write(BYTE_QUOTE);
+            Self::write_hex_digest(digest, ptr.add(1));
+            ptr.add(17).write(BYTE_QUOTE);
+            buf.assume_init()
+        }
     }
 
     /// Formats a 64-bit digest into a 20-byte ASCII weak tag (`W/"<16 hex>"`) on the stack.
@@ -289,11 +275,16 @@ impl EntityTag {
     /// - `[u8; 20]` - ASCII bytes `W/"<16 lowercase hex digits>"`.
     #[inline(always)]
     fn format_weak_bytes(digest: u64) -> [u8; 20] {
-        let mut buf: [u8; 20] = [BYTE_QUOTE; 20];
-        buf[0] = BYTE_UPPER_W;
-        buf[1] = BYTE_SLASH;
-        Self::write_hex_digest(digest, &mut buf[3..19]);
-        buf
+        let mut buf: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
+        let ptr: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            ptr.write(BYTE_UPPER_W);
+            ptr.add(1).write(BYTE_SLASH);
+            ptr.add(2).write(BYTE_QUOTE);
+            Self::write_hex_digest(digest, ptr.add(3));
+            ptr.add(19).write(BYTE_QUOTE);
+            buf.assume_init()
+        }
     }
 
     /// Builds the strong entity-tag of a representation.
@@ -310,11 +301,18 @@ impl EntityTag {
     /// - `Self` - The entity-tag.
     #[inline]
     pub fn strong(data: &[u8]) -> Self {
-        let mut buf: [u8; 20] = [BYTE_QUOTE; 20];
-        Self::write_hex_digest(xxhash3_64_oneshot(data), &mut buf[1..17]);
-        Self {
-            buf,
-            len: STRONG_ETAG_LEN,
+        let mut buf: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
+        let ptr: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            ptr.write(BYTE_QUOTE);
+            Self::write_hex_digest(xxhash3_64_oneshot(data), ptr.add(1));
+            ptr.add(17).write(BYTE_QUOTE);
+            ptr.add(18).write(0);
+            ptr.add(19).write(0);
+            Self {
+                buf: buf.assume_init(),
+                len: STRONG_ETAG_LEN,
+            }
         }
     }
 
@@ -411,6 +409,14 @@ impl ConditionalMiddleware {
         if headers.is_empty() {
             return None;
         }
+        if headers.len() <= SMALL_HEADER_LEN_LIMIT {
+            for (key, values) in headers.iter() {
+                if key.len() == ETAG.len() && key.eq_ignore_ascii_case(ETAG) {
+                    return values.back().map(String::as_str);
+                }
+            }
+            return None;
+        }
         if let Some(values) = headers.get(ETAG) {
             return values.back().map(String::as_str);
         }
@@ -479,12 +485,8 @@ impl ServerHook for ConditionalMiddleware {
         if !(200..300).contains(&status_code) || has_no_body(status_code) {
             return Some(Status::Continue);
         }
-        let req_headers: &RequestHeaders = ctx.get_request().get_headers();
-        let inm_values: Option<&VecDeque<String>> = if req_headers.is_empty() {
-            None
-        } else {
-            req_headers.get(IF_NONE_MATCH)
-        };
+        let inm_values: Option<&VecDeque<String>> =
+            request_header_get_fast(ctx.get_request().get_headers(), IF_NONE_MATCH);
         let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
             match inm_values {
                 Some(_) => matches_if_none_match_fast(ctx.get_request(), existing),

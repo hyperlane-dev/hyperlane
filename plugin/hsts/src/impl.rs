@@ -56,14 +56,42 @@ impl HostMatcher {
     /// - `bool` - `true` when matched.
     #[inline(always)]
     pub(crate) fn matches(&self, host_no_port: &str) -> bool {
-        let Self { small, set } = self;
+        let Self {
+            small,
+            set,
+            first_byte_mask,
+            len_mask,
+            min_len,
+            max_len,
+        } = self;
+        let bytes: &[u8] = host_no_port.as_bytes();
+        let len: usize = bytes.len();
+        if len < *min_len || len > *max_len {
+            return false;
+        }
+        if (*len_mask & len_bit(len)) == 0 {
+            return false;
+        }
+        if !mask256_contains(first_byte_mask, bytes[0].to_ascii_lowercase()) {
+            return false;
+        }
         if let Some(hash_set) = set {
-            let lowered: String = host_no_port.to_ascii_lowercase();
-            return hash_set.contains(&lowered);
+            if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+                return hash_set.contains(host_no_port);
+            }
+            let mut stack_buf: [MaybeUninit<u8>; STACK_LOWER_HOST_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_LOWER_HOST_CAP];
+            for (dst, &src) in stack_buf.iter_mut().zip(bytes.iter()) {
+                dst.write(src.to_ascii_lowercase());
+            }
+            let lowered: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len))
+            };
+            return hash_set.contains(lowered);
         }
         small
             .iter()
-            .any(|entry: &String| entry.eq_ignore_ascii_case(host_no_port))
+            .any(|entry: &String| entry.len() == len && entry.eq_ignore_ascii_case(host_no_port))
     }
 }
 
@@ -394,24 +422,53 @@ impl HstsEngineInner {
     #[inline(always)]
     pub(crate) fn is_path_excluded(&self, path: &str) -> bool {
         let Self {
+            has_path_exclusions,
             excluded_paths_small,
             excluded_paths_set,
+            excluded_path_first_mask,
+            excluded_path_len_mask,
+            min_excluded_path_len,
+            max_excluded_path_len,
             excluded_prefixes,
+            excluded_prefix_first_mask,
+            min_excluded_prefix_len,
+            has_root_excluded_prefix,
             ..
         } = self;
-        if let Some(set) = excluded_paths_set {
-            if set.contains(path) {
+        if !*has_path_exclusions {
+            return false;
+        }
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if plen >= *min_excluded_path_len
+            && plen <= *max_excluded_path_len
+            && (*excluded_path_len_mask & len_bit(plen)) != 0
+            && (plen == 1 || mask256_contains(excluded_path_first_mask, pb[1]))
+        {
+            if let Some(set) = excluded_paths_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if excluded_paths_small
+                .iter()
+                .any(|p: &String| p.len() == plen && p.as_str() == path)
+            {
                 return true;
             }
-        } else if excluded_paths_small
-            .iter()
-            .any(|p: &String| p.as_str() == path)
-        {
-            return true;
         }
-        excluded_prefixes
-            .iter()
-            .any(|prefix: &String| path_matches_prefix(path, prefix.as_str()))
+        if !excluded_prefixes.is_empty() {
+            if *has_root_excluded_prefix {
+                return true;
+            }
+            if plen >= *min_excluded_prefix_len
+                && mask256_contains(excluded_prefix_first_mask, pb[1])
+            {
+                return excluded_prefixes
+                    .iter()
+                    .any(|prefix: &String| path_matches_prefix(path, prefix.as_str()));
+            }
+        }
+        false
     }
 
     /// Checks whether `host_no_port` is excluded by `excluded_hosts` or rejected by `allowed_hosts`.
@@ -510,10 +567,25 @@ impl HstsEngine {
         let excluded_hosts: Option<HostMatcher> =
             compile_host_matcher(config.get_excluded_hosts())?;
         let mut norm_paths: Vec<String> = Vec::with_capacity(config.get_excluded_paths().len());
+        let mut excluded_path_first_mask: [u64; 4] = [0u64; 4];
+        let mut excluded_path_len_mask: u64 = 0;
+        let mut min_excluded_path_len: usize = usize::MAX;
+        let mut max_excluded_path_len: usize = 0;
         for raw_path in config.get_excluded_paths() {
             let norm: String =
                 normalize_config_path(raw_path).ok_or(HstsConfigError::InvalidPath)?;
             if !norm_paths.contains(&norm) {
+                let pb: &[u8] = norm.as_bytes();
+                excluded_path_len_mask |= len_bit(pb.len());
+                if pb.len() < min_excluded_path_len {
+                    min_excluded_path_len = pb.len();
+                }
+                if pb.len() > max_excluded_path_len {
+                    max_excluded_path_len = pb.len();
+                }
+                if pb.len() >= 2 {
+                    mask256_set(&mut excluded_path_first_mask, pb[1]);
+                }
                 norm_paths.push(norm);
             }
         }
@@ -532,13 +604,29 @@ impl HstsEngine {
         };
         let mut norm_prefixes: Vec<String> =
             Vec::with_capacity(config.get_excluded_prefixes().len());
+        let mut excluded_prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut min_excluded_prefix_len: usize = usize::MAX;
+        let mut has_root_excluded_prefix: bool = false;
         for raw_prefix in config.get_excluded_prefixes() {
             let norm: String =
                 normalize_config_path(raw_prefix).ok_or(HstsConfigError::InvalidPath)?;
             if !norm_prefixes.contains(&norm) {
+                let pb: &[u8] = norm.as_bytes();
+                if pb.len() == 1 {
+                    has_root_excluded_prefix = true;
+                } else {
+                    mask256_set(&mut excluded_prefix_first_mask, pb[1]);
+                    if pb.len() < min_excluded_prefix_len {
+                        min_excluded_prefix_len = pb.len();
+                    }
+                }
                 norm_prefixes.push(norm);
             }
         }
+        let has_host_filters: bool = allowed_hosts.is_some() || excluded_hosts.is_some();
+        let has_path_exclusions: bool = !excluded_paths_small.is_empty()
+            || excluded_paths_set.is_some()
+            || !norm_prefixes.is_empty();
         let hsts_header: String = compile_hsts_header(max_age_secs, include_sub_domains, preload);
         let telemetry: Box<[HstsTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| HstsTelemetryStripe::default()));
@@ -555,9 +643,18 @@ impl HstsEngine {
                 trust_proxy_headers: config.get_trust_proxy_headers(),
                 allowed_hosts,
                 excluded_hosts,
+                has_host_filters,
+                has_path_exclusions,
                 excluded_paths_small,
                 excluded_paths_set,
+                excluded_path_first_mask,
+                excluded_path_len_mask,
+                min_excluded_path_len,
+                max_excluded_path_len,
                 excluded_prefixes: norm_prefixes.into_boxed_slice(),
+                excluded_prefix_first_mask,
+                min_excluded_prefix_len,
+                has_root_excluded_prefix,
                 telemetry,
             }),
         })
@@ -632,25 +729,43 @@ impl HstsEngine {
             inner.stripe().excluded_path.fetch_add(1, Ordering::Relaxed);
             return HstsDecision::ExcludedPath;
         }
-        let raw_host: &str = ctx.get_request().get_host().as_str();
-        let Some(host_no_port) = extract_safe_host(raw_host) else {
-            inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
-            return HstsDecision::Skipped;
+        let owned_target: Option<String> = resolve_owned_request_target(ctx);
+        let (host_buf, host_len, target_len_valid): (
+            [MaybeUninit<u8>; STACK_LOWER_HOST_CAP],
+            usize,
+            bool,
+        ) = {
+            let raw_host: &str = ctx.get_request().get_host().as_str();
+            let Some(host_no_port) = extract_safe_host(raw_host) else {
+                inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
+                return HstsDecision::Skipped;
+            };
+            if inner.has_host_filters && inner.is_host_excluded(host_no_port) {
+                inner.stripe().excluded_host.fetch_add(1, Ordering::Relaxed);
+                return HstsDecision::ExcludedHost;
+            }
+            let target_ref: &str = match owned_target.as_deref() {
+                Some(owned) => owned,
+                None => ctx.get_request().get_path().as_str(),
+            };
+            if !is_safe_redirect_target(target_ref) {
+                inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
+                return HstsDecision::Skipped;
+            }
+            let mut hbuf: [MaybeUninit<u8>; STACK_LOWER_HOST_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_LOWER_HOST_CAP];
+            let hb: &[u8] = host_no_port.as_bytes();
+            unsafe {
+                copy_nonoverlapping(hb.as_ptr(), hbuf.as_mut_ptr().cast::<u8>(), hb.len());
+            }
+            let tlen_ok: bool = redirect_location_len(host_no_port, inner.https_port, target_ref)
+                <= MAX_REDIRECT_LOCATION_LEN;
+            (hbuf, hb.len(), tlen_ok)
         };
-        if inner.is_host_excluded(host_no_port) {
-            inner.stripe().excluded_host.fetch_add(1, Ordering::Relaxed);
-            return HstsDecision::ExcludedHost;
-        }
-        let target: String = resolve_request_target(ctx);
-        if !is_safe_redirect_target(&target) {
+        if !target_len_valid {
             inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
             return HstsDecision::Skipped;
         }
-        let Some(location) = build_redirect_location(host_no_port, inner.https_port, &target)
-        else {
-            inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
-            return HstsDecision::Skipped;
-        };
         if inner.mode == HstsMode::Monitor {
             inner
                 .stripe()
@@ -658,7 +773,47 @@ impl HstsEngine {
                 .fetch_add(1, Ordering::Relaxed);
             return HstsDecision::MonitoredPlaintext;
         }
-        set_attr_reuse(ctx, HSTS_REDIRECT_TARGET_MAP_KEY, Arc::new(location));
+        let host_slice: &str = unsafe {
+            from_utf8_unchecked(from_raw_parts(host_buf.as_ptr().cast::<u8>(), host_len))
+        };
+        match owned_target.as_deref() {
+            Some(owned) => stage_redirect_location_reuse(
+                ctx,
+                HSTS_REDIRECT_TARGET_MAP_KEY,
+                host_slice,
+                inner.https_port,
+                owned,
+            ),
+            None => {
+                let mut tbuf: [MaybeUninit<u8>; STACK_WIRE_CAP] =
+                    [const { MaybeUninit::uninit() }; STACK_WIRE_CAP];
+                let pb: &[u8] = ctx.get_request().get_path().as_bytes();
+                if pb.len() <= STACK_WIRE_CAP {
+                    unsafe {
+                        copy_nonoverlapping(pb.as_ptr(), tbuf.as_mut_ptr().cast::<u8>(), pb.len());
+                    }
+                    let path_copy: &str = unsafe {
+                        from_utf8_unchecked(from_raw_parts(tbuf.as_ptr().cast::<u8>(), pb.len()))
+                    };
+                    stage_redirect_location_reuse(
+                        ctx,
+                        HSTS_REDIRECT_TARGET_MAP_KEY,
+                        host_slice,
+                        inner.https_port,
+                        path_copy,
+                    );
+                } else {
+                    let path_owned: String = ctx.get_request().get_path().clone();
+                    stage_redirect_location_reuse(
+                        ctx,
+                        HSTS_REDIRECT_TARGET_MAP_KEY,
+                        host_slice,
+                        inner.https_port,
+                        &path_owned,
+                    );
+                }
+            }
+        }
         inner.stripe().redirected.fetch_add(1, Ordering::Relaxed);
         HstsDecision::Redirected
     }
@@ -684,8 +839,8 @@ impl HstsEngine {
             inner.stripe().excluded_path.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let raw_host: &str = ctx.get_request().get_host().as_str();
-        if inner.allowed_hosts.is_some() || inner.excluded_hosts.is_some() {
+        if inner.has_host_filters {
+            let raw_host: &str = ctx.get_request().get_host().as_str();
             let Some(host_no_port) = extract_safe_host(raw_host) else {
                 inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
                 return false;

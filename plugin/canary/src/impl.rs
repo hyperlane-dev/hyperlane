@@ -195,9 +195,7 @@ impl CanaryPlugin {
                 copy_nonoverlapping(exp.as_ptr(), dst, exp.len());
                 dst.add(exp.len()).write(BUCKET_HASH_SEP);
                 copy_nonoverlapping(subj.as_ptr(), dst.add(exp.len() + 1), subj.len());
-                let mut hasher: XxHash3_64 = XxHash3_64::default();
-                hasher.write(slice::from_raw_parts(dst, total));
-                hasher.finish()
+                xxh3_64_short_oneshot(slice::from_raw_parts(dst, total))
             }
         } else {
             let mut hasher: XxHash3_64 = XxHash3_64::default();

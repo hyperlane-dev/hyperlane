@@ -74,9 +74,12 @@ pub(crate) const ROBOTS_EVALUATION_MAP_KEY: &str = "External(\"hyperlane.robots.
 /// Number of bitmask buckets in the 2-byte Teddy multi-pattern crawler prefilter (`8`).
 pub(crate) const TEDDY_BUCKETS: usize = 8;
 
-/// Low-nibble extraction mask (`0x0F`) for 16-entry NEON Teddy lookup tables.
-#[cfg(target_arch = "aarch64")]
+/// Low-nibble extraction mask (`0x0F`) for 16-entry SIMD Teddy lookup tables.
+#[cfg(any(target_arch = "aarch64", target_feature = "ssse3"))]
 pub(crate) const NIBBLE_LOW_MASK: u8 = 0x0F;
+
+/// Maximum host override count using compact linear scan before promoting to `HashMapXxHash3_64`.
+pub(crate) const SMALL_HOST_OVERRIDE_LIMIT: usize = 16;
 
 /// `Content-Type` header value for `/robots.txt` per RFC 9309 §2.1.
 pub(crate) const ROBOTS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";

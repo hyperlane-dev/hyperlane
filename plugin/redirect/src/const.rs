@@ -16,6 +16,12 @@ pub(crate) const ATTR_PENDING_REDIRECT_MAP_KEY: &str = "External(\"redirect.pend
 /// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// Maximum global exact rule count using flat linear scan instead of `HashMapXxHash3_64`.
+pub(crate) const SMALL_EXACT_RULE_LIMIT: usize = 16;
+
+/// Stack buffer capacity for zero-allocation lowercase host normalization.
+pub(crate) const STACK_LOWER_HOST_CAP: usize = 256;
+
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 

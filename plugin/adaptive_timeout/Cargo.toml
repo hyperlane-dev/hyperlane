@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-adaptive-timeout"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise zero-overhead EWMA and rolling log2-bucket p99 latency-driven adaptive request timeout and deadline budget controller middleware plugin for Hyperlane with lock-free 128-byte aligned latency histograms, fixed-point integer math, SWAR client deadline clamping (X-Request-Timeout and Grpc-Timeout), keep-alive Context slot reuse, AdaptiveTimeoutPlugin::run_with_budget async helper, frozen HTTP/1.1 504 Gateway Timeout wire frames with H2/H3/HEAD fallback, segment-bounded route rules and exclusions with 256-bit prefilters, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "timeout", "adaptive", "ewma", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

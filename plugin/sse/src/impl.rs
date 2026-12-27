@@ -297,33 +297,39 @@ impl SseEvent {
             comment,
         } = self;
         out.clear();
-        let need: usize = self.estimated_encoded_len();
+        let extra: usize = id.as_ref().map_or(0, |s: &String| s.len() + 6)
+            + event.as_ref().map_or(0, |s: &String| s.len() + 8)
+            + comment.as_ref().map_or(0, |s: &String| s.len() + 4)
+            + if retry.is_some() { 28 } else { 0 };
+        let need: usize = data.len() + extra + 8;
         if out.capacity() < need {
             out.reserve(need);
         }
         let base: *mut u8 = out.as_mut_ptr();
         let mut dst: *mut u8 = base;
         unsafe {
-            if let Some(comment_text) = comment.as_deref() {
-                dst = write_sse_field_raw(dst, SSE_COMMENT_PREFIX.as_bytes(), comment_text);
-            }
-            if let Some(id_text) = id.as_deref() {
-                dst = write_sse_field_raw(dst, SSE_FIELD_ID.as_bytes(), id_text);
-            }
-            if let Some(event_text) = event.as_deref() {
-                dst = write_sse_field_raw(dst, SSE_FIELD_EVENT.as_bytes(), event_text);
-            }
-            if let Some(retry_ms) = *retry {
-                let pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
-                ptr::copy_nonoverlapping(pfx.as_ptr(), dst, pfx.len());
-                dst = dst.add(pfx.len());
-                let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
-                    [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
-                let dslice: &[u8] = format_u64_digits(retry_ms, &mut digits);
-                ptr::copy_nonoverlapping(dslice.as_ptr(), dst, dslice.len());
-                dst = dst.add(dslice.len());
-                *dst = BYTE_LF;
-                dst = dst.add(1);
+            if extra != 0 {
+                if let Some(comment_text) = comment.as_deref() {
+                    dst = write_sse_field_raw(dst, SSE_COMMENT_PREFIX.as_bytes(), comment_text);
+                }
+                if let Some(id_text) = id.as_deref() {
+                    dst = write_sse_field_raw(dst, SSE_FIELD_ID.as_bytes(), id_text);
+                }
+                if let Some(event_text) = event.as_deref() {
+                    dst = write_sse_field_raw(dst, SSE_FIELD_EVENT.as_bytes(), event_text);
+                }
+                if let Some(retry_ms) = *retry {
+                    let pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
+                    ptr::copy_nonoverlapping(pfx.as_ptr(), dst, pfx.len());
+                    dst = dst.add(pfx.len());
+                    let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
+                        [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
+                    let dslice: &[u8] = format_u64_digits(retry_ms, &mut digits);
+                    ptr::copy_nonoverlapping(dslice.as_ptr(), dst, dslice.len());
+                    dst = dst.add(dslice.len());
+                    *dst = BYTE_LF;
+                    dst = dst.add(1);
+                }
             }
             let has_data: bool = !data.is_empty() || comment.is_none();
             if has_data {
@@ -703,6 +709,13 @@ impl SseTopicRing {
             front.unread = front.unread.saturating_sub(1);
             *cursor += 1;
             if front.unread == 0 {
+                if entries.is_empty() {
+                    *head_seq = *next_seq;
+                    if entries.capacity() > SSE_RING_MAX_RETAIN_CAP {
+                        entries.shrink_to(SSE_RING_MAX_RETAIN_CAP);
+                    }
+                    return Some(Ok(front.event));
+                }
                 self.reclaim_consumed_front();
                 return Some(Ok(front.event));
             }
@@ -866,6 +879,134 @@ impl SseHubInner {
     }
 }
 
+/// Inherent lookup and mutation helpers for [`SseShardBucket`].
+impl SseShardBucket {
+    /// Looks up a topic state by precomputed `hash` and `topic` name.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit topic hash.
+    /// - `&str` - Topic name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Arc<TopicState>>` - Matching topic state, if registered.
+    #[inline(always)]
+    pub(crate) fn get(&self, hash: u64, topic: &str) -> Option<&Arc<TopicState>> {
+        let Self { small, overflow } = self;
+        if let Some(map) = overflow {
+            return map.get(topic);
+        }
+        for (h, k, v) in small.iter() {
+            if *h == hash && k.as_ref() == topic {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Looks up both the shared key and state for `topic` by precomputed `hash`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit topic hash.
+    /// - `&str` - Topic name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(&Arc<str>, &Arc<TopicState>)>` - Matching key and state pair, if present.
+    #[inline(always)]
+    pub(crate) fn get_key_value(
+        &self,
+        hash: u64,
+        topic: &str,
+    ) -> Option<(&Arc<str>, &Arc<TopicState>)> {
+        let Self { small, overflow } = self;
+        if let Some(map) = overflow {
+            return map.get_key_value(topic);
+        }
+        for (h, k, v) in small.iter() {
+            if *h == hash && k.as_ref() == topic {
+                return Some((k, v));
+            }
+        }
+        None
+    }
+
+    /// Inserts a new `(hash, key, state)` entry, promoting to `SseShardMap` beyond [`SSE_SMALL_SHARD_LIMIT`].
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit topic hash.
+    /// - `Arc<str>` - Shared topic key.
+    /// - `Arc<TopicState>` - New topic state handle.
+    #[inline]
+    pub(crate) fn insert(&mut self, hash: u64, key: Arc<str>, state: Arc<TopicState>) {
+        let Self { small, overflow } = self;
+        if let Some(map) = overflow {
+            let _: Option<Arc<TopicState>> = map.insert(key, state);
+            return;
+        }
+        if small.len() < SSE_SMALL_SHARD_LIMIT {
+            small.push((hash, key, state));
+            return;
+        }
+        let mut map: SseShardMap = HashMap::with_capacity_and_hasher(
+            SSE_SMALL_SHARD_LIMIT * 2,
+            BuildHasherDefault::default(),
+        );
+        for (_, old_k, old_v) in small.drain(..) {
+            let _: Option<Arc<TopicState>> = map.insert(old_k, old_v);
+        }
+        let _: Option<Arc<TopicState>> = map.insert(key, state);
+        *overflow = Some(map);
+    }
+
+    /// Removes `topic` by precomputed `hash` and returns its [`TopicState`] if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit topic hash.
+    /// - `&str` - Topic name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<TopicState>>` - Removed topic state, if found.
+    #[inline]
+    pub(crate) fn remove(&mut self, hash: u64, topic: &str) -> Option<Arc<TopicState>> {
+        let Self { small, overflow } = self;
+        if let Some(map) = overflow {
+            return map.remove(topic);
+        }
+        let pos: usize =
+            small
+                .iter()
+                .position(|(h, k, _): &(u64, Arc<str>, Arc<TopicState>)| {
+                    *h == hash && k.as_ref() == topic
+                })?;
+        Some(small.swap_remove(pos).2)
+    }
+
+    /// Extends `out` with owned copies of every active topic key in this shard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<String>` - Destination topic name list.
+    #[inline]
+    pub(crate) fn collect_keys(&self, out: &mut Vec<String>) {
+        let Self { small, overflow } = self;
+        if let Some(map) = overflow {
+            out.extend(map.keys().map(|key: &Arc<str>| key.as_ref().to_owned()));
+            return;
+        }
+        out.extend(
+            small
+                .iter()
+                .map(|(_, key, _): &(u64, Arc<str>, Arc<TopicState>)| key.as_ref().to_owned()),
+        );
+    }
+}
+
 /// Inherent implementation of [`SseHub`].
 impl SseHub {
     /// Creates a new 64-shard [`SseHub`] governed by `config`.
@@ -879,7 +1020,7 @@ impl SseHub {
     /// - `Self` - Ready multi-topic SSE hub.
     pub fn new(config: SseConfig) -> Self {
         let shards: Box<[SseShard; SSE_SHARD_COUNT]> = Box::new(from_fn(|_: usize| SseShard {
-            map: RwLock::new(HashMap::default()),
+            map: RwLock::new(SseShardBucket::default()),
         }));
         Self {
             inner: Arc::new(SseHubInner {
@@ -914,10 +1055,11 @@ impl SseHub {
     #[inline]
     fn get_or_create_topic_state(&self, topic_name: &str) -> Result<Arc<TopicState>, SseError> {
         let Self { inner } = self;
-        let shard_idx: usize = sse_shard_index(topic_name);
-        let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
+        let hash: u64 = sse_topic_hash(topic_name);
+        let shard_idx: usize = sse_shard_index_from_hash(hash);
+        let shard: &RwLock<SseShardBucket> = &inner.shards[shard_idx].map;
         if let Ok(read_map) = shard.read()
-            && let Some(existing_state) = read_map.get(topic_name)
+            && let Some(existing_state) = read_map.get(hash, topic_name)
         {
             return Ok(Arc::clone(existing_state));
         }
@@ -939,12 +1081,13 @@ impl SseHub {
         topic_name: &str,
     ) -> Result<(Arc<str>, Arc<TopicState>), SseError> {
         let Self { inner } = self;
-        let shard_idx: usize = sse_shard_index(topic_name);
-        let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
+        let hash: u64 = sse_topic_hash(topic_name);
+        let shard_idx: usize = sse_shard_index_from_hash(hash);
+        let shard: &RwLock<SseShardBucket> = &inner.shards[shard_idx].map;
         let Ok(mut write_map) = shard.write() else {
             return Err(SseError::ChannelClosed);
         };
-        if let Some((existing_key, existing_state)) = write_map.get_key_value(topic_name) {
+        if let Some((existing_key, existing_state)) = write_map.get_key_value(hash, topic_name) {
             return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
         }
         let max_topics: usize = inner.config.get_max_topics();
@@ -970,8 +1113,7 @@ impl SseHub {
             ring: Mutex::new(SseTopicRing::new(chan_cap)),
         });
         let topic_key: Arc<str> = Arc::from(topic_name);
-        let _: Option<Arc<TopicState>> =
-            write_map.insert(Arc::clone(&topic_key), Arc::clone(&state));
+        write_map.insert(hash, Arc::clone(&topic_key), Arc::clone(&state));
         Ok((topic_key, state))
     }
 
@@ -990,10 +1132,11 @@ impl SseHub {
         topic_name: &str,
     ) -> Result<(Arc<str>, Arc<TopicState>), SseError> {
         let Self { inner } = self;
-        let shard_idx: usize = sse_shard_index(topic_name);
-        let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
+        let hash: u64 = sse_topic_hash(topic_name);
+        let shard_idx: usize = sse_shard_index_from_hash(hash);
+        let shard: &RwLock<SseShardBucket> = &inner.shards[shard_idx].map;
         if let Ok(read_map) = shard.read()
-            && let Some((existing_key, existing_state)) = read_map.get_key_value(topic_name)
+            && let Some((existing_key, existing_state)) = read_map.get_key_value(hash, topic_name)
         {
             return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
         }
@@ -1068,9 +1211,10 @@ impl SseHub {
     {
         let Self { inner } = self;
         let topic_name: String = topic.into();
-        let shard_idx: usize = sse_shard_index(&topic_name);
+        let hash: u64 = sse_topic_hash(&topic_name);
+        let shard_idx: usize = sse_shard_index_from_hash(hash);
         if let Ok(read_map) = inner.shards[shard_idx].map.read()
-            && let Some(existing_state) = read_map.get(topic_name.as_str())
+            && let Some(existing_state) = read_map.get(hash, topic_name.as_str())
         {
             return Ok(Self::publish_to_state(inner, existing_state, event));
         }
@@ -1224,11 +1368,11 @@ impl SseHub {
     /// - `bool` - `true` if the topic existed and was removed.
     pub fn remove_topic(&self, topic: &str) -> bool {
         let Self { inner } = self;
-        let shard_idx: usize = sse_shard_index(topic);
-        let removed: Option<Arc<TopicState>> =
-            inner.shards[shard_idx].map.write().ok().and_then(
-                |mut write_map: RwLockWriteGuard<'_, SseShardMap>| write_map.remove(topic),
-            );
+        let hash: u64 = sse_topic_hash(topic);
+        let shard_idx: usize = sse_shard_index_from_hash(hash);
+        let removed: Option<Arc<TopicState>> = inner.shards[shard_idx].map.write().ok().and_then(
+            |mut write_map: RwLockWriteGuard<'_, SseShardBucket>| write_map.remove(hash, topic),
+        );
         if let Some(state) = removed {
             inner.active_topics.fetch_sub(1, Ordering::AcqRel);
             if let Ok(mut ring) = state.ring.lock() {
@@ -1251,11 +1395,7 @@ impl SseHub {
         let mut names: Vec<String> = Vec::with_capacity(self.topic_count());
         for shard in inner.shards.iter() {
             if let Ok(read_map) = shard.map.read() {
-                names.extend(
-                    read_map
-                        .keys()
-                        .map(|key: &Arc<str>| key.as_ref().to_owned()),
-                );
+                read_map.collect_keys(&mut names);
             }
         }
         names
@@ -1282,13 +1422,14 @@ impl SseHub {
     /// - `usize` - Active subscriber count (`0` when topic does not exist).
     pub fn subscriber_count(&self, topic: &str) -> usize {
         let Self { inner } = self;
-        let shard_idx: usize = sse_shard_index(topic);
+        let hash: u64 = sse_topic_hash(topic);
+        let shard_idx: usize = sse_shard_index_from_hash(hash);
         inner.shards[shard_idx]
             .map
             .read()
             .ok()
-            .and_then(|map: RwLockReadGuard<'_, SseShardMap>| {
-                map.get(topic)
+            .and_then(|map: RwLockReadGuard<'_, SseShardBucket>| {
+                map.get(hash, topic)
                     .map(|state: &Arc<TopicState>| state.subscribers.load(Ordering::Acquire))
             })
             .unwrap_or(0)

@@ -44,8 +44,8 @@ pub struct ShutdownCoordinator {
 
 /// RAII guard representing one active unit of in-flight work tracked by [`ShutdownCoordinator`].
 pub struct ShutdownGuard {
-    /// Reference to the owning cache-line-isolated shard decremented on drop.
-    pub(crate) shard: Arc<ShutdownShard>,
+    /// Intrusively reference-counted pointer to the owning cache-line-isolated shard.
+    pub(crate) shard: NonNull<ShutdownShard>,
 }
 
 /// Process-wide [`ShutdownPlugin`] singleton wrapping [`ShutdownCoordinator`].
@@ -84,6 +84,6 @@ pub(crate) struct ShutdownShard {
 pub(crate) struct ShutdownCoordinatorInner {
     /// Shared cold metadata and notifiers.
     pub(crate) core: Arc<ShutdownCore>,
-    /// 32-way cache-line-isolated in-flight shards.
-    pub(crate) shards: Box<[Arc<ShutdownShard>; SHUTDOWN_SHARD_COUNT]>,
+    /// 32-way cache-line-isolated intrusively reference-counted in-flight shards.
+    pub(crate) shards: Box<[NonNull<ShutdownShard>; SHUTDOWN_SHARD_COUNT]>,
 }

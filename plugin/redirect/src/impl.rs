@@ -666,6 +666,29 @@ impl RedirectEngine {
             .collect();
         let (exact_first_mask, has_root_exact): ([u64; 4], bool) =
             build_prefix_filter_meta(&exact_sources);
+        let mut exact_len_mask: u64 = 0;
+        let mut min_exact_len: usize = usize::MAX;
+        let mut max_exact_len: usize = 0;
+        for src in &exact_sources {
+            let slen: usize = src.len();
+            exact_len_mask |= len_bit(slen);
+            if slen < min_exact_len {
+                min_exact_len = slen;
+            }
+            if slen > max_exact_len {
+                max_exact_len = slen;
+            }
+        }
+        let exact_global_small: Box<[(Box<str>, usize)]> =
+            if exact_global.len() <= SMALL_EXACT_RULE_LIMIT {
+                exact_global
+                    .iter()
+                    .map(|(k, &idx): (&String, &usize)| (k.clone().into_boxed_str(), idx))
+                    .collect::<Vec<(Box<str>, usize)>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         let prefix_sources: Vec<String> = rules[exact_count..]
             .iter()
             .map(|r: &CompiledRedirectRule| r.source.clone())
@@ -681,10 +704,14 @@ impl RedirectEngine {
             inner: Arc::new(RedirectEngineInner {
                 mode: config.get_mode(),
                 rules,
+                exact_global_small,
                 exact_global,
                 exact_by_host,
                 has_exact_rules,
                 exact_first_mask,
+                exact_len_mask,
+                min_exact_len,
+                max_exact_len,
                 has_root_exact,
                 prefix_nodes,
                 has_prefixes,
@@ -785,15 +812,32 @@ impl RedirectEngine {
             && let Some(host) = req_host
         {
             if let Some(ref set) = inner.excluded_hosts_set {
-                let lower: String = host.to_ascii_lowercase();
-                if set.contains(&lower) {
-                    return true;
+                let hb: &[u8] = host.as_bytes();
+                if !hb.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+                    if set.contains(host) {
+                        return true;
+                    }
+                } else {
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_LOWER_HOST_CAP] =
+                        [const { MaybeUninit::uninit() }; STACK_LOWER_HOST_CAP];
+                    for (dst, &src) in stack_buf.iter_mut().zip(hb.iter()) {
+                        dst.write(src.to_ascii_lowercase());
+                    }
+                    let lowered: &str = unsafe {
+                        from_utf8_unchecked(from_raw_parts(
+                            stack_buf.as_ptr().cast::<u8>(),
+                            hb.len(),
+                        ))
+                    };
+                    if set.contains(lowered) {
+                        return true;
+                    }
                 }
             }
             if inner
                 .excluded_hosts_small
                 .iter()
-                .any(|h: &String| h.eq_ignore_ascii_case(host))
+                .any(|h: &String| h.len() == host.len() && h.eq_ignore_ascii_case(host))
             {
                 return true;
             }
@@ -814,6 +858,13 @@ impl RedirectEngine {
     #[inline]
     pub(crate) fn lookup_exact(&self, path: &str, req_host: Option<&str>) -> Option<usize> {
         let Self { inner } = self;
+        let plen: usize = path.len();
+        if plen < inner.min_exact_len
+            || plen > inner.max_exact_len
+            || (inner.exact_len_mask & len_bit(plen)) == 0
+        {
+            return None;
+        }
         if !inner.exact_by_host.is_empty()
             && let Some(host) = req_host
         {
@@ -830,6 +881,17 @@ impl RedirectEngine {
                     return Some(idx);
                 }
             }
+        }
+        if !inner.exact_global_small.is_empty() {
+            let pb: &[u8] = path.as_bytes();
+            let last: u8 = pb[plen - 1];
+            for (src, idx) in inner.exact_global_small.iter() {
+                let sb: &[u8] = src.as_bytes();
+                if sb.len() == plen && sb[plen - 1] == last && sb == pb {
+                    return Some(*idx);
+                }
+            }
+            return None;
         }
         inner.exact_global.get(path).copied()
     }
@@ -891,8 +953,37 @@ impl RedirectEngine {
             && let Some(rule_idx) = self.lookup_exact(path, raw_host_opt)
         {
             let rule: &CompiledRedirectRule = &inner.rules[rule_idx];
-            let mut can_use_frozen: bool = !rule.preserve_query || rule.target_has_query;
-            can_use_frozen = can_use_frozen || querys.is_empty();
+            let skip_query_append: bool = !rule.preserve_query || rule.target_has_query;
+            let can_use_frozen: bool = skip_query_append || querys.is_empty();
+            if can_use_frozen {
+                if is_self_redirect(request, &rule.target, is_https, raw_host_opt) {
+                    stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                    return (
+                        RedirectDecision {
+                            reason: RedirectReason::LoopPrevented,
+                            status: None,
+                            location: None,
+                            enforced: false,
+                        },
+                        None,
+                    );
+                }
+                stripe.redirected_exact.fetch_add(1, Ordering::Relaxed);
+                let pending: Option<PendingRedirect> = if enforced {
+                    Some(PendingRedirect::FrozenExact(rule_idx))
+                } else {
+                    None
+                };
+                return (
+                    RedirectDecision {
+                        reason: RedirectReason::ExactRule,
+                        status: Some(rule.status),
+                        location: Some(rule.target.clone()),
+                        enforced,
+                    },
+                    pending,
+                );
+            }
             let location: String = build_exact_location(rule, querys);
             if !is_safe_location_value(&location)
                 || is_self_redirect(request, &location, is_https, raw_host_opt)
@@ -910,14 +1001,10 @@ impl RedirectEngine {
             }
             stripe.redirected_exact.fetch_add(1, Ordering::Relaxed);
             let pending: Option<PendingRedirect> = if enforced {
-                if can_use_frozen {
-                    Some(PendingRedirect::FrozenExact(rule_idx))
-                } else {
-                    Some(PendingRedirect::Dynamic {
-                        status: rule.status,
-                        location: location.clone(),
-                    })
-                }
+                Some(PendingRedirect::Dynamic {
+                    status: rule.status,
+                    location: location.clone(),
+                })
             } else {
                 None
             };
