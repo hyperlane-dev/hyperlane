@@ -12,6 +12,9 @@ pub const DEFAULT_LATENCY_BUCKETS: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Stack buffer length for fast decimal formatting of signed and unsigned 64-bit integers.
 pub(crate) const INT_STACK_BUF_LEN: usize = 24;
 

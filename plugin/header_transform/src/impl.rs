@@ -597,6 +597,15 @@ impl CompiledScope {
         for path in exact_paths {
             normalized_exact.push(normalize_route_path(&path)?);
         }
+        let (exclude_first_mask, has_root_exclude): ([u64; 4], bool) =
+            build_prefix_filter_meta(&compiled_excludes);
+        let mut all_includes: Vec<String> =
+            Vec::with_capacity(compiled_prefixes.len() + normalized_exact.len());
+        all_includes.extend(compiled_prefixes.iter().cloned());
+        all_includes.extend(normalized_exact.iter().cloned());
+        let (include_first_mask, has_root_include): ([u64; 4], bool) =
+            build_prefix_filter_meta(&all_includes);
+        let has_path_filter: bool = !compiled_excludes.is_empty() || !all_includes.is_empty();
         let (exact_small, exact_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if normalized_exact.len() > EXACT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -620,6 +629,11 @@ impl CompiledScope {
             exact_small,
             exact_set,
             exclude_prefixes: compiled_excludes.into_boxed_slice(),
+            exclude_first_mask,
+            has_root_exclude,
+            include_first_mask,
+            has_root_include,
+            has_path_filter,
             methods_mask,
             status_class_mask,
             exact_statuses: exact_statuses.into_boxed_slice(),
@@ -644,6 +658,11 @@ impl CompiledScope {
             exact_small,
             exact_set,
             exclude_prefixes,
+            exclude_first_mask,
+            has_root_exclude,
+            include_first_mask,
+            has_root_include,
+            has_path_filter,
             methods_mask,
             status_class_mask,
             exact_statuses,
@@ -662,9 +681,15 @@ impl CompiledScope {
                 return false;
             }
         }
-        if exclude_prefixes
-            .iter()
-            .any(|prefix: &String| path_matches_prefix(path, prefix))
+        if !*has_path_filter {
+            return true;
+        }
+        let pb: &[u8] = path.as_bytes();
+        if !exclude_prefixes.is_empty()
+            && (*has_root_exclude || (pb.len() >= 2 && mask256_contains(exclude_first_mask, pb[1])))
+            && exclude_prefixes
+                .iter()
+                .any(|prefix: &String| path_matches_prefix(path, prefix))
         {
             return false;
         }
@@ -672,6 +697,9 @@ impl CompiledScope {
         let has_prefix_filter: bool = !path_prefixes.is_empty();
         if !has_exact_filter && !has_prefix_filter {
             return true;
+        }
+        if !*has_root_include && (pb.len() < 2 || !mask256_contains(include_first_mask, pb[1])) {
+            return false;
         }
         let exact_match: bool =
             has_exact_filter && path_matches_exact(path, exact_small, exact_set);
@@ -727,6 +755,20 @@ impl HeaderTransformEngine {
         for prefix in exempt_prefixes {
             normalized_exempt_prefixes.push(normalize_route_path(&prefix)?);
         }
+        let mut all_exempts: Vec<String> =
+            Vec::with_capacity(exempt_small.len() + normalized_exempt_prefixes.len());
+        for p in exempt_small.iter() {
+            all_exempts.push(p.clone());
+        }
+        if let Some(ref set) = exempt_set {
+            for p in set.iter() {
+                all_exempts.push(p.clone());
+            }
+        }
+        all_exempts.extend(normalized_exempt_prefixes.iter().cloned());
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_prefix_filter_meta(&all_exempts);
+        let has_exemptions: bool = !all_exempts.is_empty();
         let mut req_rules: Vec<CompiledRule> = Vec::new();
         let mut resp_rules: Vec<CompiledRule> = Vec::new();
         for rule in rules {
@@ -746,6 +788,12 @@ impl HeaderTransformEngine {
                 HeaderTransformPhase::Response => resp_rules.push(compiled_rule),
             }
         }
+        let req_needs_path: bool = req_rules
+            .iter()
+            .any(|rule: &CompiledRule| rule.scope.has_path_filter);
+        let resp_needs_path: bool = resp_rules
+            .iter()
+            .any(|rule: &CompiledRule| rule.scope.has_path_filter);
         let telemetry: Box<[HeaderTransformTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| {
                 HeaderTransformTelemetryStripe::default()
@@ -756,6 +804,11 @@ impl HeaderTransformEngine {
                 exempt_small,
                 exempt_set,
                 exempt_prefixes: normalized_exempt_prefixes.into_boxed_slice(),
+                exempt_first_mask,
+                has_root_exempt,
+                has_exemptions,
+                req_needs_path,
+                resp_needs_path,
                 req_rules: req_rules.into_boxed_slice(),
                 resp_rules: resp_rules.into_boxed_slice(),
                 telemetry,
@@ -900,6 +953,15 @@ impl HeaderTransformEngine {
     #[inline(always)]
     fn is_globally_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
+        if !inner.has_exemptions {
+            return false;
+        }
+        let pb: &[u8] = path.as_bytes();
+        if !inner.has_root_exempt
+            && (pb.len() < 2 || !mask256_contains(&inner.exempt_first_mask, pb[1]))
+        {
+            return false;
+        }
         if path_matches_exact(path, &inner.exempt_small, &inner.exempt_set) {
             return true;
         }
@@ -988,7 +1050,7 @@ impl HeaderTransformEngine {
             [MaybeUninit::uninit(); PATH_STACK_CAP];
         let mut path_stack_len: usize = 0;
         let mut path_heap: Option<String> = None;
-        {
+        if inner.req_needs_path {
             let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
             if path_bytes.len() <= PATH_STACK_CAP {
                 unsafe {
@@ -1003,7 +1065,9 @@ impl HeaderTransformEngine {
                 path_heap = Some(ctx.get_request().get_path().clone());
             }
         }
-        let path_str: &str = if let Some(ref owned) = path_heap {
+        let path_str: &str = if !inner.req_needs_path {
+            ""
+        } else if let Some(ref owned) = path_heap {
             owned.as_str()
         } else {
             unsafe {
@@ -1083,7 +1147,7 @@ impl HeaderTransformEngine {
             [MaybeUninit::uninit(); PATH_STACK_CAP];
         let mut path_stack_len: usize = 0;
         let mut path_heap: Option<String> = None;
-        {
+        if inner.resp_needs_path {
             let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
             if path_bytes.len() <= PATH_STACK_CAP {
                 unsafe {
@@ -1098,7 +1162,9 @@ impl HeaderTransformEngine {
                 path_heap = Some(ctx.get_request().get_path().clone());
             }
         }
-        let path_str: &str = if let Some(ref owned) = path_heap {
+        let path_str: &str = if !inner.resp_needs_path {
+            ""
+        } else if let Some(ref owned) = path_heap {
             owned.as_str()
         } else {
             unsafe {

@@ -185,11 +185,27 @@ impl CanaryPlugin {
     /// - `u16` - Bucket value in `0..10_000`.
     #[inline(always)]
     pub fn bucket_basis_points(experiment: &str, subject: &str) -> u16 {
-        let mut hasher: XxHash3_64 = XxHash3_64::default();
-        hasher.write(experiment.as_bytes());
-        hasher.write_u8(BUCKET_HASH_SEP);
-        hasher.write(subject.as_bytes());
-        let digest: u64 = hasher.finish();
+        let exp: &[u8] = experiment.as_bytes();
+        let subj: &[u8] = subject.as_bytes();
+        let total: usize = exp.len() + 1 + subj.len();
+        let digest: u64 = if total <= 128 {
+            let mut stack: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            unsafe {
+                copy_nonoverlapping(exp.as_ptr(), dst, exp.len());
+                dst.add(exp.len()).write(BUCKET_HASH_SEP);
+                copy_nonoverlapping(subj.as_ptr(), dst.add(exp.len() + 1), subj.len());
+                let mut hasher: XxHash3_64 = XxHash3_64::default();
+                hasher.write(slice::from_raw_parts(dst, total));
+                hasher.finish()
+            }
+        } else {
+            let mut hasher: XxHash3_64 = XxHash3_64::default();
+            hasher.write(exp);
+            hasher.write_u8(BUCKET_HASH_SEP);
+            hasher.write(subj);
+            hasher.finish()
+        };
         (digest % u64::from(BASIS_POINTS_MAX)) as u16
     }
 
@@ -239,6 +255,20 @@ impl CanaryPlugin {
             b.prefix.len().cmp(&a.prefix.len())
         });
         let single_catch_all: bool = rules.len() == 1 && rules[0].is_catch_all;
+        let mut rule_first_mask: [u64; 4] = [0u64; 4];
+        let mut has_catch_all_rule: bool = false;
+        let mut min_rule_len: usize = usize::MAX;
+        for rule in &rules {
+            let pb: &[u8] = rule.prefix.as_bytes();
+            if pb.len() < min_rule_len {
+                min_rule_len = pb.len();
+            }
+            if rule.is_catch_all {
+                has_catch_all_rule = true;
+            } else {
+                mask256_set(&mut rule_first_mask, pb[1]);
+            }
+        }
         let sticky_header_lower: String = config.get_sticky_header().trim().to_ascii_lowercase();
         let sticky_cookie_name: Option<String> = config
             .try_get_sticky_cookie()
@@ -258,6 +288,9 @@ impl CanaryPlugin {
         Self {
             rules: rules.into_boxed_slice(),
             single_catch_all,
+            rule_first_mask,
+            has_catch_all_rule,
+            min_rule_len,
             sticky_header_lower,
             sticky_cookie_name,
             override_header_lower,
@@ -303,12 +336,19 @@ impl CanaryPlugin {
         let Self {
             rules,
             single_catch_all,
+            rule_first_mask,
+            has_catch_all_rule,
+            min_rule_len,
             ..
         } = self;
         if *single_catch_all {
             return Some(0);
         }
-        if rules.is_empty() {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < *min_rule_len {
+            return None;
+        }
+        if !*has_catch_all_rule && !mask256_contains(rule_first_mask, pb[1]) {
             return None;
         }
         for (idx, rule) in rules.iter().enumerate() {
@@ -448,9 +488,8 @@ impl CanaryPlugin {
         } else {
             rule.default_variant.as_str()
         };
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_CANARY_DECISION_MAP_KEY)
+        if let Some(slot) =
+            find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_CANARY_DECISION_MAP_KEY)
         {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<CanaryDecision>()
@@ -511,9 +550,7 @@ impl CanaryPlugin {
             [const { MaybeUninit::uninit() }; VARIANT_STACK_CAP];
         let mut heap_copy: Option<String> = None;
         let stack_len: Option<usize> = {
-            let Some(decision) = ctx
-                .get_attributes()
-                .get(ATTR_CANARY_DECISION_MAP_KEY)
+            let Some(decision) = find_attr_ref(ctx.get_attributes(), ATTR_CANARY_DECISION_MAP_KEY)
                 .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CanaryDecision>())
             else {
                 return;

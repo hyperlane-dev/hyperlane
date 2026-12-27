@@ -28,7 +28,7 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::{
     array::from_fn,
     cell::{RefCell, RefMut},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     io::{self, Read},

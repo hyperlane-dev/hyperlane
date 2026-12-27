@@ -116,6 +116,16 @@ pub(crate) struct CompiledScope {
     pub(crate) exact_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of excluded path prefixes.
+    pub(crate) exclude_first_mask: [u64; 4],
+    /// Whether a root `"/"` exclude prefix is configured on this scope.
+    pub(crate) has_root_exclude: bool,
+    /// 256-bit prefilter mask over byte 1 of included paths and prefixes.
+    pub(crate) include_first_mask: [u64; 4],
+    /// Whether a root `"/"` include path or prefix is configured on this scope.
+    pub(crate) has_root_include: bool,
+    /// Precomputed flag indicating whether any path filter (include or exclude) is configured.
+    pub(crate) has_path_filter: bool,
     /// Active HTTP method bitmask.
     pub(crate) methods_mask: u16,
     /// Active HTTP response status-class bitmask.
@@ -142,6 +152,16 @@ pub(crate) struct HeaderTransformEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded globally exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of globally exempt paths and prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` global exemption exists.
+    pub(crate) has_root_exempt: bool,
+    /// Fast flag skipping global exemption checks when no exemptions exist.
+    pub(crate) has_exemptions: bool,
+    /// Whether any request rule inspects the request path.
+    pub(crate) req_needs_path: bool,
+    /// Whether any response rule inspects the request path.
+    pub(crate) resp_needs_path: bool,
     /// Pre-compiled request-phase transformation rules.
     pub(crate) req_rules: Box<[CompiledRule]>,
     /// Pre-compiled response-phase transformation rules.

@@ -436,4 +436,133 @@ fn test_audit_large_attr_and_header_maps_and_edge_branches() {
     AuditPlugin::put_audit_start(&mut ctx_small_miss, Instant::now());
     let rec_miss: AuditRecord = audit.record_context(&ctx_small_miss);
     assert_eq!(rec_miss.get_request_id(), "");
+
+    let root_excl: AuditPlugin = AuditPlugin::new(
+        AuditConfig::default()
+            .with_mutations_only(false)
+            .with_exclude_prefixes(["/"]),
+    );
+    let mut req_root: Request = Request::default();
+    req_root.set_path("/anything".to_owned());
+    assert!(!root_excl.should_audit(&req_root));
+
+    let root_incl: AuditPlugin = AuditPlugin::new(
+        AuditConfig::default()
+            .with_mutations_only(false)
+            .with_include_prefixes(["/"]),
+    );
+    assert!(root_incl.should_audit(&req_root));
+
+    let scoped_audit: AuditPlugin = AuditPlugin::new(
+        AuditConfig::default()
+            .with_mutations_only(false)
+            .with_exclude_prefixes(["/healthz"])
+            .with_include_prefixes(["/admin"])
+            .with_capture_headers(["x-cap", "authorization"]),
+    );
+    let mut req_short: Request = Request::default();
+    req_short.set_path("/a".to_owned());
+    assert!(!scoped_audit.should_audit(&req_short));
+    let mut req_mask_miss: Request = Request::default();
+    req_mask_miss.set_path("/zzz/item".to_owned());
+    assert!(!scoped_audit.should_audit(&req_mask_miss));
+    let mut req_prefix_miss: Request = Request::default();
+    req_prefix_miss.set_path("/about/item".to_owned());
+    assert!(!scoped_audit.should_audit(&req_prefix_miss));
+    let mut req_excl_miss: Request = Request::default();
+    req_excl_miss.set_path("/help/item".to_owned());
+    assert!(!scoped_audit.should_audit(&req_excl_miss));
+
+    let mut ctx_small_cap: Context = Context::default();
+    ctx_small_cap
+        .get_mut_request()
+        .set_path("/admin/1".to_owned());
+    ctx_small_cap
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-cap".to_owned(), VecDeque::from(["val".to_owned()]));
+    ctx_small_cap.get_mut_request().get_mut_headers().insert(
+        "x-request-i1".to_owned(),
+        VecDeque::from(["rid".to_owned()]),
+    );
+    ctx_small_cap.get_mut_request().get_mut_headers().insert(
+        "authorization".to_owned(),
+        VecDeque::from(["secret".to_owned()]),
+    );
+    let rec_sc: AuditRecord = scoped_audit.record_context(&ctx_small_cap);
+    assert_eq!(rec_sc.get_request_id(), "");
+    assert_eq!(rec_sc.get_headers().len(), 2);
+
+    let mut ctx_small_empty_dq: Context = Context::default();
+    ctx_small_empty_dq
+        .get_mut_request()
+        .set_path("/admin/2".to_owned());
+    ctx_small_empty_dq
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-ca1".to_owned(), VecDeque::from(["val".to_owned()]));
+    ctx_small_empty_dq
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-request-id".to_owned(), VecDeque::new());
+    ctx_small_empty_dq
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("authorization".to_owned(), VecDeque::new());
+    let rec_se: AuditRecord = scoped_audit.record_context(&ctx_small_empty_dq);
+    assert_eq!(rec_se.get_request_id(), "");
+    assert!(rec_se.get_headers().is_empty());
+
+    let mut ctx_big: Context = Context::default();
+    ctx_big
+        .get_mut_request()
+        .set_path(format!("/admin/{}", "p".repeat(300)));
+    for i in 0..20usize {
+        ctx_big.set_attribute(format!("k_{i}"), i);
+        ctx_big
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    AuditPlugin::set_audit_actor(&mut ctx_big, "bob");
+    AuditPlugin::set_audit_action(&mut ctx_big, "delete");
+    ctx_big
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-cap".to_owned(), VecDeque::from(["ok".to_owned()]));
+    ctx_big
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("authorization".to_owned(), VecDeque::new());
+    ctx_big.get_mut_request().get_mut_headers().insert(
+        "x-request-id".to_owned(),
+        VecDeque::from(["big-rid".to_owned()]),
+    );
+    AuditPlugin::put_audit_start(&mut ctx_big, Instant::now());
+    AuditPlugin::put_audit_start(&mut ctx_big, Instant::now());
+    let rec_big: AuditRecord = scoped_audit.record_context(&ctx_big);
+    assert_eq!(rec_big.get_actor(), "bob");
+    assert_eq!(rec_big.get_action(), "delete");
+    assert_eq!(
+        AuditRecord::compute_record_hash(&rec_big),
+        *rec_big.get_entry_hash()
+    );
+    assert!(AuditRecord::verify_audit_chain(&[rec_big]));
+
+    let mut ctx_big_redact: Context = Context::default();
+    ctx_big_redact
+        .get_mut_request()
+        .set_path("/admin/3".to_owned());
+    for i in 0..5usize {
+        ctx_big_redact
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    ctx_big_redact.get_mut_request().get_mut_headers().insert(
+        "authorization".to_owned(),
+        VecDeque::from(["secret".to_owned()]),
+    );
+    let rec_br: AuditRecord = scoped_audit.record_context(&ctx_big_redact);
+    assert_eq!(rec_br.get_headers()[0].1, REDACTED_VALUE);
 }

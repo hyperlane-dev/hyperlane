@@ -643,12 +643,35 @@ impl RedirectEngine {
         } else {
             (None, norm_excluded_hosts)
         };
-        let has_exclusions: bool = excluded_methods_mask != 0
-            || excluded_paths_set.is_some()
-            || !excluded_paths_small.is_empty()
-            || !excluded_prefixes.is_empty()
-            || excluded_hosts_set.is_some()
-            || !excluded_hosts_small.is_empty();
+        let mut all_excl_paths: Vec<String> =
+            Vec::with_capacity(excluded_paths_small.len() + excluded_prefixes.len());
+        all_excl_paths.extend(excluded_paths_small.iter().cloned());
+        if let Some(ref set) = excluded_paths_set {
+            all_excl_paths.extend(set.iter().cloned());
+        }
+        all_excl_paths.extend(excluded_prefixes.iter().cloned());
+        let (excluded_path_first_mask, has_root_excluded_path): ([u64; 4], bool) =
+            build_prefix_filter_meta(&all_excl_paths);
+        let has_path_exclusions: bool = !all_excl_paths.is_empty();
+        let has_host_exclusions: bool =
+            excluded_hosts_set.is_some() || !excluded_hosts_small.is_empty();
+        let has_method_exclusions: bool = excluded_methods_mask != 0;
+        let has_path_or_host_exclusions: bool = has_path_exclusions || has_host_exclusions;
+        let has_exclusions: bool = has_method_exclusions || has_path_or_host_exclusions;
+        let has_exact_rules: bool = !exact_global.is_empty() || !exact_by_host.is_empty();
+        let exact_count: usize = config.get_exact_rules().len();
+        let exact_sources: Vec<String> = rules[..exact_count]
+            .iter()
+            .map(|r: &CompiledRedirectRule| r.source.clone())
+            .collect();
+        let (exact_first_mask, has_root_exact): ([u64; 4], bool) =
+            build_prefix_filter_meta(&exact_sources);
+        let prefix_sources: Vec<String> = rules[exact_count..]
+            .iter()
+            .map(|r: &CompiledRedirectRule| r.source.clone())
+            .collect();
+        let (prefix_first_mask, has_root_prefix): ([u64; 4], bool) =
+            build_prefix_filter_meta(&prefix_sources);
         let has_canonicalization: bool = config.get_force_https()
             || !matches!(host_canonicalization, HostCanonicalization::None)
             || config.get_trailing_slash() != TrailingSlashPolicy::Preserve;
@@ -660,8 +683,13 @@ impl RedirectEngine {
                 rules,
                 exact_global,
                 exact_by_host,
+                has_exact_rules,
+                exact_first_mask,
+                has_root_exact,
                 prefix_nodes,
                 has_prefixes,
+                prefix_first_mask,
+                has_root_prefix,
                 force_https: config.get_force_https(),
                 trust_forwarded_proto: config.get_trust_forwarded_proto(),
                 https_redirect_status: config.get_https_redirect_status(),
@@ -675,8 +703,12 @@ impl RedirectEngine {
                 excluded_paths_small,
                 excluded_paths_set,
                 excluded_prefixes,
+                excluded_path_first_mask,
+                has_root_excluded_path,
+                has_path_exclusions,
                 excluded_hosts_small,
                 excluded_hosts_set,
+                has_host_exclusions,
                 has_exclusions,
                 has_canonicalization,
                 telemetry,
@@ -722,27 +754,36 @@ impl RedirectEngine {
         {
             return true;
         }
-        let path: &str = request.get_path().as_str();
-        if let Some(ref set) = inner.excluded_paths_set
-            && set.contains(path)
-        {
-            return true;
+        if inner.has_path_exclusions {
+            let path: &str = request.get_path().as_str();
+            let pb: &[u8] = path.as_bytes();
+            if inner.has_root_excluded_path
+                || (pb.len() >= 2 && mask256_contains(&inner.excluded_path_first_mask, pb[1]))
+            {
+                if let Some(ref set) = inner.excluded_paths_set
+                    && set.contains(path)
+                {
+                    return true;
+                }
+                if inner
+                    .excluded_paths_small
+                    .iter()
+                    .any(|p: &String| p.as_str() == path)
+                {
+                    return true;
+                }
+                if inner
+                    .excluded_prefixes
+                    .iter()
+                    .any(|p: &String| path_matches_prefix(path, p))
+                {
+                    return true;
+                }
+            }
         }
-        if inner
-            .excluded_paths_small
-            .iter()
-            .any(|p: &String| p.as_str() == path)
+        if inner.has_host_exclusions
+            && let Some(host) = req_host
         {
-            return true;
-        }
-        if inner
-            .excluded_prefixes
-            .iter()
-            .any(|p: &String| path_matches_prefix(path, p))
-        {
-            return true;
-        }
-        if let Some(host) = req_host {
             if let Some(ref set) = inner.excluded_hosts_set {
                 let lower: String = host.to_ascii_lowercase();
                 if set.contains(&lower) {
@@ -809,7 +850,10 @@ impl RedirectEngine {
         let Self { inner } = self;
         let stripe: &RedirectTelemetryStripe = &inner.telemetry[select_telemetry_stripe()];
         let headers: &RequestHeaders = request.get_headers();
-        let raw_host_opt: Option<&str> = header_back_ref(headers, HOST)
+        let scanned: ScannedRedirectHeaders<'_> =
+            scan_redirect_headers(headers, inner.trust_forwarded_proto);
+        let raw_host_opt: Option<&str> = scanned
+            .host
             .map(strip_default_port)
             .filter(|h: &&str| !h.is_empty() && !contains_ctl_simd(h.as_bytes()));
         if self.is_excluded(request, raw_host_opt) {
@@ -824,7 +868,7 @@ impl RedirectEngine {
                 None,
             );
         }
-        if parse_redirect_hops(headers) >= inner.max_redirect_chain {
+        if parse_hops_str(scanned.hops) >= inner.max_redirect_chain {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return (
                 RedirectDecision {
@@ -837,10 +881,15 @@ impl RedirectEngine {
             );
         }
         let path: &str = request.get_path().as_str();
+        let pb: &[u8] = path.as_bytes();
         let querys: &RequestQuerys = request.get_querys();
-        let is_https: bool = is_request_https(headers, inner.trust_forwarded_proto);
+        let is_https: bool = is_https_from_scanned(&scanned, inner.trust_forwarded_proto);
         let enforced: bool = inner.mode == RedirectMode::Enforce;
-        if let Some(rule_idx) = self.lookup_exact(path, raw_host_opt) {
+        if inner.has_exact_rules
+            && (inner.has_root_exact
+                || (pb.len() >= 2 && mask256_contains(&inner.exact_first_mask, pb[1])))
+            && let Some(rule_idx) = self.lookup_exact(path, raw_host_opt)
+        {
             let rule: &CompiledRedirectRule = &inner.rules[rule_idx];
             let mut can_use_frozen: bool = !rule.preserve_query || rule.target_has_query;
             can_use_frozen = can_use_frozen || querys.is_empty();
@@ -883,6 +932,8 @@ impl RedirectEngine {
             );
         }
         if inner.has_prefixes
+            && (inner.has_root_prefix
+                || (pb.len() >= 2 && mask256_contains(&inner.prefix_first_mask, pb[1])))
             && let Some(rule_idx) = match_prefix_trie(&inner.prefix_nodes, raw_host_opt, path)
         {
             let rule: &CompiledRedirectRule = &inner.rules[rule_idx];

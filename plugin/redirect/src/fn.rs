@@ -599,6 +599,7 @@ pub(crate) fn store_decision_attr(ctx: &mut Context, decision: RedirectDecision)
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last value, if present.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn header_back_ref<'a>(headers: &'a RequestHeaders, key: &str) -> Option<&'a str> {
@@ -619,26 +620,142 @@ pub(crate) fn header_back_ref<'a>(headers: &'a RequestHeaders, key: &str) -> Opt
         .map(String::as_str)
 }
 
-/// Detects whether a request arrived over HTTPS via `X-Forwarded-Proto` or RFC 7239 `Forwarded`.
+/// Marks `byte` in a 256-bit four-word lookup mask.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Request headers.
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Builds a 256-bit first-byte prefilter mask and root flag over normalized paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path entries.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
+pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() == 1 {
+            has_root = true;
+        } else {
+            mask256_set(&mut mask, pb[1]);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Extracts `Host`, `X-Redirect-Hops`, `X-Forwarded-Proto`, and `Forwarded` in a single small-map pass.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `bool` - Whether forwarding headers should be captured.
+///
+/// # Returns
+///
+/// - `ScannedRedirectHeaders<'a>` - Borrowed last values for redirect evaluation.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_redirect_headers<'a>(
+    headers: &'a RequestHeaders,
+    trust_forwarded: bool,
+) -> ScannedRedirectHeaders<'a> {
+    let mut out: ScannedRedirectHeaders<'a> = ScannedRedirectHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.len() <= 2 {
+        for (k, vals) in headers.iter() {
+            let kb: &[u8] = k.as_bytes();
+            match kb.len() {
+                4 if kb == HOST.as_bytes() => {
+                    out.host = vals.back().map(String::as_str);
+                }
+                9 if trust_forwarded && kb == FORWARDED.as_bytes() => {
+                    out.forwarded = vals.back().map(String::as_str);
+                }
+                15 if kb == HEADER_REDIRECT_HOPS.as_bytes() => {
+                    out.hops = vals.back().map(String::as_str);
+                }
+                17 if trust_forwarded && kb == X_FORWARDED_PROTO.as_bytes() => {
+                    out.x_forwarded_proto = vals.back().map(String::as_str);
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    out.host = headers
+        .get(HOST)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    out.hops = headers
+        .get(HEADER_REDIRECT_HOPS)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    if trust_forwarded {
+        out.x_forwarded_proto = headers
+            .get(X_FORWARDED_PROTO)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .map(String::as_str);
+        if out.x_forwarded_proto.is_none() {
+            out.forwarded = headers
+                .get(FORWARDED)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+                .map(String::as_str);
+        }
+    }
+    out
+}
+
+/// Detects whether a request arrived over HTTPS from pre-scanned forwarding headers.
+///
+/// # Arguments
+///
+/// - `&ScannedRedirectHeaders<'_>` - Single-pass extracted headers.
 /// - `bool` - Whether forwarding headers are trusted.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when trusted headers report `https`.
-#[inline]
-pub(crate) fn is_request_https(headers: &RequestHeaders, trust_forwarded: bool) -> bool {
+#[inline(always)]
+pub(crate) fn is_https_from_scanned(
+    scanned: &ScannedRedirectHeaders<'_>,
+    trust_forwarded: bool,
+) -> bool {
     if !trust_forwarded {
         return false;
     }
-    if let Some(proto) = header_back_ref(headers, X_FORWARDED_PROTO) {
+    if let Some(proto) = scanned.x_forwarded_proto {
         let first: &str = proto.split(',').next().unwrap_or(proto).trim();
         return first.eq_ignore_ascii_case(SCHEME_HTTPS);
     }
-    if let Some(fwd) = header_back_ref(headers, FORWARDED) {
+    if let Some(fwd) = scanned.forwarded {
         for element in fwd.split(',') {
             for param in element.split(';') {
                 let trimmed: &str = param.trim();
@@ -657,18 +774,18 @@ pub(crate) fn is_request_https(headers: &RequestHeaders, trust_forwarded: bool) 
     false
 }
 
-/// Parses the runtime `X-Redirect-Hops` header as a `usize` counter when present.
+/// Parses an optional raw `X-Redirect-Hops` header value into a hop count.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming request headers.
+/// - `Option<&str>` - Raw `X-Redirect-Hops` header value.
 ///
 /// # Returns
 ///
 /// - `usize` - Parsed hop count, or `0` when absent or non-numeric.
-#[inline]
-pub(crate) fn parse_redirect_hops(headers: &RequestHeaders) -> usize {
-    let Some(raw) = header_back_ref(headers, HEADER_REDIRECT_HOPS) else {
+#[inline(always)]
+pub(crate) fn parse_hops_str(raw_opt: Option<&str>) -> usize {
+    let Some(raw) = raw_opt else {
         return 0;
     };
     let bytes: &[u8] = raw.trim().as_bytes();
@@ -690,6 +807,21 @@ pub(crate) fn parse_redirect_hops(headers: &RequestHeaders) -> usize {
         acc = next;
     }
     acc
+}
+
+/// Parses the runtime `X-Redirect-Hops` header as a `usize` counter when present.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming request headers.
+///
+/// # Returns
+///
+/// - `usize` - Parsed hop count, or `0` when absent or non-numeric.
+#[cfg(test)]
+#[inline]
+pub(crate) fn parse_redirect_hops(headers: &RequestHeaders) -> usize {
+    parse_hops_str(header_back_ref(headers, HEADER_REDIRECT_HOPS))
 }
 
 /// Checks whether a host string is an IPv4/IPv6 literal or `localhost` (exempt from `ForceWww`).

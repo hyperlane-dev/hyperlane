@@ -65,6 +65,9 @@ pub(crate) const ATTR_CHAOS_PENDING_RESP_MAP_KEY: &str =
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Threshold above which exact excluded paths switch from linear scan to `XxHash3_64` hash lookup.
 pub(crate) const EXCLUDE_SET_THRESHOLD: usize = 8;
 

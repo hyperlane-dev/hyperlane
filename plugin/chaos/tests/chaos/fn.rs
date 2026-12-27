@@ -986,4 +986,105 @@ fn test_chaos_wave10_simd_xor_slot_reuse_and_headers() {
         resp.get_headers().get("x-chaos").unwrap().front().unwrap(),
         "c"
     );
+
+    let mut resp_large: Response = Response::default();
+    let _: &mut Response = resp_large
+        .set_header("h1", "1")
+        .set_header("h2", "2")
+        .set_header("h3", "3");
+    set_response_header_in_place(&mut resp_large, "x-chaos", "a");
+    set_response_header_in_place(&mut resp_large, "x-chaos", "b");
+
+    let mut hdrs_large: RequestHeaders = RequestHeaders::default();
+    hdrs_large.insert("h1".to_owned(), VecDeque::from(["1".to_owned()]));
+    hdrs_large.insert("h2".to_owned(), VecDeque::from(["2".to_owned()]));
+    hdrs_large.insert("x-exact".to_owned(), VecDeque::from(["exact".to_owned()]));
+    hdrs_large.insert("X-Mixed".to_owned(), VecDeque::from(["mixed".to_owned()]));
+    hdrs_large.insert("x-empty".to_owned(), VecDeque::new());
+    assert_eq!(find_header_value_ci(&hdrs_large, "x-exact"), Some("exact"));
+    assert_eq!(find_header_value_ci(&hdrs_large, "x-mixed"), Some("mixed"));
+    assert_eq!(find_header_value_ci(&hdrs_large, "x-empty"), None);
+    assert_eq!(find_header_value_ci(&hdrs_large, "x-other"), None);
+
+    let mut hdrs_small: RequestHeaders = RequestHeaders::default();
+    hdrs_small.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(find_header_value_ci(&hdrs_small, "x-exact"), None);
+
+    let mut cfg_root: ChaosConfig = ChaosConfig::default();
+    cfg_root
+        .set_fault_bps(10_000)
+        .set_include_prefixes(vec!["/".to_owned()])
+        .set_exclude_prefixes(vec!["/".to_owned()]);
+    let eng_root: ChaosEngine = ChaosEngine::compile(cfg_root).unwrap();
+    let mut ctx_r: Context = Context::default();
+    ctx_r.get_mut_request().set_path("/any".to_owned());
+    assert_eq!(
+        eng_root.evaluate_request(&mut ctx_r),
+        ChaosDecision::SkippedRoute
+    );
+
+    let mut cfg_inc: ChaosConfig = ChaosConfig::default();
+    cfg_inc
+        .set_fault_bps(10_000)
+        .set_include_prefixes(vec!["/api".to_owned()])
+        .set_exclude_paths(vec!["/healthz".to_owned()]);
+    let eng_inc: ChaosEngine = ChaosEngine::compile(cfg_inc).unwrap();
+    let mut ctx_m: Context = Context::default();
+    ctx_m.get_mut_request().set_path("/".to_owned());
+    assert_eq!(
+        eng_inc.evaluate_request(&mut ctx_m),
+        ChaosDecision::SkippedRoute
+    );
+    ctx_m.get_mut_request().set_path("/zzz".to_owned());
+    assert_eq!(
+        eng_inc.evaluate_request(&mut ctx_m),
+        ChaosDecision::SkippedRoute
+    );
+    ctx_m.get_mut_request().set_path("/about".to_owned());
+    assert_eq!(
+        eng_inc.evaluate_request(&mut ctx_m),
+        ChaosDecision::SkippedRoute
+    );
+    ctx_m.get_mut_request().set_path("/help".to_owned());
+    assert_eq!(
+        eng_inc.evaluate_request(&mut ctx_m),
+        ChaosDecision::SkippedRoute
+    );
+
+    let mut cfg_root_inc: ChaosConfig = ChaosConfig::default();
+    cfg_root_inc
+        .set_fault_bps(10_000)
+        .set_include_prefixes(vec!["/".to_owned()]);
+    let eng_root_inc: ChaosEngine = ChaosEngine::compile(cfg_root_inc).unwrap();
+    let mut ctx_ri: Context = Context::default();
+    ctx_ri.get_mut_request().set_path("/any".to_owned());
+    let _: ChaosDecision = eng_root_inc.evaluate_request(&mut ctx_ri);
+
+    let mut ctx_large_attr: Context = Context::default();
+    for i in 0..20usize {
+        ctx_large_attr.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(ChaosPlugin::decision(&ctx_large_attr).is_none());
+    put_chaos_decision(
+        &mut ctx_large_attr,
+        ChaosDecisionRecord {
+            decision: ChaosDecision::Monitored,
+            fault_bps: 100,
+        },
+    );
+    assert!(ChaosPlugin::decision(&ctx_large_attr).is_some());
+
+    let mut cfg_large_ex: ChaosConfig = ChaosConfig::default();
+    cfg_large_ex
+        .set_fault_bps(10_000)
+        .set_exclude_paths((0..12usize).map(|i: usize| format!("/ex-{i}")).collect());
+    let eng_large_ex: ChaosEngine = ChaosEngine::compile(cfg_large_ex).unwrap();
+    let mut ctx_le: Context = Context::default();
+    ctx_le.get_mut_request().set_path("/env".to_owned());
+    let _: ChaosDecision = eng_large_ex.evaluate_request(&mut ctx_le);
+
+    let mut ctx_small_attr: Context = Context::default();
+    assert!(ChaosPlugin::decision(&ctx_small_attr).is_none());
+    ctx_small_attr.set_attribute("other", 1u8);
+    assert!(ChaosPlugin::decision(&ctx_small_attr).is_none());
 }

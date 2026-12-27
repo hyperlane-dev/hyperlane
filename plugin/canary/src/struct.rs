@@ -80,6 +80,12 @@ pub struct CanaryPlugin {
     pub(crate) rules: Box<[CompiledExperiment]>,
     /// Fast flag set when `rules` contains a single `"/"` catch-all rule at index `0`.
     pub(crate) single_catch_all: bool,
+    /// 256-bit prefilter mask over byte 1 of non-root experiment prefixes.
+    pub(crate) rule_first_mask: [u64; 4],
+    /// Whether any `"/"` catch-all experiment rule exists.
+    pub(crate) has_catch_all_rule: bool,
+    /// Minimum byte length among configured experiment prefixes.
+    pub(crate) min_rule_len: usize,
     /// Lowercased sticky header name.
     pub(crate) sticky_header_lower: String,
     /// Cached optional sticky cookie name.

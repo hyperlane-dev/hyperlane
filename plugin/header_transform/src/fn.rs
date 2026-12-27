@@ -337,6 +337,55 @@ pub(crate) fn header_starts_with_ci(key: &str, lower_prefix: &str) -> bool {
         && key_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Builds a 256-bit first-byte prefilter mask and root flag over normalized paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path entries.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
+pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() == 1 {
+            has_root = true;
+        } else {
+            mask256_set(&mut mask, pb[1]);
+        }
+    }
+    (mask, has_root)
+}
+
 /// Redacts a single header value string according to `preserve_last`, `mask_char`, and `replacement`.
 ///
 /// # Arguments
@@ -358,8 +407,22 @@ pub(crate) fn redact_header_value(
     if let Some(rep) = replacement {
         return rep.clone();
     }
+    if preserve_last == 0 {
+        return DEFAULT_REDACT_REPLACEMENT.to_owned();
+    }
+    if value.is_ascii() {
+        let len: usize = value.len();
+        if len <= preserve_last {
+            return DEFAULT_REDACT_REPLACEMENT.to_owned();
+        }
+        let mask_count: usize = len - preserve_last;
+        let mut out_bytes: Vec<u8> = Vec::with_capacity(len);
+        out_bytes.resize(mask_count, mask_char as u8);
+        out_bytes.extend_from_slice(&value.as_bytes()[mask_count..]);
+        return unsafe { String::from_utf8_unchecked(out_bytes) };
+    }
     let char_count: usize = value.chars().count();
-    if preserve_last == 0 || char_count <= preserve_last {
+    if char_count <= preserve_last {
         return DEFAULT_REDACT_REPLACEMENT.to_owned();
     }
     let mask_count: usize = char_count - preserve_last;
@@ -400,16 +463,17 @@ pub(crate) fn has_matching_header_key(
         return false;
     }
     if headers.capacity() <= 7 {
+        let llen: usize = lower_name.len();
         if is_request {
             for key in headers.keys() {
-                if key.as_str() == lower_name {
+                if key.len() == llen && key.as_str() == lower_name {
                     return true;
                 }
             }
             return false;
         }
         for key in headers.keys() {
-            if key.eq_ignore_ascii_case(lower_name) {
+            if key.len() == llen && key.eq_ignore_ascii_case(lower_name) {
                 return true;
             }
         }
@@ -453,16 +517,17 @@ pub(crate) fn find_matching_header_mut<'a>(
         return None;
     }
     if headers.capacity() <= 7 {
+        let llen: usize = lower_name.len();
         if is_request {
             for (key, vals) in headers.iter_mut() {
-                if key.as_str() == lower_name {
+                if key.len() == llen && key.as_str() == lower_name {
                     return Some(vals);
                 }
             }
             return None;
         }
         for (key, vals) in headers.iter_mut() {
-            if key.eq_ignore_ascii_case(lower_name) {
+            if key.len() == llen && key.eq_ignore_ascii_case(lower_name) {
                 return Some(vals);
             }
         }
@@ -554,9 +619,10 @@ pub(crate) fn apply_compiled_action(
             let existing_slot: Option<&mut VecDeque<String>> = if headers.is_empty() {
                 None
             } else if headers.capacity() <= 7 {
+                let tlen: usize = target_key.len();
                 let mut found: Option<&mut VecDeque<String>> = None;
                 for (k, v) in headers.iter_mut() {
-                    if k.as_str() == target_key {
+                    if k.len() == tlen && k.as_str() == target_key {
                         found = Some(v);
                         break;
                     }
@@ -626,7 +692,7 @@ pub(crate) fn apply_compiled_action(
         }
         CompiledAction::Remove { lower_name } => {
             if is_request {
-                if !headers.contains_key(lower_name.as_str()) {
+                if !has_matching_header_key(headers, lower_name, lower_name, true) {
                     return (0, 0, 0);
                 }
                 if active {
@@ -708,7 +774,9 @@ pub(crate) fn apply_compiled_action(
         } => {
             let mut redacted: u64 = 0;
             if is_request {
-                if let Some(values) = headers.get_mut(lower_name.as_str()) {
+                if let Some(values) =
+                    find_matching_header_mut(headers, lower_name, lower_name, true)
+                {
                     redacted = values.len() as u64;
                     if active {
                         for item in values.iter_mut() {

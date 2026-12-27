@@ -130,29 +130,45 @@ impl ChaosEngineInner {
     pub(crate) fn matches_route(&self, path: &str) -> bool {
         let Self {
             include_prefixes,
+            include_first_mask,
+            has_root_include,
+            include_min_len,
             exclude_small,
             exclude_set,
             exclude_prefixes,
+            exclude_first_mask,
+            has_root_exclude,
+            has_exclusions,
             ..
         } = self;
-        if !exclude_small.is_empty() {
-            for exact in exclude_small.iter() {
-                if exact == path {
+        let pb: &[u8] = path.as_bytes();
+        if *has_exclusions
+            && (*has_root_exclude || (pb.len() >= 2 && mask256_contains(exclude_first_mask, pb[1])))
+        {
+            if !exclude_small.is_empty() {
+                for exact in exclude_small.iter() {
+                    if exact == path {
+                        return false;
+                    }
+                }
+            } else if let Some(set) = exclude_set
+                && set.contains(path)
+            {
+                return false;
+            }
+            for prefix in exclude_prefixes.iter() {
+                if path_matches_prefix(path, prefix) {
                     return false;
                 }
-            }
-        } else if let Some(set) = exclude_set
-            && set.contains(path)
-        {
-            return false;
-        }
-        for prefix in exclude_prefixes.iter() {
-            if path_matches_prefix(path, prefix) {
-                return false;
             }
         }
         if include_prefixes.is_empty() {
             return true;
+        }
+        if pb.len() < *include_min_len
+            || (!*has_root_include && !mask256_contains(include_first_mask, pb[1]))
+        {
+            return false;
         }
         for prefix in include_prefixes.iter() {
             if path_matches_prefix(path, prefix) {
@@ -359,9 +375,19 @@ impl ChaosEngine {
                 None => None,
             };
         let include_prefixes: Box<[String]> = compile_prefixes(config.get_include_prefixes())?;
+        let (include_first_mask, has_root_include, include_min_len): ([u64; 4], bool, usize) =
+            build_prefix_filter_meta(&include_prefixes);
         let (exclude_small, exclude_set): CompiledExcludePaths =
             compile_exclude_paths(config.get_exclude_paths())?;
         let exclude_prefixes: Box<[String]> = compile_prefixes(config.get_exclude_prefixes())?;
+        let mut all_excl: Vec<String> =
+            Vec::with_capacity(config.get_exclude_paths().len() + exclude_prefixes.len());
+        all_excl.extend(config.get_exclude_paths().iter().cloned());
+        all_excl.extend(exclude_prefixes.iter().cloned());
+        let (exclude_first_mask, has_root_exclude, _): ([u64; 4], bool, usize) =
+            build_prefix_filter_meta(&all_excl);
+        let has_exclusions: bool =
+            !exclude_small.is_empty() || exclude_set.is_some() || !exclude_prefixes.is_empty();
         if config.get_abort_content_type().is_empty()
             || !is_valid_header_value_simd(config.get_abort_content_type())
         {
@@ -425,9 +451,15 @@ impl ChaosEngine {
                 allowed_methods: config.get_allowed_methods(),
                 activation_header,
                 include_prefixes,
+                include_first_mask,
+                has_root_include,
+                include_min_len,
                 exclude_small,
                 exclude_set,
                 exclude_prefixes,
+                exclude_first_mask,
+                has_root_exclude,
+                has_exclusions,
                 abort_content_type: config.get_abort_content_type().clone(),
                 abort_body,
                 diagnostic_header,
@@ -830,7 +862,9 @@ impl ChaosPlugin {
     /// - `Option<ChaosDecisionRecord>` - Recorded decision metadata, if present.
     #[inline(always)]
     pub fn decision(ctx: &Context) -> Option<ChaosDecisionRecord> {
-        ctx.try_get_attribute::<ChaosDecisionRecord, _>(ATTR_CHAOS_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_CHAOS_DECISION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<ChaosDecisionRecord>())
+            .copied()
     }
 }
 

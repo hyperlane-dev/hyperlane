@@ -579,11 +579,28 @@ async fn test_metrics_plugin_and_hooks_lifecycle() {
     assert!(get_metrics_started_at(&ctx_small_miss).is_some());
 
     let mut ctx_large: Context = Context::default();
-    for i in 0..9usize {
+    for i in 0..20usize {
         ctx_large.set_attribute(format!("k_{i}"), i);
     }
     assert!(get_metrics_started_at(&ctx_large).is_none());
     put_metrics_started_at(&mut ctx_large, Instant::now());
     put_metrics_started_at(&mut ctx_large, Instant::now());
     assert!(get_metrics_started_at(&ctx_large).is_some());
+
+    let mut req_same_len: Request = Request::default();
+    req_same_len
+        .get_mut_headers()
+        .insert("x-abcdefghijk".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(request_header_back(&req_same_len, AUTHORIZATION).is_none());
+
+    let mut sum_out: String = String::new();
+    push_duration_sum_nl(0, 0, &mut sum_out);
+    push_duration_sum_nl(2_000_000_000, 0, &mut sum_out);
+    push_duration_sum_nl(1_230_000_000, 0, &mut sum_out);
+    push_duration_sum_nl(5, 0, &mut sum_out);
+    push_duration_sum_nl(1_000_000, 1.5_f64.to_bits(), &mut sum_out);
+    assert!(sum_out.contains("0\n"));
+    assert!(sum_out.contains("2\n"));
+    assert!(sum_out.contains("1.23\n"));
+    assert!(sum_out.contains("0.000000005\n"));
 }

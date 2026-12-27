@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-x-robots-tag"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise X-Robots-Tag HTTP response header middleware for Hyperlane supporting structured search engine and AI crawler directives, bot-targeted multi-header rules, segment-bounded path rules, case-insensitive file-extension suffix rules with 256-bit prefilter masks, staging-host automatic lockdown matching, status-code filtering, single-pass small-map overwrite guards, keep-alive Context slot reuse, optional X-Robots-Rule diagnostic headers, zero-future sync hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "seo", "robots", "crawler", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

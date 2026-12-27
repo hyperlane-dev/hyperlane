@@ -86,8 +86,20 @@ pub struct AuditPlugin {
     pub(crate) mutations_only: bool,
     /// Normalized include prefixes.
     pub(crate) include_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root include prefixes.
+    pub(crate) include_first_mask: [u64; 4],
+    /// Whether a root `"/"` include prefix is configured.
+    pub(crate) has_root_include: bool,
+    /// Minimum byte length among configured include prefixes.
+    pub(crate) include_min_len: usize,
     /// Normalized exclude prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root exclude prefixes.
+    pub(crate) exclude_first_mask: [u64; 4],
+    /// Whether a root `"/"` exclude prefix is configured.
+    pub(crate) has_root_exclude: bool,
+    /// Minimum byte length among configured exclude prefixes.
+    pub(crate) exclude_min_len: usize,
     /// Pre-resolved `(lowercased_header_name, is_redacted)` capture rules.
     pub(crate) capture_headers: Box<[(String, bool)]>,
     /// Lowercased request ID header name.

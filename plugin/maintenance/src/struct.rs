@@ -43,8 +43,18 @@ pub struct MaintenancePlugin {
     pub(crate) exempt_small: Box<[String]>,
     /// Large exact exempt path hash set.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of exact exempt paths.
+    pub(crate) exempt_exact_mask: [u64; 4],
+    /// Whether a root `"/"` exact exempt path exists.
+    pub(crate) has_root_exact_exempt: bool,
     /// Normalized exempt prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of exempt prefixes.
+    pub(crate) exempt_prefix_mask: [u64; 4],
+    /// Whether a root `"/"` exempt prefix exists.
+    pub(crate) has_root_prefix_exempt: bool,
+    /// Fast flag skipping path exemption checks when no exemptions exist.
+    pub(crate) has_exemptions: bool,
     /// Prebuilt `503` wire response for full maintenance mode.
     pub(crate) maintenance_wire: Vec<u8>,
     /// Prebuilt `503` wire response for read-only mode.

@@ -18,8 +18,9 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         return None;
     }
     if headers.capacity() <= 7 {
+        let klen: usize = lower_key.len();
         for (k, v) in headers.iter() {
-            if k == lower_key {
+            if k.len() == klen && k == lower_key {
                 return v.back().map(String::as_str);
             }
         }
@@ -228,6 +229,66 @@ pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
     push_u64_nl(value.unsigned_abs(), out);
 }
 
+/// Appends built-in duration sum formatted as decimal seconds followed by `'\n'`, fast-pathing integer nanoseconds.
+///
+/// # Arguments
+///
+/// - `u128` - Total duration accumulated in integer nanoseconds.
+/// - `u64` - IEEE-754 bit pattern of overflow `f64` duration sum.
+/// - `&mut String` - Destination text buffer.
+#[inline]
+pub(crate) fn push_duration_sum_nl(nanos: u128, extra_bits: u64, out: &mut String) {
+    if extra_bits != 0 {
+        let dur_sum_secs: f64 = ((nanos as f64) / NANOS_PER_SEC_F64) + f64::from_bits(extra_bits);
+        push_f64_nl(dur_sum_secs, out);
+        return;
+    }
+    if nanos == 0 {
+        out.push_str(PROM_DEC_0_99_NL[0]);
+        return;
+    }
+    let secs: u64 = (nanos / 1_000_000_000) as u64;
+    let rem: u32 = (nanos % 1_000_000_000) as u32;
+    if rem == 0 {
+        push_u64_nl(secs, out);
+        return;
+    }
+    let mut buf: [MaybeUninit<u8>; 36] = [MaybeUninit::uninit(); 36];
+    let int_start: usize = format_u64_nl_into(secs, unsafe {
+        &mut *(buf
+            .as_mut_ptr()
+            .cast::<[MaybeUninit<u8>; INT_STACK_BUF_LEN]>())
+    });
+    let dot_pos: usize = INT_STACK_BUF_LEN - 1;
+    buf[dot_pos].write(b'.');
+    let d0: u8 = ASCII_ZERO + ((rem / 100_000_000) as u8);
+    let r8: usize = (rem % 100_000_000) as usize;
+    let hi4: usize = r8 / 10_000;
+    let lo4: usize = r8 % 10_000;
+    let p1: usize = (hi4 / 100) * 2;
+    let p2: usize = (hi4 % 100) * 2;
+    let p3: usize = (lo4 / 100) * 2;
+    let p4: usize = (lo4 % 100) * 2;
+    buf[dot_pos + 1].write(d0);
+    buf[dot_pos + 2].write(PROM_DEC_DIGITS_LUT[p1]);
+    buf[dot_pos + 3].write(PROM_DEC_DIGITS_LUT[p1 + 1]);
+    buf[dot_pos + 4].write(PROM_DEC_DIGITS_LUT[p2]);
+    buf[dot_pos + 5].write(PROM_DEC_DIGITS_LUT[p2 + 1]);
+    buf[dot_pos + 6].write(PROM_DEC_DIGITS_LUT[p3]);
+    buf[dot_pos + 7].write(PROM_DEC_DIGITS_LUT[p3 + 1]);
+    buf[dot_pos + 8].write(PROM_DEC_DIGITS_LUT[p4]);
+    buf[dot_pos + 9].write(PROM_DEC_DIGITS_LUT[p4 + 1]);
+    let mut end: usize = dot_pos + 10;
+    while unsafe { buf[end - 1].assume_init() } == ASCII_ZERO {
+        end -= 1;
+    }
+    buf[end].write(b'\n');
+    end += 1;
+    let slice: &[u8] =
+        unsafe { from_raw_parts(buf.as_ptr().add(int_start).cast::<u8>(), end - int_start) };
+    out.push_str(unsafe { from_utf8_unchecked(slice) });
+}
+
 /// Appends a floating-point sum followed by `'\n'` to `out`, fast-pathing exact zero and integers.
 ///
 /// # Arguments
@@ -383,7 +444,7 @@ pub(crate) fn worker_metrics_shard_index() -> usize {
 pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if !attrs.is_empty() {
-        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
             let mut found: Option<&mut ArcAnySendSync> = None;
             for (k, v) in attrs.iter_mut() {
                 if k == ATTR_METRICS_STARTED_AT_MAP_KEY {
@@ -428,7 +489,7 @@ pub(crate) fn get_metrics_started_at(ctx: &Context) -> Option<Instant> {
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= 7 {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter() {
             if k == ATTR_METRICS_STARTED_AT_MAP_KEY {
                 return v.downcast_ref::<Instant>().copied();

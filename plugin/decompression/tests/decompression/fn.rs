@@ -1273,5 +1273,134 @@ fn decompression_wire_responses_h1_head_h2_and_global_plugin_hook() {
             VecDeque::from(["gzip".to_owned()]),
         );
         let _: DecompressionDecision = installed.evaluate_request(&mut ctx_ka);
+
+        let mut cfg_root: DecompressionConfig = DecompressionConfig::default();
+        cfg_root
+            .set_include_prefixes(vec!["/".to_owned()])
+            .set_exclude_prefixes(vec!["/".to_owned()]);
+        let eng_root: DecompressionEngine = DecompressionEngine::compile(cfg_root).unwrap();
+        let mut ctx_r: Context = Context::default();
+        ctx_r.get_mut_request().set_path("/any".to_owned());
+        ctx_r.get_mut_request().set_body(b"x".to_vec());
+        ctx_r.get_mut_request().get_mut_headers().insert(
+            "x-content-foobar".to_owned(),
+            VecDeque::from(["v".to_owned()]),
+        );
+        assert_eq!(
+            eng_root.evaluate_request(&mut ctx_r),
+            DecompressionDecision::Skipped
+        );
+
+        let mut cfg_inc: DecompressionConfig = DecompressionConfig::default();
+        cfg_inc
+            .set_include_prefixes(vec!["/api".to_owned()])
+            .set_exclude_paths(vec!["/healthz".to_owned()]);
+        let eng_inc: DecompressionEngine = DecompressionEngine::compile(cfg_inc).unwrap();
+        for p in ["/", "/zzz", "/about", "/help"] {
+            let mut ctx_m: Context = Context::default();
+            ctx_m.get_mut_request().set_path(p.to_owned());
+            ctx_m.get_mut_request().set_body(b"x".to_vec());
+            ctx_m.get_mut_request().get_mut_headers().insert(
+                "x-content-foobar".to_owned(),
+                VecDeque::from(["v".to_owned()]),
+            );
+            assert_eq!(
+                eng_inc.evaluate_request(&mut ctx_m),
+                DecompressionDecision::Skipped
+            );
+        }
+
+        let mut cfg_ri: DecompressionConfig = DecompressionConfig::default();
+        cfg_ri.set_include_prefixes(vec!["/".to_owned()]);
+        let eng_ri: DecompressionEngine = DecompressionEngine::compile(cfg_ri).unwrap();
+        let mut ctx_ri: Context = Context::default();
+        ctx_ri.get_mut_request().set_path("/any".to_owned());
+        ctx_ri.get_mut_request().set_body(b"x".to_vec());
+        ctx_ri.get_mut_request().get_mut_headers().insert(
+            "x-content-foobar".to_owned(),
+            VecDeque::from(["v".to_owned()]),
+        );
+        assert_eq!(
+            eng_ri.evaluate_request(&mut ctx_ri),
+            DecompressionDecision::Skipped
+        );
+
+        let mut ctx_empty: Context = Context::default();
+        assert!(DecompressionPlugin::decision(&ctx_empty).is_none());
+        ctx_empty.set_attribute("other", 1u8);
+        assert!(DecompressionPlugin::decision(&ctx_empty).is_none());
+        put_pending_reject(&mut ctx_empty, DecompressionRejectReason::CorruptPayload);
+        put_pending_reject(&mut ctx_empty, DecompressionRejectReason::ZipBomb);
+        assert_eq!(
+            take_pending_reject(&mut ctx_empty),
+            Some(DecompressionRejectReason::ZipBomb)
+        );
+        let shared_p: ArcAnySendSync = ctx_empty
+            .get_attributes()
+            .get(ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY)
+            .unwrap()
+            .clone();
+        put_pending_reject(
+            &mut ctx_empty,
+            DecompressionRejectReason::UnsupportedEncoding,
+        );
+        drop(shared_p);
+        let shared_p2: ArcAnySendSync = ctx_empty
+            .get_attributes()
+            .get(ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            take_pending_reject(&mut ctx_empty),
+            Some(DecompressionRejectReason::UnsupportedEncoding)
+        );
+        drop(shared_p2);
+        let mut cfg_large_ex: DecompressionConfig = DecompressionConfig::default();
+        cfg_large_ex.set_exclude_paths((0..12usize).map(|i: usize| format!("/ex-{i}")).collect());
+        let eng_large_ex: DecompressionEngine = DecompressionEngine::compile(cfg_large_ex).unwrap();
+        let mut ctx_le: Context = Context::default();
+        ctx_le.get_mut_request().set_path("/env".to_owned());
+        ctx_le.get_mut_request().set_body(b"x".to_vec());
+        ctx_le
+            .get_mut_request()
+            .get_mut_headers()
+            .insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
+        assert_eq!(
+            eng_large_ex.evaluate_request(&mut ctx_le),
+            DecompressionDecision::Skipped
+        );
+
+        let _: Option<ArcAnySendSync> = ctx_empty.get_mut_attributes().insert(
+            ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY.to_owned(),
+            Arc::new(1u8),
+        );
+        assert!(take_pending_reject(&mut ctx_empty).is_none());
+        let _: Option<ArcAnySendSync> = ctx_empty.get_mut_attributes().insert(
+            ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY.to_owned(),
+            Arc::new(1u8),
+        );
+        put_pending_reject(&mut ctx_empty, DecompressionRejectReason::CorruptPayload);
+        let _: Option<DecompressionRejectReason> = take_pending_reject(&mut ctx_empty);
+
+        let mut ctx_large: Context = Context::default();
+        for i in 0..20usize {
+            ctx_large.set_attribute(format!("k_{i}"), i);
+        }
+        assert!(DecompressionPlugin::decision(&ctx_large).is_none());
+        store_decision_record(
+            &mut ctx_large,
+            DecompressionDecisionRecord {
+                decision: DecompressionDecision::Skipped,
+                bytes_in: 0,
+                bytes_out: 0,
+                layers: 0,
+            },
+        );
+        assert!(DecompressionPlugin::decision(&ctx_large).is_some());
+        put_pending_reject(&mut ctx_large, DecompressionRejectReason::ZipBomb);
+        assert_eq!(
+            take_pending_reject(&mut ctx_large),
+            Some(DecompressionRejectReason::ZipBomb)
+        );
     });
 }

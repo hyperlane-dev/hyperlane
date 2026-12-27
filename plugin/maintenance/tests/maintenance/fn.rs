@@ -338,4 +338,44 @@ async fn test_maintenance_global_singleton_and_hook() {
         .get_mut_headers()
         .insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
     assert!(!bypass_plugin.has_valid_bypass_token(&req_small_miss));
+    req_small_miss
+        .get_mut_headers()
+        .insert("x-bypas1".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(!bypass_plugin.has_valid_bypass_token(&req_small_miss));
+
+    let empty_ex: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default().with_initial_mode(MaintenanceMode::Maintenance),
+    );
+    assert!(!empty_ex.is_path_exempt("/any"));
+
+    let root_ex: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_exempt_paths(["/"])
+            .with_exempt_prefixes(["/"]),
+    );
+    assert!(root_ex.is_path_exempt("/"));
+
+    let pfx_only: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_exempt_paths(["/healthz"])
+            .with_exempt_prefixes(["/admin"]),
+    );
+    assert!(!pfx_only.is_path_exempt("/"));
+    assert!(!pfx_only.is_path_exempt("/zzz"));
+    assert!(!pfx_only.is_path_exempt("/help"));
+    assert!(!pfx_only.is_path_exempt("/about"));
+
+    let mut ctx_large: Context = Context::default();
+    for i in 0..20usize {
+        ctx_large.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(take_reject_decision(&mut ctx_large).is_none());
+    stash_reject_decision(&mut ctx_large, MaintenanceDecision::RejectMaintenance);
+    stash_reject_decision(&mut ctx_large, MaintenanceDecision::RejectReadOnly);
+    assert_eq!(
+        take_reject_decision(&mut ctx_large),
+        Some(MaintenanceDecision::RejectReadOnly)
+    );
 }
