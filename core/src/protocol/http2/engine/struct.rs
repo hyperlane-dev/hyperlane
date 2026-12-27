@@ -67,8 +67,6 @@ pub(crate) struct H2ConnShared {
 pub(crate) struct H2ConnCell {
     /// Non-zero per-thread tag of the exclusive owner, or `0` when unowned.
     pub(super) owner_thread: AtomicUsize,
-    /// Reentrancy flag accessed exclusively by the owning thread.
-    pub(super) borrowed: UnsafeCell<bool>,
     /// Underlying HTTP/2 framing, flow-control, and coalesced write buffer state.
     pub(super) inner: UnsafeCell<H2ConnShared>,
 }

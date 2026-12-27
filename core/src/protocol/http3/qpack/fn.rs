@@ -717,6 +717,201 @@ pub(crate) fn decode_qpack_request_cached(
     )
 }
 
+/// Constructs an empty per-connection QPACK Huffman decode cache.
+///
+/// # Returns
+///
+/// - `H3HuffmanCache` - Zeroed direct-mapped cache ready for reuse across requests.
+pub(crate) fn new_h3_huffman_cache() -> H3HuffmanCache {
+    H3HuffmanCache {
+        entries: [H3HuffmanCacheEntry {
+            raw: [0; H3_HUFFMAN_CACHE_RAW_CAP],
+            dec: [0; H3_HUFFMAN_CACHE_DEC_CAP],
+            raw_len: 0,
+            dec_len: 0,
+            is_lower_name: false,
+        }; H3_HUFFMAN_CACHE_SLOTS],
+    }
+}
+
+/// Computes the direct-mapped [`H3HuffmanCache`] slot index for a non-empty Huffman byte slice.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Non-empty Huffman-encoded wire bytes.
+///
+/// # Returns
+///
+/// - `usize` - Slot index in `0..H3_HUFFMAN_CACHE_SLOTS`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn h3_huffman_cache_slot(raw: &[u8]) -> usize {
+    let len: usize = raw.len();
+    let mix: usize = usize::from(raw[0]).wrapping_mul(31)
+        ^ (usize::from(raw[len >> 1]).wrapping_mul(17))
+        ^ usize::from(raw[len - 1])
+        ^ len;
+    mix & (H3_HUFFMAN_CACHE_SLOTS - 1)
+}
+
+/// Decodes and validates a 7-bit QPACK header value string using `huffman_cache` on repeated
+/// Huffman wire bytes, bypassing both Huffman decoding and header-value validation on hits.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Input slice starting at the 7-bit string length prefix byte.
+/// - `&'a mut Vec<u8>` - Reusable scratch buffer populated on Huffman cache misses.
+/// - `&'a mut H3HuffmanCache` - Per-connection direct-mapped Huffman decode cache.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman lookup tables.
+///
+/// # Returns
+///
+/// - `Result<(&'a str, usize), RequestError>` - Validated header value slice and consumed wire bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn decode_qpack_value_7_cached<'a>(
+    buf: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+    cache: &'a mut H3HuffmanCache,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
+) -> Result<(&'a str, usize), RequestError> {
+    let first: u8 = *buf
+        .first()
+        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let low: u8 = first & 0x7F;
+    if low < 127 {
+        let len: usize = usize::from(low);
+        let end: usize = 1 + len;
+        let raw: &'a [u8] = buf
+            .get(1..end)
+            .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+        if (first & 0x80) == 0 {
+            let val_str: &'a str = validate_h3_header_value(raw)?;
+            return Ok((val_str, end));
+        }
+        if len > 0 && len <= H3_HUFFMAN_CACHE_RAW_CAP {
+            let slot: usize = h3_huffman_cache_slot(raw);
+            let entry: &mut H3HuffmanCacheEntry = &mut cache.entries[slot];
+            if usize::from(entry.raw_len) == len && &entry.raw[..len] == raw {
+                let dec_len: usize = usize::from(entry.dec_len);
+                // SAFETY: Cached entry bytes passed `validate_h3_header_value` before insertion.
+                let cached: &'a str = unsafe { from_utf8_unchecked(&entry.dec[..dec_len]) };
+                return Ok((cached, end));
+            }
+            let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+            decode_huffman_with_tables(raw, scratch, tables)?;
+            let val_str: &'a str = validate_h3_header_value(scratch.as_slice())?;
+            let dec_bytes: &[u8] = val_str.as_bytes();
+            if dec_bytes.len() <= H3_HUFFMAN_CACHE_DEC_CAP {
+                entry.raw[..len].copy_from_slice(raw);
+                entry.dec[..dec_bytes.len()].copy_from_slice(dec_bytes);
+                entry.raw_len = len as u8;
+                entry.dec_len = dec_bytes.len() as u8;
+                entry.is_lower_name = false;
+            }
+            return Ok((val_str, end));
+        }
+        let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+        decode_huffman_with_tables(raw, scratch, tables)?;
+        let val_str: &'a str = validate_h3_header_value(scratch.as_slice())?;
+        return Ok((val_str, end));
+    }
+    let (raw_val, used_scratch, val_consumed): (&'a [u8], bool, usize) =
+        decode_qpack_string(buf, 7, scratch, tables_cache)?;
+    let val_bytes: &'a [u8] = if used_scratch {
+        scratch.as_slice()
+    } else {
+        raw_val
+    };
+    let val_str: &'a str = validate_h3_header_value(val_bytes)?;
+    Ok((val_str, val_consumed))
+}
+
+/// Decodes and validates a 3-bit QPACK literal header name string using `huffman_cache` on repeated
+/// Huffman wire bytes, writing cached lowercase names into `name_buf` so `cache` is immediately reusable.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Input slice starting at the 3-bit string length prefix byte.
+/// - `&'a mut Vec<u8>` - Reusable scratch buffer populated on Huffman cache misses.
+/// - `&'a mut StackBuf<u8, H3_HUFFMAN_CACHE_DEC_CAP>` - Stack buffer receiving cached lowercase names.
+/// - `&mut H3HuffmanCache` - Per-connection direct-mapped Huffman decode cache.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman lookup tables.
+///
+/// # Returns
+///
+/// - `Result<(&'a str, usize), RequestError>` - Validated header name slice and consumed wire bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn decode_qpack_name_3_cached<'a>(
+    buf: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+    name_buf: &'a mut StackBuf<u8, H3_HUFFMAN_CACHE_DEC_CAP>,
+    cache: &mut H3HuffmanCache,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
+) -> Result<(&'a str, usize), RequestError> {
+    let first: u8 = *buf
+        .first()
+        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let is_huffman: bool = (first & 0x08) != 0;
+    let (len_u64, int_bytes): (u64, usize) = decode_prefix_int(buf, 3)?;
+    let len: usize =
+        usize::try_from(len_u64).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let end: usize = int_bytes
+        .checked_add(len)
+        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let raw: &'a [u8] = buf
+        .get(int_bytes..end)
+        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    if !is_huffman {
+        let name_str: &'a str = if raw.starts_with(b":") {
+            from_utf8(raw).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
+        } else {
+            validate_h3_header_name(raw)?
+        };
+        return Ok((name_str, end));
+    }
+    if len > 0 && len <= H3_HUFFMAN_CACHE_RAW_CAP {
+        let slot: usize = h3_huffman_cache_slot(raw);
+        let entry: &mut H3HuffmanCacheEntry = &mut cache.entries[slot];
+        if entry.is_lower_name && usize::from(entry.raw_len) == len && &entry.raw[..len] == raw {
+            let dec_len: usize = usize::from(entry.dec_len);
+            name_buf.clear();
+            let _: bool = name_buf.try_extend_from_slice(&entry.dec[..dec_len]);
+            // SAFETY: Cached entry bytes passed `validate_h3_header_name` before insertion.
+            let cached: &'a str = unsafe { from_utf8_unchecked(name_buf.as_slice()) };
+            return Ok((cached, end));
+        }
+        let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+        decode_huffman_with_tables(raw, scratch, tables)?;
+        let decoded: &'a [u8] = scratch.as_slice();
+        if decoded.starts_with(b":") {
+            let name_str: &'a str =
+                from_utf8(decoded).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+            return Ok((name_str, end));
+        }
+        let name_str: &'a str = validate_h3_header_name(decoded)?;
+        let dec_bytes: &[u8] = name_str.as_bytes();
+        if dec_bytes.len() <= H3_HUFFMAN_CACHE_DEC_CAP {
+            entry.raw[..len].copy_from_slice(raw);
+            entry.dec[..dec_bytes.len()].copy_from_slice(dec_bytes);
+            entry.raw_len = len as u8;
+            entry.dec_len = dec_bytes.len() as u8;
+            entry.is_lower_name = true;
+        }
+        return Ok((name_str, end));
+    }
+    let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+    decode_huffman_with_tables(raw, scratch, tables)?;
+    let decoded: &'a [u8] = scratch.as_slice();
+    let name_str: &'a str = if decoded.starts_with(b":") {
+        from_utf8(decoded).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
+    } else {
+        validate_h3_header_name(decoded)?
+    };
+    Ok((name_str, end))
+}
+
 /// Decodes a QPACK request header block with connection-local raw `:authority` wire-bytes caching,
 /// bypassing Huffman decoding and authority validation on repeated keep-alive requests.
 ///
@@ -739,6 +934,43 @@ pub(crate) fn decode_qpack_request_cached_raw(
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
     last_valid_authority: &mut String,
     last_authority_raw: &mut StackBuf<u8, 64>,
+) -> Result<H3DecodedRequestMeta, RequestError> {
+    let mut huffman_cache: H3HuffmanCache = new_h3_huffman_cache();
+    decode_qpack_request_cached_full(
+        payload,
+        config,
+        dest,
+        huffman_scratch,
+        last_valid_authority,
+        last_authority_raw,
+        &mut huffman_cache,
+    )
+}
+
+/// Decodes a QPACK request header block with connection-local raw `:authority` wire-bytes caching
+/// and direct-mapped Huffman string caching, bypassing repeated Huffman decoding and validation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The `HEADERS` frame payload bytes.
+/// - `&RequestConfig` - Security limits for path, headers and body size.
+/// - `H3DecodeDest<'_>` - Destination request, target buffer, and connection-local header pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable Huffman name and value scratch buffers.
+/// - `&mut String` - Connection-local last validated `:authority` value.
+/// - `&mut StackBuf<u8, 64>` - Connection-local raw QPACK wire bytes of the last validated `:authority`.
+/// - `&mut H3HuffmanCache` - Per-connection direct-mapped Huffman decode cache.
+///
+/// # Returns
+///
+/// - `Result<H3DecodedRequestMeta, RequestError>` - Extracted framing metadata or protocol error.
+pub(crate) fn decode_qpack_request_cached_full(
+    payload: &[u8],
+    config: &RequestConfig,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+    last_valid_authority: &mut String,
+    last_authority_raw: &mut StackBuf<u8, 64>,
+    huffman_cache: &mut H3HuffmanCache,
 ) -> Result<H3DecodedRequestMeta, RequestError> {
     let (request, target, local_pool): (
         &mut Request,
@@ -870,15 +1102,13 @@ pub(crate) fn decode_qpack_request_cached_raw(
                             authority_raw_span = Some((raw_start, pos));
                         }
                     } else {
-                        let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                            decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
+                        let (val_str, val_consumed): (&str, usize) = decode_qpack_value_7_cached(
+                            &payload[pos..],
+                            val_scratch,
+                            huffman_cache,
+                            &mut tables_cache,
+                        )?;
                         pos += val_consumed;
-                        let val_bytes: &[u8] = if used_scratch {
-                            val_scratch.as_slice()
-                        } else {
-                            raw_val
-                        };
-                        let val_str: &str = validate_h3_header_value(val_bytes)?;
                         if has_path || val_str.is_empty() {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
@@ -892,6 +1122,7 @@ pub(crate) fn decode_qpack_request_cached_raw(
                     continue;
                 }
             }
+            let mut cached_name_buf: StackBuf<u8, H3_HUFFMAN_CACHE_DEC_CAP> = StackBuf::new();
             let (name_slice, val_slice, skip_special_check): (&str, &str, bool) =
                 if is_static_indexed {
                     if (first & 0x40) == 0 {
@@ -945,47 +1176,31 @@ pub(crate) fn decode_qpack_request_cached_raw(
                     let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
                         .get(idx)
                         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-                    let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
+                    let (val_str, val_consumed): (&str, usize) = decode_qpack_value_7_cached(
+                        &payload[pos..],
+                        val_scratch,
+                        huffman_cache,
+                        &mut tables_cache,
+                    )?;
                     pos += val_consumed;
-                    let val_bytes: &[u8] = if used_scratch {
-                        val_scratch.as_slice()
-                    } else {
-                        raw_val
-                    };
-                    let val_str: &str = validate_h3_header_value(val_bytes)?;
                     let is_plain: bool = (QPACK_PLAIN_STATIC_MASK & (1u128 << idx)) != 0;
                     (static_name, val_str, is_plain)
                 } else if (first & 0x20) != 0 {
-                    let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string(&payload[pos..], 3, name_scratch, &mut tables_cache)?;
+                    let (name_str, name_consumed): (&str, usize) = decode_qpack_name_3_cached(
+                        &payload[pos..],
+                        name_scratch,
+                        &mut cached_name_buf,
+                        huffman_cache,
+                        &mut tables_cache,
+                    )?;
                     pos += name_consumed;
-                    let name_bytes: &[u8] = if used_name_scratch {
-                        name_scratch.as_slice()
-                    } else {
-                        raw_name
-                    };
-                    let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
+                    let (val_str, val_consumed): (&str, usize) = decode_qpack_value_7_cached(
+                        &payload[pos..],
+                        val_scratch,
+                        huffman_cache,
+                        &mut tables_cache,
+                    )?;
                     pos += val_consumed;
-                    let val_bytes: &[u8] = if used_val_scratch {
-                        val_scratch.as_slice()
-                    } else {
-                        raw_val
-                    };
-                    let name_str: &str = if name_bytes.starts_with(b":") {
-                        from_utf8(name_bytes)
-                            .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
-                    } else {
-                        validate_h3_header_name(name_bytes)?
-                    };
-                    let val_str: &str = if !cached_authority.is_empty()
-                        && val_bytes == cached_authority.as_bytes()
-                    {
-                        cached_authority
-                    } else {
-                        validate_h3_header_value(val_bytes)?
-                    };
                     (name_str, val_str, false)
                 } else {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));

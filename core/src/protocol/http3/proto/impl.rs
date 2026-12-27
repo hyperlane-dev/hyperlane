@@ -14,6 +14,7 @@ impl H3ConnCell {
     pub(crate) fn new(proto: Connection) -> Self {
         Self {
             owner_thread: AtomicUsize::new(0),
+            uni_ready: AtomicBool::new(false),
             inner: UnsafeCell::new(H3ConnInner {
                 proto,
                 blocked_readers: HashMap::new(),
@@ -23,7 +24,6 @@ impl H3ConnCell {
                 endpoint_waker: None,
                 closed: false,
                 dirty_transmit: false,
-                uni_ready: false,
             }),
         }
     }
@@ -372,10 +372,11 @@ impl H3QuicConn {
     #[inline(always)]
     pub(crate) fn take_uni_ready(&self) -> bool {
         let Self { cell } = self;
-        let mut inner: H3ConnLockGuard<'_> = cell.lock();
-        let ready: bool = inner.uni_ready;
-        inner.uni_ready = false;
-        ready
+        if !cell.uni_ready.load(sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        cell.uni_ready.store(false, sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Creates a lightweight send-stream handle bound to `id` on this connection.

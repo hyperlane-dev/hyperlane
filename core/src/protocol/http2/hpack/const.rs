@@ -21,6 +21,9 @@ pub(super) const HPACK_TAG_SPECIAL: u8 = 1;
 /// Pre-classified HPACK header tag for `:authority` pseudo-headers.
 pub(super) const HPACK_TAG_AUTHORITY: u8 = 2;
 
+/// Pre-classified HPACK header tag for `:path` pseudo-headers.
+pub(super) const HPACK_TAG_PATH: u8 = 3;
+
 /// Compile-time classification tags parallel to [`HPACK_STATIC_TABLE`] (`index - 1`).
 pub(super) const HPACK_STATIC_TAGS: [u8; HPACK_STATIC_LEN] = {
     let mut tags: [u8; HPACK_STATIC_LEN] = [HPACK_TAG_PLAIN_REGULAR; HPACK_STATIC_LEN];
@@ -30,6 +33,8 @@ pub(super) const HPACK_STATIC_TAGS: [u8; HPACK_STATIC_LEN] = {
         tags[idx] = HPACK_TAG_SPECIAL;
         idx += 1;
     }
+    tags[3] = HPACK_TAG_PATH;
+    tags[4] = HPACK_TAG_PATH;
     tags[27] = HPACK_TAG_SPECIAL;
     tags[34] = HPACK_TAG_SPECIAL;
     tags[37] = HPACK_TAG_SPECIAL;

@@ -1,5 +1,14 @@
 use super::*;
 
+/// Number of direct-mapped slots in the per-connection HTTP/3 QPACK Huffman decode cache.
+pub(crate) const H3_HUFFMAN_CACHE_SLOTS: usize = 16;
+
+/// Maximum raw Huffman-encoded byte length eligible for [`H3HuffmanCache`].
+pub(crate) const H3_HUFFMAN_CACHE_RAW_CAP: usize = 32;
+
+/// Maximum decoded UTF-8 byte length stored inline in [`H3HuffmanCacheEntry`].
+pub(crate) const H3_HUFFMAN_CACHE_DEC_CAP: usize = 48;
+
 /// Wire bytes for the GET request method.
 pub(crate) const WIRE_METHOD_GET: &[u8] = GET.as_bytes();
 

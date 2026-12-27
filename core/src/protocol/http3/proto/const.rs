@@ -1,6 +1,10 @@
 /// Maximum number of UDP datagrams received in one batched `quinn_udp` call.
 pub(crate) const H3_UDP_BATCH_SIZE: usize = 32;
 
+/// Maximum number of UDP datagrams transmitted in one batched `sendmsg_x` / `sendmmsg` call.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) const H3_UDP_TX_BATCH_SIZE: usize = 64;
+
 /// Number of rotating `BytesMut` slabs in the UDP receive ring so multi-core workers always reclaim in place.
 pub(crate) const H3_RECV_SLAB_COUNT: usize = 8;
 

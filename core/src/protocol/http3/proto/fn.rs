@@ -8,7 +8,7 @@ use super::*;
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn current_h3_thread_tag() -> usize {
-    H3_THREAD_TAG.with(|tag: &usize| *tag)
+    H3_THREAD_TAG.with(|tag: &u8| RawAddr::addr_from_ref(tag))
 }
 
 /// Stores `waker` into `slot` without cloning when the existing waker already matches.
@@ -449,12 +449,12 @@ pub(super) fn try_send_udp_batch(
         return try_send_udp(udp, &item.transmit, &payloads[item.offset..end]);
     }
     let fd: c_int = udp.socket.as_raw_fd();
-    let mut addrs: [MaybeUninit<H3RawSockAddr>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
-    let mut iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
-    let mut hdrs: [MaybeUninit<H3MsghdrX>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut addrs: [MaybeUninit<H3RawSockAddr>; H3_UDP_TX_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_TX_BATCH_SIZE];
+    let mut iovs: [MaybeUninit<iovec>; H3_UDP_TX_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_TX_BATCH_SIZE];
+    let mut hdrs: [MaybeUninit<H3MsghdrX>; H3_UDP_TX_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_TX_BATCH_SIZE];
     let mut idx: usize = 0;
     while idx < items.len() {
         let first: &H3TxQueued = &items[idx];
@@ -466,7 +466,7 @@ pub(super) fn try_send_udp_batch(
         }
         let mut cnt: usize = 0;
         let mut prev_dest: Option<(SocketAddr, *const c_void, socklen_t)> = None;
-        while idx + cnt < items.len() && cnt < H3_UDP_BATCH_SIZE {
+        while idx + cnt < items.len() && cnt < H3_UDP_TX_BATCH_SIZE {
             let item: &H3TxQueued = &items[idx + cnt];
             if !is_zero_cmsg_fast_tx(udp, &item.transmit) {
                 break;
@@ -547,12 +547,12 @@ pub(super) fn try_send_udp_batch(
         return try_send_udp(udp, &item.transmit, &payloads[item.offset..end]);
     }
     let fd: c_int = udp.socket.as_raw_fd();
-    let mut addrs: [MaybeUninit<H3RawSockAddr>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
-    let mut iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
-    let mut hdrs: [MaybeUninit<mmsghdr>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut addrs: [MaybeUninit<H3RawSockAddr>; H3_UDP_TX_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_TX_BATCH_SIZE];
+    let mut iovs: [MaybeUninit<iovec>; H3_UDP_TX_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_TX_BATCH_SIZE];
+    let mut hdrs: [MaybeUninit<mmsghdr>; H3_UDP_TX_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_TX_BATCH_SIZE];
     let mut idx: usize = 0;
     while idx < items.len() {
         let first: &H3TxQueued = &items[idx];
@@ -564,7 +564,7 @@ pub(super) fn try_send_udp_batch(
         }
         let mut cnt: usize = 0;
         let mut prev_dest: Option<(SocketAddr, *const c_void, socklen_t)> = None;
-        while idx + cnt < items.len() && cnt < H3_UDP_BATCH_SIZE {
+        while idx + cnt < items.len() && cnt < H3_UDP_TX_BATCH_SIZE {
             let item: &H3TxQueued = &items[idx + cnt];
             if !is_zero_cmsg_fast_tx(udp, &item.transmit) {
                 break;
@@ -1138,6 +1138,9 @@ fn push_endpoint_event(ep_inbox: &H3EndpointInbox, handle: ConnectionHandle, eve
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.events.push((handle, event));
+        ep_inbox
+            .has_events
+            .store(true, sync::atomic::Ordering::Release);
         guard.waker.take()
     };
     if let Some(waker) = waker {
@@ -1417,12 +1420,12 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                         wake_slot_if_external(&mut inner.accept_bi_waker, cur_waker);
                     }
                     Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
-                        inner.uni_ready = true;
+                        cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                         wake_slot_if_external(&mut inner.accept_uni_waker, cur_waker);
                     }
                     Event::Stream(StreamEvent::Readable { id }) => {
                         if id.dir() == Dir::Uni {
-                            inner.uni_ready = true;
+                            cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                         }
                         if let Some(waker) = inner.blocked_readers.remove(&id) {
                             wake_if_external(waker, cur_waker);
@@ -1476,6 +1479,27 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
     .await;
 }
 
+/// Extracts the next UDP datagram segment from `data`, taking ownership without atomic refcount
+/// splitting when `stride >= data.len()`.
+///
+/// # Arguments
+///
+/// - `&mut BytesMut` - Coalesced UDP receive buffer.
+/// - `usize` - Segment stride in bytes (at least 1).
+///
+/// # Returns
+///
+/// - `BytesMut` - Next datagram slice to feed into the QUIC endpoint.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_udp_datagram_chunk(data: &mut BytesMut, stride: usize) -> BytesMut {
+    if stride >= data.len() {
+        mem::take(data)
+    } else {
+        data.split_to(stride)
+    }
+}
+
 /// Drives a direct `quinn-proto` + `quinn-udp` HTTP/3 endpoint demuxer until `shutdown_receiver` fires.
 ///
 /// Receives batched UDP datagrams (via zero-`cmsg` `recvmsg_x` on macOS when bound to a specific IP)
@@ -1505,11 +1529,13 @@ pub(crate) async fn drive_h3_proto_endpoint(
     let mut connections: Vec<Option<H3EndpointConn>> = Vec::with_capacity(64);
     let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
     let ep_inbox: Arc<H3EndpointInbox> = Arc::new(H3EndpointInbox {
+        has_events: AtomicBool::new(false),
         state: Mutex::new(H3EndpointInboxState {
             events: Vec::with_capacity(16),
             waker: None,
         }),
     });
+    let mut ep_waker_registered: bool = false;
     #[cfg(target_os = "macos")]
     let fast_macos_recv_ip: Option<IpAddr> =
         (!udp.local_addr.ip().is_unspecified()).then_some(udp.local_addr.ip());
@@ -1528,12 +1554,16 @@ pub(crate) async fn drive_h3_proto_endpoint(
             connections.clear();
             return Poll::Ready(());
         }
-        {
+        if !ep_waker_registered || ep_inbox.has_events.load(sync::atomic::Ordering::Acquire) {
+            ep_waker_registered = true;
             let mut guard: MutexGuard<'_, H3EndpointInboxState> = ep_inbox
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             mem::swap(&mut local_ep_events, &mut guard.events);
+            ep_inbox
+                .has_events
+                .store(false, sync::atomic::Ordering::Release);
             store_waker(&mut guard.waker, cx.waker());
         }
         for (ch, ep_ev) in local_ep_events.drain(..) {
@@ -1589,8 +1619,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                 );
                 let stride: usize = meta.stride.max(1);
                 while !data.is_empty() {
-                    let take: usize = stride.min(data.len());
-                    let pkt: BytesMut = data.split_to(take);
+                    let pkt: BytesMut = take_udp_datagram_chunk(&mut data, stride);
                     response_buf.clear();
                     match endpoint.handle(
                         now,
