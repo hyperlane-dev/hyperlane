@@ -22,6 +22,10 @@ pub struct EtagPlugin {
     pub(crate) config: EtagConfig,
     /// Normalized exempt prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` exempt prefix is configured.
+    pub(crate) has_root_exempt: bool,
     /// Optional optimistic-locking validator for `If-Match` requests.
     pub(crate) validator: Option<Arc<dyn EtagValidator>>,
     /// Prebuilt `412 Precondition Failed` wire response.

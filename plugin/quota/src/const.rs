@@ -95,8 +95,8 @@ pub(crate) const ATTR_QUOTA_RESOLVED_KEY_MAP_KEY: &str =
 /// Preformatted internal attribute map key for `hyperlane.quota.plan_idx`.
 pub(crate) const ATTR_QUOTA_PLAN_IDX_MAP_KEY: &str = "External(\"hyperlane.quota.plan_idx\")";
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan threshold avoiding SipHash probing on compact attribute/header maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Stack lowercase buffer capacity for zero-allocation mixed-case tier lookup.
 pub(crate) const TIER_LOWER_STACK_CAP: usize = 64;

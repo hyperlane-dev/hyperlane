@@ -168,6 +168,8 @@ impl EtagPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_exempt_mask(&exempt_prefixes);
         let mut r412: Response = Response::default();
         r412.set_status_code(HttpStatus::PreconditionFailed.code())
             .set_header(CONTENT_TYPE, DEFAULT_PRECONDITION_CONTENT_TYPE)
@@ -177,6 +179,8 @@ impl EtagPlugin {
         Self {
             config,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             validator,
             precondition_failed_wire,
             empty_etag,
@@ -267,16 +271,18 @@ impl EtagPlugin {
     #[inline(never)]
     fn check_if_match_slow(&self, request: &Request, val_impl: &dyn EtagValidator) -> bool {
         let Self {
-            exempt_prefixes, ..
+            exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
+            ..
         } = self;
-        let Some(if_match_val) = request
-            .get_headers()
-            .get(IF_MATCH)
+        let Some(if_match_val) = find_req_header_vals(request.get_headers(), IF_MATCH)
             .and_then(|vals: &VecDeque<String>| vals.back())
         else {
             return true;
         };
         if !exempt_prefixes.is_empty()
+            && exempt_mask_may_match(request.get_path(), exempt_first_mask, *has_root_exempt)
             && exempt_prefixes
                 .iter()
                 .any(|p: &String| path_matches_prefix(request.get_path(), p))
@@ -301,6 +307,8 @@ impl EtagPlugin {
         let Self {
             config,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             empty_etag,
             ..
         } = self;
@@ -310,6 +318,7 @@ impl EtagPlugin {
             return false;
         }
         if !exempt_prefixes.is_empty()
+            && exempt_mask_may_match(request.get_path(), exempt_first_mask, *has_root_exempt)
             && exempt_prefixes
                 .iter()
                 .any(|p: &String| path_matches_prefix(request.get_path(), p))
@@ -322,14 +331,7 @@ impl EtagPlugin {
             return false;
         }
         let has_req_headers: bool = !request.get_headers().is_empty();
-        let existing_tag: Option<&str> = if response.get_headers().is_empty() {
-            None
-        } else {
-            response
-                .get_headers()
-                .get(ETAG)
-                .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
-        };
+        let existing_tag: Option<&str> = find_resp_header_back(response.get_headers(), ETAG);
         let matched: bool = if let Some(tag) = existing_tag {
             has_req_headers && matches_if_none_match_fast(request, tag)
         } else {
@@ -346,7 +348,7 @@ impl EtagPlugin {
                 };
                 let is_match: bool =
                     has_req_headers && matches_if_none_match_opaque(request, opaque);
-                ctx.get_mut_response().set_header(ETAG, tag);
+                upsert_resp_header_fast(ctx.get_mut_response(), ETAG, tag);
                 is_match
             } else {
                 let digest: u64 = EtagPlugin::hash_entity_bytes(body);
@@ -356,7 +358,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf);
-                        ctx.get_mut_response().set_header(ETAG, tag);
+                        upsert_resp_header_fast(ctx.get_mut_response(), ETAG, tag);
                         is_match
                     }
                     EtagStrength::Weak => {
@@ -364,7 +366,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf[2..]);
-                        ctx.get_mut_response().set_header(ETAG, tag);
+                        upsert_resp_header_fast(ctx.get_mut_response(), ETAG, tag);
                         is_match
                     }
                 }

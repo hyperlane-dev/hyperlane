@@ -112,20 +112,135 @@ pub(crate) fn elapsed_micros_u64(epoch: Instant) -> u64 {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_usize_stack(mut value: usize, dst: &mut [MaybeUninit<u8>; 20]) -> &str {
+    let base: *mut u8 = dst.as_mut_ptr().cast::<u8>();
     let mut pos: usize = 20;
-    loop {
-        pos -= 1;
-        dst[pos].write(ASCII_ZERO + (value % 10) as u8);
-        value /= 10;
-        if value == 0 {
-            break;
+    // SAFETY: All written bytes in `pos..20` are valid ASCII decimal digits.
+    unsafe {
+        while value >= 100 {
+            let pair: usize = (value % 100) * 2;
+            value /= 100;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        if value < 10 {
+            pos -= 1;
+            base.add(pos).write(ASCII_ZERO + (value as u8));
+        } else {
+            let pair: usize = value * 2;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        from_utf8_unchecked(slice::from_raw_parts(base.add(pos).cast_const(), 20 - pos))
+    }
+}
+
+/// Builds a 256-bit first-segment byte prefilter mask and root flag over path strings.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Path or prefix strings starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
+pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for &entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
         }
     }
-    // SAFETY: `dst[pos..20]` was initialized with ASCII digits above.
-    unsafe {
-        let ptr: *const u8 = dst.as_ptr().cast::<u8>().add(pos);
-        from_utf8_unchecked(slice::from_raw_parts(ptr, 20 - pos))
+    (mask, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit first-segment byte prefilter mask.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `bool` - Whether a root `"/"` entry is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match one of the guarded entries.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
     }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Borrows the first value of a request header using linear scan on small maps to avoid SipHash.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_req_header_front<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == lower_key {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_key)
+        .and_then(|vals: &VecDeque<String>| vals.front().map(String::as_str))
+}
+
+/// Borrows an immutable attribute slot from `attrs`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Request context attributes.
+/// - `&str` - Internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute slot reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(key)
 }
 
 /// Updates EWMA latency and applies AIMD adaptive concurrency adjustment on `partition`.
@@ -227,9 +342,7 @@ pub(crate) fn build_reject_wires(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn mark_reject_pending(ctx: &mut Context) {
-    if let Some(flag) = ctx
-        .get_attributes()
-        .get(ATTR_BULKHEAD_REJECT_PENDING)
+    if let Some(flag) = find_attr_ref(ctx.get_attributes(), ATTR_BULKHEAD_REJECT_PENDING)
         .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<PendingRejectFlag>())
     {
         flag.pending.store(true, Ordering::Relaxed);
@@ -255,11 +368,7 @@ pub(crate) fn mark_reject_pending(ctx: &mut Context) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_pending(ctx: &mut Context) -> bool {
-    if ctx.get_attributes().is_empty() {
-        return false;
-    }
-    ctx.get_attributes()
-        .get(ATTR_BULKHEAD_REJECT_PENDING)
+    find_attr_ref(ctx.get_attributes(), ATTR_BULKHEAD_REJECT_PENDING)
         .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<PendingRejectFlag>())
         .is_some_and(|flag: &PendingRejectFlag| flag.pending.swap(false, Ordering::Relaxed))
 }

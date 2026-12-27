@@ -762,3 +762,131 @@ fn quota_shard_word_and_u64_stack_formatting_edges() {
     ctx_no_rej.set_attribute("other", 1u8);
     assert!(take_quota_reject(&mut ctx_no_rej).is_none());
 }
+
+#[test]
+fn quota_wave15_large_maps_upsert_and_many_plans_edges() {
+    assert!(!path_matches_prefix("no-leading-slash", "/"));
+    let (mask, no_root): ([u64; 4], bool) = build_path_first_mask(&["/api".to_owned().as_str()]);
+    assert!(!no_root);
+    assert!(!path_mask_may_match("/", &mask, no_root));
+
+    let mut small_resp: Response = Response::default();
+    let _: Option<VecDeque<String>> = small_resp
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    upsert_response_header_fast(&mut small_resp, "x-empty", "v1");
+    upsert_response_header_fast(&mut small_resp, "x-empty", "v2");
+    upsert_response_header_fast(&mut small_resp, "x-new", "v3");
+    assert_eq!(
+        small_resp.try_get_header_back("x-empty").as_deref(),
+        Some("v2")
+    );
+    let mut big_resp: Response = Response::default();
+    for i in 0..24usize {
+        big_resp.set_header(format!("x-h-{i}"), format!("v-{i}"));
+    }
+    upsert_response_header_fast(&mut big_resp, "x-new", "v4");
+    assert_eq!(big_resp.try_get_header_back("x-new").as_deref(), Some("v4"));
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    assert!(QuotaPlugin::decision(&big_ctx).is_none());
+    store_quota_reject(&mut big_ctx, 7);
+    assert_eq!(take_quota_reject(&mut big_ctx), Some(7));
+
+    let mut plans: Vec<QuotaPlan> = Vec::new();
+    for i in 0..18usize {
+        plans.push(
+            QuotaPlan::new(format!("plan_{i}"), 60, 10)
+                .with_soft_warn_bps(5_000)
+                .with_overage_limit(5),
+        );
+    }
+    let long_plan_name: String = format!("long_{}", "x".repeat(70));
+    plans.push(QuotaPlan::new(long_plan_name.clone(), 60, 100));
+    let mut cfg: QuotaConfig = QuotaConfig::with_default_plan_name("plan_0");
+    cfg.set_plans(plans);
+    cfg.set_routes(vec![
+        RouteCost::exact("/exact_only", 3),
+        RouteCost::prefix("/prefix_only", 4),
+    ]);
+    cfg.set_exempt_prefixes(vec!["/healthz".to_owned()]);
+    cfg.set_include_headers(true);
+    let plugin: QuotaPlugin = QuotaPlugin::compile(cfg).expect("compile");
+
+    let mut ctx_keepalive: Context = make_ctx(
+        Method::Get,
+        "/unmatched",
+        &[("x-api-key", "k1"), ("x-quota-tier", "PLAN_1")],
+        HttpVersion::Http1_1,
+    );
+    ctx_keepalive.get_mut_response().set_header("x-pre", "1");
+    let d1: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_keepalive, 1_000);
+    assert_eq!(d1.get_plan(), "plan_1");
+    for step in 0..12u64 {
+        let _: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_keepalive, 1_001 + step);
+    }
+
+    let mut ctx_exact_tier: Context = make_ctx(
+        Method::Get,
+        "/unmatched",
+        &[("x-api-key", "k2"), ("x-quota-tier", "plan_2")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        plugin.evaluate_at_ms(&mut ctx_exact_tier, 1_000).get_plan(),
+        "plan_2"
+    );
+
+    let upper_long: String = long_plan_name.to_ascii_uppercase();
+    let mut ctx_long_tier: Context = make_ctx(
+        Method::Get,
+        "/unmatched",
+        &[("x-api-key", "k3"), ("x-quota-tier", upper_long.as_str())],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        plugin.evaluate_at_ms(&mut ctx_long_tier, 1_000).get_plan(),
+        long_plan_name.as_str()
+    );
+
+    let mut ctx_unknown_tier: Context = make_ctx(
+        Method::Get,
+        "/unmatched",
+        &[("x-api-key", "k4"), ("x-quota-tier", "NO_SUCH_TIER")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        plugin
+            .evaluate_at_ms(&mut ctx_unknown_tier, 1_000)
+            .get_plan(),
+        "plan_0"
+    );
+
+    let mut ctx_root_exempt_miss: Context = make_ctx(
+        Method::Get,
+        "/",
+        &[("x-api-key", "k5")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        plugin
+            .evaluate_at_ms(&mut ctx_root_exempt_miss, 1_000)
+            .get_outcome(),
+        QuotaOutcome::Allowed
+    );
+    let mut ctx_prefix_b1_miss: Context = make_ctx(
+        Method::Get,
+        "/p_other",
+        &[("x-api-key", "k6")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        plugin
+            .evaluate_at_ms(&mut ctx_prefix_b1_miss, 1_000)
+            .get_cost(),
+        1
+    );
+}

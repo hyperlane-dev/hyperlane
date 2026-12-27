@@ -162,6 +162,113 @@ pub(crate) fn compute_red_drop_bp(
     }
 }
 
+/// Builds a 256-bit first-segment byte prefilter mask and root flag over path strings.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Path or prefix strings starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
+pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for &entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit first-segment byte prefilter mask.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `bool` - Whether a root `"/"` entry is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match one of the guarded entries.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Borrows the first value of a request header using linear scan on small maps to avoid SipHash.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_req_header_front<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == lower_key {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_key)
+        .and_then(|vals: &VecDeque<String>| vals.front().map(String::as_str))
+}
+
+/// Borrows a mutable attribute slot from `attrs`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
 /// Stores or reuses an active keep-alive [`ContextLoadShedSlot`] in `ctx` with zero steady-state allocation.
 ///
 /// # Arguments
@@ -178,7 +285,7 @@ pub(crate) fn store_context_load_shed_admitted(
     priority: LoadPriority,
     started_at_us: u64,
 ) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_LOAD_SHED_TICKET)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
     {
@@ -215,7 +322,7 @@ pub(crate) fn store_context_load_shed_admitted(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn mark_load_shed_rejected(ctx: &mut Context, engine: &Arc<LoadShedEngineInner>) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_LOAD_SHED_TICKET)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
     {
@@ -246,10 +353,7 @@ pub(crate) fn mark_load_shed_rejected(ctx: &mut Context, engine: &Arc<LoadShedEn
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_load_shed_rejected(ctx: &mut Context) -> bool {
-    if ctx.get_attributes().is_empty() {
-        return false;
-    }
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_LOAD_SHED_TICKET)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
     {

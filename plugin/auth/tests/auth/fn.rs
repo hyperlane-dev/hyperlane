@@ -896,3 +896,60 @@ fn test_auth_wave10_small_and_large_map_helpers() {
         Some(AuthRejectKind::Forbidden)
     );
 }
+
+#[test]
+fn test_auth_wave15_simd_json_and_mask_large_map_edges() {
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        let _: Option<VecDeque<String>> = big_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from([format!("v-{i}")]));
+    }
+    assert_eq!(request_header_back(&big_req, "x-h-3"), Some("v-3"));
+    assert_eq!(request_header_back(&big_req, "x-missing"), None);
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    let principal: AuthPrincipal = AuthPrincipal {
+        subject: "big".to_owned(),
+        roles: Vec::new(),
+        scheme: AuthScheme::ApiKey,
+        claims: None,
+    };
+    AuthPlugin::put_principal(&mut big_ctx, principal.clone());
+    AuthPlugin::put_principal(&mut big_ctx, principal);
+    assert!(AuthPlugin::principal(&big_ctx).is_some());
+
+    let (root_mask, has_root): ([u64; 4], bool) = build_exempt_mask(&["/".to_owned()]);
+    assert!(has_root);
+    assert!(exempt_mask_may_match("/anything", &root_mask, has_root));
+    let (non_root_mask, no_root): ([u64; 4], bool) = build_exempt_mask(&["/healthz".to_owned()]);
+    assert!(!no_root);
+    assert!(!exempt_mask_may_match("/", &non_root_mask, no_root));
+    assert!(!exempt_mask_may_match("/api", &non_root_mask, no_root));
+
+    let plugin: AuthPlugin = AuthPlugin::new_plugin(
+        AuthConfig::default().with_exempt_paths(["/healthz"]),
+        Arc::new(ApiKeyAuthenticator::default()),
+    );
+    assert!(!plugin.is_exempt_path("/api"));
+    assert!(!plugin.is_exempt_path("/hxxxxxx"));
+
+    let mut small_miss_ctx: Context = Context::default();
+    small_miss_ctx.set_attribute("other", 1u8);
+    assert!(AuthPlugin::principal(&small_miss_ctx).is_none());
+
+    let mut buf: StackJsonBuf = StackJsonBuf::new();
+    write_json_str_fast(&mut buf, "01234\"56789abcdef_long").unwrap();
+    write_json_str_fast(&mut buf, "0123456789abcdef\"escaped").unwrap();
+    write_json_str_fast(&mut buf, "short\"esc").unwrap();
+    write_json_str_fast(&mut buf, "0123456789abcdef_plain_long_str").unwrap();
+    assert!(!buf.as_slice().is_empty());
+
+    let long_plain_json: &[u8] = br#""0123456789abcdef_long_plain""#;
+    assert!(parse_json_plain_ascii(long_plain_json, 0).is_some());
+    let long_esc_json: &[u8] = br#""0123456789abcdef\n""#;
+    assert!(parse_json_plain_ascii(long_esc_json, 0).is_none());
+}

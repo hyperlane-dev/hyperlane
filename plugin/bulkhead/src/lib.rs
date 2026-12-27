@@ -23,7 +23,7 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
     slice,
@@ -39,8 +39,8 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
-        HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, RETRY_AFTER, Request, Response,
-        ResponseError, ServerHook, Status, Stream,
+        HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, RETRY_AFTER, Request,
+        RequestHeaders, Response, ResponseError, ServerHook, Status, Stream,
         tokio::{
             sync::{Notify, futures::Notified},
             time::timeout,

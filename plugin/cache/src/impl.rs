@@ -890,20 +890,7 @@ impl CacheRequestHook {
             return Status::Continue;
         }
         let config: &CacheConfig = plugin.get_config();
-        let bypass: bool = if req.get_headers().is_empty() {
-            false
-        } else {
-            let has_auth: bool = config.get_bypass_authenticated()
-                && (req.get_headers().contains_key(AUTHORIZATION)
-                    || req.get_headers().contains_key(COOKIE));
-            if has_auth {
-                true
-            } else {
-                let (ok, _): (bool, Option<u64>) =
-                    parse_cache_control(request_header_back(req, CACHE_CONTROL));
-                !ok
-            }
-        };
+        let bypass: bool = should_bypass_request_cache(req, config.get_bypass_authenticated());
         if bypass {
             if config.get_emit_diagnostic_headers() {
                 ctx.get_mut_response()
@@ -1003,20 +990,7 @@ impl CacheRequestHook {
             return Some(Status::Continue);
         }
         let config: &CacheConfig = plugin.get_config();
-        let bypass: bool = if req.get_headers().is_empty() {
-            false
-        } else {
-            let has_auth: bool = config.get_bypass_authenticated()
-                && (req.get_headers().contains_key(AUTHORIZATION)
-                    || req.get_headers().contains_key(COOKIE));
-            if has_auth {
-                true
-            } else {
-                let (ok, _): (bool, Option<u64>) =
-                    parse_cache_control(request_header_back(req, CACHE_CONTROL));
-                !ok
-            }
-        };
+        let bypass: bool = should_bypass_request_cache(req, config.get_bypass_authenticated());
         if bypass {
             if config.get_emit_diagnostic_headers() {
                 ctx.get_mut_response()

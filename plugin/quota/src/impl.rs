@@ -841,6 +841,15 @@ impl CompiledQuota {
         for (path, rules) in exact_buckets {
             exact_routes.insert(path, rules.into_boxed_slice());
         }
+        let exact_refs: Vec<&str> = exact_routes.keys().map(String::as_str).collect();
+        let (exact_first_mask, has_root_exact): ([u64; 4], bool) =
+            build_path_first_mask(&exact_refs);
+        let prefix_refs: Vec<&str> = prefix_list
+            .iter()
+            .map(|r: &CompiledRouteCost| r.prefix.as_str())
+            .collect();
+        let (prefix_first_mask, has_root_prefix): ([u64; 4], bool) =
+            build_path_first_mask(&prefix_refs);
         let exempt_prefixes: Box<[String]> = config
             .get_exempt_prefixes()
             .iter()
@@ -848,6 +857,9 @@ impl CompiledQuota {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let exempt_refs: Vec<&str> = exempt_prefixes.iter().map(String::as_str).collect();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_path_first_mask(&exempt_refs);
         let key_header_lower: String = config.get_key_header().trim().to_ascii_lowercase();
         let tier_header_lower: String = config.get_tier_header().trim().to_ascii_lowercase();
         let stale_after_ms: u64 = max_window_ms.saturating_mul(2);
@@ -857,8 +869,14 @@ impl CompiledQuota {
             plan_index,
             default_plan_idx,
             exact_routes,
+            exact_first_mask,
+            has_root_exact,
             prefix_routes: prefix_list.into_boxed_slice(),
+            prefix_first_mask,
+            has_root_prefix,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             mode: config.get_mode(),
             key_header_lower,
             tier_header_lower,
@@ -870,7 +888,7 @@ impl CompiledQuota {
         })
     }
 
-    /// Returns monotonic elapsed milliseconds since plugin compilation.
+    /// Returns monotonic elapsed milliseconds since plugin compilation without `u128` division.
     ///
     /// # Returns
     ///
@@ -878,7 +896,11 @@ impl CompiledQuota {
     #[inline(always)]
     pub(crate) fn now_ms(&self) -> u64 {
         let Self { epoch, .. } = self;
-        epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        let elapsed: Duration = epoch.elapsed();
+        elapsed
+            .as_secs()
+            .wrapping_mul(QUOTA_MS_PER_SEC)
+            .wrapping_add(u64::from(elapsed.subsec_millis()))
     }
 
     /// Resolves the weighted route cost for `path` and `method_bit`.
@@ -895,21 +917,31 @@ impl CompiledQuota {
     fn route_cost(&self, path: &str, method_bit: u16) -> u64 {
         let Self {
             exact_routes,
+            exact_first_mask,
+            has_root_exact,
             prefix_routes,
+            prefix_first_mask,
+            has_root_prefix,
             default_cost,
             ..
         } = self;
-        if let Some(bucket) = exact_routes.get(path) {
+        if !exact_routes.is_empty()
+            && path_mask_may_match(path, exact_first_mask, *has_root_exact)
+            && let Some(bucket) = exact_routes.get(path)
+        {
             for rule in bucket.iter() {
                 if rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0 {
                     return rule.cost;
                 }
             }
         }
-        if let Some(rule) = prefix_routes.iter().find(|rule: &&CompiledRouteCost| {
-            (rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0)
-                && path_matches_prefix(path, &rule.prefix)
-        }) {
+        if !prefix_routes.is_empty()
+            && path_mask_may_match(path, prefix_first_mask, *has_root_prefix)
+            && let Some(rule) = prefix_routes.iter().find(|rule: &&CompiledRouteCost| {
+                (rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0)
+                    && path_matches_prefix(path, &rule.prefix)
+            })
+        {
             return rule.cost;
         }
         *default_cost
@@ -984,6 +1016,8 @@ impl CompiledQuota {
             plans,
             default_plan_idx,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             include_headers,
             response_bytes_per_unit,
             store,
@@ -992,9 +1026,10 @@ impl CompiledQuota {
         } = self;
         let is_exempt: bool = !exempt_prefixes.is_empty() && {
             let path: &str = ctx.get_request().get_path();
-            exempt_prefixes
-                .iter()
-                .any(|prefix: &String| path_matches_prefix(path, prefix))
+            path_mask_may_match(path, exempt_first_mask, *has_root_exempt)
+                && exempt_prefixes
+                    .iter()
+                    .any(|prefix: &String| path_matches_prefix(path, prefix))
         };
         if is_exempt {
             let default_plan: &CompiledPlan = &plans[*default_plan_idx];
@@ -1071,29 +1106,52 @@ impl CompiledQuota {
             let rem_str: &str = format_u64_uninit(remaining, &mut rem_buf);
             let reset_str: &str = format_u64_uninit(reset_after_secs, &mut reset_buf);
             let resp: &mut Response = ctx.get_mut_response();
-            match outcome {
-                QuotaOutcome::Warned => {
-                    resp.set_headers_batch(&[
-                        (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
-                        (HEADER_X_QUOTA_REMAINING, rem_str),
-                        (HEADER_X_QUOTA_RESET, reset_str),
-                        (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_SOFT),
-                    ]);
+            if resp.get_headers().is_empty() {
+                match outcome {
+                    QuotaOutcome::Warned => {
+                        resp.set_headers_batch(&[
+                            (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
+                            (HEADER_X_QUOTA_REMAINING, rem_str),
+                            (HEADER_X_QUOTA_RESET, reset_str),
+                            (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_SOFT),
+                        ]);
+                    }
+                    QuotaOutcome::OverageAllowed => {
+                        resp.set_headers_batch(&[
+                            (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
+                            (HEADER_X_QUOTA_REMAINING, rem_str),
+                            (HEADER_X_QUOTA_RESET, reset_str),
+                            (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_OVERAGE),
+                        ]);
+                    }
+                    _ => {
+                        resp.set_headers_batch(&[
+                            (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
+                            (HEADER_X_QUOTA_REMAINING, rem_str),
+                            (HEADER_X_QUOTA_RESET, reset_str),
+                        ]);
+                    }
                 }
-                QuotaOutcome::OverageAllowed => {
-                    resp.set_headers_batch(&[
-                        (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
-                        (HEADER_X_QUOTA_REMAINING, rem_str),
-                        (HEADER_X_QUOTA_RESET, reset_str),
-                        (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_OVERAGE),
-                    ]);
-                }
-                _ => {
-                    resp.set_headers_batch(&[
-                        (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
-                        (HEADER_X_QUOTA_REMAINING, rem_str),
-                        (HEADER_X_QUOTA_RESET, reset_str),
-                    ]);
+            } else {
+                upsert_response_header_fast(resp, HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str());
+                upsert_response_header_fast(resp, HEADER_X_QUOTA_REMAINING, rem_str);
+                upsert_response_header_fast(resp, HEADER_X_QUOTA_RESET, reset_str);
+                match outcome {
+                    QuotaOutcome::Warned => {
+                        upsert_response_header_fast(
+                            resp,
+                            HEADER_X_QUOTA_WARNING,
+                            QUOTA_WARNING_SOFT,
+                        );
+                    }
+                    QuotaOutcome::OverageAllowed => {
+                        upsert_response_header_fast(
+                            resp,
+                            HEADER_X_QUOTA_WARNING,
+                            QUOTA_WARNING_OVERAGE,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1289,7 +1347,8 @@ impl QuotaPlugin {
     ///
     /// - `Option<QuotaDecision>` - Recorded quota decision.
     pub fn decision(ctx: &Context) -> Option<QuotaDecision> {
-        ctx.try_get_attribute::<QuotaDecision, &str>(ATTR_QUOTA_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_QUOTA_DECISION_MAP_KEY)
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<QuotaDecision>().cloned())
     }
 
     /// Evaluates quota for `ctx` using the current monotonic clock.

@@ -560,3 +560,93 @@ fn test_etag_simd_matching_edge_cases() {
             .contains_key(ATTR_MAP_KEY_IF_MATCH_REJECT)
     );
 }
+
+#[test]
+fn test_etag_wave15_large_maps_upsert_and_mask_edges() {
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        put_req_header(&mut big_req, &format!("x-h-{i}"), &format!("v-{i}"));
+    }
+    assert!(find_req_header_vals(big_req.get_headers(), "x-h-3").is_some());
+    assert!(find_req_header_vals(big_req.get_headers(), "x-missing").is_none());
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..24usize {
+        big_resp.set_header(format!("x-r-{i}"), format!("v-{i}"));
+    }
+    assert_eq!(
+        find_resp_header_back(big_resp.get_headers(), "x-r-2"),
+        Some("v-2")
+    );
+    assert_eq!(
+        find_resp_header_back(big_resp.get_headers(), "x-missing"),
+        None
+    );
+    upsert_resp_header_fast(&mut big_resp, ETAG, "\"big\"");
+    assert_eq!(
+        find_resp_header_back(big_resp.get_headers(), ETAG),
+        Some("\"big\"")
+    );
+
+    let mut small_resp: Response = Response::default();
+    let _: Option<VecDeque<String>> = small_resp
+        .get_mut_headers()
+        .insert(ETAG.to_owned(), VecDeque::new());
+    upsert_resp_header_fast(&mut small_resp, ETAG, "\"first\"");
+    upsert_resp_header_fast(&mut small_resp, ETAG, "\"second\"");
+    assert_eq!(
+        find_resp_header_back(small_resp.get_headers(), ETAG),
+        Some("\"second\"")
+    );
+
+    let (root_mask, has_root): ([u64; 4], bool) = build_exempt_mask(&["/".to_owned()]);
+    assert!(has_root);
+    assert!(exempt_mask_may_match("/any", &root_mask, has_root));
+    let (mask, no_root): ([u64; 4], bool) = build_exempt_mask(&["/healthz".to_owned()]);
+    assert!(!no_root);
+    assert!(!exempt_mask_may_match("/", &mask, no_root));
+
+    let plugin: EtagPlugin = EtagPlugin::new(
+        EtagConfig::default().with_exempt_prefixes(["/healthz"]),
+        Some(Arc::new(FixedValidator {
+            tag: "\"abc\"".to_owned(),
+        })),
+    );
+    let mut put_req: Request = Request::default();
+    put_req.set_method(Method::Put);
+    put_req.set_path("/api/item".to_owned());
+    put_req_header(&mut put_req, IF_MATCH, "\"abc\"");
+    assert!(plugin.check_if_match(&put_req));
+
+    let mut get_ctx: Context = Context::default();
+    get_ctx.get_mut_request().set_method(Method::Get);
+    get_ctx.get_mut_request().set_path("/api/item".to_owned());
+    get_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"hello");
+    assert!(!plugin.apply_response(&mut get_ctx));
+    get_ctx.get_mut_request().set_path("/h_other".to_owned());
+    assert!(!plugin.apply_response(&mut get_ctx));
+
+    let mut small_other_ctx: Context = Context::default();
+    small_other_ctx.set_attribute("other", 1u8);
+    stash_if_match_reject(&mut small_other_ctx);
+    assert!(
+        small_other_ctx
+            .get_attributes()
+            .contains_key(ATTR_MAP_KEY_IF_MATCH_REJECT)
+    );
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    stash_if_match_reject(&mut big_ctx);
+    stash_if_match_reject(&mut big_ctx);
+    assert!(
+        big_ctx
+            .get_attributes()
+            .contains_key(ATTR_MAP_KEY_IF_MATCH_REJECT)
+    );
+}

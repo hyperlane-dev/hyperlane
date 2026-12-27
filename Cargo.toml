@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.70.0"
+version = "24.71.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -109,6 +109,7 @@ members = [
     "plugin/multipart",
     "plugin/negotiate",
     "plugin/oauth2",
+    "plugin/open_redirect_guard",
     "plugin/openapi",
     "plugin/path_traversal_guard",
     "plugin/permissions_policy",
@@ -151,13 +152,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.70.0" }
-http-type = { path = "type", version = "24.70.0" }
-hyperlane-core = { path = "core", version = "24.70.0" }
-http-request = { path = "request", version = "24.70.0" }
-http-compress = { path = "compress", version = "24.70.0" }
-http-constant = { path = "constant", version = "24.70.0" }
-hyperlane-macros = { path = "macros", version = "24.70.0" }
+hyperlane = { path = ".", version = "24.71.0" }
+http-type = { path = "type", version = "24.71.0" }
+hyperlane-core = { path = "core", version = "24.71.0" }
+http-request = { path = "request", version = "24.71.0" }
+http-compress = { path = "compress", version = "24.71.0" }
+http-constant = { path = "constant", version = "24.71.0" }
+hyperlane-macros = { path = "macros", version = "24.71.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"

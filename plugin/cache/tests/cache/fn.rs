@@ -1319,3 +1319,55 @@ async fn test_cache_wave7_direct_wire_and_if_none_match_304() {
     assert!(wire2.starts_with("HTTP/1.1 304 Not Modified\r\n"));
     assert!(!wire2.contains("x-cache:"));
 }
+
+#[test]
+fn test_cache_wave15_large_maps_simd_and_shard_edges() {
+    let mut small_req: Request = Request::default();
+    set_req_header(&mut small_req, "host", "example.com");
+    assert_eq!(request_header_back(&small_req, "missing"), None);
+
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        set_req_header(&mut big_req, &format!("x-h-{i}"), &format!("v-{i}"));
+    }
+    assert_eq!(request_header_back(&big_req, "x-h-3"), Some("v-3"));
+    assert_eq!(request_header_back(&big_req, "x-missing"), None);
+    assert!(!should_bypass_request_cache(&big_req, true));
+    set_req_header(&mut big_req, CACHE_CONTROL, "no-store");
+    assert!(should_bypass_request_cache(&big_req, false));
+    set_req_header(&mut big_req, COOKIE, "s=1");
+    assert!(should_bypass_request_cache(&big_req, true));
+    set_req_header(&mut big_req, AUTHORIZATION, "Bearer tok");
+    assert!(should_bypass_request_cache(&big_req, true));
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..24usize {
+        big_resp.set_header(format!("x-r-{i}"), format!("v-{i}"));
+    }
+    assert_eq!(response_header_back(&big_resp, "x-r-2"), Some("v-2"));
+    assert_eq!(response_header_back(&big_resp, "x-missing"), None);
+
+    assert!(is_valid_cache_header_value(
+        "0123456789abcdef_valid_header_val"
+    ));
+    assert!(!is_valid_cache_header_value("01234\r56789abcdef_simd_ctl"));
+    assert!(!is_valid_cache_header_value("0123456789abcdef\r\nevil"));
+    assert!(!is_valid_cache_header_value("0123456789abcdef\x7fevil"));
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    assert!(take_cache_key(&mut big_ctx).is_none());
+    put_cache_key(&mut big_ctx, Cow::Borrowed("/big"));
+    assert_eq!(take_cache_key(&mut big_ctx).as_deref(), Some("/big"));
+
+    let cache: ShardedMemoryCache = ShardedMemoryCache::default();
+    let val: CachedValue = CachedValue::bytes(b"ok".to_vec());
+    let keys: Vec<String> = find_keys_in_shard(0, 6, "w15");
+    for key in &keys {
+        cache.put_sync(key.clone(), val.clone(), 60_000);
+    }
+    assert!(cache.get_sync(&keys[5]).is_some());
+    assert!(cache.get_sync("missing-key").is_none());
+}

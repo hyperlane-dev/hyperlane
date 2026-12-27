@@ -17,10 +17,11 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
     if headers.is_empty() {
         return None;
     }
-    if headers.len() == 1 {
-        let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
-        if key.as_str() == lower_key {
-            return vals.back().map(String::as_str);
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (key, vals) in headers.iter() {
+            if key.as_str() == lower_key {
+                return vals.back().map(String::as_str);
+            }
         }
         return None;
     }
@@ -49,11 +50,13 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
-            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get_mut(map_key)
 }
@@ -77,13 +80,60 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter()
-            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == map_key)
-            .map(|(_, slot): (&String, &ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get(map_key)
+}
+
+/// Builds a 256-bit first-segment byte prefilter mask and root flag over exempt path strings.
+///
+/// # Arguments
+///
+/// - `&[String]` - Configured exempt paths.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_exempt)`.
+pub(crate) fn build_exempt_mask(paths: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for path in paths {
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit exempt-path first-segment prefilter mask.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `bool` - Whether a root `"/"` entry is configured.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match a configured exempt path.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn exempt_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
 }
 
 /// Converts eight 32-bit big-endian SHA-256 state words into a 32-byte digest.
@@ -1102,6 +1152,58 @@ pub(crate) fn parse_json_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&[u8],
     let start: usize = pos + 1;
     let mut cur: usize = start;
     let len: usize = bytes.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE);
+        let vbs: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH);
+        let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
+        let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
+        while cur + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(cur));
+            let stop_qb: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs));
+            let stop_ctl: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vcgeq_u8(chunk, vdel));
+            let stop: uint8x16_t = vorrq_u8(stop_qb, stop_ctl);
+            if vmaxvq_u8(stop) == 0 {
+                cur += 16;
+                continue;
+            }
+            let nibbles: u64 = vget_lane_u64(
+                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(stop), 4)),
+                0,
+            );
+            let hit: usize = cur + ((nibbles.trailing_zeros() as usize) >> 2);
+            if *ptr.add(hit) == ASCII_QUOTE {
+                return Some((&bytes[start..hit], hit + 1));
+            }
+            return None;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE as i8);
+        let vbs: __m128i = _mm_set1_epi8(ASCII_BACKSLASH as i8);
+        let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
+        let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
+        while cur + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(cur).cast::<__m128i>());
+            let stop_qb: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vbs));
+            let stop_ctl: __m128i =
+                _mm_or_si128(_mm_cmplt_epi8(chunk, vspace), _mm_cmpeq_epi8(chunk, vdel));
+            let mask: i32 = _mm_movemask_epi8(_mm_or_si128(stop_qb, stop_ctl));
+            if mask == 0 {
+                cur += 16;
+                continue;
+            }
+            let hit: usize = cur + (mask.trailing_zeros() as usize);
+            if *ptr.add(hit) == ASCII_QUOTE {
+                return Some((&bytes[start..hit], hit + 1));
+            }
+            return None;
+        }
+    }
     while cur < len {
         let b: u8 = bytes[cur];
         if b == ASCII_QUOTE {
@@ -1409,9 +1511,58 @@ pub(crate) fn encode_hs256_header_b64(default_kid: Option<&str>) -> String {
 #[inline]
 pub(crate) fn write_json_str_fast(buf: &mut StackJsonBuf, s: &str) -> Result<(), AuthError> {
     let bytes: &[u8] = s.as_bytes();
-    let needs_escape: bool = bytes
-        .iter()
-        .any(|&b: &u8| b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH);
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    let mut needs_escape: bool = false;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
+        let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE);
+        let vbs: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let bad: uint8x16_t = vorrq_u8(
+                vcltq_u8(chunk, vspace),
+                vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs)),
+            );
+            if vmaxvq_u8(bad) != 0 {
+                needs_escape = true;
+                break;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vzero: __m128i = _mm_set1_epi8(0);
+        let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
+        let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE as i8);
+        let vbs: __m128i = _mm_set1_epi8(ASCII_BACKSLASH as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let low_ctl: __m128i =
+                _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+            let bad: __m128i = _mm_or_si128(
+                low_ctl,
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vbs)),
+            );
+            if _mm_movemask_epi8(bad) != 0 {
+                needs_escape = true;
+                break;
+            }
+            idx += 16;
+        }
+    }
+    while !needs_escape && idx < len {
+        let b: u8 = bytes[idx];
+        if b < ASCII_SPACE || b == ASCII_QUOTE || b == ASCII_BACKSLASH {
+            needs_escape = true;
+            break;
+        }
+        idx += 1;
+    }
     if !needs_escape {
         buf.push_byte(ASCII_QUOTE);
         buf.push_slice(bytes);

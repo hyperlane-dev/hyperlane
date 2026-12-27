@@ -72,3 +72,18 @@ pub(crate) const MIN_DECREASE_PERCENT: usize = 1;
 
 /// Maximum adaptive decrease percentage.
 pub(crate) const MAX_DECREASE_PERCENT: usize = 99;
+
+/// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Two-digit ASCII decimal lookup pairs for zero-allocation stack integer formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";

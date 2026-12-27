@@ -63,6 +63,25 @@ pub(crate) struct CsrfRejectPending;
 /// Zero-sized context marker noting that the request already had a valid CSRF cookie.
 pub(crate) struct CsrfCookieValidMarker;
 
+/// Single-pass extracted request headers consumed during mutating CSRF evaluation.
+#[derive(Default)]
+pub(crate) struct CsrfRequestHeaders<'a> {
+    /// Trimmed `Origin` header value, if present and non-empty.
+    pub(crate) origin: Option<&'a str>,
+    /// Raw `Sec-Fetch-Site` header value, if present.
+    pub(crate) sec_fetch_site: Option<&'a str>,
+    /// Raw `Referer` header value, if present.
+    pub(crate) referer: Option<&'a str>,
+    /// Raw `Host` header value, if present.
+    pub(crate) host: Option<&'a str>,
+    /// Raw `Cookie` header value, if present.
+    pub(crate) cookie: Option<&'a str>,
+    /// Raw configured CSRF token header value, if present.
+    pub(crate) token_header: Option<&'a str>,
+    /// Raw `Content-Type` header value, if present.
+    pub(crate) content_type: Option<&'a str>,
+}
+
 /// Configuration for [`CsrfPlugin`].
 #[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct CsrfConfig {
@@ -137,6 +156,10 @@ pub struct CsrfPlugin {
     pub(crate) trusted_origins_set: HashSetXxHash3_64<String>,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Arc<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` exempt prefix is configured.
+    pub(crate) has_root_exempt: bool,
     /// Lowercased CSRF request header name for `O(1)` lookup.
     pub(crate) header_lower: String,
     /// Pre-validated RFC 6265 validity of the configured cookie name.

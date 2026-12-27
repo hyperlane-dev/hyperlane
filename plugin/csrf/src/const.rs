@@ -118,6 +118,9 @@ pub(crate) const METHOD_BIT_CONNECT: u16 = 1 << 8;
 /// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
 pub(crate) const CSRF_METRIC_STRIPES: usize = 32;
 
+/// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Stack buffer capacity for lowercasing origin/header names without heap allocation.
 pub(crate) const STACK_LOWER_CAP: usize = 256;
 

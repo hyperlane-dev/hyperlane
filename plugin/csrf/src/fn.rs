@@ -706,7 +706,19 @@ pub(crate) fn get_request_header_back_ref<'a>(
     request: &'a Request,
     lower_name: &str,
 ) -> Option<&'a str> {
-    if let Some(values) = request.get_headers().get(lower_name) {
+    let headers: &'a RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str().eq_ignore_ascii_case(lower_name) {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    if let Some(values) = headers.get(lower_name) {
         return values.back().map(String::as_str);
     }
     if lower_name.len() <= STACK_HEADER_NAME_LEN
@@ -720,13 +732,177 @@ pub(crate) fn get_request_header_back_ref<'a>(
             }
             from_utf8_unchecked(from_raw_parts(dst.cast_const(), lower_name.len()))
         };
-        return request
-            .get_headers()
+        return headers
             .get(lower)
             .and_then(|values: &VecDeque<String>| values.back())
             .map(String::as_str);
     }
     None
+}
+
+/// Extracts all CSRF-relevant request headers in a single pass on small maps, eliminating repeated hashing.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Pre-lowercased configured CSRF header name.
+///
+/// # Returns
+///
+/// - `CsrfRequestHeaders<'a>` - Borrowed CSRF request header values.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_csrf_request_headers<'a>(
+    request: &'a Request,
+    token_header_lower: &str,
+) -> CsrfRequestHeaders<'a> {
+    let headers: &'a RequestHeaders = request.get_headers();
+    let mut out: CsrfRequestHeaders<'a> = CsrfRequestHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            let name: &str = k.as_str();
+            let Some(val) = vals.back().map(String::as_str) else {
+                continue;
+            };
+            if name == ORIGIN {
+                let trimmed: &str = val.trim();
+                if !trimmed.is_empty() {
+                    out.origin = Some(trimmed);
+                }
+            } else if name == SEC_FETCH_SITE {
+                out.sec_fetch_site = Some(val);
+            } else if name == REFERER {
+                out.referer = Some(val);
+            } else if name == HOST {
+                out.host = Some(val);
+            } else if name == COOKIE {
+                out.cookie = Some(val);
+            } else if name == token_header_lower {
+                out.token_header = Some(val);
+            } else if name == CONTENT_TYPE {
+                out.content_type = Some(val);
+            }
+        }
+        return out;
+    }
+    out.origin = get_request_header_back_ref(request, ORIGIN)
+        .map(str::trim)
+        .filter(|v: &&str| !v.is_empty());
+    out.sec_fetch_site = get_request_header_back_ref(request, SEC_FETCH_SITE);
+    out.referer = get_request_header_back_ref(request, REFERER);
+    out.host = get_request_header_back_ref(request, HOST);
+    out.cookie = get_request_header_back_ref(request, COOKIE);
+    out.token_header = get_request_header_back_ref(request, token_header_lower);
+    out.content_type = get_request_header_back_ref(request, CONTENT_TYPE);
+    out
+}
+
+/// Builds a 256-bit first-segment byte prefilter mask and root flag over normalized exempt prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized exempt prefixes.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_exempt)`.
+pub(crate) fn build_exempt_mask(prefixes: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit exempt-prefix prefilter mask.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit mask over byte 1 of non-root exempt prefixes.
+/// - `bool` - Whether a root `"/"` prefix is configured.
+///
+/// # Returns
+///
+/// - `bool` - `true` when full prefix matching must run.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn exempt_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Borrows a mutable attribute slot from `attrs`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
+/// Borrows an immutable attribute slot from `attrs`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Request context attributes.
+/// - `&str` - Attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute slot reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(key)
 }
 
 /// Extracts the `scheme://authority` origin prefix from a `Referer` header without heap allocation.
@@ -997,7 +1173,7 @@ pub(crate) fn take_csrf_reject_pending(ctx: &mut Context) -> bool {
 /// - `&mut Context` - Incoming request context.
 #[inline(always)]
 pub(crate) fn mark_csrf_cookie_valid(ctx: &mut Context) {
-    if ctx.get_attributes().contains_key(ATTR_CSRF_COOKIE_VALID) {
+    if find_attr_ref(ctx.get_attributes(), ATTR_CSRF_COOKIE_VALID).is_some() {
         return;
     }
     let marker: ArcAnySendSync =
@@ -1018,5 +1194,5 @@ pub(crate) fn mark_csrf_cookie_valid(ctx: &mut Context) {
 /// - `bool` - `true` when a valid CSRF cookie was already observed on the request.
 #[inline(always)]
 pub(crate) fn has_csrf_cookie_valid(ctx: &Context) -> bool {
-    ctx.get_attributes().contains_key(ATTR_CSRF_COOKIE_VALID)
+    find_attr_ref(ctx.get_attributes(), ATTR_CSRF_COOKIE_VALID).is_some()
 }

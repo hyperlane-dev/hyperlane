@@ -518,10 +518,12 @@ impl LoadShedEngineInner {
         let Self {
             exempt_small,
             exempt_set,
+            exempt_first_mask,
+            has_root_exempt,
             has_exempt_paths,
             ..
         } = self;
-        if !*has_exempt_paths {
+        if !*has_exempt_paths || !path_mask_may_match(path, exempt_first_mask, *has_root_exempt) {
             return false;
         }
         if let Some(set) = exempt_set {
@@ -548,22 +550,25 @@ impl LoadShedEngineInner {
             config,
             priority_header_lower,
             route_rules,
+            route_first_mask,
+            has_root_route,
             has_route_rules,
             ..
         } = self;
         if *has_route_rules {
             let path: &str = request.get_path().as_str();
-            for rule in route_rules.iter() {
-                if prefix_matches(path, rule.prefix.as_str()) {
-                    return rule.priority;
+            if path_mask_may_match(path, route_first_mask, *has_root_route) {
+                for rule in route_rules.iter() {
+                    if prefix_matches(path, rule.prefix.as_str()) {
+                        return rule.priority;
+                    }
                 }
             }
         }
         if config.get_honor_priority_header()
-            && !request.get_headers().is_empty()
-            && let Some(values) = request.get_headers().get(priority_header_lower.as_str())
-            && let Some(first) = values.front()
-            && let Some(parsed) = LoadPriority::from_header_value(first.as_str())
+            && let Some(first) =
+                find_req_header_front(request.get_headers(), priority_header_lower.as_str())
+            && let Some(parsed) = LoadPriority::from_header_value(first)
         {
             return parsed;
         }
@@ -816,6 +821,12 @@ impl LoadShedEngine {
         route_rules.sort_by(|a: &CompiledPriorityRule, b: &CompiledPriorityRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let route_refs: Vec<&str> = route_rules
+            .iter()
+            .map(|r: &CompiledPriorityRule| r.prefix.as_str())
+            .collect();
+        let (route_first_mask, has_root_route): ([u64; 4], bool) =
+            build_path_first_mask(&route_refs);
         let exempt_clean: Vec<String> = config
             .get_exempt_paths()
             .iter()
@@ -823,6 +834,9 @@ impl LoadShedEngine {
             .filter(|p: &String| !p.is_empty())
             .collect();
         let has_exempt_paths: bool = !exempt_clean.is_empty();
+        let exempt_refs: Vec<&str> = exempt_clean.iter().map(String::as_str).collect();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_path_first_mask(&exempt_refs);
         let has_route_rules: bool = !route_rules.is_empty();
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_clean.len() > EXEMPT_HASH_THRESHOLD {
@@ -846,8 +860,12 @@ impl LoadShedEngine {
                 interval_us,
                 priority_header_lower,
                 route_rules: route_rules.into_boxed_slice(),
+                route_first_mask,
+                has_root_route,
                 exempt_small,
                 exempt_set,
+                exempt_first_mask,
+                has_root_exempt,
                 prebuilt_reject_wire,
                 prebuilt_reject_head_wire,
                 retry_after_header,
@@ -1114,7 +1132,7 @@ impl LoadShedEngine {
         let Self { inner } = self;
         let is_dropping: bool = inner.codel.drop_state.dropping.load(Ordering::Acquire);
         let priority: LoadPriority = if let Some(slot) =
-            ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+            find_attr_mut(ctx.get_mut_attributes(), ATTR_LOAD_SHED_TICKET)
             && let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
             && existing.active

@@ -544,6 +544,7 @@ jobs:
             "hyperlane-plugin-multipart"
             "hyperlane-plugin-negotiate"
             "hyperlane-plugin-oauth2"
+            "hyperlane-plugin-open-redirect-guard"
             "hyperlane-plugin-openapi"
             "hyperlane-plugin-path-traversal-guard"
             "hyperlane-plugin-permissions-policy"

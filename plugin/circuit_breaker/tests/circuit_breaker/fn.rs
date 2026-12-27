@@ -579,3 +579,30 @@ fn test_circuit_breaker_multithreaded_striped_window_aggregation() {
         .set_status_code(HttpStatus::Ok.code());
     catch_all_eng.try_handle_response_sync(&mut ctx_probe);
 }
+
+#[test]
+fn test_circuit_breaker_wave15_mask_and_large_attr_edges() {
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    assert!(take_rejected_slot(&mut big_ctx).is_none());
+    stash_rejected_slot(&mut big_ctx, 2);
+    assert_eq!(take_rejected_slot(&mut big_ctx), Some(2));
+
+    let eng_empty: CircuitBreakerEngine =
+        CircuitBreakerEngine::new(CircuitBreakerConfig::default());
+    assert!(eng_empty.match_slot("/any").is_none());
+
+    let eng_dups: CircuitBreakerEngine = CircuitBreakerEngine::new(
+        CircuitBreakerConfig::default()
+            .with_rule(BreakerRule::new("/payments"))
+            .with_rule(BreakerRule::new("x"))
+            .with_rule(BreakerRule::new("/"))
+            .with_rule(BreakerRule::new("/")),
+    );
+    assert_eq!(eng_dups.match_slot("/payments/1"), Some(0));
+    assert!(eng_dups.match_slot("/").is_some());
+    assert!(eng_dups.match_slot("/other").is_some());
+    assert!(eng_dups.match_slot("/p_miss").is_some());
+}

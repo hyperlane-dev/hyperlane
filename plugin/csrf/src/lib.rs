@@ -41,7 +41,7 @@ use std::arch::x86_64::{
 };
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
     slice::from_raw_parts,
@@ -59,8 +59,8 @@ use {
         ArcAnySendSync, CONTENT_TYPE, COOKIE, COOKIE_DOMAIN, COOKIE_HTTP_ONLY, COOKIE_MAX_AGE,
         COOKIE_PATH, COOKIE_SAME_SITE, COOKIE_SAME_SITE_LAX, COOKIE_SAME_SITE_NONE,
         COOKIE_SAME_SITE_STRICT, COOKIE_SECURE, Context, HOST, HashSetXxHash3_64,
-        HashSetXxHash3_64Factory, HttpStatus, Method, ORIGIN, REFERER, Request, ResponseError,
-        SEC_FETCH_SITE, SET_COOKIE, ServerHook, Status, Stream,
+        HashSetXxHash3_64Factory, HttpStatus, Method, ORIGIN, REFERER, Request, RequestHeaders,
+        ResponseError, SEC_FETCH_SITE, SET_COOKIE, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

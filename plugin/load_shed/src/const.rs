@@ -105,3 +105,6 @@ pub(crate) const STATE_LABEL_NORMAL: &str = "normal";
 
 /// Header value emitted in `X-Load-Shed-State` when CoDel is actively dropping.
 pub(crate) const STATE_LABEL_DROPPING: &str = "dropping";
+
+/// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;

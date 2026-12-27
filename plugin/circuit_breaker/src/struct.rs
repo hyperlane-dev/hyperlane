@@ -171,6 +171,12 @@ pub struct CircuitBreakerEngine {
     pub(crate) breakers: Arc<[CompiledBreaker]>,
     /// Fast flag set when the engine contains a single `"/"` catch-all breaker at slot `0`.
     pub(crate) single_catch_all: bool,
+    /// 256-bit prefilter mask over byte 1 of all non-root prefixes.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Number of leading non-root prefix breakers in `breakers`.
+    pub(crate) non_root_count: usize,
+    /// Index of the first `"/"` catch-all breaker, if configured.
+    pub(crate) catch_all_slot: Option<usize>,
 }
 
 /// Process-wide [`CircuitBreakerPlugin`] singleton holding a [`CircuitBreakerEngine`].

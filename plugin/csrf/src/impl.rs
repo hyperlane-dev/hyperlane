@@ -510,6 +510,8 @@ impl CsrfPlugin {
             .collect();
         exempt_prefixes.sort();
         exempt_prefixes.dedup();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_exempt_mask(&exempt_prefixes);
         let header_lower: String = config.get_header_name().trim().to_ascii_lowercase();
         let cookie_name_valid: bool = is_valid_cookie_name(config.get_cookie_name());
         let mut set_cookie_suffix: String = String::new();
@@ -558,6 +560,8 @@ impl CsrfPlugin {
             safe_methods_mask,
             trusted_origins_set,
             exempt_prefixes: Arc::from(exempt_prefixes),
+            exempt_first_mask,
+            has_root_exempt,
             header_lower,
             cookie_name_valid,
             set_cookie_suffix,
@@ -904,7 +908,7 @@ impl CsrfPlugin {
             CsrfOutcome::BlockedMismatch => 5,
         };
         let value: ArcAnySendSync = Arc::clone(&table[idx]);
-        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_CSRF_OUTCOME) {
+        if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_CSRF_OUTCOME) {
             *slot = value;
             return;
         }
@@ -924,31 +928,28 @@ impl CsrfPlugin {
     /// - `Option<CsrfOutcome>` - Recorded evaluation outcome, if any.
     #[inline]
     pub fn get_outcome(ctx: &Context) -> Option<CsrfOutcome> {
-        ctx.get_attributes()
-            .get(ATTR_CSRF_OUTCOME)
+        find_attr_ref(ctx.get_attributes(), ATTR_CSRF_OUTCOME)
             .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<CsrfOutcome>().copied())
     }
 
-    /// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Referer` headers in `O(1)`.
+    /// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Referer` headers in `O(1)` from pre-scanned headers.
     ///
     /// # Arguments
     ///
-    /// - `&Request` - Incoming HTTP request.
+    /// - `&CsrfRequestHeaders<'_>` - Single-pass extracted request headers.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when origin checks pass; `false` when the request must be blocked with `BlockedOrigin`.
-    fn verify_origin_and_fetch_metadata(&self, request: &Request) -> bool {
+    fn verify_origin_and_fetch_metadata(&self, headers: &CsrfRequestHeaders<'_>) -> bool {
         let Self {
             config,
             trusted_origins_set,
             ..
         } = self;
-        let origin_header: Option<&str> = get_request_header_back_ref(request, ORIGIN)
-            .map(str::trim)
-            .filter(|v: &&str| !v.is_empty());
+        let origin_header: Option<&str> = headers.origin;
         if config.get_check_fetch_metadata()
-            && let Some(site) = get_request_header_back_ref(request, SEC_FETCH_SITE)
+            && let Some(site) = headers.sec_fetch_site
         {
             let site_trimmed: &str = site.trim();
             if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_ORIGIN)
@@ -973,8 +974,7 @@ impl CsrfPlugin {
         if config.get_check_origin() {
             let candidate_origin: Option<&str> = match origin_header {
                 Some(origin) => Some(origin),
-                None => get_request_header_back_ref(request, REFERER)
-                    .and_then(extract_origin_from_referer),
+                None => headers.referer.and_then(extract_origin_from_referer),
             };
             if let Some(origin) = candidate_origin {
                 if origin.eq_ignore_ascii_case(NULL_ORIGIN) {
@@ -985,7 +985,8 @@ impl CsrfPlugin {
                         return false;
                     }
                 } else {
-                    let host_ok: bool = get_request_header_back_ref(request, HOST)
+                    let host_ok: bool = headers
+                        .host
                         .is_some_and(|host: &str| origin_matches_host(origin, host));
                     if !host_ok {
                         return false;
@@ -1049,6 +1050,8 @@ impl CsrfPlugin {
             config,
             safe_methods_mask,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             header_lower,
             cookie_name_valid,
             ..
@@ -1056,13 +1059,17 @@ impl CsrfPlugin {
         if (*safe_methods_mask & method_bit(request.get_method())) != 0 {
             return CsrfOutcome::AllowSafe;
         }
-        if !exempt_prefixes.is_empty() && is_path_exempt(request.get_path(), exempt_prefixes) {
+        if !exempt_prefixes.is_empty()
+            && exempt_mask_may_match(request.get_path(), exempt_first_mask, *has_root_exempt)
+            && is_path_exempt(request.get_path(), exempt_prefixes)
+        {
             return CsrfOutcome::AllowExempt;
         }
-        if !self.verify_origin_and_fetch_metadata(request) {
+        let headers: CsrfRequestHeaders<'_> = extract_csrf_request_headers(request, header_lower);
+        if !self.verify_origin_and_fetch_metadata(&headers) {
             return CsrfOutcome::BlockedOrigin;
         }
-        let Some(raw_cookie) = get_request_header_back_ref(request, COOKIE) else {
+        let Some(raw_cookie) = headers.cookie else {
             return CsrfOutcome::BlockedMissing;
         };
         let Some(cookie_token) =
@@ -1070,14 +1077,15 @@ impl CsrfPlugin {
         else {
             return CsrfOutcome::BlockedMissing;
         };
-        let submitted_token: Option<&str> = get_request_header_back_ref(request, header_lower)
+        let submitted_token: Option<&str> = headers
+            .token_header
             .map(str::trim)
             .filter(|v: &&str| !v.is_empty())
             .or_else(|| {
                 if !config.get_check_form_body() {
                     return None;
                 }
-                let ct: &str = get_request_header_back_ref(request, CONTENT_TYPE)?;
+                let ct: &str = headers.content_type?;
                 if !is_form_urlencoded_content_type(ct) {
                     return None;
                 }
