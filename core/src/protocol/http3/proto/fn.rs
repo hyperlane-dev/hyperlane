@@ -909,7 +909,13 @@ pub(super) fn copy_into_recv_slab_ring(
         }
     }
     let slab: &mut BytesMut = &mut slabs[*active_idx];
-    slab.extend_from_slice(src);
+    slab.clear();
+    let dst: *mut u8 = slab.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: `slab` was cleared and guaranteed to have `capacity() >= need == src.len()`.
+    unsafe {
+        ptr::copy_nonoverlapping(src.as_ptr(), dst, need);
+        slab.set_len(need);
+    }
     slab.split()
 }
 
