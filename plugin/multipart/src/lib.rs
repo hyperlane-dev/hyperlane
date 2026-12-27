@@ -31,10 +31,11 @@ use std::arch::x86_64::{
 };
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
+    ptr::{copy_nonoverlapping, read_unaligned},
     slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
     sync::{Arc, OnceLock},
@@ -42,8 +43,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError,
-        ServerHook, Status, Stream,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders, Response,
+        ResponseError, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

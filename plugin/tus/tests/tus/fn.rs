@@ -1149,3 +1149,123 @@ async fn tus_disabled_extensions_monitor_kill_switch_http2_and_plugin_global() {
         Status::Reject
     );
 }
+
+#[tokio::test]
+async fn tus_wave17_headers_base64_format_and_expiry_coverage() {
+    let mut stack: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+    assert_eq!(format_usize_stack(5_000_000_000, &mut stack), "5000000000");
+    assert_eq!(decode_base64("!!=="), None);
+
+    let empty_hdrs: RequestHeaders = RequestHeaders::default();
+    let post_empty: TusPostHeaders<'_> = extract_post_headers(&empty_hdrs);
+    assert!(post_empty.tus_resumable.is_none());
+    let patch_empty: TusPatchHeaders<'_> = extract_patch_headers(&empty_hdrs);
+    assert!(patch_empty.tus_resumable.is_none());
+
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    small_hdrs.insert("x-empty-val".to_owned(), VecDeque::new());
+    small_hdrs.insert("x-12-chars-a".to_owned(), VecDeque::from(["v".to_owned()]));
+    small_hdrs.insert("x-13-chars-aa".to_owned(), VecDeque::from(["v".to_owned()]));
+    small_hdrs.insert(
+        "x-15-chars-aaaa".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    small_hdrs.insert(
+        "x-19-chars-aaaaaaaa".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    assert_eq!(get_request_header(&small_hdrs, HEADER_TUS_RESUMABLE), None);
+    let post_miss: TusPostHeaders<'_> = extract_post_headers(&small_hdrs);
+    assert!(post_miss.content_type.is_none());
+    let patch_miss: TusPatchHeaders<'_> = extract_patch_headers(&small_hdrs);
+    assert!(patch_miss.content_type.is_none());
+
+    let mut large_hdrs: RequestHeaders = RequestHeaders::default();
+    for idx in 0..24usize {
+        large_hdrs.insert(
+            format!("x-extra-{idx}"),
+            VecDeque::from([format!("v-{idx}")]),
+        );
+    }
+    assert_eq!(get_request_header(&large_hdrs, HEADER_TUS_RESUMABLE), None);
+    large_hdrs.insert(
+        "Tus-Resumable".to_owned(),
+        VecDeque::from(["1.0.0".to_owned()]),
+    );
+    large_hdrs.insert("x-13-chars-bb".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(
+        get_request_header(&large_hdrs, HEADER_TUS_RESUMABLE),
+        Some("1.0.0")
+    );
+    large_hdrs.insert(
+        HEADER_UPLOAD_LENGTH.to_owned(),
+        VecDeque::from(["42".to_owned()]),
+    );
+    assert_eq!(
+        get_request_header(&large_hdrs, HEADER_UPLOAD_LENGTH),
+        Some("42")
+    );
+    assert_eq!(get_request_header(&large_hdrs, "x-nonmatch-13"), None);
+
+    let mut ttl_cfg: TusConfig = TusConfig::default();
+    ttl_cfg.set_upload_ttl_secs(3600);
+    let engine: TusEngine = TusEngine::compile(ttl_cfg).unwrap();
+    let shard: &TusSessionShard = &engine.inner.shards[0];
+    let now: u64 = current_unix_secs();
+    {
+        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, TusUploadSession>> =
+            shard.sessions.write().unwrap();
+        map.insert(
+            "keep-none".to_owned(),
+            TusUploadSession {
+                length: Some(10),
+                metadata: String::new(),
+                metadata_pairs: Vec::new(),
+                expires_at_secs: None,
+                data: Vec::new(),
+            },
+        );
+        map.insert(
+            "keep-far".to_owned(),
+            TusUploadSession {
+                length: Some(10),
+                metadata: String::new(),
+                metadata_pairs: Vec::new(),
+                expires_at_secs: Some(now + 5000),
+                data: Vec::new(),
+            },
+        );
+        map.insert(
+            "keep-near".to_owned(),
+            TusUploadSession {
+                length: Some(10),
+                metadata: String::new(),
+                metadata_pairs: Vec::new(),
+                expires_at_secs: Some(now + 1000),
+                data: Vec::new(),
+            },
+        );
+        map.insert(
+            "keep-farther".to_owned(),
+            TusUploadSession {
+                length: Some(10),
+                metadata: String::new(),
+                metadata_pairs: Vec::new(),
+                expires_at_secs: Some(now + 9000),
+                data: Vec::new(),
+            },
+        );
+    }
+    assert_eq!(engine.sweep_expired(), 0);
+    for s in engine.inner.shards.iter() {
+        s.min_expiry_secs.store(0, Ordering::Relaxed);
+    }
+    let mut create_ctx: Context = make_ctx(
+        Method::Post,
+        "/files",
+        &[("tus-resumable", "1.0.0"), ("upload-length", "4")],
+        &[],
+    );
+    let (_, w201): (Status, String) = run_engine_wire(&engine, &mut create_ctx).await;
+    assert!(w201.contains("201 Created"));
+}

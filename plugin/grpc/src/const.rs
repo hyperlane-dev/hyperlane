@@ -37,6 +37,27 @@ pub(crate) const GZIP_MIN_LEN: usize = 18;
 /// Maximum registered method count scanned linearly in [`GrpcRouter`] before hashing.
 pub(crate) const GRPC_SMALL_METHODS_LIMIT: usize = 4;
 
+/// Small-map linear scan capacity threshold avoiding hashing on compact HTTP request header maps.
+pub(crate) const GRPC_SMALL_HEADER_MAP_CAP: usize = 16;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const GRPC_RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`GRPC_RECIP_DIV100_MUL`] multiplication.
+pub(crate) const GRPC_RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const GRPC_FAST_DIV100_MAX: usize = u32::MAX as usize;
+
+/// Gzip encoding header token (`"gzip"`).
+pub(crate) const GRPC_ENC_GZIP: &str = "gzip";
+
+/// Brotli encoding header token (`"br"`).
+pub(crate) const GRPC_ENC_BR: &str = "br";
+
+/// Deflate encoding header token (`"deflate"`).
+pub(crate) const GRPC_ENC_DEFLATE: &str = "deflate";
+
 /// Two-digit ASCII decimal lookup pairs for `00..=99`.
 pub(crate) const GRPC_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

@@ -175,6 +175,40 @@ pub(crate) struct TusUploadSession {
 pub(crate) struct TusSessionShard {
     /// Fine-grained reader/writer map of upload ID to session state.
     pub(crate) sessions: RwLock<HashMapXxHash3_64<String, TusUploadSession>>,
+    /// Earliest expiration UNIX timestamp among sessions in this shard (`u64::MAX` when none), enabling O(1) sweep bypass.
+    pub(crate) min_expiry_secs: AtomicU64,
+}
+
+/// Extracted single-pass headers for a TUS `POST` creation request.
+#[derive(Default)]
+pub(crate) struct TusPostHeaders<'a> {
+    /// `Tus-Resumable` header value.
+    pub(crate) tus_resumable: Option<&'a str>,
+    /// `Upload-Length` header value.
+    pub(crate) upload_length: Option<&'a str>,
+    /// `Upload-Defer-Length` header value.
+    pub(crate) upload_defer_length: Option<&'a str>,
+    /// `Upload-Metadata` header value.
+    pub(crate) upload_metadata: Option<&'a str>,
+    /// `Content-Type` header value.
+    pub(crate) content_type: Option<&'a str>,
+    /// `Upload-Checksum` header value.
+    pub(crate) upload_checksum: Option<&'a str>,
+}
+
+/// Extracted single-pass headers for a TUS `PATCH` chunk request.
+#[derive(Default)]
+pub(crate) struct TusPatchHeaders<'a> {
+    /// `Tus-Resumable` header value.
+    pub(crate) tus_resumable: Option<&'a str>,
+    /// `Content-Type` header value.
+    pub(crate) content_type: Option<&'a str>,
+    /// `Upload-Offset` header value.
+    pub(crate) upload_offset: Option<&'a str>,
+    /// `Upload-Length` header value.
+    pub(crate) upload_length: Option<&'a str>,
+    /// `Upload-Checksum` header value.
+    pub(crate) upload_checksum: Option<&'a str>,
 }
 
 /// Cache-line-aligned atomic telemetry stripe eliminating false sharing across worker threads.

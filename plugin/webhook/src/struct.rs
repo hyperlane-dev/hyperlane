@@ -126,6 +126,17 @@ pub(crate) struct ReplayShard {
     pub(crate) map: Mutex<ReplayShardMap>,
 }
 
+/// Extracted single-pass webhook headers (`signature`, optional `timestamp`, optional `id`).
+#[derive(Default)]
+pub(crate) struct ExtractedWebhookHeaders<'a> {
+    /// Raw signature header value.
+    pub(crate) signature: Option<&'a str>,
+    /// Raw separate timestamp header value, if configured and present.
+    pub(crate) timestamp: Option<&'a str>,
+    /// Raw delivery ID header value, if configured and present.
+    pub(crate) delivery_id: Option<&'a str>,
+}
+
 /// Precompiled endpoint entry ready for hot-path verification.
 #[derive(Clone)]
 pub(crate) struct CompiledEndpoint {
@@ -179,8 +190,10 @@ pub struct WebhookVerifier {
     pub(crate) endpoints: Arc<[CompiledEndpoint]>,
     /// Minimum normalized prefix length across all non-root endpoints.
     pub(crate) min_prefix_len: usize,
-    /// 256-bit prefilter mask over byte index 1 of configured non-root endpoint prefixes.
+    /// 256-bit prefilter mask over byte index 1 (or mixed bytes 1 and 2 when `min_prefix_len >= 3`) of configured non-root endpoint prefixes.
     pub(crate) prefix_byte1_mask: [u64; 4],
+    /// Whether `prefix_byte1_mask` mixes bytes 1 and 2 (`min_prefix_len >= 3`).
+    pub(crate) prefix_uses_two_bytes: bool,
     /// Whether any configured endpoint matches `"/"`.
     pub(crate) has_root_prefix: bool,
     /// 64-shard bounded replay-nonce cache.

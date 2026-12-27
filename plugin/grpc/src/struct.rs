@@ -42,6 +42,17 @@ pub struct GrpcRouter {
     pub(crate) interceptors: Vec<Arc<dyn GrpcInterceptor>>,
 }
 
+/// Extracted single-pass gRPC request headers.
+#[derive(Default)]
+pub(crate) struct GrpcRequestHeaders<'a> {
+    /// Borrowed `content-type` header value.
+    pub(crate) content_type: Option<&'a str>,
+    /// Borrowed `grpc-encoding` header value.
+    pub(crate) grpc_encoding: Option<&'a str>,
+    /// Borrowed `grpc-timeout` header value.
+    pub(crate) grpc_timeout: Option<&'a str>,
+}
+
 /// Process-wide [`GrpcPlugin`] registry holding [`GrpcConfig`] and [`GrpcRouter`].
 #[derive(Clone)]
 pub struct GrpcPlugin {

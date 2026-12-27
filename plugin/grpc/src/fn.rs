@@ -12,13 +12,73 @@ use super::*;
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    if req.get_headers().is_empty() {
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
         return None;
     }
-    req.get_headers()
+    if headers.capacity() <= GRPC_SMALL_HEADER_MAP_CAP {
+        let klen: usize = lower_key.len();
+        for (k, vals) in headers {
+            if k.len() == klen && k.as_str() == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
+}
+
+/// Extracts `content-type`, `grpc-encoding`, and `grpc-timeout` in one length-dispatched pass over request headers.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+///
+/// # Returns
+///
+/// - `GrpcRequestHeaders<'a>` - Extracted borrowed header slices.
+#[inline]
+pub(crate) fn extract_grpc_headers<'a>(req: &'a Request) -> GrpcRequestHeaders<'a> {
+    let headers: &RequestHeaders = req.get_headers();
+    let mut out: GrpcRequestHeaders<'a> = GrpcRequestHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= GRPC_SMALL_HEADER_MAP_CAP {
+        for (k, vals) in headers {
+            match k.len() {
+                12 if k.as_str() == CONTENT_TYPE => {
+                    out.content_type = vals.back().map(String::as_str);
+                }
+                12 if k.as_str() == GRPC_TIMEOUT_HEADER => {
+                    out.grpc_timeout = vals.back().map(String::as_str);
+                }
+                13 if k.as_str() == GRPC_ENCODING_HEADER => {
+                    out.grpc_encoding = vals.back().map(String::as_str);
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    out.content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v: &VecDeque<String>| v.back())
+        .map(String::as_str);
+    if out.content_type.is_some() {
+        out.grpc_encoding = headers
+            .get(GRPC_ENCODING_HEADER)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str);
+        out.grpc_timeout = headers
+            .get(GRPC_TIMEOUT_HEADER)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str);
+    }
+    out
 }
 
 /// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using overlapping-tail 16-byte SIMD.
@@ -140,13 +200,17 @@ pub(crate) fn parse_grpc_encoding(raw: Option<&str>) -> Compress {
     let Some(token) = raw.map(str::trim) else {
         return Compress::Unknown;
     };
-    if token.is_empty() || token.eq_ignore_ascii_case(GRPC_IDENTITY_ENCODING) {
-        return Compress::Unknown;
+    match token.len() {
+        0 => Compress::Unknown,
+        2 if token.eq_ignore_ascii_case(GRPC_ENC_BR) => Compress::Br,
+        4 if token.eq_ignore_ascii_case(GRPC_ENC_GZIP) => Compress::Gzip,
+        7 if token.eq_ignore_ascii_case(GRPC_ENC_DEFLATE) => Compress::Deflate,
+        8 if token.eq_ignore_ascii_case(GRPC_IDENTITY_ENCODING) => Compress::Unknown,
+        _ => Compress::from_str(token).unwrap_or(Compress::Unknown),
     }
-    Compress::from_str(token).unwrap_or(Compress::Unknown)
 }
 
-/// Formats a `usize` decimal length into an uninitialized 20-byte stack buffer using a 2-digit LUT.
+/// Formats a `usize` decimal length into an uninitialized 20-byte stack buffer using a 2-digit LUT and reciprocal `/100`.
 ///
 /// # Arguments
 ///
@@ -162,21 +226,30 @@ pub(crate) fn format_usize_uninit(
     buf: &mut [MaybeUninit<u8>; GRPC_LEN_STACK_BUF],
 ) -> &[u8] {
     let mut pos: usize = GRPC_LEN_STACK_BUF;
-    while value >= 100 {
+    while value > GRPC_FAST_DIV100_MAX {
         let pair: usize = (value % 100) * 2;
         value /= 100;
         pos -= 2;
         buf[pos].write(GRPC_DEC_DIGITS_LUT[pair]);
         buf[pos + 1].write(GRPC_DEC_DIGITS_LUT[pair + 1]);
     }
-    if value >= 10 {
-        let pair: usize = value * 2;
+    let mut v32: u64 = value as u64;
+    while v32 >= 100 {
+        let q: u64 = (v32 * GRPC_RECIP_DIV100_MUL) >> GRPC_RECIP_DIV100_SHIFT;
+        let pair: usize = ((v32 - q * 100) as usize) * 2;
+        v32 = q;
+        pos -= 2;
+        buf[pos].write(GRPC_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(GRPC_DEC_DIGITS_LUT[pair + 1]);
+    }
+    if v32 >= 10 {
+        let pair: usize = (v32 as usize) * 2;
         pos -= 2;
         buf[pos].write(GRPC_DEC_DIGITS_LUT[pair]);
         buf[pos + 1].write(GRPC_DEC_DIGITS_LUT[pair + 1]);
     } else {
         pos -= 1;
-        buf[pos].write(ASCII_ZERO + value as u8);
+        buf[pos].write(ASCII_ZERO + v32 as u8);
     }
     unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), GRPC_LEN_STACK_BUF - pos) }
 }

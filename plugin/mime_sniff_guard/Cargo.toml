@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-mime-sniff-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation MIME-sniffing and polyglot upload defense middleware plugin for Hyperlane featuring automatic X-Content-Type-Options: nosniff stamping, O(1) magic-byte and 16-byte NEON/SSE2/SWAR polyglot/executable upload detection, optional response MIME verification, segment-bounded path rules with 256-bit prefilter masks, frozen HTTP/1.1 415 Unsupported Media Type wire frames with H2/H3/HEAD fallback, keep-alive Context slot reuse, zero-future synchronous hooks, 5 enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "security", "nosniff", "mime", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

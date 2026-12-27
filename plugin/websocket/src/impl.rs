@@ -2067,19 +2067,31 @@ where
             BroadcastType::PointToGroup(group_key) => {
                 let prefix: &[u8] = POINT_TO_GROUP_PREFIX.as_bytes();
                 let p_len: usize = prefix.len();
-                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
                 if let Some(group_str) = group_key.as_broadcast_str() {
                     let group_bytes: &[u8] = group_str.as_bytes();
                     let total: usize = p_len + group_bytes.len();
                     if total <= STACK_KEY_BUF_LEN {
-                        stack[..p_len].copy_from_slice(prefix);
-                        stack[p_len..total].copy_from_slice(group_bytes);
-                        return op(from_utf8(&stack[..total]).unwrap_or_default());
-                    }
-                } else if let Some(written) = group_key.write_broadcast_bytes(&mut stack[p_len..]) {
-                    stack[..p_len].copy_from_slice(prefix);
-                    if let Ok(key) = from_utf8(&stack[..p_len + written]) {
+                        let mut stack: [MaybeUninit<u8>; STACK_KEY_BUF_LEN] =
+                            [MaybeUninit::uninit(); STACK_KEY_BUF_LEN];
+                        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                        let key: &str = unsafe {
+                            ptr::copy_nonoverlapping(prefix.as_ptr(), dst, p_len);
+                            ptr::copy_nonoverlapping(
+                                group_bytes.as_ptr(),
+                                dst.add(p_len),
+                                group_bytes.len(),
+                            );
+                            from_utf8_unchecked(from_raw_parts(dst.cast_const(), total))
+                        };
                         return op(key);
+                    }
+                } else {
+                    let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+                    if let Some(written) = group_key.write_broadcast_bytes(&mut stack[p_len..]) {
+                        stack[..p_len].copy_from_slice(prefix);
+                        if let Ok(key) = from_utf8(&stack[..p_len + written]) {
+                            return op(key);
+                        }
                     }
                 }
                 Self::with_group_key_slow(group_key, op)
@@ -2092,7 +2104,6 @@ where
                 };
                 let prefix: &[u8] = POINT_TO_POINT_PREFIX.as_bytes();
                 let p1: usize = prefix.len();
-                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
                 if let (Some(first_str), Some(second_str)) =
                     (first_key.as_broadcast_str(), second_key.as_broadcast_str())
                 {
@@ -2101,21 +2112,30 @@ where
                     let total: usize = p1 + a.len() + 1 + b.len();
                     if total <= STACK_KEY_BUF_LEN {
                         let p2: usize = p1 + a.len();
-                        stack[..p1].copy_from_slice(prefix);
-                        stack[p1..p2].copy_from_slice(a);
-                        stack[p2] = BYTE_DASH;
-                        stack[p2 + 1..total].copy_from_slice(b);
-                        return op(from_utf8(&stack[..total]).unwrap_or_default());
+                        let mut stack: [MaybeUninit<u8>; STACK_KEY_BUF_LEN] =
+                            [MaybeUninit::uninit(); STACK_KEY_BUF_LEN];
+                        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                        let key: &str = unsafe {
+                            ptr::copy_nonoverlapping(prefix.as_ptr(), dst, p1);
+                            ptr::copy_nonoverlapping(a.as_ptr(), dst.add(p1), a.len());
+                            dst.add(p2).write(BYTE_DASH);
+                            ptr::copy_nonoverlapping(b.as_ptr(), dst.add(p2 + 1), b.len());
+                            from_utf8_unchecked(from_raw_parts(dst.cast_const(), total))
+                        };
+                        return op(key);
                     }
-                } else if let Some(w1) = first_key.write_broadcast_bytes(&mut stack[p1..]) {
-                    let p2: usize = p1 + w1;
-                    if p2 + 1 < STACK_KEY_BUF_LEN
-                        && let Some(w2) = second_key.write_broadcast_bytes(&mut stack[p2 + 1..])
-                    {
-                        stack[..p1].copy_from_slice(prefix);
-                        stack[p2] = BYTE_DASH;
-                        if let Ok(key) = from_utf8(&stack[..p2 + 1 + w2]) {
-                            return op(key);
+                } else {
+                    let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+                    if let Some(w1) = first_key.write_broadcast_bytes(&mut stack[p1..]) {
+                        let p2: usize = p1 + w1;
+                        if p2 + 1 < STACK_KEY_BUF_LEN
+                            && let Some(w2) = second_key.write_broadcast_bytes(&mut stack[p2 + 1..])
+                        {
+                            stack[..p1].copy_from_slice(prefix);
+                            stack[p2] = BYTE_DASH;
+                            if let Ok(key) = from_utf8(&stack[..p2 + 1 + w2]) {
+                                return op(key);
+                            }
                         }
                     }
                 }
@@ -3554,6 +3574,14 @@ impl WebSocket {
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
     {
+        let Self {
+            sparse_hub,
+            has_legacy_rooms,
+            ..
+        } = self;
+        if sparse_hub.inner.get().is_none() && !has_legacy_rooms.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         broadcast_type.with_key(|key: &str| self.try_send_by_key(key, data.into()))
     }
 

@@ -926,4 +926,70 @@ fn webhook_wave14_large_headers_and_prefix_prefilter_coverage() {
         ));
     let single_verifier: WebhookVerifier = WebhookVerifier::new(single_cfg);
     assert!(single_verifier.match_endpoint("/wrong/path").is_none());
+    assert!(single_verifier.match_endpoint("/webhooks-other").is_none());
+
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    small_hdrs.insert(
+        "x-sig-same-length-1".to_owned(),
+        VecDeque::from(["nope".to_owned()]),
+    );
+    small_hdrs.insert(
+        "x-hub-signature-256".to_owned(),
+        VecDeque::from(["sig1".to_owned()]),
+    );
+    assert_eq!(
+        find_header_back_ref(&small_hdrs, "x-hub-signature-256"),
+        Some("sig1")
+    );
+    assert_eq!(find_header_back_ref(&small_hdrs, "x-missing"), None);
+
+    let mut small_ts_id: RequestHeaders = RequestHeaders::default();
+    small_ts_id.insert("x-aa".to_owned(), VecDeque::from(["0".to_owned()]));
+    small_ts_id.insert("x-bb".to_owned(), VecDeque::from(["1".to_owned()]));
+    small_ts_id.insert("x-cc".to_owned(), VecDeque::from(["2".to_owned()]));
+    small_ts_id.insert("x-diff-len".to_owned(), VecDeque::from(["3".to_owned()]));
+    let ext_miss: ExtractedWebhookHeaders<'_> =
+        extract_webhook_headers(&small_ts_id, "x-ss", Some("x-tt"), Some("x-ii"));
+    assert!(ext_miss.signature.is_none());
+    let ext_miss_none: ExtractedWebhookHeaders<'_> =
+        extract_webhook_headers(&small_ts_id, "x-ss", None, None);
+    assert!(ext_miss_none.signature.is_none());
+
+    let ext_large_none: ExtractedWebhookHeaders<'_> =
+        extract_webhook_headers(&headers, "x-missing-sig", Some("x-ts"), Some("x-id"));
+    assert!(ext_large_none.signature.is_none());
+    headers.insert("x-ts".to_owned(), VecDeque::from(["12345".to_owned()]));
+    headers.insert("x-id".to_owned(), VecDeque::from(["evt-1".to_owned()]));
+    let ext_large_all: ExtractedWebhookHeaders<'_> =
+        extract_webhook_headers(&headers, "x-hub-signature-256", Some("x-ts"), Some("x-id"));
+    assert_eq!(ext_large_all.signature, Some("sig-latest"));
+    assert_eq!(ext_large_all.timestamp, Some("12345"));
+    assert_eq!(ext_large_all.delivery_id, Some("evt-1"));
+    let ext_large_sig_only: ExtractedWebhookHeaders<'_> =
+        extract_webhook_headers(&headers, "x-hub-signature-256", None, None);
+    assert_eq!(ext_large_sig_only.signature, Some("sig-latest"));
+
+    let b20_a: [u8; 20] = [0xAB; 20];
+    let mut b20_b: [u8; 20] = [0xAB; 20];
+    assert!(WebhookVerifier::constant_time_eq(&b20_a, &b20_b));
+    b20_b[19] ^= 1;
+    assert!(!WebhookVerifier::constant_time_eq(&b20_a, &b20_b));
+
+    let b40_a: [u8; 40] = [0xCD; 40];
+    let mut b40_b: [u8; 40] = [0xCD; 40];
+    assert!(WebhookVerifier::constant_time_eq(&b40_a, &b40_b));
+    b40_b[35] ^= 1;
+    assert!(!WebhookVerifier::constant_time_eq(&b40_a, &b40_b));
+
+    let short_pfx_cfg: WebhookConfig =
+        WebhookConfig::default().with_endpoint(WebhookEndpoint::github(
+            "/a",
+            vec![WebhookSecret::new(
+                "short",
+                b"short-secret-01234567".to_vec(),
+            )],
+        ));
+    let short_verifier: WebhookVerifier = WebhookVerifier::new(short_pfx_cfg);
+    assert!(short_verifier.match_endpoint("/a/hook").is_some());
+    assert!(short_verifier.match_endpoint("/b/hook").is_none());
 }

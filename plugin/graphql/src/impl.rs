@@ -712,15 +712,11 @@ impl GraphqlPlugin {
             self.execute_and_write_json(&query, shared_vars, true, wire);
             HttpStatus::Ok
         } else if method.is_get() && config.get_allow_get() {
-            let Some(query_val) = request
-                .get_querys()
-                .get(QUERY_PARAM_KEY)
-                .and_then(|vals: &VecDeque<String>| vals.front())
-            else {
+            let Some(query_val) = find_query_param(request.get_querys()) else {
                 wire.extend_from_slice(JSON_ERR_MISSING_QUERY);
                 return HttpStatus::BadRequest;
             };
-            self.execute_and_write_json(query_val.as_str(), empty_graphql_vars(), false, wire);
+            self.execute_and_write_json(query_val, empty_graphql_vars(), false, wire);
             HttpStatus::Ok
         } else {
             wire.extend_from_slice(JSON_ERR_METHOD_NOT_ALLOWED);

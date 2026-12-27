@@ -54,6 +54,8 @@ pub struct MultipartPlugin {
     pub(crate) config: MultipartConfig,
     /// Lowercased allowed MIME prefixes.
     pub(crate) allowed_mime_lower: Box<[String]>,
+    /// 256-bit first-byte prefilter mask over `allowed_mime_lower` (both lower and upper ASCII forms).
+    pub(crate) allowed_mime_first_mask: [u64; 4],
     /// Prebuilt `400 Bad Request` wire response.
     pub(crate) bad_request_wire: Vec<u8>,
     /// Prebuilt `413 Payload Too Large` wire response.

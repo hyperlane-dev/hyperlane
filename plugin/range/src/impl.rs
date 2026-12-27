@@ -256,40 +256,63 @@ impl RangeEngineInner {
     pub(crate) fn matches_route(&self, path: &str) -> bool {
         let Self {
             has_route_scope,
+            exact_small,
             exact_paths,
-            prefix_nodes,
+            exact_mask,
+            exact_min_len,
+            exact_has_root,
+            prefix_rules,
+            prefix_mask,
+            prefix_min_len,
+            prefix_has_root,
             has_prefixes,
             ..
         } = self;
         if !*has_route_scope {
             return true;
         }
-        let normalized: &str = if path.len() > 1 {
-            path.trim_end_matches('/')
+        let normalized: &str = if path.len() > 1 && path.as_bytes()[path.len() - 1] == BYTE_SLASH {
+            let trimmed: &str = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                ROOT_PATH
+            } else {
+                trimmed
+            }
         } else {
             path
         };
-        if exact_paths.contains_key(normalized) {
-            return true;
+        let pb: &[u8] = normalized.as_bytes();
+        let exact_possible: bool = *exact_has_root
+            || (pb.len() >= *exact_min_len
+                && (exact_mask[usize::from(pb[1]) >> 6] & (1u64 << (usize::from(pb[1]) & 63)))
+                    != 0);
+        if exact_possible {
+            if !exact_small.is_empty() {
+                for ep in exact_small.iter() {
+                    if ep.as_ref() == normalized {
+                        return true;
+                    }
+                }
+            } else if exact_paths.contains_key(normalized) {
+                return true;
+            }
         }
         if !*has_prefixes {
             return false;
         }
-        let mut node_idx: usize = 0;
-        let mut matched: bool = prefix_nodes[0].matched;
-        let stripped: &str = normalized.strip_prefix('/').unwrap_or(normalized);
-        if !stripped.is_empty() {
-            for segment in stripped.split('/') {
-                let Some(&child_idx) = prefix_nodes[node_idx].children.get(segment) else {
-                    break;
-                };
-                node_idx = child_idx;
-                if prefix_nodes[node_idx].matched {
-                    matched = true;
-                }
+        let prefix_possible: bool = *prefix_has_root
+            || (pb.len() >= *prefix_min_len
+                && (prefix_mask[usize::from(pb[1]) >> 6] & (1u64 << (usize::from(pb[1]) & 63)))
+                    != 0);
+        if !prefix_possible {
+            return false;
+        }
+        for pfx in prefix_rules.iter() {
+            if path_matches_prefix_segment(pb, pfx.as_ref()) {
+                return true;
             }
         }
-        matched
+        false
     }
 
     /// Returns a reference to the calling worker's cache-line-aligned telemetry stripe.
@@ -330,13 +353,37 @@ impl RangeEngine {
         }
         let mut exact_paths: HashMapXxHash3_64<String, ()> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut exact_vec: Vec<Box<str>> = Vec::with_capacity(config.get_exact_paths().len());
+        let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_min_len: usize = usize::MAX;
+        let mut exact_has_root: bool = false;
         for raw_path in config.get_exact_paths() {
             let norm: String = normalize_route_path(raw_path)?;
             if exact_paths.insert(norm.clone(), ()).is_some() {
                 return Err(RangeError::DuplicatePath(norm));
             }
+            let nb: &[u8] = norm.as_bytes();
+            if nb.len() < 2 {
+                exact_has_root = true;
+            } else {
+                if nb.len() < exact_min_len {
+                    exact_min_len = nb.len();
+                }
+                let b1: usize = usize::from(nb[1]);
+                exact_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            }
+            exact_vec.push(norm.into_boxed_str());
         }
-        let mut prefix_nodes: Vec<PrefixTrieNode> = vec![PrefixTrieNode::default()];
+        let exact_small: Box<[Box<str>]> = if exact_vec.len() <= SMALL_EXACT_PATHS_LIMIT {
+            exact_paths.clear();
+            exact_vec.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let mut prefix_strings: Vec<String> = Vec::with_capacity(config.get_prefix_paths().len());
+        let mut prefix_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
+        let mut prefix_has_root: bool = false;
         let mut seen_prefixes: HashMapXxHash3_64<String, ()> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         for raw_prefix in config.get_prefix_paths() {
@@ -344,28 +391,26 @@ impl RangeEngine {
             if seen_prefixes.insert(norm.clone(), ()).is_some() {
                 return Err(RangeError::DuplicatePath(norm));
             }
-            let stripped: &str = norm.strip_prefix('/').unwrap_or(&norm);
-            let mut node_idx: usize = 0;
-            if !stripped.is_empty() {
-                for segment in stripped.split('/') {
-                    let next_idx: usize =
-                        if let Some(&child) = prefix_nodes[node_idx].children.get(segment) {
-                            child
-                        } else {
-                            let idx: usize = prefix_nodes.len();
-                            prefix_nodes.push(PrefixTrieNode::default());
-                            prefix_nodes[node_idx]
-                                .children
-                                .insert(segment.to_owned(), idx);
-                            idx
-                        };
-                    node_idx = next_idx;
+            let nb: &[u8] = norm.as_bytes();
+            if nb.len() < 2 {
+                prefix_has_root = true;
+            } else {
+                if nb.len() < prefix_min_len {
+                    prefix_min_len = nb.len();
                 }
+                let b1: usize = usize::from(nb[1]);
+                prefix_mask[b1 >> 6] |= 1u64 << (b1 & 63);
             }
-            prefix_nodes[node_idx].matched = true;
+            prefix_strings.push(norm);
         }
-        let has_prefixes: bool = !seen_prefixes.is_empty();
-        let has_route_scope: bool = !exact_paths.is_empty() || has_prefixes;
+        prefix_strings.sort_by_key(|s: &String| Reverse(s.len()));
+        let prefix_vec: Vec<Box<[u8]>> = prefix_strings
+            .into_iter()
+            .map(|s: String| s.into_bytes().into_boxed_slice())
+            .collect();
+        let has_prefixes: bool = !prefix_vec.is_empty();
+        let has_route_scope: bool =
+            !exact_small.is_empty() || !exact_paths.is_empty() || has_prefixes;
         let reject_body: Vec<u8> = config.get_reject_body().as_bytes().to_vec();
         let reject_content_type: String = config.get_reject_content_type().clone();
         let wire_416_full_prefix: Vec<u8> =
@@ -378,8 +423,15 @@ impl RangeEngine {
             inner: Arc::new(RangeEngineInner {
                 mode: config.get_mode(),
                 has_route_scope,
+                exact_small,
                 exact_paths,
-                prefix_nodes,
+                exact_mask,
+                exact_min_len,
+                exact_has_root,
+                prefix_rules: prefix_vec.into_boxed_slice(),
+                prefix_mask,
+                prefix_min_len,
+                prefix_has_root,
                 has_prefixes,
                 allowed_methods: config.get_allowed_methods(),
                 min_body_size: config.get_min_body_size(),
@@ -456,11 +508,13 @@ impl RangeEngine {
             ctx.get_mut_response().set_header(ACCEPT_RANGES, BYTES_UNIT);
         }
         let parsed_range: ParsedRangeFast = {
-            let Some(range_val) = find_request_header_ci(ctx.get_request(), RANGE) else {
+            let req_hdrs: RangeRequestHeaders<'_> =
+                extract_range_request_headers(ctx.get_request());
+            let Some(range_val) = req_hdrs.range else {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(Status::Continue);
             };
-            if let Some(if_range_val) = find_request_header_ci(ctx.get_request(), IF_RANGE)
+            if let Some(if_range_val) = req_hdrs.if_range
                 && !evaluate_if_range(if_range_val, ctx.get_response())
             {
                 stripe.bypassed_if_range.fetch_add(1, Ordering::Relaxed);
@@ -524,10 +578,9 @@ impl RangeEngine {
                     body.copy_within(start..=end, 0);
                 }
                 body.truncate(slice_len);
-                remove_two_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH);
                 resp.set_status_code(HttpStatus::PartialContent.code())
-                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
-                    .set_headers_batch(&[(CONTENT_RANGE, cr_val), (CONTENT_LENGTH, cl_val)]);
+                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()));
+                set_single_range_headers(resp, cr_val, cl_val);
                 Ok(Status::Continue)
             }
             ParsedRangeFast::Multi(ranges) => {

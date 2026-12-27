@@ -545,6 +545,7 @@ jobs:
             "hyperlane-plugin-mcp"
             "hyperlane-plugin-method-override"
             "hyperlane-plugin-metrics"
+            "hyperlane-plugin-mime-sniff-guard"
             "hyperlane-plugin-mq"
             "hyperlane-plugin-multipart"
             "hyperlane-plugin-negotiate"

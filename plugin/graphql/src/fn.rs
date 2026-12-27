@@ -15,32 +15,29 @@ pub(crate) fn skip_ws_comma_run(src: &[u8], start: usize) -> usize {
     let len: usize = src.len();
     let mut i: usize = start;
     #[cfg(target_arch = "aarch64")]
-    {
+    if i + 16 <= len {
         let ptr: *const u8 = src.as_ptr();
-        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(b' ') };
-        let v_tab: uint8x16_t = unsafe { vdupq_n_u8(b'\t') };
-        let v_lf: uint8x16_t = unsafe { vdupq_n_u8(b'\n') };
-        let v_cr: uint8x16_t = unsafe { vdupq_n_u8(b'\r') };
-        let v_ff: uint8x16_t = unsafe { vdupq_n_u8(0x0C) };
-        let v_comma: uint8x16_t = unsafe { vdupq_n_u8(b',') };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let m0: uint8x16_t = unsafe { vorrq_u8(vceqq_u8(chunk, v_sp), vceqq_u8(chunk, v_tab)) };
-            let m1: uint8x16_t = unsafe { vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)) };
-            let m2: uint8x16_t =
-                unsafe { vorrq_u8(vceqq_u8(chunk, v_ff), vceqq_u8(chunk, v_comma)) };
-            let is_ws: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(m0, m1), m2) };
-            if unsafe { vminvq_u8(is_ws) } == 0 {
-                let not_ws: uint8x16_t = unsafe { vmvnq_u8(is_ws) };
-                let nibbles: u64 = unsafe {
-                    vget_lane_u64(
+        unsafe {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_GQL_WS_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_GQL_WS_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let v_zero: uint8x16_t = vdupq_n_u8(0);
+            while i + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(chunk)),
+                );
+                if vminvq_u8(ok) == 0 {
+                    let not_ws: uint8x16_t = vceqq_u8(ok, v_zero);
+                    let nibbles: u64 = vget_lane_u64(
                         vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_ws), 4)),
                         0,
-                    )
-                };
-                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+                    );
+                    return i + ((nibbles.trailing_zeros() as usize) >> 2);
+                }
+                i += 16;
             }
-            i += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -202,9 +199,17 @@ pub(crate) fn find_quote_or_backslash(bytes: &[u8]) -> usize {
 #[inline(always)]
 pub(crate) fn format_u64_uninit(mut value: u64, digits: &mut [MaybeUninit<u8>; 20]) -> &[u8] {
     let mut idx: usize = 20;
-    while value >= 100 {
+    while value > GRAPHQL_FAST_DIV100_MAX {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    while value >= 100 {
+        let q: u64 = (value * GRAPHQL_RECIP_DIV100_MUL) >> GRAPHQL_RECIP_DIV100_SHIFT;
+        let pair: usize = ((value - q * 100) as usize) * 2;
+        value = q;
         idx -= 2;
         digits[idx].write(DEC_DIGITS_LUT[pair]);
         digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
@@ -336,24 +341,18 @@ pub(crate) fn parse_ident_bytes_at<'a>(src: &'a [u8], pos: &mut usize) -> Option
             let ptr: *const u8 = src.as_ptr();
             // SAFETY: NEON is mandatory on aarch64 and `end + 16 <= len` is verified before every load.
             unsafe {
-                let v_a: uint8x16_t = vdupq_n_u8(b'a');
-                let v_z: uint8x16_t = vdupq_n_u8(b'z');
-                let v_ca: uint8x16_t = vdupq_n_u8(b'A');
-                let v_cz: uint8x16_t = vdupq_n_u8(b'Z');
-                let v_0: uint8x16_t = vdupq_n_u8(b'0');
-                let v_9: uint8x16_t = vdupq_n_u8(b'9');
-                let v_under: uint8x16_t = vdupq_n_u8(b'_');
+                let lo_lut: uint8x16_t = vld1q_u8(NEON_GQL_IDENT_LO_LUT.as_ptr());
+                let hi_lut: uint8x16_t = vld1q_u8(NEON_GQL_IDENT_HI_LUT.as_ptr());
+                let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+                let v_zero: uint8x16_t = vdupq_n_u8(0);
                 while end + 16 <= len {
                     let c: uint8x16_t = vld1q_u8(ptr.add(end));
-                    let ok_lo: uint8x16_t = vandq_u8(vcgeq_u8(c, v_a), vcleq_u8(c, v_z));
-                    let ok_hi: uint8x16_t = vandq_u8(vcgeq_u8(c, v_ca), vcleq_u8(c, v_cz));
-                    let ok_dg: uint8x16_t = vandq_u8(vcgeq_u8(c, v_0), vcleq_u8(c, v_9));
-                    let ok: uint8x16_t = vorrq_u8(
-                        vorrq_u8(ok_lo, ok_hi),
-                        vorrq_u8(ok_dg, vceqq_u8(c, v_under)),
+                    let ok: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(lo_lut, vandq_u8(c, mask_0f)),
+                        vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
                     );
                     if vminvq_u8(ok) == 0 {
-                        let not_ok: uint8x16_t = vmvnq_u8(ok);
+                        let not_ok: uint8x16_t = vceqq_u8(ok, v_zero);
                         let nibbles: u64 = vget_lane_u64(
                             vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_ok), 4)),
                             0,
@@ -580,13 +579,41 @@ pub(crate) fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     let len: usize = bytes.len();
     while pos < len {
         let ch: u8 = bytes[pos];
-        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
+        if ch <= b' ' && (ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n') {
             pos += 1;
         } else {
             break;
         }
     }
     pos
+}
+
+/// Looks up the first `query` parameter value on a request using linear scanning on compact query maps.
+///
+/// # Arguments
+///
+/// - `&RequestQuerys` - Request query parameter map.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Borrowed `query` parameter value, if present.
+#[inline]
+pub(crate) fn find_query_param(querys: &RequestQuerys) -> Option<&str> {
+    if querys.is_empty() {
+        return None;
+    }
+    if querys.capacity() <= GRAPHQL_SMALL_QUERY_MAP_CAP {
+        for (k, vals) in querys {
+            if k.as_str() == QUERY_PARAM_KEY {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    querys
+        .get(QUERY_PARAM_KEY)
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
 }
 
 /// Parses an unescaped, control-free UTF-8 JSON string literal starting at `'"'` using fused SIMD ASCII validation.
@@ -1341,13 +1368,27 @@ where
     }
     if b == b'-' || b.is_ascii_digit() {
         let start: usize = *pos;
-        if b == b'-' {
+        let neg: bool = b == b'-';
+        if neg {
             *pos += 1;
         }
+        let digit_start: usize = *pos;
         let mut is_float: bool = false;
+        let mut acc: u64 = 0;
+        let mut overflow: bool = false;
         while *pos < src.len() {
             let c: u8 = src[*pos];
-            if c.is_ascii_digit() {
+            let d: u8 = c.wrapping_sub(BYTE_ZERO);
+            if d <= 9 {
+                if !is_float && !overflow {
+                    match acc
+                        .checked_mul(10)
+                        .and_then(|v: u64| v.checked_add(u64::from(d)))
+                    {
+                        Some(next) => acc = next,
+                        None => overflow = true,
+                    }
+                }
                 *pos += 1;
             } else if c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
                 is_float = true;
@@ -1356,16 +1397,31 @@ where
                 break;
             }
         }
-        let raw: &str = from_utf8(&src[start..*pos]).map_err(|_| ERR_INVALID_NUMBER.to_owned())?;
-        if is_float {
-            let n: f64 = raw
-                .parse::<f64>()
-                .map_err(|_| ERR_INVALID_FLOAT.to_owned())?;
-            let num: Number = Number::from_f64(n).ok_or_else(|| ERR_NON_FINITE_FLOAT.to_owned())?;
-            return Ok(builder.make_static(Value::Number(num)));
+        if !is_float {
+            if *pos == digit_start || overflow {
+                return Err(ERR_INVALID_INT.to_owned());
+            }
+            let signed: i64 = if neg {
+                if acc == (i64::MAX as u64) + 1 {
+                    i64::MIN
+                } else if acc <= i64::MAX as u64 {
+                    -(acc as i64)
+                } else {
+                    return Err(ERR_INVALID_INT.to_owned());
+                }
+            } else if acc <= i64::MAX as u64 {
+                acc as i64
+            } else {
+                return Err(ERR_INVALID_INT.to_owned());
+            };
+            return Ok(builder.make_static(Value::Number(Number::from(signed))));
         }
-        let n: i64 = raw.parse::<i64>().map_err(|_| ERR_INVALID_INT.to_owned())?;
-        return Ok(builder.make_static(Value::Number(Number::from(n))));
+        let raw: &str = from_utf8(&src[start..*pos]).map_err(|_| ERR_INVALID_NUMBER.to_owned())?;
+        let n: f64 = raw
+            .parse::<f64>()
+            .map_err(|_| ERR_INVALID_FLOAT.to_owned())?;
+        let num: Number = Number::from_f64(n).ok_or_else(|| ERR_NON_FINITE_FLOAT.to_owned())?;
+        return Ok(builder.make_static(Value::Number(num)));
     }
     let ident_bytes: &[u8] =
         parse_ident_bytes_at(src, pos).ok_or_else(|| ERR_UNEXPECTED_TOKEN.to_owned())?;

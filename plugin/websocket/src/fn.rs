@@ -21,9 +21,17 @@ pub(crate) fn write_u64_decimal_bytes(mut value: u64, buf: &mut [u8]) -> Option<
     }
     let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut idx: usize = 20;
-    while value >= 100 {
+    while value > WS_FAST_DIV100_MAX {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    while value >= 100 {
+        let q: u64 = (value * WS_RECIP_DIV100_MUL) >> WS_RECIP_DIV100_SHIFT;
+        let pair: usize = ((value - q * 100) as usize) * 2;
+        value = q;
         idx -= 2;
         digits[idx].write(DEC_DIGITS_LUT[pair]);
         digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
@@ -233,6 +241,14 @@ pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
                 acc1 = _mm_or_si128(acc1, _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()));
                 return _mm_movemask_epi8(_mm_or_si128(acc0, acc1)) == 0;
             }
+        }
+    }
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let w0: u64 = ptr.cast::<u64>().read_unaligned();
+            let w1: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
+            return ((w0 | w1) & WS_SWAR_ASCII_HI) == 0;
         }
     }
     bytes.is_ascii()

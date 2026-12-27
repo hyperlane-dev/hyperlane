@@ -482,8 +482,9 @@ impl GrpcRouter {
             ..
         } = self;
         if !small_methods.is_empty() {
+            let plen: usize = path.len();
             for (registered, handler) in small_methods {
-                if registered.as_str() == path {
+                if registered.len() == plen && registered.as_str() == path {
                     return Some(handler);
                 }
             }
@@ -604,12 +605,22 @@ impl GrpcPlugin {
             return None;
         }
         let unit: u8 = bytes[len - 1];
+        let valid_unit: bool = unit == TIMEOUT_UNIT_HOURS
+            || unit == TIMEOUT_UNIT_MINUTES
+            || unit == TIMEOUT_UNIT_SECONDS
+            || unit == TIMEOUT_UNIT_MILLIS
+            || unit == TIMEOUT_UNIT_MICROS
+            || unit == TIMEOUT_UNIT_NANOS;
+        if !valid_unit {
+            return None;
+        }
         let mut value: u64 = 0;
         for &b in &bytes[..len - 1] {
-            if !b.is_ascii_digit() {
+            let d: u8 = b.wrapping_sub(ASCII_ZERO);
+            if d > 9 {
                 return None;
             }
-            value = value * 10 + (b - ASCII_ZERO) as u64;
+            value = value * 10 + u64::from(d);
         }
         match unit {
             TIMEOUT_UNIT_HOURS => Some(Duration::from_secs(value.saturating_mul(3600))),
@@ -617,8 +628,7 @@ impl GrpcPlugin {
             TIMEOUT_UNIT_SECONDS => Some(Duration::from_secs(value)),
             TIMEOUT_UNIT_MILLIS => Some(Duration::from_millis(value)),
             TIMEOUT_UNIT_MICROS => Some(Duration::from_micros(value)),
-            TIMEOUT_UNIT_NANOS => Some(Duration::from_nanos(value)),
-            _ => None,
+            _ => Some(Duration::from_nanos(value)),
         }
     }
 
@@ -648,21 +658,38 @@ impl GrpcPlugin {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), dst, start_escape);
                 let mut out_off: usize = start_escape;
                 let mut idx: usize = start_escape;
-                while idx < len {
+                loop {
                     let byte: u8 = bytes[idx];
-                    if (0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT {
-                        dst.add(out_off).write(byte);
-                        out_off += 1;
-                    } else {
-                        dst.add(out_off).write(ASCII_PERCENT);
-                        ptr::copy_nonoverlapping(
-                            lut.add((byte as usize) * 2),
-                            dst.add(out_off + 1),
-                            2,
-                        );
-                        out_off += 3;
-                    }
+                    dst.add(out_off).write(ASCII_PERCENT);
+                    ptr::copy_nonoverlapping(lut.add((byte as usize) * 2), dst.add(out_off + 1), 2);
+                    out_off += 3;
                     idx += 1;
+                    if idx >= len {
+                        break;
+                    }
+                    match find_first_grpc_unsafe(&bytes[idx..]) {
+                        Some(rel) => {
+                            if rel > 0 {
+                                ptr::copy_nonoverlapping(
+                                    bytes.as_ptr().add(idx),
+                                    dst.add(out_off),
+                                    rel,
+                                );
+                                out_off += rel;
+                                idx += rel;
+                            }
+                        }
+                        None => {
+                            let rem: usize = len - idx;
+                            ptr::copy_nonoverlapping(
+                                bytes.as_ptr().add(idx),
+                                dst.add(out_off),
+                                rem,
+                            );
+                            out_off += rem;
+                            break;
+                        }
+                    }
                 }
                 return from_utf8_unchecked(from_raw_parts(dst.cast_const(), out_off)).to_owned();
             }
@@ -808,8 +835,10 @@ impl ServerHook for GrpcHook {
             return Status::Continue;
         };
         let req: &Request = ctx.get_request();
-        let is_grpc: bool =
-            request_header_back(req, CONTENT_TYPE).is_some_and(GrpcPlugin::is_grpc_content_type);
+        let grpc_hdrs: GrpcRequestHeaders<'_> = extract_grpc_headers(req);
+        let is_grpc: bool = grpc_hdrs
+            .content_type
+            .is_some_and(GrpcPlugin::is_grpc_content_type);
         if !is_grpc {
             return Status::Continue;
         }
@@ -825,10 +854,10 @@ impl ServerHook for GrpcHook {
             let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
-        let req_encoding: Compress =
-            parse_grpc_encoding(request_header_back(req, GRPC_ENCODING_HEADER));
-        let deadline: Option<Duration> =
-            request_header_back(req, GRPC_TIMEOUT_HEADER).and_then(GrpcPlugin::parse_grpc_timeout);
+        let req_encoding: Compress = parse_grpc_encoding(grpc_hdrs.grpc_encoding);
+        let deadline: Option<Duration> = grpc_hdrs
+            .grpc_timeout
+            .and_then(GrpcPlugin::parse_grpc_timeout);
         let config: &GrpcConfig = plugin.get_config();
         let (status, encoded_msg, wire_body): (GrpcStatus, String, Vec<u8>) = plugin
             .get_router()

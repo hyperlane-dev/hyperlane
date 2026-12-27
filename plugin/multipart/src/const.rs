@@ -126,11 +126,14 @@ pub(crate) const BYTE_LF: u8 = b'\n';
 /// ASCII hyphen byte (`-`).
 pub(crate) const BYTE_DASH: u8 = b'-';
 
-/// Line terminator slice (`\r\n`).
-pub(crate) const CRLF_STR: &str = "\r\n";
-
 /// Line terminator bytes (`\r\n`).
 pub(crate) const CRLF_BYTES: &[u8] = b"\r\n";
+
+/// Packed native-endian 4-byte `\r\n\r\n` sentinel for single-instruction header-end matching.
+pub(crate) const CRLF_CRLF_U32: u32 = u32::from_ne_bytes(*b"\r\n\r\n");
+
+/// Small-map linear scan capacity threshold avoiding hashing on compact request header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// `Content-Disposition` parameter key `"name"`.
 pub(crate) const PARAM_NAME: &str = "name";

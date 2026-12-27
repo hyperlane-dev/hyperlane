@@ -67,13 +67,13 @@ pub struct RangeMetricsSnapshot {
     pub(crate) skipped: u64,
 }
 
-/// Segment-bounded prefix trie node matching configured route prefixes.
+/// Extracted single-pass `Range` and `If-Range` request headers.
 #[derive(Default)]
-pub(crate) struct PrefixTrieNode {
-    /// Whether a configured prefix rule terminates at this segment.
-    pub(crate) matched: bool,
-    /// Child segment transitions.
-    pub(crate) children: HashMapXxHash3_64<String, usize>,
+pub(crate) struct RangeRequestHeaders<'a> {
+    /// Raw `Range` header value, if present.
+    pub(crate) range: Option<&'a str>,
+    /// Raw `If-Range` header value, if present.
+    pub(crate) if_range: Option<&'a str>,
 }
 
 /// Cache-line-aligned atomic telemetry stripe eliminating false sharing across worker threads.
@@ -100,10 +100,24 @@ pub(crate) struct RangeEngineInner {
     pub(crate) mode: RangeMode,
     /// Whether route scoping is active (false when both `exact_paths` and `prefix_paths` are empty).
     pub(crate) has_route_scope: bool,
-    /// `O(1)` exact-path allow set.
+    /// Flat linear slice for small exact-path sets (`<= SMALL_EXACT_PATHS_LIMIT`).
+    pub(crate) exact_small: Box<[Box<str>]>,
+    /// `O(1)` exact-path allow set when exact paths exceed [`SMALL_EXACT_PATHS_LIMIT`].
     pub(crate) exact_paths: HashMapXxHash3_64<String, ()>,
-    /// Segment-bounded prefix trie arena (index 0 is root).
-    pub(crate) prefix_nodes: Vec<PrefixTrieNode>,
+    /// 256-bit first-segment-byte prefilter mask for exact paths.
+    pub(crate) exact_mask: [u64; 4],
+    /// Minimum byte length across non-root exact paths.
+    pub(crate) exact_min_len: usize,
+    /// Whether exact paths contain root `"/"`.
+    pub(crate) exact_has_root: bool,
+    /// Flat sorted segment-bounded prefix byte slices.
+    pub(crate) prefix_rules: Box<[Box<[u8]>]>,
+    /// 256-bit first-segment-byte prefilter mask for prefix paths.
+    pub(crate) prefix_mask: [u64; 4],
+    /// Minimum byte length across non-root prefix paths.
+    pub(crate) prefix_min_len: usize,
+    /// Whether prefix paths contain root `"/"`.
+    pub(crate) prefix_has_root: bool,
     /// Whether any prefix path was configured.
     pub(crate) has_prefixes: bool,
     /// Eligible HTTP method bitmask.

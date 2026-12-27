@@ -43,7 +43,7 @@ use std::{
     pin::{Pin, pin},
     ptr,
     slice::from_raw_parts,
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},

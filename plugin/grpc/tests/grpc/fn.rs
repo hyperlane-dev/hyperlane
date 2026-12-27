@@ -685,3 +685,72 @@ fn wave9_grpc_simd_tail_and_long_percent_encode() {
     let encoded_end: String = GrpcPlugin::percent_encode_grpc_message(&long_end_unsafe);
     assert_eq!(encoded_end, format!("{long_prefix}x%25"));
 }
+
+#[test]
+fn wave17_grpc_headers_encoding_and_large_len_coverage() {
+    let mut digits: [MaybeUninit<u8>; GRPC_LEN_STACK_BUF] =
+        [MaybeUninit::uninit(); GRPC_LEN_STACK_BUF];
+    assert_eq!(
+        format_usize_uninit(5_000_000_000, &mut digits),
+        b"5000000000"
+    );
+
+    let empty_req: Request = Request::default();
+    let empty_hdrs: GrpcRequestHeaders<'_> = extract_grpc_headers(&empty_req);
+    assert!(empty_hdrs.content_type.is_none());
+
+    let mut small_req: Request = Request::default();
+    small_req
+        .get_mut_headers()
+        .insert("x-twelve-len".to_owned(), VecDeque::from(["v".to_owned()]));
+    small_req
+        .get_mut_headers()
+        .insert("x-thirteen-13".to_owned(), VecDeque::from(["v".to_owned()]));
+    small_req.get_mut_headers().insert(
+        GRPC_TIMEOUT_HEADER.to_owned(),
+        VecDeque::from(["5S".to_owned()]),
+    );
+    small_req.get_mut_headers().insert(
+        GRPC_ENCODING_HEADER.to_owned(),
+        VecDeque::from(["gzip".to_owned()]),
+    );
+    assert_eq!(request_header_back(&small_req, CONTENT_TYPE), None);
+    let small_hdrs: GrpcRequestHeaders<'_> = extract_grpc_headers(&small_req);
+    assert_eq!(small_hdrs.grpc_timeout, Some("5S"));
+    assert_eq!(small_hdrs.grpc_encoding, Some("gzip"));
+
+    let mut large_req: Request = Request::default();
+    for idx in 0..24usize {
+        large_req
+            .get_mut_headers()
+            .insert(format!("x-hdr-{idx}"), VecDeque::from([format!("v-{idx}")]));
+    }
+    assert_eq!(request_header_back(&large_req, CONTENT_TYPE), None);
+    let large_no_ct: GrpcRequestHeaders<'_> = extract_grpc_headers(&large_req);
+    assert!(large_no_ct.content_type.is_none());
+    large_req.get_mut_headers().insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from([GRPC_CONTENT_TYPE.to_owned()]),
+    );
+    large_req.get_mut_headers().insert(
+        GRPC_ENCODING_HEADER.to_owned(),
+        VecDeque::from(["gzip".to_owned()]),
+    );
+    large_req.get_mut_headers().insert(
+        GRPC_TIMEOUT_HEADER.to_owned(),
+        VecDeque::from(["10S".to_owned()]),
+    );
+    assert_eq!(
+        request_header_back(&large_req, CONTENT_TYPE),
+        Some(GRPC_CONTENT_TYPE)
+    );
+    let large_hdrs: GrpcRequestHeaders<'_> = extract_grpc_headers(&large_req);
+    assert_eq!(large_hdrs.content_type, Some(GRPC_CONTENT_TYPE));
+    assert_eq!(large_hdrs.grpc_encoding, Some("gzip"));
+    assert_eq!(large_hdrs.grpc_timeout, Some("10S"));
+
+    assert_eq!(parse_grpc_encoding(Some("zz")), Compress::Unknown);
+    assert_eq!(parse_grpc_encoding(Some("lz4x")), Compress::Unknown);
+    assert_eq!(parse_grpc_encoding(Some("snappyxx")), Compress::Unknown);
+    assert_eq!(parse_grpc_encoding(Some("x-defla")), Compress::Unknown);
+}

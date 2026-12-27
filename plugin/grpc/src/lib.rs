@@ -51,7 +51,7 @@ use {
     http_compress::Compress,
     hyperlane::{
         CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus, Request,
-        Response, ResponseError, ServerHook, Status, Stream, tokio::time::timeout,
+        RequestHeaders, Response, ResponseError, ServerHook, Status, Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };

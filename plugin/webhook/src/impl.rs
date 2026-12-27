@@ -712,10 +712,10 @@ impl CompiledEndpoint {
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Incoming HTTP request headers.
     /// - `&[u8]` - Raw HTTP request body bytes.
     /// - `u64` - Current Unix epoch seconds.
     /// - `&str` - Raw signature header value.
+    /// - `Option<&str>` - Pre-extracted raw timestamp header value, if configured and present.
     /// - `Option<&str>` - Optional literal signature prefix.
     /// - `bool` - `true` for Base64 decoding, `false` for Hex decoding.
     ///
@@ -724,10 +724,10 @@ impl CompiledEndpoint {
     /// - `Result<(&str, Option<u64>, [u8; 32]), WebhookRejectReason>` - Matched secret ID, timestamp, and digest.
     fn verify_encoded_signature(
         &self,
-        headers: &RequestHeaders,
         body: &[u8],
         now_secs: u64,
         raw_sig_header: &str,
+        raw_ts_header: Option<&str>,
         sig_prefix: Option<&str>,
         is_base64: bool,
     ) -> Result<(&str, Option<u64>, [u8; 32]), WebhookRejectReason> {
@@ -752,24 +752,19 @@ impl CompiledEndpoint {
             WebhookVerifier::decode_hex_32(stripped)
                 .ok_or(WebhookRejectReason::MalformedSignature)?
         };
-        let (raw_ts_opt, ts_val_opt): (Option<&str>, Option<u64>) =
-            match timestamp_header.as_deref() {
-                Some(ts_hdr) => {
-                    let raw_ts: &str = find_header_back_ref(headers, ts_hdr)
-                        .map(str::trim)
-                        .ok_or(WebhookRejectReason::MissingTimestamp)?;
-                    let parsed: u64 = raw_ts
-                        .parse::<u64>()
-                        .map_err(|_| WebhookRejectReason::MissingTimestamp)?;
-                    if *tolerance_secs > 0
-                        && !is_timestamp_within_skew(parsed, now_secs, *tolerance_secs)
-                    {
-                        return Err(WebhookRejectReason::TimestampOutOfRange);
-                    }
-                    (Some(raw_ts), Some(parsed))
-                }
-                None => (None, None),
-            };
+        let (raw_ts_opt, ts_val_opt): (Option<&str>, Option<u64>) = if timestamp_header.is_some() {
+            let raw_ts: &str = raw_ts_header
+                .map(str::trim)
+                .ok_or(WebhookRejectReason::MissingTimestamp)?;
+            let parsed: u64 =
+                parse_ascii_u64(raw_ts.as_bytes()).ok_or(WebhookRejectReason::MissingTimestamp)?;
+            if *tolerance_secs > 0 && !is_timestamp_within_skew(parsed, now_secs, *tolerance_secs) {
+                return Err(WebhookRejectReason::TimestampOutOfRange);
+            }
+            (Some(raw_ts), Some(parsed))
+        } else {
+            (None, None)
+        };
         let mut matched: Option<(&str, [u8; 32])> = None;
         for secret in secrets {
             let expected: [u8; 32] = match (raw_ts_opt, timestamp_payload_separator.as_deref()) {
@@ -813,6 +808,7 @@ impl CompiledEndpoint {
             signature_header,
             scheme,
             secrets,
+            timestamp_header,
             id_header,
             tolerance_secs,
             replay_ttl_secs,
@@ -823,7 +819,13 @@ impl CompiledEndpoint {
         if body.len() > *max_body_bytes {
             return Err(WebhookRejectReason::BodyTooLarge);
         }
-        let Some(raw_sig_header) = find_header_back_ref(headers, signature_header) else {
+        let extracted: ExtractedWebhookHeaders<'_> = extract_webhook_headers(
+            headers,
+            signature_header.as_str(),
+            timestamp_header.as_deref(),
+            id_header.as_deref(),
+        );
+        let Some(raw_sig_header) = extracted.signature else {
             return Err(WebhookRejectReason::MissingSignature);
         };
         let (matched_secret_id, verified_ts, verified_digest): (&str, Option<u64>, [u8; 32]) =
@@ -907,25 +909,24 @@ impl CompiledEndpoint {
                     (secret_id, Some(ts_val), digest)
                 }
                 WebhookScheme::Hex { prefix: sig_prefix } => self.verify_encoded_signature(
-                    headers,
                     body,
                     now_secs,
                     raw_sig_header,
+                    extracted.timestamp,
                     sig_prefix.as_deref(),
                     false,
                 )?,
                 WebhookScheme::Base64 { prefix: sig_prefix } => self.verify_encoded_signature(
-                    headers,
                     body,
                     now_secs,
                     raw_sig_header,
+                    extracted.timestamp,
                     sig_prefix.as_deref(),
                     true,
                 )?,
             };
-        let delivery_id: Option<&str> = id_header
-            .as_deref()
-            .and_then(|h: &str| find_header_back_ref(headers, h))
+        let delivery_id: Option<&str> = extracted
+            .delivery_id
             .map(str::trim)
             .filter(|s: &&str| !s.is_empty());
         if *replay_ttl_secs > 0 {
@@ -1035,6 +1036,16 @@ impl WebhookVerifier {
             return false;
         }
         #[cfg(target_arch = "aarch64")]
+        if len == 32 {
+            let a_ptr: *const u8 = a.as_ptr();
+            let b_ptr: *const u8 = b.as_ptr();
+            unsafe {
+                let d0: uint8x16_t = veorq_u8(vld1q_u8(a_ptr), vld1q_u8(b_ptr));
+                let d1: uint8x16_t = veorq_u8(vld1q_u8(a_ptr.add(16)), vld1q_u8(b_ptr.add(16)));
+                return vmaxvq_u8(vorrq_u8(d0, d1)) == 0;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
         if len >= 16 {
             let a_ptr: *const u8 = a.as_ptr();
             let b_ptr: *const u8 = b.as_ptr();
@@ -1053,6 +1064,23 @@ impl WebhookVerifier {
                 let vb: uint8x16_t = vld1q_u8(b_ptr.add(tail));
                 acc = vorrq_u8(acc, veorq_u8(va, vb));
                 return vmaxvq_u8(acc) == 0;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len == 32 {
+            let a_ptr: *const u8 = a.as_ptr();
+            let b_ptr: *const u8 = b.as_ptr();
+            unsafe {
+                let d0: __m128i = _mm_xor_si128(
+                    _mm_loadu_si128(a_ptr.cast::<__m128i>()),
+                    _mm_loadu_si128(b_ptr.cast::<__m128i>()),
+                );
+                let d1: __m128i = _mm_xor_si128(
+                    _mm_loadu_si128(a_ptr.add(16).cast::<__m128i>()),
+                    _mm_loadu_si128(b_ptr.add(16).cast::<__m128i>()),
+                );
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(d0, d1), _mm_set1_epi8(0)))
+                    == 0xFFFF;
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -1416,12 +1444,20 @@ impl WebhookVerifier {
             let pb: &[u8] = ep.prefix.as_bytes();
             if pb.len() < 2 {
                 has_root_prefix = true;
-            } else {
-                if pb.len() < min_prefix_len {
-                    min_prefix_len = pb.len();
-                }
-                let b1: usize = usize::from(pb[1]);
-                prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            } else if pb.len() < min_prefix_len {
+                min_prefix_len = pb.len();
+            }
+        }
+        let prefix_uses_two_bytes: bool = !has_root_prefix && min_prefix_len >= 3;
+        for ep in &endpoints {
+            let pb: &[u8] = ep.prefix.as_bytes();
+            if pb.len() >= 2 {
+                let idx: usize = if prefix_uses_two_bytes {
+                    prefix_two_byte_hash(pb)
+                } else {
+                    usize::from(pb[1])
+                };
+                prefix_byte1_mask[idx >> 6] |= 1u64 << (idx & 63);
             }
         }
         let replay_cache: ReplayNonceCache = ReplayNonceCache::new(config.get_replay_max_entries());
@@ -1434,6 +1470,7 @@ impl WebhookVerifier {
             endpoints: Arc::from(endpoints),
             min_prefix_len,
             prefix_byte1_mask,
+            prefix_uses_two_bytes,
             has_root_prefix,
             replay_cache,
             prebuilt_unauthorized_wire,
@@ -1457,6 +1494,7 @@ impl WebhookVerifier {
             endpoints,
             min_prefix_len,
             prefix_byte1_mask,
+            prefix_uses_two_bytes,
             has_root_prefix,
             ..
         } = self;
@@ -1465,8 +1503,12 @@ impl WebhookVerifier {
             if pb.len() < *min_prefix_len {
                 return None;
             }
-            let b1: usize = usize::from(pb[1]);
-            if (prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
+            let idx: usize = if *prefix_uses_two_bytes {
+                prefix_two_byte_hash(pb)
+            } else {
+                usize::from(pb[1])
+            };
+            if (prefix_byte1_mask[idx >> 6] & (1u64 << (idx & 63))) == 0 {
                 return None;
             }
         }

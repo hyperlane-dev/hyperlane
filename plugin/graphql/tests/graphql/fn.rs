@@ -896,3 +896,77 @@ fn graphql_simd_ident_and_json_str_branch_coverage() {
         Some("caf\u{00e9}")
     );
 }
+
+#[test]
+fn graphql_wave17_coverage_edges() {
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    assert_eq!(format_u64_uninit(5_000_000_000, &mut digits), b"5000000000");
+    assert_eq!(skip_json_ws(b" \x01abc", 0), 1);
+
+    let mut small_q: RequestQuerys = RequestQuerys::default();
+    small_q.insert("other".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(find_query_param(&small_q), None);
+    let mut large_q: RequestQuerys = RequestQuerys::default();
+    for idx in 0..24usize {
+        large_q.insert(format!("k{idx}"), VecDeque::from([format!("v{idx}")]));
+    }
+    assert_eq!(find_query_param(&large_q), None);
+    large_q.insert(
+        QUERY_PARAM_KEY.to_owned(),
+        VecDeque::from(["{ ping }".to_owned()]),
+    );
+    assert_eq!(find_query_param(&large_q), Some("{ ping }"));
+
+    let plugin: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default()).with_query(
+        "echoInt",
+        |args: &GraphqlFieldArgs| {
+            let v: i64 = args.arg_i64("n").unwrap_or(0);
+            Ok(Value::from(v))
+        },
+    );
+    let r_min: GraphqlResponse = plugin.execute(
+        &GraphqlRequest {
+            query: "{ echoInt(n: -9223372036854775808) }".to_owned(),
+            operation_name: None,
+            variables: Map::new(),
+        },
+        true,
+    );
+    assert!(r_min.get_errors().is_empty());
+    let r_neg_ovf: GraphqlResponse = plugin.execute(
+        &GraphqlRequest {
+            query: "{ echoInt(n: -9223372036854775809) }".to_owned(),
+            operation_name: None,
+            variables: Map::new(),
+        },
+        true,
+    );
+    assert!(!r_neg_ovf.get_errors().is_empty());
+    let r_pos_ovf: GraphqlResponse = plugin.execute(
+        &GraphqlRequest {
+            query: "{ echoInt(n: 9223372036854775808) }".to_owned(),
+            operation_name: None,
+            variables: Map::new(),
+        },
+        true,
+    );
+    assert!(!r_pos_ovf.get_errors().is_empty());
+    let r_u64_ovf: GraphqlResponse = plugin.execute(
+        &GraphqlRequest {
+            query: "{ echoInt(n: 99999999999999999999999) }".to_owned(),
+            operation_name: None,
+            variables: Map::new(),
+        },
+        true,
+    );
+    assert!(!r_u64_ovf.get_errors().is_empty());
+    let r_dash: GraphqlResponse = plugin.execute(
+        &GraphqlRequest {
+            query: "{ echoInt(n: -) }".to_owned(),
+            operation_name: None,
+            variables: Map::new(),
+        },
+        true,
+    );
+    assert!(!r_dash.get_errors().is_empty());
+}

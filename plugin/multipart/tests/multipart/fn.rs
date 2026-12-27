@@ -420,3 +420,105 @@ async fn test_multipart_global_singleton_and_hook() {
         Some(32)
     );
 }
+
+#[test]
+fn multipart_wave17_coverage_edges() {
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    small_hdrs.insert(
+        "host".to_owned(),
+        VecDeque::from(["example.com".to_owned()]),
+    );
+    assert_eq!(find_content_type_header(&small_hdrs), None);
+    let mut large_hdrs: RequestHeaders = RequestHeaders::default();
+    for idx in 0..24usize {
+        large_hdrs.insert(format!("x-h-{idx}"), VecDeque::from([format!("v-{idx}")]));
+    }
+    assert_eq!(find_content_type_header(&large_hdrs), None);
+    large_hdrs.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["multipart/form-data; boundary=B".to_owned()]),
+    );
+    assert_eq!(
+        find_content_type_header(&large_hdrs),
+        Some("multipart/form-data; boundary=B")
+    );
+
+    let mut ctx: Context = Context::default();
+    put_parsed_multipart(&mut ctx, ParsedMultipart::default());
+    put_parsed_multipart(&mut ctx, ParsedMultipart::default());
+    let shared_form: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_PARSED_MULTIPART_MAP_KEY)
+            .unwrap(),
+    );
+    put_parsed_multipart(&mut ctx, ParsedMultipart::default());
+    drop(shared_form);
+    ctx.get_mut_attributes()
+        .insert(ATTR_PARSED_MULTIPART_MAP_KEY.to_owned(), Arc::new(1u8));
+    put_parsed_multipart(&mut ctx, ParsedMultipart::default());
+
+    stash_multipart_reject(&mut ctx, REJECT_CODE_BAD_REQUEST);
+    stash_multipart_reject(&mut ctx, REJECT_CODE_TOO_LARGE);
+    let shared_rej: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_MULTIPART_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    stash_multipart_reject(&mut ctx, REJECT_CODE_DISALLOWED_MIME);
+    drop(shared_rej);
+    ctx.get_mut_attributes()
+        .insert(ATTR_MULTIPART_REJECT_MAP_KEY.to_owned(), Arc::new("bad"));
+    stash_multipart_reject(&mut ctx, REJECT_CODE_BAD_REQUEST);
+    assert_eq!(
+        take_multipart_reject(&mut ctx),
+        Some(REJECT_CODE_BAD_REQUEST)
+    );
+
+    assert_eq!(
+        MultipartPlugin::extract_boundary("application/x-hello; boundary=abc"),
+        None
+    );
+    assert_eq!(MultipartPlugin::sanitize_filename("a\\b\\ok.txt"), "ok.txt");
+    assert_eq!(MultipartPlugin::sanitize_filename("..."), FALLBACK_FILENAME);
+    assert_eq!(
+        MultipartPlugin::sanitize_filename("...\x01:"),
+        FALLBACK_FILENAME
+    );
+    let long_name: String = "a".repeat(140);
+    assert_eq!(MultipartPlugin::sanitize_filename(&long_name).len(), 128);
+    assert_eq!(
+        MultipartPlugin::sanitize_filename("caf\u{00e9}.txt"),
+        "caf\u{00e9}.txt"
+    );
+    assert_eq!(MultipartPlugin::sanitize_filename("a\x7fb.txt"), "ab.txt");
+
+    assert_eq!(MultipartPlugin::sniff_magic_mime(&[0x89, 0x00]), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(&[0xff, 0x00]), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"GIF99z"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"RIFF1234"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"RXXX1234WEBP"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"RIFF1234AVI "), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"%NOT"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"PK\x00\x00"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(&[0x1f, 0x00]), None);
+
+    let mut cfg: MultipartConfig = MultipartConfig::default();
+    cfg.set_allowed_mime_prefixes(vec!["image/".to_owned()]);
+    let plugin: MultipartPlugin = MultipartPlugin::new(cfg);
+    let empty_mime_body: &[u8] = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: \r\n\r\nhello\r\n--B--";
+    assert_eq!(
+        plugin.parse_bytes("multipart/form-data; boundary=B", empty_mime_body),
+        Err(MultipartError::DisallowedMime)
+    );
+    let text_mime_body: &[u8] = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B--";
+    assert_eq!(
+        plugin.parse_bytes("multipart/form-data; boundary=B", text_mime_body),
+        Err(MultipartError::DisallowedMime)
+    );
+
+    let lf_body: &[u8] = b"--B\r\n\nX-Nineteen-Header-X: v\nX-Twelve-Len: v\nContent-Disposition: form-data; name=\"f\"\r\n\r\nval\r\n--B--";
+    let parsed: ParsedMultipart = plugin
+        .parse_bytes("multipart/form-data; boundary=B", lf_body)
+        .unwrap();
+    assert_eq!(parsed.field("f"), Some("val"));
+}

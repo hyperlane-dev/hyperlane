@@ -69,12 +69,18 @@ pub(crate) fn generate_upload_id(seq: u64, now_secs: u64) -> String {
         (mix >> 8) as u8,
         mix as u8,
     ];
-    let mut out: String = String::with_capacity(24);
-    for &byte in &raw {
-        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
-        out.push(HEX_DIGITS[(byte & 0x0F) as usize] as char);
+    let mut stack: [MaybeUninit<u8>; 24] = [MaybeUninit::uninit(); 24];
+    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+    let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
+    unsafe {
+        let mut idx: usize = 0;
+        while idx < 12 {
+            let pair_off: usize = usize::from(raw[idx]) * 2;
+            copy_nonoverlapping(lut.add(pair_off), dst.add(idx * 2), 2);
+            idx += 1;
+        }
+        from_utf8_unchecked(from_raw_parts(dst.cast_const(), 24)).to_owned()
     }
-    out
 }
 
 /// Validates that an HTTP header value contains no forbidden ASCII control bytes (except HTAB).
@@ -232,15 +238,99 @@ pub(crate) fn match_tus_route<'a>(path: &'a str, prefix: &str) -> Option<Option<
 /// - `Option<&'a str>` - Trimmed header value if present and non-empty.
 #[inline(always)]
 pub(crate) fn get_request_header<'a>(headers: &'a RequestHeaders, target: &str) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_HEADER_MAP_CAP {
+        let tlen: usize = target.len();
+        for (name, vals) in headers {
+            if name.len() == tlen && name.eq_ignore_ascii_case(target) {
+                return vals.front().map(|s: &String| s.trim());
+            }
+        }
+        return None;
+    }
     if let Some(vals) = headers.get(target) {
         return vals.front().map(|s: &String| s.trim());
     }
+    let tlen: usize = target.len();
     for (name, vals) in headers {
-        if name.eq_ignore_ascii_case(target) {
+        if name.len() == tlen && name.eq_ignore_ascii_case(target) {
             return vals.front().map(|s: &String| s.trim());
         }
     }
     None
+}
+
+/// Extracts all TUS `POST` creation headers in a single length-dispatched pass over `headers`.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+///
+/// # Returns
+///
+/// - `TusPostHeaders<'a>` - Borrowed trimmed TUS `POST` header values.
+#[inline]
+pub(crate) fn extract_post_headers<'a>(headers: &'a RequestHeaders) -> TusPostHeaders<'a> {
+    let mut out: TusPostHeaders<'a> = TusPostHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    for (name, vals) in headers {
+        let Some(val) = vals.front().map(|s: &String| s.trim()) else {
+            continue;
+        };
+        match name.len() {
+            12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => out.content_type = Some(val),
+            13 if name.eq_ignore_ascii_case(HEADER_TUS_RESUMABLE) => out.tus_resumable = Some(val),
+            13 if name.eq_ignore_ascii_case(HEADER_UPLOAD_LENGTH) => out.upload_length = Some(val),
+            15 if name.eq_ignore_ascii_case(HEADER_UPLOAD_METADATA) => {
+                out.upload_metadata = Some(val);
+            }
+            15 if name.eq_ignore_ascii_case(HEADER_UPLOAD_CHECKSUM) => {
+                out.upload_checksum = Some(val);
+            }
+            19 if name.eq_ignore_ascii_case(HEADER_UPLOAD_DEFER_LENGTH) => {
+                out.upload_defer_length = Some(val);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extracts all TUS `PATCH` chunk headers in a single length-dispatched pass over `headers`.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+///
+/// # Returns
+///
+/// - `TusPatchHeaders<'a>` - Borrowed trimmed TUS `PATCH` header values.
+#[inline]
+pub(crate) fn extract_patch_headers<'a>(headers: &'a RequestHeaders) -> TusPatchHeaders<'a> {
+    let mut out: TusPatchHeaders<'a> = TusPatchHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    for (name, vals) in headers {
+        let Some(val) = vals.front().map(|s: &String| s.trim()) else {
+            continue;
+        };
+        match name.len() {
+            12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => out.content_type = Some(val),
+            13 if name.eq_ignore_ascii_case(HEADER_TUS_RESUMABLE) => out.tus_resumable = Some(val),
+            13 if name.eq_ignore_ascii_case(HEADER_UPLOAD_OFFSET) => out.upload_offset = Some(val),
+            13 if name.eq_ignore_ascii_case(HEADER_UPLOAD_LENGTH) => out.upload_length = Some(val),
+            15 if name.eq_ignore_ascii_case(HEADER_UPLOAD_CHECKSUM) => {
+                out.upload_checksum = Some(val);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Parses a strictly non-negative ASCII decimal `usize` header value (no sign or whitespace).
@@ -279,52 +369,68 @@ pub(crate) fn parse_ascii_usize(raw: &str) -> Option<usize> {
 /// - `Option<Vec<u8>>` - Decoded bytes, or `None` on malformed length, alphabet, or padding.
 pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let bytes: &[u8] = input.as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return Some(Vec::new());
     }
-    if !bytes.len().is_multiple_of(4) {
+    if !len.is_multiple_of(4) {
         return None;
     }
-    let pad: usize = if bytes[bytes.len() - 1] == b'=' {
-        if bytes[bytes.len() - 2] == b'=' { 2 } else { 1 }
+    let pad: usize = if bytes[len - 1] == b'=' {
+        if bytes[len - 2] == b'=' { 2 } else { 1 }
     } else {
         0
     };
-    let out_len: usize = (bytes.len() / 4) * 3 - pad;
+    let out_len: usize = (len / 4) * 3 - pad;
     let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let full_end: usize = if pad == 0 { len } else { len - 4 };
+    let dst: *mut u8 = out.as_mut_ptr();
+    let mut out_off: usize = 0;
     let mut idx: usize = 0;
-    while idx < bytes.len() {
-        let is_last: bool = idx + 4 == bytes.len();
-        let a: u8 = BASE64_DECODE_TABLE[bytes[idx] as usize];
-        let b: u8 = BASE64_DECODE_TABLE[bytes[idx + 1] as usize];
-        if a == 0xFF || b == 0xFF {
+    while idx < full_end {
+        let a: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx])];
+        let b: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx + 1])];
+        let c: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx + 2])];
+        let d: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx + 3])];
+        if ((a | b) | (c | d)) & 0x80 != 0 {
             return None;
         }
-        let c_byte: u8 = bytes[idx + 2];
-        let d_byte: u8 = bytes[idx + 3];
-        if is_last && pad == 2 {
+        unsafe {
+            dst.add(out_off).write((a << 2) | (b >> 4));
+            dst.add(out_off + 1).write((b << 4) | (c >> 2));
+            dst.add(out_off + 2).write((c << 6) | d);
+        }
+        out_off += 3;
+        idx += 4;
+    }
+    if pad > 0 {
+        let a: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx])];
+        let b: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx + 1])];
+        if (a | b) & 0x80 != 0 {
+            return None;
+        }
+        if pad == 2 {
             if (b & 0x0F) != 0 {
                 return None;
             }
-            out.push((a << 2) | (b >> 4));
-        } else if is_last && pad == 1 {
-            let c: u8 = BASE64_DECODE_TABLE[c_byte as usize];
+            unsafe {
+                dst.add(out_off).write((a << 2) | (b >> 4));
+            }
+            out_off += 1;
+        } else {
+            let c: u8 = BASE64_DECODE_TABLE[usize::from(bytes[idx + 2])];
             if c == 0xFF || (c & 0x03) != 0 {
                 return None;
             }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c: u8 = BASE64_DECODE_TABLE[c_byte as usize];
-            let d: u8 = BASE64_DECODE_TABLE[d_byte as usize];
-            if c == 0xFF || d == 0xFF {
-                return None;
+            unsafe {
+                dst.add(out_off).write((a << 2) | (b >> 4));
+                dst.add(out_off + 1).write((b << 4) | (c >> 2));
             }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
+            out_off += 2;
         }
-        idx += 4;
+    }
+    unsafe {
+        out.set_len(out_off);
     }
     Some(out)
 }
@@ -393,7 +499,7 @@ pub(crate) fn parse_upload_checksum(raw: &str) -> Option<ParsedChecksum> {
     Some((algo, expected))
 }
 
-/// Computes the IEEE 802.3 CRC-32 digest of `data`.
+/// Computes the IEEE 802.3 CRC-32 digest of `data` using slicing-by-8 table acceleration.
 ///
 /// # Arguments
 ///
@@ -405,9 +511,22 @@ pub(crate) fn parse_upload_checksum(raw: &str) -> Option<ParsedChecksum> {
 #[inline]
 pub(crate) fn compute_crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = data.as_chunks::<8>();
+    for block in chunks {
+        let low: u32 = crc ^ u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let high: u32 = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        crc = CRC32_SLICE8_TABLES[7][(low & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[6][((low >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[5][((low >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[4][(low >> 24) as usize]
+            ^ CRC32_SLICE8_TABLES[3][(high & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[2][((high >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[1][((high >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[0][(high >> 24) as usize];
+    }
+    for &byte in tail {
         let idx: usize = ((crc as u8) ^ byte) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        crc = (crc >> 8) ^ CRC32_SLICE8_TABLES[0][idx];
     }
     !crc
 }
@@ -496,12 +615,39 @@ pub(crate) fn format_imf_fixdate(unix_secs: u64) -> String {
     if month <= 2 {
         year += 1;
     }
-    let day_name: &str = IMF_DAYS[weekday];
-    let month_name: &str = IMF_MONTHS[month - 1];
-    format!("{day_name}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+    let day_name: &[u8] = IMF_DAYS[weekday].as_bytes();
+    let month_name: &[u8] = IMF_MONTHS[month - 1].as_bytes();
+    let year_u: usize = (year as usize).min(9999);
+    let year_hi: usize = (year_u / 100) * 2;
+    let year_lo: usize = (year_u % 100) * 2;
+    let day_pair: usize = (day as usize) * 2;
+    let hour_pair: usize = (hour as usize) * 2;
+    let min_pair: usize = (minute as usize) * 2;
+    let sec_pair: usize = (second as usize) * 2;
+    let mut buf: [MaybeUninit<u8>; IMF_FIXDATE_LEN] = [MaybeUninit::uninit(); IMF_FIXDATE_LEN];
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    unsafe {
+        copy_nonoverlapping(day_name.as_ptr(), dst, 3);
+        dst.add(3).write(b',');
+        dst.add(4).write(b' ');
+        copy_nonoverlapping(DEC_PAIR_LUT.as_ptr().add(day_pair), dst.add(5), 2);
+        dst.add(7).write(b' ');
+        copy_nonoverlapping(month_name.as_ptr(), dst.add(8), 3);
+        dst.add(11).write(b' ');
+        copy_nonoverlapping(DEC_PAIR_LUT.as_ptr().add(year_hi), dst.add(12), 2);
+        copy_nonoverlapping(DEC_PAIR_LUT.as_ptr().add(year_lo), dst.add(14), 2);
+        dst.add(16).write(b' ');
+        copy_nonoverlapping(DEC_PAIR_LUT.as_ptr().add(hour_pair), dst.add(17), 2);
+        dst.add(19).write(b':');
+        copy_nonoverlapping(DEC_PAIR_LUT.as_ptr().add(min_pair), dst.add(20), 2);
+        dst.add(22).write(b':');
+        copy_nonoverlapping(DEC_PAIR_LUT.as_ptr().add(sec_pair), dst.add(23), 2);
+        copy_nonoverlapping(IMF_GMT_SUFFIX.as_ptr(), dst.add(25), 4);
+        from_utf8_unchecked(from_raw_parts(dst.cast_const(), IMF_FIXDATE_LEN)).to_owned()
+    }
 }
 
-/// Formats a `usize` integer into a stack buffer as ASCII decimal bytes.
+/// Formats a `usize` integer into a stack buffer as ASCII decimal bytes using `DEC_PAIR_LUT` and reciprocal `/100`.
 ///
 /// # Arguments
 ///
@@ -514,18 +660,48 @@ pub(crate) fn format_imf_fixdate(unix_secs: u64) -> String {
 #[inline(always)]
 pub(crate) fn format_usize_stack(mut val: usize, buf: &mut [u8; INT_STACK_BUF_LEN]) -> &str {
     let mut pos: usize = INT_STACK_BUF_LEN;
-    if val == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
+    while val > FAST_DIV100_MAX {
+        let pair: usize = (val % 100) * 2;
+        val /= 100;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[pair];
+        buf[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    }
+    let mut v32: u64 = val as u64;
+    while v32 >= 100 {
+        let q: u64 = (v32 * RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT;
+        let pair: usize = ((v32 - q * 100) as usize) * 2;
+        v32 = q;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[pair];
+        buf[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    }
+    if v32 >= 10 {
+        let pair: usize = (v32 as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[pair];
+        buf[pos + 1] = DEC_PAIR_LUT[pair + 1];
     } else {
-        while val > 0 {
-            pos -= 1;
-            buf[pos] = b'0' + (val % 10) as u8;
-            val /= 10;
-        }
+        pos -= 1;
+        buf[pos] = b'0' + v32 as u8;
     }
     // SAFETY: Every byte written into `buf[pos..]` is an ASCII digit (`b'0'..=b'9'`).
     unsafe { from_utf8_unchecked(&buf[pos..]) }
+}
+
+/// Formats a `usize` integer into an owned `String` via [`format_usize_stack`].
+///
+/// # Arguments
+///
+/// - `usize` - Non-negative integer value.
+///
+/// # Returns
+///
+/// - `String` - Decimal ASCII string representation.
+#[inline]
+pub(crate) fn format_usize_string(val: usize) -> String {
+    let mut buf: [u8; INT_STACK_BUF_LEN] = [0; INT_STACK_BUF_LEN];
+    format_usize_stack(val, &mut buf).to_owned()
 }
 
 /// Builds a frozen HTTP/1.1 wire response buffer from status, reason, headers, and static body.
