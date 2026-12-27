@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-cache-status"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9211 Cache-Status structured response header middleware plugin for Hyperlane with stack MaybeUninit serializer, pre-baked frozen hit/miss fast paths, 16-byte NEON/SSE2 (+ 8-byte SWAR) structured-field token and string validation/escaping, upstream list preservation, segment-bounded path rules, automatic X-Cache/Age/Cache-Control derivation, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "cache", "cache-status", "rfc9211", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
