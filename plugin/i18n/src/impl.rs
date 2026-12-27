@@ -881,7 +881,9 @@ impl I18nEngineInner {
         let (lang, opt_script, opt_region): (&str, Option<&str>, Option<&str>) =
             split_normalized_subtags(norm);
         let mut pair_buf: MaybeUninit<[u8; MAX_BCP47_TAG_BYTES]> = MaybeUninit::uninit();
-        if let Some(script) = opt_script {
+        if !lang_script_map.is_empty()
+            && let Some(script) = opt_script
+        {
             let ls: &str = join_pair_stack(lang, script, &mut pair_buf);
             if let Some(&idx) = lang_script_map.get(ls) {
                 return Some((idx, LocaleMatchKind::LanguageScript));
@@ -893,7 +895,9 @@ impl I18nEngineInner {
                 return Some((idx, LocaleMatchKind::LanguageRegion));
             }
         }
-        if let Some(&idx) = exact_map.get(lang) {
+        if lang.len() != norm.len()
+            && let Some(&idx) = exact_map.get(lang)
+        {
             return Some((idx, LocaleMatchKind::BaseLanguage));
         }
         if let Some(&idx) = base_lang_map.get(lang) {

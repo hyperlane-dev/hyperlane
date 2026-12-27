@@ -95,6 +95,53 @@ pub(crate) const BYTE_SEMICOLON: u8 = b';';
 /// ASCII forward slash byte `/`.
 pub(crate) const BYTE_SLASH: u8 = b'/';
 
+/// ASCII case-folding bit (`0x20`).
+pub(crate) const BYTE_CASE_BIT: u8 = 0x20;
+
+/// Packed 8-byte ASCII case-folding mask (`0x2020_2020_2020_2020`).
+pub(crate) const CASE_FOLD_U64: u64 = 0x2020_2020_2020_2020;
+
+/// Packed little-endian lowercase `"text/htm"` prefix (`b"text/htm"`).
+pub(crate) const PACKED_TEXT_HTM: u64 = u64::from_le_bytes(*b"text/htm");
+
+/// Lowercase `'l'` trailing byte of `"text/html"`.
+pub(crate) const BYTE_LOWER_L: u8 = b'l';
+
+/// NEON high-nibble bit selector table mapping `0..8` to `1 << h` and `8..16` to `0`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TCHAR_NIBBLE_HI: [u8; 16] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON low-nibble bitmask table derived at compile time from [`TCHAR_LUT`] for exact 16-byte validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TCHAR_NIBBLE_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if TCHAR_LUT[b] != 0 {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
 /// 256-entry RFC 7230 `tchar` lookup table (`1` = valid token character, `0` = invalid).
 pub(crate) const TCHAR_LUT: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00..0x0F

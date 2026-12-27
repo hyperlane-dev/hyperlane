@@ -1153,4 +1153,52 @@ fn wave9_fast_path_and_branch_coverage() {
         big_dual_engine.evaluate_context(&mut big_dual_ctx),
         Ok(Status::Continue)
     );
+    let long_media_offers: Vec<CompiledMediaOffer> = vec![
+        compile_media_offer("text/html").unwrap(),
+        compile_media_offer("application/vnd.custom.very.long+json").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_media(
+            Some("TEXT/HTML;q=0.5, application/vnd.custom.very.long+json"),
+            &long_media_offers,
+            32,
+            2048
+        ),
+        Ok(Some((1, 1000)))
+    );
+    let upper_lang_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Language, "en-US").unwrap(),
+        compile_token_offer(NegotiationDimension::Language, "fr-FR").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_language(Some("EN-US"), &upper_lang_offers, 32, 2048),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_language(
+            Some("FR-FR;q=0.9, EN-US;q=0.5"),
+            &upper_lang_offers,
+            32,
+            2048
+        ),
+        Ok(Some((1, 900)))
+    );
+    let upper_enc_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Encoding, "br").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "gzip").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_token(Some("GZIP"), &upper_enc_offers, 32, 2048, true),
+        Ok(Some((1, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(
+            Some("BR;q=0.5, GZIP;q=0.9"),
+            &upper_enc_offers,
+            32,
+            2048,
+            true
+        ),
+        Ok(Some((1, 900)))
+    );
 }

@@ -213,66 +213,51 @@ pub(crate) fn is_valid_tchar_simd(bytes: &[u8]) -> bool {
     if len == 0 {
         return false;
     }
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
         unsafe {
-            let v_a: uint8x16_t = vdupq_n_u8(b'a');
-            let v_z: uint8x16_t = vdupq_n_u8(b'z');
-            let v_ca: uint8x16_t = vdupq_n_u8(b'A');
-            let v_cz: uint8x16_t = vdupq_n_u8(b'Z');
-            let v_0: uint8x16_t = vdupq_n_u8(b'0');
-            let v_9: uint8x16_t = vdupq_n_u8(b'9');
-            let v_dash: uint8x16_t = vdupq_n_u8(b'-');
-            let v_plus: uint8x16_t = vdupq_n_u8(b'+');
-            let v_dot: uint8x16_t = vdupq_n_u8(b'.');
-            while i + 16 <= len {
+            let v_hi: uint8x16_t = vld1q_u8(TCHAR_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(TCHAR_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut i: usize = 0;
+            while i + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_a), vcleq_u8(chunk, v_z));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_ca), vcleq_u8(chunk, v_cz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_0), vcleq_u8(chunk, v_9));
-                let is_punct: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_plus)),
-                    vceqq_u8(chunk, v_dot),
-                );
-                let fast_ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
-                if vminvq_u8(fast_ok) == 0 {
-                    let mut k: usize = 0;
-                    while k < 16 {
-                        if TCHAR_LUT[bytes[i + k] as usize] == 0 {
-                            return false;
-                        }
-                        k += 1;
-                    }
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
+                    return false;
                 }
                 i += 16;
             }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(tail));
+            let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(tail, v_0f));
+            return vminvq_u8(vtstq_u8(hi, lo)) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64` and every unaligned 16-byte load stays within `0..len`.
         unsafe {
+            let v_case: __m128i = _mm_set1_epi8(BYTE_CASE_BIT as i8);
             let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
             let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
-            let v_ca_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
-            let v_cz_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
             let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
             let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
             let v_dash: __m128i = _mm_set1_epi8(b'-' as i8);
             let v_plus: __m128i = _mm_set1_epi8(b'+' as i8);
             let v_dot: __m128i = _mm_set1_epi8(b'.' as i8);
-            while i + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-                let is_lower: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v_a_m1), _mm_cmplt_epi8(chunk, v_z_p1));
-                let is_upper: __m128i = _mm_and_si128(
-                    _mm_cmpgt_epi8(chunk, v_ca_m1),
-                    _mm_cmplt_epi8(chunk, v_cz_p1),
+            let mut i: usize = 0;
+            loop {
+                let offset: usize = if i + 16 < len { i } else { len - 16 };
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                let folded: __m128i = _mm_or_si128(chunk, v_case);
+                let is_alpha: __m128i = _mm_and_si128(
+                    _mm_cmpgt_epi8(folded, v_a_m1),
+                    _mm_cmplt_epi8(folded, v_z_p1),
                 );
                 let is_digit: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1));
@@ -280,23 +265,24 @@ pub(crate) fn is_valid_tchar_simd(bytes: &[u8]) -> bool {
                     _mm_or_si128(_mm_cmpeq_epi8(chunk, v_dash), _mm_cmpeq_epi8(chunk, v_plus)),
                     _mm_cmpeq_epi8(chunk, v_dot),
                 );
-                let fast_ok: __m128i = _mm_or_si128(
-                    _mm_or_si128(is_lower, is_upper),
-                    _mm_or_si128(is_digit, is_punct),
-                );
+                let fast_ok: __m128i = _mm_or_si128(is_alpha, _mm_or_si128(is_digit, is_punct));
                 if _mm_movemask_epi8(fast_ok) != 0xFFFF {
                     let mut k: usize = 0;
                     while k < 16 {
-                        if TCHAR_LUT[bytes[i + k] as usize] == 0 {
+                        if TCHAR_LUT[bytes[offset + k] as usize] == 0 {
                             return false;
                         }
                         k += 1;
                     }
                 }
+                if i + 16 >= len {
+                    return true;
+                }
                 i += 16;
             }
         }
     }
+    let mut i: usize = 0;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         while i + 8 <= len {
@@ -336,27 +322,34 @@ pub(crate) fn is_valid_tchar_simd(bytes: &[u8]) -> bool {
 unsafe fn copy_ascii_lower_simd(src: &[u8], dst: *mut u8) {
     let len: usize = src.len();
     let src_ptr: *const u8 = src.as_ptr();
-    let mut idx: usize = 0;
     unsafe {
         #[cfg(target_arch = "aarch64")]
-        {
+        if len >= 16 {
             let va: uint8x16_t = vdupq_n_u8(b'A');
             let vz: uint8x16_t = vdupq_n_u8(b'Z');
             let vbit: uint8x16_t = vdupq_n_u8(BYTE_CASE_BIT);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(src_ptr.add(idx));
                 let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
                 let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit));
                 vst1q_u8(dst.add(idx), lowered);
                 idx += 16;
             }
+            let tail_start: usize = len - 16;
+            let tail: uint8x16_t = vld1q_u8(src_ptr.add(tail_start));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(tail, va), vcleq_u8(tail, vz));
+            let lowered: uint8x16_t = vorrq_u8(tail, vandq_u8(is_upper, vbit));
+            vst1q_u8(dst.add(tail_start), lowered);
+            return;
         }
         #[cfg(target_arch = "x86_64")]
-        {
+        if len >= 16 {
             let va_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
             let vz_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
             let vbit: __m128i = _mm_set1_epi8(BYTE_CASE_BIT as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: __m128i = _mm_loadu_si128(src_ptr.add(idx).cast::<__m128i>());
                 let is_upper: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
@@ -364,7 +357,15 @@ unsafe fn copy_ascii_lower_simd(src: &[u8], dst: *mut u8) {
                 _mm_storeu_si128(dst.add(idx).cast::<__m128i>(), lowered);
                 idx += 16;
             }
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(src_ptr.add(tail_start).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(tail, va_m1), _mm_cmplt_epi8(tail, vz_p1));
+            let lowered: __m128i = _mm_or_si128(tail, _mm_and_si128(is_upper, vbit));
+            _mm_storeu_si128(dst.add(tail_start).cast::<__m128i>(), lowered);
+            return;
         }
+        let mut idx: usize = 0;
         while idx < len {
             dst.add(idx).write((*src_ptr.add(idx)).to_ascii_lowercase());
             idx += 1;
@@ -442,7 +443,7 @@ unsafe fn parse_param_value_into(raw_val: &[u8], dst: *mut u8, lowercase: bool) 
     Some(raw_val.len())
 }
 
-/// Scans to the next unquoted `;` parameter separator inside `rest`.
+/// Scans to the next unquoted `;` parameter separator inside `rest` using a 16-byte SIMD fast path.
 ///
 /// # Arguments
 ///
@@ -454,9 +455,63 @@ unsafe fn parse_param_value_into(raw_val: &[u8], dst: *mut u8, lowercase: bool) 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 fn find_unquoted_semicolon(rest: &[u8]) -> Option<usize> {
+    let len: usize = rest.len();
+    let mut start: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = rest.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+            let vquote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+            while start + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(start));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, vquote));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    let pos: usize = start + ((nibbles.trailing_zeros() as usize) >> 2);
+                    if rest[pos] == BYTE_SEMICOLON {
+                        return Some(pos);
+                    }
+                    start = pos;
+                    break;
+                }
+                start += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = rest.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64` and every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+            let vquote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+            while start + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(start).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, vquote));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    let pos: usize = start + (mask.trailing_zeros() as usize);
+                    if rest[pos] == BYTE_SEMICOLON {
+                        return Some(pos);
+                    }
+                    start = pos;
+                    break;
+                }
+                start += 16;
+            }
+        }
+    }
     let mut in_quotes: bool = false;
     let mut escaped: bool = false;
-    for (idx, &b) in rest.iter().enumerate() {
+    let mut idx: usize = start;
+    while idx < len {
+        let b: u8 = rest[idx];
         if in_quotes {
             if escaped {
                 escaped = false;
@@ -470,6 +525,7 @@ fn find_unquoted_semicolon(rest: &[u8]) -> Option<usize> {
         } else if b == BYTE_SEMICOLON {
             return Some(idx);
         }
+        idx += 1;
     }
     None
 }
@@ -551,8 +607,18 @@ pub(crate) fn parse_media_type_stack<'a>(
         if !is_valid_tchar_simd(param_name) {
             return None;
         }
-        let is_charset: bool = param_name.eq_ignore_ascii_case(PARAM_CHARSET);
-        let is_boundary: bool = !is_charset && param_name.eq_ignore_ascii_case(PARAM_BOUNDARY);
+        let is_charset: bool = param_name.len() == PARAM_CHARSET.len()
+            && unsafe {
+                let p: *const u8 = param_name.as_ptr();
+                let head: u32 = read_unaligned(p.cast::<u32>()) | CASE_FOLD_U32;
+                let tail: u32 = read_unaligned(p.add(3).cast::<u32>()) | CASE_FOLD_U32;
+                ((head ^ PACKED_CHARSET_HEAD) | (tail ^ PACKED_CHARSET_TAIL)) == 0
+            };
+        let is_boundary: bool = param_name.len() == PARAM_BOUNDARY.len()
+            && unsafe {
+                (read_unaligned(param_name.as_ptr().cast::<u64>()) | CASE_FOLD_U64)
+                    == PACKED_BOUNDARY_U64
+            };
         // SAFETY: `cursor + param_val_raw.len() <= bytes.len() <= MAX_CONTENT_TYPE_HEADER_LEN`
         // because each parameter consumes at least `;` + `name` + `=`.
         let written: usize =
@@ -765,6 +831,24 @@ pub(crate) fn compile_policy(
         owned_charset: None,
         matched_required_charset: false,
     });
+    let missing_slot_attr: ArcAnySendSync = Arc::new(GuardContextSlot {
+        policy_idx,
+        matched_override,
+        outcome: ContentTypeGuardOutcome::RejectedMissing,
+        allowed_type_idx: None,
+        owned_media_type: None,
+        owned_charset: None,
+        matched_required_charset: false,
+    });
+    let malformed_slot_attr: ArcAnySendSync = Arc::new(GuardContextSlot {
+        policy_idx,
+        matched_override,
+        outcome: ContentTypeGuardOutcome::RejectedMalformed,
+        allowed_type_idx: None,
+        owned_media_type: None,
+        owned_charset: None,
+        matched_required_charset: false,
+    });
     let mut allowed_slot_attrs: Vec<ArcAnySendSync> = Vec::with_capacity(allowed.len());
     let mut allowed_charset_slot_attrs: Vec<ArcAnySendSync> = Vec::with_capacity(allowed.len());
     for idx in 0..allowed.len() {
@@ -801,6 +885,8 @@ pub(crate) fn compile_policy(
         wire_415_full,
         wire_415_head,
         bypassed_slot_attr,
+        missing_slot_attr,
+        malformed_slot_attr,
         allowed_slot_attrs: allowed_slot_attrs.into_boxed_slice(),
         allowed_charset_slot_attrs: allowed_charset_slot_attrs.into_boxed_slice(),
     })

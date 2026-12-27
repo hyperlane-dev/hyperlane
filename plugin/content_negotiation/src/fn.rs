@@ -228,33 +228,16 @@ pub(crate) fn parse_qvalue(raw: &[u8]) -> Option<u16> {
 /// # Returns
 ///
 /// - `Result<(&[u8], u16), ()>` - `(primary_token, q_value)` or `Err(())` when a `q` parameter is invalid.
-#[inline(always)]
+#[cfg(test)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_weighted_token(item: &[u8]) -> Result<(&[u8], u16), ()> {
     let trimmed: &[u8] = trim_ows(item);
     let Some(semi) = find_byte_simd(trimmed, b';') else {
         return Ok((trimmed, MAX_QUALITY_VALUE));
     };
     let primary: &[u8] = trim_ows(&trimmed[..semi]);
-    let mut rest: &[u8] = &trimmed[semi + 1..];
-    let mut q_val: u16 = MAX_QUALITY_VALUE;
-    loop {
-        let (param, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b';') {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, &[]),
-        };
-        let param: &[u8] = trim_ows(param);
-        if let Some(eq) = find_byte_simd(param, BYTE_ASCII_EQ) {
-            let key: &[u8] = trim_ows(&param[..eq]);
-            if key.len() == 1 && (key[0] == BYTE_ASCII_Q_LOWER || key[0] == BYTE_ASCII_Q_UPPER) {
-                q_val = parse_qvalue(&param[eq + 1..]).ok_or(())?;
-                break;
-            }
-        }
-        if next_rest.is_empty() {
-            break;
-        }
-        rest = next_rest;
-    }
+    let q_val: u16 = parse_q_params(&trimmed[semi + 1..])?;
     Ok((primary, q_val))
 }
 
@@ -512,6 +495,158 @@ pub(crate) fn has_comma_or_semi_simd(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b: &u8| b == b',' || b == b';')
 }
 
+/// Scans `bytes` for the first `,` or `;` delimiter in a single overlapping-tail 16-byte SIMD pass.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining negotiation header bytes.
+///
+/// # Returns
+///
+/// - `Option<(usize, bool)>` - `(offset, is_comma)` where `is_comma` is `true` for `,` and `false` for `;`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn find_comma_or_semi_simd(bytes: &[u8]) -> Option<(usize, bool)> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vcomma: uint8x16_t = vdupq_n_u8(b',');
+            let vsemi: uint8x16_t = vdupq_n_u8(b';');
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vcomma), vceqq_u8(chunk, vsemi));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    let pos: usize = idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    return Some((pos, bytes[pos] == b','));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+            let hit: uint8x16_t = vorrq_u8(vceqq_u8(tail, vcomma), vceqq_u8(tail, vsemi));
+            if vmaxvq_u8(hit) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                    0,
+                );
+                let pos: usize = tail_start + ((nibbles.trailing_zeros() as usize) >> 2);
+                return Some((pos, bytes[pos] == b','));
+            }
+            return None;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vcomma: __m128i = _mm_set1_epi8(b',' as i8);
+            let vsemi: __m128i = _mm_set1_epi8(b';' as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vcomma), _mm_cmpeq_epi8(chunk, vsemi));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    let pos: usize = idx + (mask.trailing_zeros() as usize);
+                    return Some((pos, bytes[pos] == b','));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let hit: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(tail, vcomma), _mm_cmpeq_epi8(tail, vsemi));
+            let mask: i32 = _mm_movemask_epi8(hit);
+            if mask != 0 {
+                let pos: usize = tail_start + (mask.trailing_zeros() as usize);
+                return Some((pos, bytes[pos] == b','));
+            }
+            return None;
+        }
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b',' {
+            return Some((idx, true));
+        }
+        if b == b';' {
+            return Some((idx, false));
+        }
+    }
+    None
+}
+
+/// Parses quality parameters from `rest` (bytes strictly after the first `;`) and returns fixed-point `q`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining parameter bytes after `;` up to the item boundary.
+///
+/// # Returns
+///
+/// - `Result<u16, ()>` - Parsed quality value (`0..=1000`), or `Err(())` when malformed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_q_params(mut rest: &[u8]) -> Result<u16, ()> {
+    let mut q_val: u16 = MAX_QUALITY_VALUE;
+    loop {
+        let (param, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b';') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let param: &[u8] = trim_ows(param);
+        if let Some(eq) = find_byte_simd(param, BYTE_ASCII_EQ) {
+            let key: &[u8] = trim_ows(&param[..eq]);
+            if key.len() == 1 && (key[0] == BYTE_ASCII_Q_LOWER || key[0] == BYTE_ASCII_Q_UPPER) {
+                q_val = parse_qvalue(&param[eq + 1..]).ok_or(())?;
+                break;
+            }
+        }
+        if next_rest.is_empty() {
+            break;
+        }
+        rest = next_rest;
+    }
+    Ok(q_val)
+}
+
+/// Consumes one comma-separated weighted member from `rest` in a single SIMD pass over `,` and `;`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining header bytes.
+///
+/// # Returns
+///
+/// - `Result<(&[u8], u16, &[u8]), ()>` - `(primary, q, next_rest)` where `primary` is empty for empty members, or `Err(())`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn next_weighted_member(rest: &[u8]) -> Result<(&[u8], u16, &[u8]), ()> {
+    match find_comma_or_semi_simd(rest) {
+        None => Ok((trim_ows(rest), MAX_QUALITY_VALUE, &[])),
+        Some((pos, true)) => Ok((trim_ows(&rest[..pos]), MAX_QUALITY_VALUE, &rest[pos + 1..])),
+        Some((semi_pos, false)) => {
+            let primary: &[u8] = trim_ows(&rest[..semi_pos]);
+            let after_semi: &[u8] = &rest[semi_pos + 1..];
+            let (param_slice, next_rest): (&[u8], &[u8]) = match find_byte_simd(after_semi, b',') {
+                Some(cpos) => (&after_semi[..cpos], &after_semi[cpos + 1..]),
+                None => (after_semi, &[]),
+            };
+            let q: u16 = parse_q_params(param_slice)?;
+            Ok((primary, q, next_rest))
+        }
+    }
+}
+
 /// Computes RFC 9110 media-range specificity (`3` exact, `2` `type/*`, `1` `*/*`, `0` no match).
 ///
 /// # Arguments
@@ -522,8 +657,13 @@ pub(crate) fn has_comma_or_semi_simd(bytes: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `u8` - Match specificity (`0..=3`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn match_media_specificity(range: &[u8], offer: &CompiledMediaOffer) -> u8 {
+    let canonical_bytes: &[u8] = offer.canonical.as_bytes();
+    if range == canonical_bytes {
+        return 3;
+    }
     if range == WILDCARD_MEDIA_TYPE.as_bytes() || range == WILDCARD_TOKEN.as_bytes() {
         return 1;
     }
@@ -587,17 +727,12 @@ pub(crate) fn negotiate_media(
     let mut rest: &[u8] = raw;
     let mut tokens: usize = 0;
     loop {
-        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b',') {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, &[]),
-        };
-        let part: &[u8] = trim_ows(part);
-        if !part.is_empty() {
+        let (range, q, next_rest): (&[u8], u16, &[u8]) = next_weighted_member(rest)?;
+        if !range.is_empty() {
             tokens += 1;
             if tokens > max_tokens {
                 return Err(());
             }
-            let (range, q): (&[u8], u16) = parse_weighted_token(part)?;
             for (idx, offer) in offers.iter().enumerate() {
                 let spec: u8 = match_media_specificity(range, offer);
                 if spec > best_spec[idx] || (spec > 0 && spec == best_spec[idx] && q > best_q[idx])
@@ -643,12 +778,12 @@ pub(crate) fn negotiate_media(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 fn match_language_specificity(range: &[u8], offer: &CompiledTokenOffer) -> u8 {
+    let offer_bytes: &[u8] = offer.lower.as_bytes();
+    if range == offer_bytes || range.eq_ignore_ascii_case(offer_bytes) {
+        return offer.subtag_count * 2 + 2;
+    }
     if range == WILDCARD_TOKEN.as_bytes() {
         return 1;
-    }
-    let offer_bytes: &[u8] = offer.lower.as_bytes();
-    if range.eq_ignore_ascii_case(offer_bytes) {
-        return offer.subtag_count * 2 + 2;
     }
     if offer_bytes.len() > range.len()
         && offer_bytes[range.len()] == BYTE_ASCII_DASH
@@ -713,17 +848,12 @@ pub(crate) fn negotiate_language(
     let mut rest: &[u8] = raw;
     let mut tokens: usize = 0;
     loop {
-        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b',') {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, &[]),
-        };
-        let part: &[u8] = trim_ows(part);
-        if !part.is_empty() {
+        let (range, q, next_rest): (&[u8], u16, &[u8]) = next_weighted_member(rest)?;
+        if !range.is_empty() {
             tokens += 1;
             if tokens > max_tokens {
                 return Err(());
             }
-            let (range, q): (&[u8], u16) = parse_weighted_token(part)?;
             for (idx, offer) in offers.iter().enumerate() {
                 let spec: u8 = match_language_specificity(range, offer);
                 if spec > best_spec[idx] || (spec > 0 && spec == best_spec[idx] && q > best_q[idx])
@@ -807,7 +937,8 @@ pub(crate) fn negotiate_token(
             return Ok(Some((0, MAX_QUALITY_VALUE)));
         }
         for (idx, offer) in offers.iter().enumerate() {
-            if raw.eq_ignore_ascii_case(offer.lower.as_bytes()) {
+            let ob: &[u8] = offer.lower.as_bytes();
+            if raw == ob || raw.eq_ignore_ascii_case(ob) {
                 return Ok(Some((idx, MAX_QUALITY_VALUE)));
             }
         }
@@ -825,19 +956,15 @@ pub(crate) fn negotiate_token(
     let mut rest: &[u8] = raw;
     let mut tokens: usize = 0;
     loop {
-        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b',') {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, &[]),
-        };
-        let part: &[u8] = trim_ows(part);
-        if !part.is_empty() {
+        let (token, q, next_rest): (&[u8], u16, &[u8]) = next_weighted_member(rest)?;
+        if !token.is_empty() {
             tokens += 1;
             if tokens > max_tokens {
                 return Err(());
             }
-            let (token, q): (&[u8], u16) = parse_weighted_token(part)?;
             for (idx, offer) in offers.iter().enumerate() {
-                let spec: u8 = if token.eq_ignore_ascii_case(offer.lower.as_bytes()) {
+                let ob: &[u8] = offer.lower.as_bytes();
+                let spec: u8 = if token == ob || token.eq_ignore_ascii_case(ob) {
                     2
                 } else if token == WILDCARD_TOKEN.as_bytes() {
                     1

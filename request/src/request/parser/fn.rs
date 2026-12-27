@@ -551,39 +551,35 @@ pub(crate) fn parse_decimal_bytes(bytes: &[u8]) -> Result<usize, RequestError> {
 /// # Returns
 ///
 /// - `bool` - Whether every byte is an allowed token character.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
     let len: usize = name.len();
     if len == 0 {
         return false;
     }
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
     if len >= 16 {
         let ptr: *const u8 = name.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(b'a');
-            let vlz: uint8x16_t = vdupq_n_u8(b'z');
-            let vua: uint8x16_t = vdupq_n_u8(b'A');
-            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vdash: uint8x16_t = vdupq_n_u8(b'-');
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
-            while idx + 16 <= len {
+            let v_hi: uint8x16_t = vld1q_u8(HEADER_TCHAR_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(HEADER_TCHAR_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let is_sep: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
-                let ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_sep));
-                if vminvq_u8(ok) == 0 {
-                    break;
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
+                    return false;
                 }
                 idx += 16;
             }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(tail));
+            let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(tail, v_0f));
+            return vminvq_u8(vtstq_u8(hi, lo)) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -591,35 +587,42 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
         let ptr: *const u8 = name.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
+            let v_case: __m128i = _mm_set1_epi8(PARSER_CASE_BIT as i8);
             let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
             let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
-            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
-            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
             let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
             let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
             let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
             let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let is_lower: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
-                let is_upper: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+            let mut idx: usize = 0;
+            loop {
+                let offset: usize = if idx + 16 < len { idx } else { len - 16 };
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                let folded: __m128i = _mm_or_si128(chunk, v_case);
+                let is_alpha: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(folded, vla), _mm_cmplt_epi8(folded, vlz));
                 let is_digit: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
                 let is_sep: __m128i =
                     _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
-                let ok: __m128i = _mm_or_si128(
-                    _mm_or_si128(is_lower, is_upper),
-                    _mm_or_si128(is_digit, is_sep),
-                );
+                let ok: __m128i = _mm_or_si128(is_alpha, _mm_or_si128(is_digit, is_sep));
                 if _mm_movemask_epi8(ok) != 0xFFFF {
-                    break;
+                    let mut k: usize = 0;
+                    while k < 16 {
+                        if !HEADER_NAME_TOKEN_TABLE[usize::from(name[offset + k])] {
+                            return false;
+                        }
+                        k += 1;
+                    }
+                }
+                if idx + 16 >= len {
+                    return true;
                 }
                 idx += 16;
             }
         }
     }
+    let mut idx: usize = 0;
     while idx + 4 <= len {
         let ok: bool = HEADER_NAME_TOKEN_TABLE[usize::from(name[idx])]
             & HEADER_NAME_TOKEN_TABLE[usize::from(name[idx + 1])]
@@ -1188,29 +1191,23 @@ fn scan_resp_header_name_lower(
         let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
         // SAFETY: NEON is mandatory on `aarch64`; `scan_idx + 16 <= simd_limit <= len` and `<= STACK_RESP_HEADER_KEY_LIMIT`.
         unsafe {
-            let va_lo: uint8x16_t = vdupq_n_u8(b'a');
-            let vz_lo: uint8x16_t = vdupq_n_u8(b'z');
+            let v_hi: uint8x16_t = vld1q_u8(HEADER_TCHAR_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(HEADER_TCHAR_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
             let va_hi: uint8x16_t = vdupq_n_u8(b'A');
             let vz_hi: uint8x16_t = vdupq_n_u8(b'Z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vdash: uint8x16_t = vdupq_n_u8(b'-');
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
             let vbit5: uint8x16_t = vdupq_n_u8(0x20);
             while scan_idx + 16 <= simd_limit {
                 let chunk: uint8x16_t = vld1q_u8(src_ptr.add(scan_idx));
                 let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va_hi), vcleq_u8(chunk, vz_hi));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va_lo), vcleq_u8(chunk, vz_lo));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let is_sep: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
-                let is_fast: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_upper, is_lower), vorrq_u8(is_digit, is_sep));
                 let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit5));
                 vst1q_u8(dst_ptr.add(scan_idx), lowered);
-                let not_fast: uint8x16_t = vmvnq_u8(is_fast);
-                if vmaxvq_u8(not_fast) != 0 {
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                let not_tchar: uint8x16_t = vmvnq_u8(vtstq_u8(hi, lo));
+                if vmaxvq_u8(not_tchar) != 0 {
                     let nibbles: u64 = vget_lane_u64(
-                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_fast), 4)),
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_tchar), 4)),
                         0,
                     );
                     scan_idx += (nibbles.trailing_zeros() as usize) >> 2;
@@ -1282,6 +1279,118 @@ fn scan_resp_header_name_lower(
         scan_idx += 1;
     }
     Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))
+}
+
+/// Single-pass 16-byte SIMD scanner locating `:` while lowercasing ASCII header keys into `lower_buf`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw HTTP response header line without CRLF.
+/// - `&mut [MaybeUninit<u8>; STACK_RESP_HEADER_KEY_LIMIT]` - Stack destination buffer for lowercased ASCII key bytes.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Colon offset when the header key is a non-empty pure-ASCII token `<= STACK_RESP_HEADER_KEY_LIMIT` without leading/trailing whitespace, or `None` to fall back to the general path.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_from_bytes_header_key_lower(
+    line: &[u8],
+    lower_buf: &mut [MaybeUninit<u8>; STACK_RESP_HEADER_KEY_LIMIT],
+) -> Option<usize> {
+    let len: usize = line.len();
+    let limit: usize = len.min(STACK_RESP_HEADER_KEY_LIMIT);
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if limit >= 16 {
+        let src_ptr: *const u8 = line.as_ptr();
+        let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: NEON is mandatory on `aarch64`; `idx + 16 <= limit <= len` and `<= STACK_RESP_HEADER_KEY_LIMIT`.
+        unsafe {
+            let v_hi: uint8x16_t = vld1q_u8(HEADER_TCHAR_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(HEADER_TCHAR_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let va_hi: uint8x16_t = vdupq_n_u8(b'A');
+            let vz_hi: uint8x16_t = vdupq_n_u8(b'Z');
+            let vbit5: uint8x16_t = vdupq_n_u8(0x20);
+            while idx + 16 <= limit {
+                let chunk: uint8x16_t = vld1q_u8(src_ptr.add(idx));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va_hi), vcleq_u8(chunk, vz_hi));
+                let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit5));
+                vst1q_u8(dst_ptr.add(idx), lowered);
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                let not_tchar: uint8x16_t = vmvnq_u8(vtstq_u8(hi, lo));
+                if vmaxvq_u8(not_tchar) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_tchar), 4)),
+                        0,
+                    );
+                    let pos: usize = idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    if line[pos] == COLON_U8 && pos > 0 && pos + 1 < len {
+                        return Some(pos);
+                    }
+                    return None;
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if limit >= 16 {
+        let src_ptr: *const u8 = line.as_ptr();
+        let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: SSE2 is mandatory on `x86_64`; `idx + 16 <= limit <= len` and `<= STACK_RESP_HEADER_KEY_LIMIT`.
+        unsafe {
+            let v_case: __m128i = _mm_set1_epi8(PARSER_CASE_BIT as i8);
+            let va_hi: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vz_hi: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            while idx + 16 <= limit {
+                let chunk: __m128i = _mm_loadu_si128(src_ptr.add(idx).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, va_hi), _mm_cmplt_epi8(chunk, vz_hi));
+                let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, v_case));
+                _mm_storeu_si128(dst_ptr.add(idx).cast::<__m128i>(), lowered);
+                let is_alpha: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(lowered, vla), _mm_cmplt_epi8(lowered, vlz));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                let is_sep: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
+                let fast: __m128i = _mm_or_si128(is_alpha, _mm_or_si128(is_digit, is_sep));
+                let mask: i32 = _mm_movemask_epi8(fast);
+                if mask != 0xFFFF {
+                    let pos: usize = idx + (((!mask) as u16).trailing_zeros() as usize);
+                    if line[pos] == COLON_U8 && pos > 0 && pos + 1 < len {
+                        return Some(pos);
+                    }
+                    return None;
+                }
+                idx += 16;
+            }
+        }
+    }
+    while idx < limit {
+        let byte: u8 = line[idx];
+        let lowered: u8 = HEADER_NAME_LOWER_TABLE[usize::from(byte)];
+        if lowered == 0 {
+            if byte == COLON_U8 && idx > 0 && idx + 1 < len {
+                return Some(idx);
+            }
+            return None;
+        }
+        lower_buf[idx].write(lowered);
+        idx += 1;
+    }
+    if idx < len && line[idx] == COLON_U8 && idx + 1 < len {
+        return Some(idx);
+    }
+    None
 }
 
 /// Parses, validates, and extracts framing, keep-alive, and response headers in a single pass.

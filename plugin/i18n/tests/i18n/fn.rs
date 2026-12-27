@@ -924,4 +924,74 @@ fn wave9_i18n_slot_reuse_and_long_vary() {
         engine.apply_request(&mut ctx_long_multi).unwrap().get_tag(),
         "fr-FR"
     );
+
+    let large_engine: I18nEngine = I18nEngine::compile(
+        I18nConfig::default()
+            .with_supported_locales([
+                "en-US",
+                "fr-FR",
+                "de-DE",
+                "es-ES",
+                "it-IT",
+                "pt-BR",
+                "nl-NL",
+                "sv-SE",
+                "da-DK",
+                "fi-FI",
+                "nb-NO",
+                "pl-PL",
+                "cs-CZ",
+                "hu-HU",
+                "ro-RO",
+                "ja-JP",
+                "ko-KR",
+                "zh-Hans-CN",
+            ])
+            .with_default_locale("en-US"),
+    )
+    .expect("large engine");
+    let mut ctx_large: Context = Context::default();
+    ctx_large.get_mut_request().set_path("/docs".to_owned());
+    put_req_header(ctx_large.get_mut_request(), ACCEPT_LANGUAGE, "zh-Hans-CN");
+    assert_eq!(
+        large_engine
+            .apply_request(&mut ctx_large)
+            .unwrap()
+            .get_tag(),
+        "zh-Hans-CN"
+    );
+    put_req_header(ctx_large.get_mut_request(), ACCEPT_LANGUAGE, "zh-Hans-TW");
+    assert_eq!(
+        large_engine
+            .apply_request(&mut ctx_large)
+            .unwrap()
+            .get_tag(),
+        "zh-Hans-CN"
+    );
+    put_req_header(ctx_large.get_mut_request(), ACCEPT_LANGUAGE, "pt-BR");
+    assert_eq!(
+        large_engine
+            .apply_request(&mut ctx_large)
+            .unwrap()
+            .get_tag(),
+        "pt-BR"
+    );
+    put_req_header(ctx_large.get_mut_request(), ACCEPT_LANGUAGE, "fr-CA");
+    assert_eq!(
+        large_engine
+            .apply_request(&mut ctx_large)
+            .unwrap()
+            .get_tag(),
+        "fr-FR"
+    );
+    put_req_header(ctx_large.get_mut_request(), ACCEPT_LANGUAGE, "xx-YY");
+    assert_eq!(
+        large_engine
+            .apply_request(&mut ctx_large)
+            .unwrap()
+            .get_tag(),
+        "en-US"
+    );
+    assert!(parse_bcp47_tag("abcdefghi-us").is_err());
+    assert!(parse_bcp47_tag("en-").is_err());
 }

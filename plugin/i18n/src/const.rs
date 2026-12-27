@@ -239,3 +239,25 @@ pub(crate) const RANK_LANGUAGE_SCRIPT: u8 = 3;
 
 /// Specificity rank for [`crate::LocaleMatchKind::Exact`].
 pub(crate) const RANK_EXACT: u8 = 4;
+
+/// Sentinel returned by [`BCP47_NORM_LUT`] for `-` and `_` subtag separators.
+pub(crate) const BCP47_SEP_SENTINEL: u8 = 0x80;
+
+/// Maximum BCP-47 subtag count tracked on the stack during `parse_bcp47_tag` (`32`).
+pub(crate) const MAX_BCP47_SUBTAGS: usize = 32;
+
+/// 256-entry branchless BCP-47 normalization LUT (`A-Z` -> `a-z`, `a-z0-9` -> self, `-`/`_` -> `0x80`, else `0`).
+pub(crate) const BCP47_NORM_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let b: u8 = idx as u8;
+        if b == BYTE_HYPHEN || b == BYTE_UNDERSCORE {
+            table[idx] = BCP47_SEP_SENTINEL;
+        } else if b.is_ascii_alphanumeric() {
+            table[idx] = b.to_ascii_lowercase();
+        }
+        idx += 1;
+    }
+    table
+};

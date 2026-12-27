@@ -232,6 +232,41 @@ pub(crate) const HTTP_HOST_REG_NAME_TABLE: [bool; 256] = {
     table
 };
 
+/// NEON high-nibble bit selector table mapping `0..8` to `1 << h` and `8..16` to `0`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HOST_REGNAME_NIBBLE_HI: [u8; 16] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON low-nibble bitmask table derived at compile time from [`HTTP_HOST_REG_NAME_TABLE`].
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HOST_REGNAME_NIBBLE_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if HTTP_HOST_REG_NAME_TABLE[b] {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
 /// Broadcast `0x01` byte pattern used for 8-byte SWAR zero-byte detection.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;

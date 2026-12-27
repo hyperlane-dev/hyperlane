@@ -63,3 +63,54 @@ pub(crate) const URL_FAST_CHAR_MASK: [u8; 256] = {
     }
     table
 };
+
+/// NEON high-nibble bit selector table mapping `0..8` to `1 << h` and `8..16` to `0`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const URL_NIBBLE_HI: [u8; 16] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON low-nibble bitmask table for fast-path URL path bytes excluding `.` (so dot-segments enter scalar check).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const URL_PATH_SAFE_NIBBLE_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if (URL_FAST_CHAR_MASK[b] & URL_MASK_PATH) != 0 && b != (b'.' as usize) {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// NEON low-nibble bitmask table for fast-path URL query/fragment bytes (strict intersection excluding `#` and `` ` ``).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const URL_COMP_SAFE_NIBBLE_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if (URL_FAST_CHAR_MASK[b] & (URL_MASK_QUERY | URL_MASK_FRAGMENT))
+            == (URL_MASK_QUERY | URL_MASK_FRAGMENT)
+        {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};

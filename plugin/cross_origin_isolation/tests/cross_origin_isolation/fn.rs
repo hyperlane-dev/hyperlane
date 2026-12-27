@@ -602,4 +602,37 @@ async fn test_global_plugin_lifecycle_and_hooks() {
     assert_eq!(snap.get_requests_evaluated(), 1);
     assert_eq!(snap.get_responses_processed(), 1);
     assert_eq!(engine.metrics().get_coop_injected(), 1);
+
+    let long_cfg: CrossOriginIsolationConfig = CrossOriginIsolationConfig::default()
+        .with_prefix_rule(
+            "/long-valid-prefix/subpath",
+            CrossOriginIsolationPolicy::default().with_report_to("coop-endpoint+v1.0"),
+        );
+    assert!(CrossOriginIsolationEngine::compile(long_cfg).is_ok());
+    assert!(
+        CrossOriginIsolationEngine::compile(CrossOriginIsolationConfig::default().with_exact_rule(
+            "/bad space/0123456789abcdef",
+            CrossOriginIsolationPolicy::default(),
+        ))
+        .is_err()
+    );
+    assert!(
+        CrossOriginIsolationEngine::compile(CrossOriginIsolationConfig::default().with_exact_rule(
+            "/0123456789abcdef/bad space",
+            CrossOriginIsolationPolicy::default(),
+        ))
+        .is_err()
+    );
+    assert!(is_html_content_type("text/html"));
+    assert!(is_html_content_type("text/html ; charset=utf-8"));
+    assert!(is_html_content_type("text/html\t; charset=utf-8"));
+    assert!(!is_html_content_type("text/htmlx"));
+    assert!(is_html_content_type("application/xhtml+xml"));
+    assert!(is_html_content_type(
+        "application/xhtml+xml ; charset=utf-8"
+    ));
+    assert!(is_html_content_type(
+        "application/xhtml+xml\t; charset=utf-8"
+    ));
+    assert!(!is_html_content_type("application/xhtml+xmlx"));
 }

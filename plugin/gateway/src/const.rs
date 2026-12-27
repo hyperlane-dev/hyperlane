@@ -43,9 +43,6 @@ pub(crate) const HEADER_VALUE_CLOSE: &str = "close";
 /// Lowercase `proxy-connection` legacy hop-by-hop header name.
 pub(crate) const HEADER_PROXY_CONNECTION: &str = "proxy-connection";
 
-/// Lowercase `trailer` hop-by-hop header name.
-pub(crate) const HEADER_TRAILER: &str = "trailer";
-
 /// Lowercase `content-length` header name.
 pub(crate) const HEADER_CONTENT_LENGTH: &str = "content-length";
 
@@ -70,3 +67,62 @@ pub(crate) const ASCII_ZERO: u8 = b'0';
 
 /// ASCII dot separator byte (`.`) used by stack IPv4 formatting.
 pub(crate) const ASCII_DOT: u8 = b'.';
+
+/// ASCII comma delimiter byte (`,`) used by `Connection` token parsing.
+pub(crate) const ASCII_COMMA: u8 = b',';
+
+/// ASCII hyphen byte (`-`) used in hop-by-hop header validation.
+pub(crate) const ASCII_DASH: u8 = b'-';
+
+/// ASCII question-mark byte (`?`) delimiting query strings.
+pub(crate) const ASCII_QUESTION: u8 = b'?';
+
+/// ASCII ampersand byte (`&`) separating query parameters.
+pub(crate) const ASCII_AMPERSAND: u8 = b'&';
+
+/// ASCII equals byte (`=`) separating query key/value pairs.
+pub(crate) const ASCII_EQUALS: u8 = b'=';
+
+/// Packed 2-byte ASCII case-folding mask (`0x2020`).
+pub(crate) const CASE_FOLD_U16: u16 = 0x2020;
+
+/// Packed 4-byte ASCII case-folding mask (`0x2020_2020`).
+pub(crate) const CASE_FOLD_U32: u32 = 0x2020_2020;
+
+/// Packed 8-byte ASCII case-folding mask (`0x2020_2020_2020_2020`).
+pub(crate) const CASE_FOLD_U64: u64 = 0x2020_2020_2020_2020;
+
+/// Packed little-endian lowercase `"te"` header name.
+pub(crate) const PACKED_TE_U16: u16 = u16::from_le_bytes(*b"te");
+
+/// Packed little-endian lowercase `"upgr"` prefix of `"upgrade"`.
+pub(crate) const PACKED_UPGRADE_HEAD: u32 = u32::from_le_bytes(*b"upgr");
+
+/// Packed little-endian lowercase `"rade"` suffix of `"upgrade"`.
+pub(crate) const PACKED_UPGRADE_TAIL: u32 = u32::from_le_bytes(*b"rade");
+
+/// Packed little-endian lowercase `"trai"` prefix of `"trailer"`.
+pub(crate) const PACKED_TRAILER_HEAD: u32 = u32::from_le_bytes(*b"trai");
+
+/// Packed little-endian lowercase `"iler"` suffix of `"trailer"`.
+pub(crate) const PACKED_TRAILER_TAIL: u32 = u32::from_le_bytes(*b"iler");
+
+/// Packed little-endian lowercase `"connecti"` prefix of `"connection"`.
+pub(crate) const PACKED_CONN_HEAD: u64 = u64::from_le_bytes(*b"connecti");
+
+/// Packed little-endian lowercase `"on"` suffix of `"connection"`.
+pub(crate) const PACKED_CONN_TAIL: u16 = u16::from_le_bytes(*b"on");
+
+/// Packed little-endian lowercase `"keep-ali"` prefix of `"keep-alive"`.
+pub(crate) const PACKED_KEEP_HEAD: u64 = u64::from_le_bytes(*b"keep-ali");
+
+/// Packed little-endian lowercase `"ve"` suffix of `"keep-alive"`.
+pub(crate) const PACKED_KEEP_TAIL: u16 = u16::from_le_bytes(*b"ve");
+
+/// SWAR low-bit lane constant for 8-byte byte scanning on non-SIMD targets.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane constant for 8-byte byte scanning on non-SIMD targets.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;

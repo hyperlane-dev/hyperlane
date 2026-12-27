@@ -333,53 +333,79 @@ pub(crate) fn detect_locale_direction(
 /// - `Result<ParsedBcp47, I18nError>` - Normalized subcomponents or [`I18nError::InvalidLocaleTag`].
 pub(crate) fn parse_bcp47_tag(raw: &str) -> Result<ParsedBcp47, I18nError> {
     let trimmed: &str = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_BCP47_TAG_BYTES {
+    let bytes: &[u8] = trimmed.as_bytes();
+    let len: usize = bytes.len();
+    if len == 0 || len > MAX_BCP47_TAG_BYTES {
         return Err(I18nError::InvalidLocaleTag(raw.to_owned()));
     }
-    let mut parts: Vec<String> = Vec::new();
-    for seg in trimmed.split(['-', '_']) {
-        if seg.is_empty() || seg.len() > 8 || !seg.bytes().all(|b: u8| b.is_ascii_alphanumeric()) {
+    let mut norm_buf: [u8; MAX_BCP47_TAG_BYTES] = [0u8; MAX_BCP47_TAG_BYTES];
+    let mut spans: [(usize, usize); MAX_BCP47_SUBTAGS] = [(0, 0); MAX_BCP47_SUBTAGS];
+    let mut span_count: usize = 0;
+    let mut seg_start: usize = 0;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let mapped: u8 = BCP47_NORM_LUT[usize::from(byte)];
+        if mapped == 0 {
             return Err(I18nError::InvalidLocaleTag(raw.to_owned()));
         }
-        parts.push(seg.to_ascii_lowercase());
+        if mapped == BCP47_SEP_SENTINEL {
+            let seg_len: usize = idx - seg_start;
+            if seg_len == 0 || seg_len > 8 {
+                return Err(I18nError::InvalidLocaleTag(raw.to_owned()));
+            }
+            spans[span_count] = (seg_start, idx);
+            span_count += 1;
+            norm_buf[idx] = BYTE_HYPHEN;
+            seg_start = idx + 1;
+        } else {
+            norm_buf[idx] = mapped;
+        }
     }
-    let language: String = parts[0].clone();
-    if !(2..=3).contains(&language.len()) || !language.bytes().all(|b: u8| b.is_ascii_alphabetic())
-    {
+    let last_len: usize = len - seg_start;
+    if last_len == 0 || last_len > 8 {
         return Err(I18nError::InvalidLocaleTag(raw.to_owned()));
     }
-    let mut idx: usize = 1;
-    let mut script_lower: Option<String> = None;
-    let mut script: Option<String> = None;
-    if idx < parts.len()
-        && parts[idx].len() == 4
-        && parts[idx].bytes().all(|b: u8| b.is_ascii_alphabetic())
-    {
-        let s_low: String = parts[idx].clone();
-        let mut title: String = String::with_capacity(4);
-        let s_bytes: &[u8] = s_low.as_bytes();
-        title.push(s_bytes[0].to_ascii_uppercase() as char);
-        title.push(s_bytes[1] as char);
-        title.push(s_bytes[2] as char);
-        title.push(s_bytes[3] as char);
-        script_lower = Some(s_low);
-        script = Some(title);
-        idx += 1;
+    spans[span_count] = (seg_start, len);
+    span_count += 1;
+    // SAFETY: Every written byte in `norm_buf[..len]` is ASCII alphanumeric or `'-'`.
+    let lower_str: &str = unsafe { from_utf8_unchecked(&norm_buf[..len]) };
+    let (l0, l1): (usize, usize) = spans[0];
+    let lang_slice: &str = &lower_str[l0..l1];
+    let lang_is_alpha: bool = lang_slice.as_bytes().iter().all(u8::is_ascii_alphabetic);
+    if !(2..=3).contains(&lang_slice.len()) || !lang_is_alpha {
+        return Err(I18nError::InvalidLocaleTag(raw.to_owned()));
     }
-    let mut region_lower: Option<String> = None;
+    let language: String = lang_slice.to_owned();
+    let mut idx: usize = 1;
+    let mut script_lower: Option<&str> = None;
+    let mut script: Option<String> = None;
+    if idx < span_count {
+        let (s0, s1): (usize, usize) = spans[idx];
+        let seg: &str = &lower_str[s0..s1];
+        if seg.len() == 4 && seg.bytes().all(|b: u8| b.is_ascii_alphabetic()) {
+            let sb: &[u8] = seg.as_bytes();
+            let title_bytes: [u8; 4] = [sb[0].to_ascii_uppercase(), sb[1], sb[2], sb[3]];
+            // SAFETY: All 4 bytes are ASCII letters.
+            let title: String = unsafe { from_utf8_unchecked(&title_bytes) }.to_owned();
+            script_lower = Some(seg);
+            script = Some(title);
+            idx += 1;
+        }
+    }
+    let mut region_lower: Option<&str> = None;
     let mut region: Option<String> = None;
-    if idx < parts.len() {
-        let seg: &str = parts[idx].as_str();
+    if idx < span_count {
+        let (r0, r1): (usize, usize) = spans[idx];
+        let seg: &str = &lower_str[r0..r1];
         let is_alpha2: bool = seg.len() == 2 && seg.bytes().all(|b: u8| b.is_ascii_alphabetic());
         let is_num3: bool = seg.len() == 3 && seg.bytes().all(|b: u8| b.is_ascii_digit());
         if is_alpha2 || is_num3 {
-            region_lower = Some(seg.to_owned());
+            region_lower = Some(seg);
             region = Some(seg.to_ascii_uppercase());
             idx += 1;
         }
     }
-    let mut canonical: String = String::with_capacity(trimmed.len());
-    canonical.push_str(&language);
+    let mut canonical: String = String::with_capacity(len);
+    canonical.push_str(lang_slice);
     if let Some(ref s) = script {
         canonical.push('-');
         canonical.push_str(s);
@@ -388,27 +414,28 @@ pub(crate) fn parse_bcp47_tag(raw: &str) -> Result<ParsedBcp47, I18nError> {
         canonical.push('-');
         canonical.push_str(r);
     }
-    for extra in &parts[idx..] {
+    while idx < span_count {
+        let (e0, e1): (usize, usize) = spans[idx];
         canonical.push('-');
-        canonical.push_str(extra);
+        canonical.push_str(&lower_str[e0..e1]);
+        idx += 1;
     }
-    let lower: String = canonical.to_ascii_lowercase();
-    let lang_script_key: Option<String> = script_lower.as_deref().map(|s: &str| {
-        let mut out: String = String::with_capacity(language.len() + 1 + s.len());
-        out.push_str(&language);
+    let lower: String = lower_str.to_owned();
+    let lang_script_key: Option<String> = script_lower.map(|s: &str| {
+        let mut out: String = String::with_capacity(lang_slice.len() + 1 + s.len());
+        out.push_str(lang_slice);
         out.push('-');
         out.push_str(s);
         out
     });
-    let lang_region_key: Option<String> = region_lower.as_deref().map(|r: &str| {
-        let mut out: String = String::with_capacity(language.len() + 1 + r.len());
-        out.push_str(&language);
+    let lang_region_key: Option<String> = region_lower.map(|r: &str| {
+        let mut out: String = String::with_capacity(lang_slice.len() + 1 + r.len());
+        out.push_str(lang_slice);
         out.push('-');
         out.push_str(r);
         out
     });
-    let direction: LocaleDirection =
-        detect_locale_direction(language.as_str(), script_lower.as_deref());
+    let direction: LocaleDirection = detect_locale_direction(lang_slice, script_lower);
     Ok(ParsedBcp47 {
         canonical,
         lower,
@@ -431,7 +458,8 @@ pub(crate) fn parse_bcp47_tag(raw: &str) -> Result<ParsedBcp47, I18nError> {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Normalized lowercased tag slice, or `None` when empty, oversized, or containing non-BCP47 bytes.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn normalize_tag_stack<'a>(
     raw: &[u8],
     buf: &'a mut MaybeUninit<[u8; MAX_BCP47_TAG_BYTES]>,
@@ -443,20 +471,25 @@ pub(crate) fn normalize_tag_stack<'a>(
     }
     let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut prev_sep: bool = true;
+    // SAFETY: `len <= MAX_BCP47_TAG_BYTES` and every non-zero LUT output is valid ASCII.
     unsafe {
-        for (idx, &byte) in trimmed.iter().enumerate() {
-            if byte == BYTE_HYPHEN || byte == BYTE_UNDERSCORE {
+        let mut idx: usize = 0;
+        while idx < len {
+            let mapped: u8 = BCP47_NORM_LUT[usize::from(*trimmed.get_unchecked(idx))];
+            if mapped == 0 {
+                return None;
+            }
+            if mapped == BCP47_SEP_SENTINEL {
                 if prev_sep {
                     return None;
                 }
                 dst.add(idx).write(BYTE_HYPHEN);
                 prev_sep = true;
-            } else if byte.is_ascii_alphanumeric() {
-                dst.add(idx).write(byte.to_ascii_lowercase());
-                prev_sep = false;
             } else {
-                return None;
+                dst.add(idx).write(mapped);
+                prev_sep = false;
             }
+            idx += 1;
         }
         if prev_sep {
             return None;

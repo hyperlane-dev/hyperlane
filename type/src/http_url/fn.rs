@@ -16,28 +16,18 @@ use super::*;
 fn scan_url_component(bytes: &[u8], mut pos: usize, mask: u8, stop_byte: u8) -> Option<usize> {
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    {
+    if pos + 16 <= len {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vmin: uint8x16_t = vdupq_n_u8(0x21);
-            let vmax: uint8x16_t = vdupq_n_u8(0x7e);
-            let vquote: uint8x16_t = vdupq_n_u8(b'"');
-            let vlt: uint8x16_t = vdupq_n_u8(b'<');
-            let vgt: uint8x16_t = vdupq_n_u8(b'>');
-            let vhash: uint8x16_t = vdupq_n_u8(b'#');
-            let vbt: uint8x16_t = vdupq_n_u8(b'`');
+            let v_hi: uint8x16_t = vld1q_u8(URL_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(URL_COMP_SAFE_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
             while pos + 16 <= len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let in_range: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vmin), vcleq_u8(chunk, vmax));
-                let bad: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vlt)),
-                    vorrq_u8(
-                        vceqq_u8(chunk, vgt),
-                        vorrq_u8(vceqq_u8(chunk, vhash), vceqq_u8(chunk, vbt)),
-                    ),
-                );
-                if vminvq_u8(in_range) == 0 || vmaxvq_u8(bad) != 0 {
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
                     break;
                 }
                 pos += 16;
@@ -202,27 +192,14 @@ pub(crate) fn try_parse_fast_http_url(raw: &str) -> Option<HttpUrlComponents> {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(b'a');
-            let vlz: uint8x16_t = vdupq_n_u8(b'z');
-            let vua: uint8x16_t = vdupq_n_u8(b'A');
-            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vslash: uint8x16_t = vdupq_n_u8(ROOT_PATH_U8);
-            let vdash: uint8x16_t = vdupq_n_u8(URL_HYPHEN_U8);
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            let v_hi: uint8x16_t = vld1q_u8(URL_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(URL_PATH_SAFE_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
             while pos + 16 <= len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let is_sep: uint8x16_t = vorrq_u8(
-                    vceqq_u8(chunk, vslash),
-                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder)),
-                );
-                let ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_sep));
-                if vminvq_u8(ok) == 0 {
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
                     break;
                 }
                 pos += 16;

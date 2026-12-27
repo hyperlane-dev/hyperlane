@@ -113,7 +113,7 @@ use std::arch::aarch64::{
     vcltq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8,
     vmvnq_u8, vorrq_u8, vorrq_u32, vqtbl1q_u8, vqtbl4q_u8, vreinterpret_u64_u8,
     vreinterpretq_u8_u32, vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshlq_n_u32, vshrn_n_u16,
-    vshrq_n_u32, vst1q_u8,
+    vshrq_n_u8, vshrq_n_u32, vst1q_u8, vtstq_u8,
 };
 
 #[cfg(target_arch = "x86_64")]

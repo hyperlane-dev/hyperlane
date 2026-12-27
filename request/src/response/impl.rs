@@ -171,24 +171,20 @@ impl HttpResponse {
                         }
                     }
                 }
-            } else if let Some(colon_pos) = line.iter().position(|byte: &u8| *byte == COLON_U8)
-                && colon_pos > 0
-                && colon_pos + 1 < line.len()
-            {
-                let key_bytes: &[u8] = line[..colon_pos].trim_ascii();
+            } else if let Some(colon_pos) = scan_from_bytes_header_key_lower(line, &mut lower_buf) {
                 let value_bytes: &[u8] = line[colon_pos + 1..].trim_ascii();
-                if key_bytes.len() <= STACK_RESP_HEADER_KEY_LIMIT
-                    && key_bytes.is_ascii()
-                    && let Ok(val_str) = from_utf8(value_bytes)
-                {
-                    for (idx, &byte) in key_bytes.iter().enumerate() {
-                        lower_buf[idx].write(byte.to_ascii_lowercase());
-                    }
-                    // SAFETY: Every byte in `0..key_bytes.len()` is ASCII (< 0x80) and initialized above.
+                let val_opt: Option<&str> = if value_bytes.is_ascii() {
+                    // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`.
+                    Some(unsafe { from_utf8_unchecked(value_bytes) })
+                } else {
+                    from_utf8(value_bytes).ok()
+                };
+                if let Some(val_str) = val_opt {
+                    // SAFETY: `scan_from_bytes_header_key_lower` wrote `colon_pos` lowercase ASCII bytes into `lower_buf`.
                     let lower_key: &str = unsafe {
                         from_utf8_unchecked(slice::from_raw_parts(
                             lower_buf.as_ptr().cast::<u8>(),
-                            key_bytes.len(),
+                            colon_pos,
                         ))
                     };
                     if lower_key == SET_COOKIE
@@ -199,10 +195,24 @@ impl HttpResponse {
                     } else {
                         headers.insert(lower_key.to_owned(), val_str.to_owned());
                     }
-                } else if let (Ok(key_str), Ok(value_str)) =
-                    (from_utf8(key_bytes), from_utf8(value_bytes))
+                }
+            } else if let Some(colon_pos) = line.iter().position(|byte: &u8| *byte == COLON_U8)
+                && colon_pos > 0
+                && colon_pos + 1 < line.len()
+            {
+                let key_bytes: &[u8] = line[..colon_pos].trim_ascii();
+                let value_bytes: &[u8] = line[colon_pos + 1..].trim_ascii();
+                if let (Ok(key_str), Ok(value_str)) = (from_utf8(key_bytes), from_utf8(value_bytes))
                 {
-                    headers.insert(key_str.to_ascii_lowercase(), value_str.to_owned());
+                    let lower_key: String = key_str.to_ascii_lowercase();
+                    if lower_key == SET_COOKIE
+                        && let Some(existing) = headers.get_mut(SET_COOKIE)
+                    {
+                        existing.push(SET_COOKIE_DELIMITER);
+                        existing.push_str(value_str);
+                    } else {
+                        headers.insert(lower_key, value_str.to_owned());
+                    }
                 }
             }
             pos = next_pos;

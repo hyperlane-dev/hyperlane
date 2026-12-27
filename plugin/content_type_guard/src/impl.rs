@@ -642,37 +642,18 @@ impl ContentTypeGuardEngine {
                             Arc::clone(&policy.bypassed_slot_attr),
                         )
                     } else {
-                        let rej: ContentTypeGuardOutcome = ContentTypeGuardOutcome::RejectedMissing;
                         (
-                            rej,
-                            Arc::new(GuardContextSlot {
-                                policy_idx,
-                                matched_override,
-                                outcome: rej,
-                                allowed_type_idx: None,
-                                owned_media_type: None,
-                                owned_charset: None,
-                                matched_required_charset: false,
-                            }),
+                            ContentTypeGuardOutcome::RejectedMissing,
+                            Arc::clone(&policy.missing_slot_attr),
                         )
                     }
                 }
                 Some(raw_ct) => match parse_media_type_stack(raw_ct, &mut scratch) {
                     None => {
                         if policy.reject_malformed {
-                            let rej: ContentTypeGuardOutcome =
-                                ContentTypeGuardOutcome::RejectedMalformed;
                             (
-                                rej,
-                                Arc::new(GuardContextSlot {
-                                    policy_idx,
-                                    matched_override,
-                                    outcome: rej,
-                                    allowed_type_idx: None,
-                                    owned_media_type: None,
-                                    owned_charset: None,
-                                    matched_required_charset: false,
-                                }),
+                                ContentTypeGuardOutcome::RejectedMalformed,
+                                Arc::clone(&policy.malformed_slot_attr),
                             )
                         } else {
                             (

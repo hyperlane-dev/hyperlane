@@ -135,12 +135,12 @@ pub(crate) fn parse_cidr_rule(raw: &str) -> Result<CidrRange, ForwardedError> {
 /// # Returns
 ///
 /// - `Option<usize>` - Relative offset of the first delimiter byte, or `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
@@ -149,7 +149,8 @@ pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
             let vquote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
             let vcr: uint8x16_t = vdupq_n_u8(BYTE_CR);
             let vlf: uint8x16_t = vdupq_n_u8(BYTE_LF);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let m1: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vcomma), vceqq_u8(chunk, vsemi));
                 let m2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vcr));
@@ -163,10 +164,23 @@ pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
                 }
                 idx += 16;
             }
+            let tail_start: usize = len - 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+            let m1: uint8x16_t = vorrq_u8(vceqq_u8(tail, vcomma), vceqq_u8(tail, vsemi));
+            let m2: uint8x16_t = vorrq_u8(vceqq_u8(tail, vquote), vceqq_u8(tail, vcr));
+            let hit: uint8x16_t = vorrq_u8(vorrq_u8(m1, m2), vceqq_u8(tail, vlf));
+            if vmaxvq_u8(hit) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                    0,
+                );
+                return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            return None;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -175,7 +189,8 @@ pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
             let vquote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
             let vcr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
             let vlf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let m1: __m128i =
                     _mm_or_si128(_mm_cmpeq_epi8(chunk, vcomma), _mm_cmpeq_epi8(chunk, vsemi));
@@ -188,8 +203,20 @@ pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
                 }
                 idx += 16;
             }
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let m1: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(tail, vcomma), _mm_cmpeq_epi8(tail, vsemi));
+            let m2: __m128i = _mm_or_si128(_mm_cmpeq_epi8(tail, vquote), _mm_cmpeq_epi8(tail, vcr));
+            let hit: __m128i = _mm_or_si128(_mm_or_si128(m1, m2), _mm_cmpeq_epi8(tail, vlf));
+            let mask: i32 = _mm_movemask_epi8(hit);
+            if mask != 0 {
+                return Some(tail_start + (mask.trailing_zeros() as usize));
+            }
+            return None;
         }
     }
+    let mut idx: usize = 0;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let r_comma: u64 = u64::from_ne_bytes([BYTE_COMMA; 8]);
@@ -240,7 +267,7 @@ pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Checks whether `bytes` contains forbidden HTTP header control bytes (`< 0x20` other than `\t`, or `0x7F`) using 16-byte SIMD (NEON/SSE2) or scalar tail.
+/// Checks whether `bytes` contains forbidden HTTP header control bytes (`< 0x20` other than `\t`, or `0x7F`) using overlapping-tail 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -249,45 +276,64 @@ pub(crate) fn find_forwarded_delim(bytes: &[u8]) -> Option<usize> {
 /// # Returns
 ///
 /// - `bool` - `true` if any control or CRLF byte is present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_invalid_header_ctl(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
             let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
+            let vtab: uint8x16_t = vdupq_n_u8(ASCII_TAB);
             let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
                 if vmaxvq_u8(bad) != 0 {
-                    break;
+                    return true;
                 }
                 idx += 16;
             }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(tail, vspace), vceqq_u8(tail, vtab));
+            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(tail, vdel));
+            return vmaxvq_u8(bad) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
+            let vneg1: __m128i = _mm_set1_epi8(-1);
             let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
+            let vtab: __m128i = _mm_set1_epi8(ASCII_TAB as i8);
             let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            while idx + 16 < len {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let bad: __m128i =
-                    _mm_or_si128(_mm_cmpgt_epi8(vspace, chunk), _mm_cmpeq_epi8(chunk, vdel));
+                let lt_sp: __m128i =
+                    _mm_and_si128(_mm_cmplt_epi8(vneg1, chunk), _mm_cmplt_epi8(chunk, vspace));
+                let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), lt_sp);
+                let bad: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(chunk, vdel));
                 if _mm_movemask_epi8(bad) != 0 {
-                    break;
+                    return true;
                 }
                 idx += 16;
             }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let lt_sp: __m128i =
+                _mm_and_si128(_mm_cmplt_epi8(vneg1, tail), _mm_cmplt_epi8(tail, vspace));
+            let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(tail, vtab), lt_sp);
+            let bad: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(tail, vdel));
+            return _mm_movemask_epi8(bad) != 0;
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         let byte: u8 = bytes[idx];
         if (byte < ASCII_SPACE && byte != ASCII_TAB) || byte == ASCII_DEL {
@@ -385,9 +431,66 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
             return false;
         }
     } else {
+        let len: usize = bytes.len();
+        let mut idx: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_hi: uint8x16_t = vld1q_u8(HOST_REGNAME_NIBBLE_HI.as_ptr());
+                let v_lo: uint8x16_t = vld1q_u8(HOST_REGNAME_NIBBLE_LO.as_ptr());
+                let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                    let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                    if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
+                        break;
+                    }
+                    idx += 16;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let v_case: __m128i = _mm_set1_epi8(BYTE_CASE_BIT as i8);
+                let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+                let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+                let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+                let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+                let v_dash: __m128i = _mm_set1_epi8(BYTE_DASH as i8);
+                let v_dot: __m128i = _mm_set1_epi8(BYTE_DOT as i8);
+                let v_under: __m128i = _mm_set1_epi8(BYTE_UNDERSCORE as i8);
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let folded: __m128i = _mm_or_si128(chunk, v_case);
+                    let is_alpha: __m128i = _mm_and_si128(
+                        _mm_cmpgt_epi8(folded, v_a_m1),
+                        _mm_cmplt_epi8(folded, v_z_p1),
+                    );
+                    let is_digit: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1));
+                    let is_punct: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_dash), _mm_cmpeq_epi8(chunk, v_dot)),
+                        _mm_cmpeq_epi8(chunk, v_under),
+                    );
+                    let ok: __m128i = _mm_or_si128(is_alpha, _mm_or_si128(is_digit, is_punct));
+                    if _mm_movemask_epi8(ok) != 0xFFFF {
+                        break;
+                    }
+                    idx += 16;
+                }
+            }
+        }
         let mut colon_pos: Option<usize> = None;
-        for (idx, &byte) in bytes.iter().enumerate() {
+        while idx < len {
+            let byte: u8 = bytes[idx];
             if HOST_REGNAME_LUT[byte as usize] != 0 {
+                idx += 1;
                 continue;
             }
             if byte == BYTE_COLON {
@@ -399,7 +502,7 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
             }
             return false;
         }
-        colon_pos.map(|idx: usize| &bytes[idx + 1..])
+        colon_pos.map(|c: usize| &bytes[c + 1..])
     };
     if let Some(port_bytes) = port_part {
         if port_bytes.is_empty() || port_bytes.len() > 5 {
@@ -598,28 +701,31 @@ pub(crate) fn format_ip_fast(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => {
             let octets: [u8; 4] = v4.octets();
-            let mut buf: [u8; 15] = [0u8; 15];
+            let mut buf: [MaybeUninit<u8>; 16] = [const { MaybeUninit::uninit() }; 16];
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
             let mut pos: usize = 0;
-            for (idx, &oct) in octets.iter().enumerate() {
-                if idx > 0 {
-                    buf[pos] = BYTE_DOT;
-                    pos += 1;
-                }
-                if oct >= 100 {
-                    buf[pos] = BYTE_DIGIT_ZERO + (oct / 100);
-                    buf[pos + 1] = BYTE_DIGIT_ZERO + ((oct / 10) % 10);
-                    buf[pos + 2] = BYTE_DIGIT_ZERO + (oct % 10);
-                    pos += 3;
-                } else if oct >= 10 {
-                    buf[pos] = BYTE_DIGIT_ZERO + (oct / 10);
-                    buf[pos + 1] = BYTE_DIGIT_ZERO + (oct % 10);
-                    pos += 2;
-                } else {
-                    buf[pos] = BYTE_DIGIT_ZERO + oct;
-                    pos += 1;
-                }
+            // SAFETY: Each octet writes 1..=3 ASCII digits plus at most 3 dots (max 15 bytes <= 16).
+            unsafe {
+                let (d0, l0): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[0])];
+                copy_nonoverlapping(d0.as_ptr(), dst, usize::from(l0));
+                pos += usize::from(l0);
+                dst.add(pos).write(BYTE_DOT);
+                pos += 1;
+                let (d1, l1): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[1])];
+                copy_nonoverlapping(d1.as_ptr(), dst.add(pos), usize::from(l1));
+                pos += usize::from(l1);
+                dst.add(pos).write(BYTE_DOT);
+                pos += 1;
+                let (d2, l2): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[2])];
+                copy_nonoverlapping(d2.as_ptr(), dst.add(pos), usize::from(l2));
+                pos += usize::from(l2);
+                dst.add(pos).write(BYTE_DOT);
+                pos += 1;
+                let (d3, l3): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[3])];
+                copy_nonoverlapping(d3.as_ptr(), dst.add(pos), usize::from(l3));
+                pos += usize::from(l3);
+                from_utf8_unchecked(from_raw_parts(dst.cast_const(), pos)).to_owned()
             }
-            unsafe { from_utf8_unchecked(&buf[..pos]) }.to_owned()
         }
         IpAddr::V6(v6) => v6.to_string(),
     }
