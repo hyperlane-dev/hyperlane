@@ -30,7 +30,7 @@ use std::arch::x86_64::{
 };
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::Hasher,
     ptr::copy_nonoverlapping,
     str::from_utf8_unchecked,

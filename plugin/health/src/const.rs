@@ -86,3 +86,18 @@ pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// JSON Unicode escape prefix for ASCII control bytes.
 pub(crate) const JSON_UNICODE_PREFIX: &[u8] = b"\\u00";
+
+/// SWAR high-bit lane mask (`0x80` per byte) for 8-byte parallel JSON escape scanning.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `0x01` per byte for exact-byte equality detection.
+pub(crate) const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast of `0x20` per byte for `< 0x20` control-byte detection.
+pub(crate) const SWAR_SPACE: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast of `"` (`0x22`) per byte for JSON quote detection.
+pub(crate) const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast of `\` (`0x5C`) per byte for JSON backslash detection.
+pub(crate) const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;

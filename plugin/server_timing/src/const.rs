@@ -109,6 +109,18 @@ pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"\
 6061626364656667686970717273747576777879\
 8081828384858687888990919293949596979899";
 
+/// NEON high-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TCHAR_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TCHAR_LO_LUT_NEON: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
 /// Compile-time lookup table of valid RFC 7230 / RFC 9110 HTTP `tchar` token bytes.
 pub(crate) const TCHAR_LUT: [bool; 256] = {
     let mut lut: [bool; 256] = [false; 256];

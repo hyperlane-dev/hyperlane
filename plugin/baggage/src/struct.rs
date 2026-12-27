@@ -154,8 +154,16 @@ pub(crate) struct BaggageEngineInner {
     pub(crate) max_value_len: usize,
     /// Pre-validated key allowlist.
     pub(crate) allowlist: Box<[String]>,
+    /// 64-bit length mask for `allowlist` keys (`len < 64`).
+    pub(crate) allow_len_mask: u64,
+    /// Whether `allowlist` contains a key with `len >= 64`.
+    pub(crate) allow_has_long: bool,
     /// Pre-validated key denylist.
     pub(crate) denylist: Box<[String]>,
+    /// 64-bit length mask for `denylist` keys (`len < 64`).
+    pub(crate) deny_len_mask: u64,
+    /// Whether `denylist` contains a key with `len >= 64`.
+    pub(crate) deny_has_long: bool,
     /// Whether `;prop=val` metadata is stripped on ingress.
     pub(crate) strip_properties: bool,
     /// Pre-validated static default entries.

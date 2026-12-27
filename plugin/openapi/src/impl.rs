@@ -486,8 +486,18 @@ impl OpenApiPlugin {
         let docs_wire: Vec<u8> = docs_resp.build();
         let spec_head_wire: Vec<u8> = spec_wire[..spec_wire.len() - spec_json.len()].to_vec();
         let docs_head_wire: Vec<u8> = docs_wire[..docs_wire.len() - docs_html.len()].to_vec();
+        let (route_len_mask, route_has_long, route_byte1_mask, route_has_short): (
+            u64,
+            bool,
+            [u64; 4],
+            bool,
+        ) = build_openapi_route_masks(&config);
         Self {
             config,
+            route_len_mask,
+            route_has_long,
+            route_byte1_mask,
+            route_has_short,
             spec_etag,
             spec_json,
             docs_html,
@@ -573,6 +583,7 @@ impl OpenApiPlugin {
             spec_not_modified_wire,
             docs_wire,
             docs_head_wire,
+            ..
         } = self;
         let is_head: bool = ctx.get_request().get_method().is_head();
         if ctx.get_request().get_version().is_http1_1() {
@@ -610,6 +621,42 @@ impl OpenApiPlugin {
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
     }
 
+    /// Tests in `O(1)` whether `path` can possibly match `spec_path` or `docs_path` using length and byte-1 bitmasks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `path` passes both bitmask prefilters.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn may_match_openapi_path(&self, path: &str) -> bool {
+        let Self {
+            route_len_mask,
+            route_has_long,
+            route_byte1_mask,
+            route_has_short,
+            ..
+        } = self;
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        let len_ok: bool = if len < 64 {
+            ((*route_len_mask >> len) & 1) != 0
+        } else {
+            *route_has_long
+        };
+        if !len_ok {
+            return false;
+        }
+        if len <= 1 {
+            return *route_has_short;
+        }
+        let b: u8 = bytes[1];
+        ((route_byte1_mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+    }
+
     /// Evaluates whether a request matches an OpenAPI endpoint and stashes its wire selector synchronously.
     ///
     /// # Arguments
@@ -619,7 +666,8 @@ impl OpenApiPlugin {
     /// # Returns
     ///
     /// - `Option<Status>` - `Some(Status::Continue)` for unmatched requests, or `None` when handled asynchronously.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn try_handle_sync_request(&self, ctx: &mut Context) -> Option<Status> {
         let Self {
             config, spec_etag, ..
@@ -629,6 +677,9 @@ impl OpenApiPlugin {
             return Some(Status::Continue);
         }
         let path: &str = ctx.get_request().get_path();
+        if !self.may_match_openapi_path(path) {
+            return Some(Status::Continue);
+        }
         if path == config.get_spec_path().as_str() {
             let wire_kind: u8 = if matches_spec_etag(ctx.get_request(), spec_etag) {
                 OPENAPI_WIRE_SPEC_304

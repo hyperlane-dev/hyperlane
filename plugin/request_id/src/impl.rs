@@ -410,7 +410,8 @@ impl RequestIdEngineInner {
     /// # Returns
     ///
     /// - `bool` - `true` when request ID processing should be skipped.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn is_excluded(&self, req: &Request) -> bool {
         let Self {
             has_exclusions,
@@ -418,6 +419,8 @@ impl RequestIdEngineInner {
             excluded_paths_small,
             excluded_paths_set,
             excluded_prefixes,
+            excluded_first_mask,
+            has_root_excluded,
             ..
         } = self;
         if !*has_exclusions {
@@ -427,6 +430,9 @@ impl RequestIdEngineInner {
             return true;
         }
         let path: &str = req.get_path();
+        if !excluded_mask_may_match(path, excluded_first_mask, *has_root_excluded) {
+            return false;
+        }
         if let Some(set) = excluded_paths_set {
             if set.contains(path) {
                 return true;
@@ -519,88 +525,125 @@ impl RequestIdEngineInner {
             store_decision(ctx, RequestIdDecision::Skipped);
             return Some(Status::Continue);
         }
-        let (active_id, decision, needs_req_header_write): (String, RequestIdDecision, bool) =
-            match *trust_policy {
-                RequestIdTrustPolicy::AlwaysGenerate => {
-                    stripe.generated.fetch_add(1, Ordering::Relaxed);
-                    (
-                        generate_request_id(strategy),
-                        RequestIdDecision::Generated,
-                        *normalize_request_header,
-                    )
-                }
-                RequestIdTrustPolicy::TrustValidOrGenerate => {
-                    match self.find_incoming_header(ctx.get_request()) {
-                        Some((raw, from_primary)) => {
-                            if is_valid_request_id(raw, *min_length, *max_length) {
-                                stripe.propagated.fetch_add(1, Ordering::Relaxed);
-                                (
-                                    raw.to_owned(),
-                                    RequestIdDecision::Propagated,
-                                    *normalize_request_header && !from_primary,
-                                )
-                            } else {
-                                stripe.invalid_replaced.fetch_add(1, Ordering::Relaxed);
-                                (
-                                    generate_request_id(strategy),
-                                    RequestIdDecision::InvalidReplaced,
-                                    *normalize_request_header,
-                                )
-                            }
-                        }
-                        None => {
-                            stripe.generated.fetch_add(1, Ordering::Relaxed);
-                            (
-                                generate_request_id(strategy),
-                                RequestIdDecision::Generated,
-                                *normalize_request_header,
-                            )
-                        }
-                    }
-                }
-                RequestIdTrustPolicy::TrustValidOrReject400 => {
-                    match self.find_incoming_header(ctx.get_request()) {
-                        Some((raw, from_primary)) => {
-                            if is_valid_request_id(raw, *min_length, *max_length) {
-                                stripe.propagated.fetch_add(1, Ordering::Relaxed);
-                                (
-                                    raw.to_owned(),
-                                    RequestIdDecision::Propagated,
-                                    *normalize_request_header && !from_primary,
-                                )
-                            } else {
-                                stripe.invalid_rejected.fetch_add(1, Ordering::Relaxed);
-                                store_decision(ctx, RequestIdDecision::InvalidRejected);
-                                if *mode == RequestIdMode::Enforce {
-                                    stash_pending_reject(ctx);
-                                    return None;
+        let mut stack_id: [MaybeUninit<u8>; STACK_ID_BUF_LEN] =
+            [MaybeUninit::uninit(); STACK_ID_BUF_LEN];
+        let mut stack_len: usize = 0;
+        let mut heap_id: Option<String> = None;
+        let decision: RequestIdDecision;
+        let needs_req_header_write: bool;
+        match *trust_policy {
+            RequestIdTrustPolicy::AlwaysGenerate => {
+                stripe.generated.fetch_add(1, Ordering::Relaxed);
+                let (slen, owned): (usize, Option<String>) =
+                    generate_request_id_into(strategy, &mut stack_id);
+                stack_len = slen;
+                heap_id = owned;
+                decision = RequestIdDecision::Generated;
+                needs_req_header_write = *normalize_request_header;
+            }
+            RequestIdTrustPolicy::TrustValidOrGenerate => {
+                match self.find_incoming_header(ctx.get_request()) {
+                    Some((raw, from_primary)) => {
+                        if is_valid_request_id(raw, *min_length, *max_length) {
+                            stripe.propagated.fetch_add(1, Ordering::Relaxed);
+                            let raw_bytes: &[u8] = raw.as_bytes();
+                            if raw_bytes.len() <= STACK_ID_BUF_LEN {
+                                unsafe {
+                                    copy_nonoverlapping(
+                                        raw_bytes.as_ptr(),
+                                        stack_id.as_mut_ptr().cast::<u8>(),
+                                        raw_bytes.len(),
+                                    );
                                 }
-                                (
-                                    generate_request_id(strategy),
-                                    RequestIdDecision::InvalidRejected,
-                                    *normalize_request_header,
-                                )
+                                stack_len = raw_bytes.len();
+                            } else {
+                                heap_id = Some(raw.to_owned());
                             }
-                        }
-                        None => {
-                            stripe.generated.fetch_add(1, Ordering::Relaxed);
-                            (
-                                generate_request_id(strategy),
-                                RequestIdDecision::Generated,
-                                *normalize_request_header,
-                            )
+                            decision = RequestIdDecision::Propagated;
+                            needs_req_header_write = *normalize_request_header && !from_primary;
+                        } else {
+                            stripe.invalid_replaced.fetch_add(1, Ordering::Relaxed);
+                            let (slen, owned): (usize, Option<String>) =
+                                generate_request_id_into(strategy, &mut stack_id);
+                            stack_len = slen;
+                            heap_id = owned;
+                            decision = RequestIdDecision::InvalidReplaced;
+                            needs_req_header_write = *normalize_request_header;
                         }
                     }
+                    None => {
+                        stripe.generated.fetch_add(1, Ordering::Relaxed);
+                        let (slen, owned): (usize, Option<String>) =
+                            generate_request_id_into(strategy, &mut stack_id);
+                        stack_len = slen;
+                        heap_id = owned;
+                        decision = RequestIdDecision::Generated;
+                        needs_req_header_write = *normalize_request_header;
+                    }
                 }
-            };
+            }
+            RequestIdTrustPolicy::TrustValidOrReject400 => {
+                match self.find_incoming_header(ctx.get_request()) {
+                    Some((raw, from_primary)) => {
+                        if is_valid_request_id(raw, *min_length, *max_length) {
+                            stripe.propagated.fetch_add(1, Ordering::Relaxed);
+                            let raw_bytes: &[u8] = raw.as_bytes();
+                            if raw_bytes.len() <= STACK_ID_BUF_LEN {
+                                unsafe {
+                                    copy_nonoverlapping(
+                                        raw_bytes.as_ptr(),
+                                        stack_id.as_mut_ptr().cast::<u8>(),
+                                        raw_bytes.len(),
+                                    );
+                                }
+                                stack_len = raw_bytes.len();
+                            } else {
+                                heap_id = Some(raw.to_owned());
+                            }
+                            decision = RequestIdDecision::Propagated;
+                            needs_req_header_write = *normalize_request_header && !from_primary;
+                        } else {
+                            stripe.invalid_rejected.fetch_add(1, Ordering::Relaxed);
+                            store_decision(ctx, RequestIdDecision::InvalidRejected);
+                            if *mode == RequestIdMode::Enforce {
+                                stash_pending_reject(ctx);
+                                return None;
+                            }
+                            let (slen, owned): (usize, Option<String>) =
+                                generate_request_id_into(strategy, &mut stack_id);
+                            stack_len = slen;
+                            heap_id = owned;
+                            decision = RequestIdDecision::InvalidRejected;
+                            needs_req_header_write = *normalize_request_header;
+                        }
+                    }
+                    None => {
+                        stripe.generated.fetch_add(1, Ordering::Relaxed);
+                        let (slen, owned): (usize, Option<String>) =
+                            generate_request_id_into(strategy, &mut stack_id);
+                        stack_len = slen;
+                        heap_id = owned;
+                        decision = RequestIdDecision::Generated;
+                        needs_req_header_write = *normalize_request_header;
+                    }
+                }
+            }
+        }
+        let active_str: &str = if let Some(ref owned) = heap_id {
+            owned.as_str()
+        } else {
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(stack_id.as_ptr().cast::<u8>(), stack_len))
+            }
+        };
         if needs_req_header_write {
             set_req_header_reuse(
                 ctx.get_mut_request().get_mut_headers(),
                 header_name_lower,
-                &active_id,
+                active_str,
             );
         }
-        set_attr_reuse(ctx, attribute_map_key, Arc::new(active_id));
+        set_attr_string_reuse(ctx, attribute_map_key, active_str);
         store_decision(ctx, decision);
         Some(Status::Continue)
     }
@@ -644,14 +687,20 @@ impl RequestIdEngineInner {
             None => return,
         }
         if let Some(owned) = heap_id {
-            ctx.get_mut_response()
-                .set_header(response_header_lower, owned);
+            set_resp_header_reuse(
+                ctx.get_mut_response().get_mut_headers(),
+                response_header_lower,
+                owned.as_str(),
+            );
         } else {
             let id_str: &str = unsafe {
                 from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len))
             };
-            ctx.get_mut_response()
-                .set_header(response_header_lower, id_str);
+            set_resp_header_reuse(
+                ctx.get_mut_response().get_mut_headers(),
+                response_header_lower,
+                id_str,
+            );
         }
         telemetry[current_telemetry_stripe()]
             .echoed
@@ -746,6 +795,13 @@ impl RequestIdEngine {
         for path in config.get_excluded_paths() {
             excluded_paths.push(normalize_path(path)?);
         }
+        let mut excluded_prefixes: Vec<String> =
+            Vec::with_capacity(config.get_excluded_prefixes().len());
+        for prefix in config.get_excluded_prefixes() {
+            excluded_prefixes.push(normalize_path(prefix)?);
+        }
+        let (excluded_first_mask, has_root_excluded): ([u64; 4], bool) =
+            build_excluded_first_mask(&excluded_paths, &excluded_prefixes);
         let (excluded_paths_small, excluded_paths_set): (
             Box<[String]>,
             Option<HashSetXxHash3_64<String>>,
@@ -759,11 +815,6 @@ impl RequestIdEngine {
         } else {
             (excluded_paths.into_boxed_slice(), None)
         };
-        let mut excluded_prefixes: Vec<String> =
-            Vec::with_capacity(config.get_excluded_prefixes().len());
-        for prefix in config.get_excluded_prefixes() {
-            excluded_prefixes.push(normalize_path(prefix)?);
-        }
         let has_exclusions: bool = excluded_methods_mask != 0
             || !excluded_paths_small.is_empty()
             || excluded_paths_set.is_some()
@@ -794,6 +845,8 @@ impl RequestIdEngine {
                 excluded_paths_small,
                 excluded_paths_set,
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
+                excluded_first_mask,
+                has_root_excluded,
                 has_exclusions,
                 rejected_body,
                 wire_400,

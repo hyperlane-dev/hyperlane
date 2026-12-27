@@ -574,22 +574,73 @@ impl HealthPlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(config: HealthConfig, registry: HealthRegistry) -> &'static Self {
-        HEALTH_PLUGIN.get_or_init(|| Self {
-            config,
-            registry,
-            wire_up: build_health_http11_wire(HttpStatus::Ok.code(), JSON_HEALTH_UP),
-            wire_up_head: build_health_http11_wire(HttpStatus::Ok.code(), &[]),
-            wire_live_draining: build_health_http11_wire(HttpStatus::Ok.code(), JSON_LIVE_DRAINING),
-            wire_live_draining_head: build_health_http11_wire(HttpStatus::Ok.code(), &[]),
-            wire_ready_draining: build_health_http11_wire(
-                HttpStatus::ServiceUnavailable.code(),
-                JSON_READY_DRAINING,
-            ),
-            wire_ready_draining_head: build_health_http11_wire(
-                HttpStatus::ServiceUnavailable.code(),
-                &[],
-            ),
+        HEALTH_PLUGIN.get_or_init(|| {
+            let (probe_len_mask, probe_has_long, probe_byte1_mask, probe_has_short): (
+                u64,
+                bool,
+                [u64; 4],
+                bool,
+            ) = build_probe_route_masks(&config);
+            Self {
+                config,
+                registry,
+                probe_len_mask,
+                probe_has_long,
+                probe_byte1_mask,
+                probe_has_short,
+                wire_up: build_health_http11_wire(HttpStatus::Ok.code(), JSON_HEALTH_UP),
+                wire_up_head: build_health_http11_wire(HttpStatus::Ok.code(), &[]),
+                wire_live_draining: build_health_http11_wire(
+                    HttpStatus::Ok.code(),
+                    JSON_LIVE_DRAINING,
+                ),
+                wire_live_draining_head: build_health_http11_wire(HttpStatus::Ok.code(), &[]),
+                wire_ready_draining: build_health_http11_wire(
+                    HttpStatus::ServiceUnavailable.code(),
+                    JSON_READY_DRAINING,
+                ),
+                wire_ready_draining_head: build_health_http11_wire(
+                    HttpStatus::ServiceUnavailable.code(),
+                    &[],
+                ),
+            }
         })
+    }
+
+    /// Tests in `O(1)` whether `path` can possibly match any configured probe path using length and byte-1 bitmasks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `path` passes both bitmask prefilters.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn may_match_probe_path(&self, path: &str) -> bool {
+        let Self {
+            probe_len_mask,
+            probe_has_long,
+            probe_byte1_mask,
+            probe_has_short,
+            ..
+        } = self;
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        let len_ok: bool = if len < 64 {
+            ((*probe_len_mask >> len) & 1) != 0
+        } else {
+            *probe_has_long
+        };
+        if !len_ok {
+            return false;
+        }
+        if len <= 1 {
+            return *probe_has_short;
+        }
+        let b: u8 = bytes[1];
+        ((probe_byte1_mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
     }
 
     /// Returns the initialized global [`HealthPlugin`], if [`HealthPlugin::init`] was called.
@@ -655,8 +706,11 @@ impl ServerHook for HealthHook {
         let Some(plugin) = HealthPlugin::get() else {
             return Some(Status::Continue);
         };
-        let config: &HealthConfig = plugin.get_config();
         let path: &str = ctx.get_request().get_path();
+        if !plugin.may_match_probe_path(path) {
+            return Some(Status::Continue);
+        }
+        let config: &HealthConfig = plugin.get_config();
         if path != config.get_live_path()
             && path != config.get_ready_path()
             && path != config.get_health_path()
@@ -777,6 +831,17 @@ impl ServerHook for HealthHook {
             } else {
                 HttpStatus::Ok.code()
             };
+            if can_use_prebuilt_wire {
+                let wire: Arc<[u8]> = if is_head {
+                    build_health_http11_wire(status_code, &[])
+                } else {
+                    let json_body: Vec<u8> = serialize_health_report_json(&report);
+                    build_health_http11_wire(status_code, &json_body)
+                };
+                ctx.get_mut_response().set_status_code(status_code);
+                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                return Status::Reject;
+            }
             let body: Vec<u8> = if is_head {
                 Vec::new()
             } else {

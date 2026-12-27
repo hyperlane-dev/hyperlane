@@ -54,7 +54,15 @@ pub(crate) const BYTE_DOT: u8 = b'.';
 /// ASCII `'0'` byte used for decimal formatting.
 pub(crate) const BYTE_ZERO: u8 = b'0';
 
-/// 256-entry 2-byte lowercase hexadecimal lookup table for fast trace/span ID formatting.
+/// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// 16-byte lowercase hexadecimal ASCII lookup table for ARM64 NEON `vqtbl1q_u8` hex encoding.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEX_LOWER_LUT_NEON: [u8; 16] = *b"0123456789abcdef";
+
+/// 256-entry 2-byte lowercase hexadecimal lookup table for scalar trace/span ID formatting.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];

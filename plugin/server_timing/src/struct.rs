@@ -152,12 +152,20 @@ pub(crate) struct ServerTimingEngineInner {
     pub(crate) opt_in_value: Option<Box<str>>,
     /// Normalized segment-bounded included path prefixes.
     pub(crate) included_prefixes: Box<[Box<str>]>,
+    /// 256-bit first-segment byte prefilter mask over byte 1 of `included_prefixes`.
+    pub(crate) included_first_mask: [u64; 4],
+    /// Whether a root `"/"` entry exists in `included_prefixes`.
+    pub(crate) has_root_included: bool,
     /// Small linear list of normalized exact excluded paths (`<= 8` entries).
     pub(crate) excluded_small: Box<[Box<str>]>,
     /// `XxHash3_64` hash set of normalized exact excluded paths (`> 8` entries).
     pub(crate) excluded_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[Box<str>]>,
+    /// 256-bit first-segment byte prefilter mask over byte 1 of excluded paths and prefixes.
+    pub(crate) excluded_first_mask: [u64; 4],
+    /// Whether a root `"/"` entry exists in excluded paths or prefixes.
+    pub(crate) has_root_excluded: bool,
     /// Fast-path flag indicating whether any path filter is configured.
     pub(crate) has_path_filters: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

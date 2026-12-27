@@ -751,7 +751,7 @@ fn test_tracing_long_request_id_and_large_header_and_attr_maps() {
         check_resp_headers_present(ctx_small_other.get_response().get_headers(), false, true);
     assert!(!has_tp_b && !has_req_b);
     let mut ctx_large_resp: Context = Context::default();
-    for i in 0..9usize {
+    for i in 0..20usize {
         ctx_large_resp
             .get_mut_response()
             .set_header(format!("X-R-{i}"), "1");
@@ -762,4 +762,68 @@ fn test_tracing_long_request_id_and_large_header_and_attr_maps() {
     let (h_tp3, h_req3): (bool, bool) =
         check_resp_headers_present(ctx_large_resp.get_response().get_headers(), false, false);
     assert!(!h_tp3 && !h_req3);
+
+    let mut st_buf: [MaybeUninit<u8>; SERVER_TIMING_STACK_CAP] =
+        [MaybeUninit::uninit(); SERVER_TIMING_STACK_CAP];
+    let long_lbl: String = "l".repeat(SERVER_TIMING_STACK_CAP);
+    assert!(format_server_timing_stack(&long_lbl, 500, &mut st_buf).is_none());
+    assert!(format_server_timing_stack(&long_lbl, 200_000, &mut st_buf).is_none());
+
+    assert!(is_wire_safe_header_value(
+        "0123456789abcdef\t0123456789abcdef0123"
+    ));
+    assert!(!is_wire_safe_header_value(
+        "01234\r6789abcdef0123456789abcdef0123"
+    ));
+    assert!(!is_wire_safe_header_value(
+        "0123456789abcdef0123456789abcdef01\x7f3"
+    ));
+    assert!(is_wire_safe_header_value("short\tok"));
+    assert!(!is_wire_safe_header_value("short\x7f"));
+
+    let mut big_resp_h: ResponseHeaders = ResponseHeaders::default();
+    big_resp_h.reserve(32);
+    for i in 0..20usize {
+        big_resp_h.insert(format!("x-t-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    big_resp_h.insert(HEADER_TRACEPARENT.to_owned(), VecDeque::new());
+    set_resp_header_reuse_trusted(&mut big_resp_h, HEADER_TRACEPARENT, "tp-1");
+    set_resp_header_reuse_trusted(&mut big_resp_h, HEADER_TRACEPARENT, "tp-2");
+
+    let mut cfg_req_only: TracingConfig = TracingConfig::default();
+    cfg_req_only
+        .set_emit_traceparent(false)
+        .set_emit_request_id(true);
+    let plugin_req_only: TracingPlugin = TracingPlugin {
+        config: cfg_req_only,
+        exporters: Arc::new(Vec::new()),
+    };
+    let mut ctx_ro_mint: Context = Context::default();
+    plugin_req_only.start_request_hook(&mut ctx_ro_mint);
+    assert!(
+        ctx_ro_mint
+            .get_response()
+            .try_get_header_back(X_REQUEST_ID)
+            .is_some()
+    );
+    let mut ctx_ro_in: Context = Context::default();
+    ctx_ro_in.get_mut_request().get_mut_headers().insert(
+        X_REQUEST_ID.to_owned(),
+        VecDeque::from(["inc-1".to_owned()]),
+    );
+    plugin_req_only.start_request_hook(&mut ctx_ro_in);
+    assert_eq!(
+        ctx_ro_in
+            .get_response()
+            .try_get_header_back(X_REQUEST_ID)
+            .as_deref(),
+        Some("inc-1")
+    );
+
+    let mut ctx_big_attr: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big_attr.set_attribute(format!("a-{i}"), i);
+    }
+    plugin_req_only.start_request_hook(&mut ctx_big_attr);
+    plugin_req_only.start_request_hook(&mut ctx_big_attr);
 }

@@ -74,9 +74,11 @@ pub(crate) const BYTE_SLASH: u8 = b'/';
 pub(crate) const BYTE_DASH: u8 = b'-';
 
 /// ASCII dot byte (`'.'`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DOT: u8 = b'.';
 
 /// ASCII underscore byte (`'_'`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 
 /// ASCII space byte (`' '`).
@@ -160,6 +162,18 @@ pub(crate) const CROCKFORD_B32_LUT: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWX
 /// Base62 alphabet (`0-9A-Za-z`) for compact Stripe-style prefixed request IDs.
 pub(crate) const BASE62_LUT: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// NEON high-nibble class mask for exact `[A-Za-z0-9._-]` request ID byte validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ID_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact `[A-Za-z0-9._-]` request ID byte validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ID_LO_LUT_NEON: [u8; 16] = [
+    0x1A, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1C, 0x04, 0x04, 0x05, 0x05, 0x0C,
+];
 
 /// Lookup table marking valid incoming request ID bytes (`[A-Za-z0-9._-]`).
 pub(crate) const VALID_ID_BYTE_LUT: [bool; 256] = {

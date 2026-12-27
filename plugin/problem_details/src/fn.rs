@@ -67,7 +67,70 @@ pub(crate) fn write_usize_decimal(mut value: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(formatted);
 }
 
-/// Finds the byte offset of the first JSON-escapable byte (`< 0x20`, `'"'`, or `'\\'`) using 16-byte SIMD.
+/// Borrows the last `content-type` response header value avoiding SipHash on small response maps.
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing response headers map.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Last `content-type` value when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_content_type_back(headers: &ResponseHeaders) -> Option<&str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == CONTENT_TYPE {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
+}
+
+/// Sets `content-type: application/problem+json; charset=utf-8` on `headers` reusing existing buffers in place.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Outgoing response headers map.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_content_type_problem_json(headers: &mut ResponseHeaders) {
+    if !headers.is_empty() {
+        let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            headers
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == CONTENT_TYPE)
+                .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+        } else {
+            headers.get_mut(CONTENT_TYPE)
+        };
+        if let Some(vals) = existing {
+            vals.truncate(1);
+            if let Some(first) = vals.front_mut() {
+                if first.as_str() != PROBLEM_JSON_MEDIA_TYPE {
+                    first.clear();
+                    first.push_str(PROBLEM_JSON_MEDIA_TYPE);
+                }
+                return;
+            }
+            vals.push_back(PROBLEM_JSON_MEDIA_TYPE.to_owned());
+            return;
+        }
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(PROBLEM_JSON_MEDIA_TYPE.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(CONTENT_TYPE.to_owned(), vals);
+}
+
+/// Finds the byte offset of the first JSON-escapable byte (`< 0x20`, `'"'`, or `'\\'`) using overlapping-tail 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -76,57 +139,111 @@ pub(crate) fn write_usize_decimal(mut value: usize, out: &mut Vec<u8>) {
 /// # Returns
 ///
 /// - `usize` - Byte offset of the first byte requiring escaping, or `bytes.len()` when clean.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_json_escape_offset(bytes: &[u8]) -> usize {
     let len: usize = bytes.len();
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(BYTE_QUOTE) };
-        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(BYTE_BACKSLASH) };
-        let v_ctrl: uint8x16_t = unsafe { vdupq_n_u8(BYTE_CONTROL_LIMIT) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let hit: uint8x16_t = unsafe {
-                vorrq_u8(
+        unsafe {
+            let v_quote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+            let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            let v_ctrl: uint8x16_t = vdupq_n_u8(BYTE_CONTROL_LIMIT);
+            while i + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let hit: uint8x16_t = vorrq_u8(
                     vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)),
                     vcltq_u8(chunk, v_ctrl),
-                )
-            };
-            if unsafe { vmaxvq_u8(hit) } != 0 {
-                let nibbles: u64 = unsafe {
-                    vget_lane_u64(
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
                         vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
                         0,
-                    )
-                };
-                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+                    );
+                    return i + ((nibbles.trailing_zeros() as usize) >> 2);
+                }
+                i += 16;
             }
-            i += 16;
+            let tail_start: usize = len - 16;
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+            let hit: uint8x16_t = vorrq_u8(
+                vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)),
+                vcltq_u8(chunk, v_ctrl),
+            );
+            if vmaxvq_u8(hit) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                    0,
+                );
+                return tail_start + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            return len;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_quote: __m128i = unsafe { _mm_set1_epi8(BYTE_QUOTE as i8) };
-        let v_bs: __m128i = unsafe { _mm_set1_epi8(BYTE_BACKSLASH as i8) };
-        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
-        let v_ctrl_biased: __m128i =
-            unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(BYTE_CONTROL_LIMIT as i8)) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let hit: __m128i = unsafe {
-                _mm_or_si128(
+        unsafe {
+            let v_quote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+            let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+            let v_ctrl_biased: __m128i =
+                _mm_set1_epi8(i8::MIN.wrapping_add(BYTE_CONTROL_LIMIT as i8));
+            while i + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
                     _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs)),
                     _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_ctrl_biased),
-                )
-            };
-            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
-            if mask != 0 {
-                return i + (mask.trailing_zeros() as usize);
+                );
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    return i + (mask.trailing_zeros() as usize);
+                }
+                i += 16;
             }
-            i += 16;
+            let tail_start: usize = len - 16;
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let hit: __m128i = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs)),
+                _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_ctrl_biased),
+            );
+            let mask: i32 = _mm_movemask_epi8(hit);
+            if mask != 0 {
+                return tail_start + (mask.trailing_zeros() as usize);
+            }
+            return len;
+        }
+    }
+    if len >= 8 {
+        let w0: u64 = u64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1: u64 = u64::from_ne_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        let q0: u64 = w0 ^ SWAR_QUOTE;
+        let bs0: u64 = w0 ^ SWAR_BACKSLASH;
+        let bad0: u64 = ((w0 & SWAR_HIGH_BITS)
+            | (w0.wrapping_sub(SWAR_SPACE) & !w0 & SWAR_HIGH_BITS))
+            | ((q0.wrapping_sub(SWAR_ONES) & !q0 & SWAR_HIGH_BITS)
+                | (bs0.wrapping_sub(SWAR_ONES) & !bs0 & SWAR_HIGH_BITS));
+        let q1: u64 = w1 ^ SWAR_QUOTE;
+        let bs1: u64 = w1 ^ SWAR_BACKSLASH;
+        let bad1: u64 = ((w1 & SWAR_HIGH_BITS)
+            | (w1.wrapping_sub(SWAR_SPACE) & !w1 & SWAR_HIGH_BITS))
+            | ((q1.wrapping_sub(SWAR_ONES) & !q1 & SWAR_HIGH_BITS)
+                | (bs1.wrapping_sub(SWAR_ONES) & !bs1 & SWAR_HIGH_BITS));
+        if (bad0 | bad1) == 0 {
+            return len;
         }
     }
     while i < len {
@@ -199,7 +316,7 @@ pub(crate) fn write_json_quoted(bytes: &[u8], out: &mut Vec<u8>) {
 #[inline]
 pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Vec<u8>) {
     let ProblemJsonParts {
-        type_base,
+        type_base_json_prefix,
         problem_type,
         title,
         status,
@@ -209,7 +326,7 @@ pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Ve
     } = *parts;
     let has_extensions: bool =
         extensions.is_some_and(|map: &BTreeMap<String, Value>| !map.is_empty());
-    if type_base.is_none()
+    if type_base_json_prefix.is_none()
         && problem_type == ABOUT_BLANK_TYPE
         && detail.is_none()
         && !has_extensions
@@ -227,8 +344,8 @@ pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Ve
         }
         return;
     }
-    let type_est: usize = match type_base {
-        Some(base) => base.len() + 5,
+    let type_est: usize = match type_base_json_prefix {
+        Some(prefix) => prefix.len() + 5,
         None => problem_type.len(),
     };
     let est_len: usize = 48
@@ -238,11 +355,8 @@ pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Ve
         + instance.map_or(0, |i: &[u8]| i.len() + 18)
         + if has_extensions { 64 } else { 0 };
     out.reserve(est_len);
-    if let Some(base) = type_base {
-        out.extend_from_slice(JSON_TYPE_KEY);
-        out.push(BYTE_QUOTE);
-        write_json_escaped_inner(base.as_bytes(), out);
-        out.push(BYTE_SLASH);
+    if let Some(prefix) = type_base_json_prefix {
+        out.extend_from_slice(prefix);
         write_usize_decimal(status, out);
         out.push(BYTE_QUOTE);
         out.extend_from_slice(JSON_TITLE_KEY);

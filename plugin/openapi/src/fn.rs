@@ -77,6 +77,44 @@ pub(crate) fn compute_strong_etag(bytes: &[u8]) -> String {
     }
 }
 
+/// Builds 64-bit length and 256-bit byte-1 prefilter masks over `spec_path` and optional `docs_path`.
+///
+/// # Arguments
+///
+/// - `&OpenApiConfig` - Configured OpenAPI spec and optional docs endpoint paths.
+///
+/// # Returns
+///
+/// - `(u64, bool, [u64; 4], bool)` - `(len_mask, has_long, byte1_mask, has_short)`.
+pub(crate) fn build_openapi_route_masks(config: &OpenApiConfig) -> (u64, bool, [u64; 4], bool) {
+    let mut len_mask: u64 = 0;
+    let mut has_long: bool = false;
+    let mut byte1_mask: [u64; 4] = [0u64; 4];
+    let mut has_short: bool = false;
+    for path in [
+        Some(config.get_spec_path().as_str()),
+        config.try_get_docs_path().as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        if len < 64 {
+            len_mask |= 1u64 << len;
+        } else {
+            has_long = true;
+        }
+        if len <= 1 {
+            has_short = true;
+        } else {
+            let b: u8 = bytes[1];
+            byte1_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (len_mask, has_long, byte1_mask, has_short)
+}
+
 /// Finds the first index of an HTML-escapable byte (`&`, `<`, `>`, `"`, `'`) using 16-byte SIMD.
 ///
 /// # Arguments
@@ -263,6 +301,29 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             }
         }
     }
+    if len >= 8 {
+        let broadcast: u64 = u64::from(needle) * SWAR_ONES;
+        let w0: u64 = u64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let x0: u64 = w0 ^ broadcast;
+        let m0: u64 = x0.wrapping_sub(SWAR_ONES) & !x0 & SWAR_HIGH_BITS;
+        let w1: u64 = u64::from_ne_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        let x1: u64 = w1 ^ broadcast;
+        let m1: u64 = x1.wrapping_sub(SWAR_ONES) & !x1 & SWAR_HIGH_BITS;
+        if (m0 | m1) == 0 {
+            return None;
+        }
+    }
     bytes.iter().position(|&b: &u8| b == needle)
 }
 
@@ -360,7 +421,19 @@ pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
     if headers.is_empty() {
         return false;
     }
-    let Some(values) = headers.get(IF_NONE_MATCH) else {
+    let values_opt: Option<&VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&VecDeque<String>> = None;
+        for (k, v) in headers.iter() {
+            if k.as_str() == IF_NONE_MATCH {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get(IF_NONE_MATCH)
+    };
+    let Some(values) = values_opt else {
         return false;
     };
     let target: &[u8] = spec_etag.as_bytes();
@@ -437,7 +510,17 @@ pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
     };
     let marker: ArcAnySendSync = Arc::clone(slot.get_or_init(|| Arc::new(kind)));
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(existing) = attrs.get_mut(ATTR_OPENAPI_WIRE_MAP_KEY) {
+    let existing_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_OPENAPI_WIRE_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_OPENAPI_WIRE_MAP_KEY)
+    };
+    if let Some(existing) = existing_opt {
         *existing = marker;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), marker);
