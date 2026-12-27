@@ -640,6 +640,104 @@ pub(crate) fn find_trace_attrs(
     (trace_ctx, started_at)
 }
 
+/// Checks whether `traceparent` and `x-request-id` are present on `headers` in a single pass on small maps.
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing HTTP response headers.
+/// - `bool` - Whether `traceparent` presence should be checked.
+/// - `bool` - Whether `x-request-id` presence should be checked.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - `(has_traceparent, has_request_id)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn check_resp_headers_present(
+    headers: &ResponseHeaders,
+    check_tp: bool,
+    check_req_id: bool,
+) -> (bool, bool) {
+    if headers.is_empty() {
+        return (false, false);
+    }
+    if headers.capacity() <= 7 {
+        let mut has_tp: bool = false;
+        let mut has_req: bool = false;
+        for k in headers.keys() {
+            if check_tp && k.as_str() == HEADER_TRACEPARENT {
+                has_tp = true;
+            } else if check_req_id && k.as_str() == X_REQUEST_ID {
+                has_req = true;
+            }
+        }
+        return (has_tp, has_req);
+    }
+    let has_tp: bool = check_tp && headers.contains_key(HEADER_TRACEPARENT);
+    let has_req: bool = check_req_id && headers.contains_key(X_REQUEST_ID);
+    (has_tp, has_req)
+}
+
+/// Validates that an HTTP header value contains no forbidden control bytes (`CR`, `LF`, `NUL`, `DEL`, or non-HTAB CTL).
+///
+/// # Arguments
+///
+/// - `&str` - Candidate header value slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when safe to emit on the wire.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_wire_safe_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b: u8| (b >= 0x20 || b == b'\t') && b != 0x7F)
+}
+
+/// Sets a response header reusing any existing `String` buffer in place and bypassing SipHash on small maps.
+///
+/// Rejects header values containing forbidden control bytes identically to [`Response::set_header`].
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable response header map.
+/// - `&str` - Header name key.
+/// - `&str` - Header value to set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    if !is_wire_safe_header_value(value) {
+        return;
+    }
+    if !headers.is_empty() {
+        let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= 7 {
+            let mut found: Option<&mut VecDeque<String>> = None;
+            for (k, v) in headers.iter_mut() {
+                if k.as_str() == name {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            headers.get_mut(name)
+        };
+        if let Some(vals) = slot {
+            vals.truncate(1);
+            if let Some(first) = vals.front_mut() {
+                reuse_string(first, value);
+                return;
+            }
+            vals.push_back(value.to_owned());
+            return;
+        }
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+}
+
 /// Copies `src` into `dst` reusing `dst`'s existing heap allocation whenever possible.
 ///
 /// # Arguments

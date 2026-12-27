@@ -724,4 +724,32 @@ fn test_logger_sanitize_exact_swar_tail() {
         None
     );
     assert_eq!(find_first_json_unsafe(b"01234567\"89abcdef"), Some(8usize));
+    assert_eq!(find_first_plain_unsafe(b"0123456789abcdef"), None);
+    assert_eq!(find_first_plain_unsafe(b"0123456789abcdef0123"), None);
+    assert_eq!(
+        find_first_plain_unsafe(b"0123456789abcdef012\n"),
+        Some(19usize)
+    );
+    assert_eq!(find_first_json_unsafe(b"0123456789abcdef"), None);
+    assert_eq!(find_first_json_unsafe(b"0123456789abcdef0123"), None);
+    assert_eq!(
+        find_first_json_unsafe(b"0123456789abcdef012\""),
+        Some(19usize)
+    );
+
+    let mut ctx_small_miss: Context = Context::default();
+    assert!(find_logger_started_at(&ctx_small_miss).is_none());
+    ctx_small_miss.set_attribute("other", 1usize);
+    assert!(find_logger_started_at(&ctx_small_miss).is_none());
+    LoggerPlugin::put_started_at(&mut ctx_small_miss, Instant::now());
+    assert!(find_logger_started_at(&ctx_small_miss).is_some());
+
+    let mut ctx_large: Context = Context::default();
+    for i in 0..9usize {
+        ctx_large.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(find_logger_started_at(&ctx_large).is_none());
+    LoggerPlugin::put_started_at(&mut ctx_large, Instant::now());
+    LoggerPlugin::put_started_at(&mut ctx_large, Instant::now());
+    assert!(find_logger_started_at(&ctx_large).is_some());
 }

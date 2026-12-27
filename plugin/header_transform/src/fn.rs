@@ -76,19 +76,27 @@ pub(crate) fn is_valid_header_name_simd(name: &str) -> bool {
             let v9: uint8x16_t = vdupq_n_u8(b'9');
             let vdash: uint8x16_t = vdupq_n_u8(b'-');
             let vunder: uint8x16_t = vdupq_n_u8(b'_');
-            while pos + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let is_punct: uint8x16_t =
-                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
-                let ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
-                if vminvq_u8(ok) == 0 {
-                    break;
+            if len >= 16 {
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                    let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
+                    let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
+                    let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                    let is_punct: uint8x16_t =
+                        vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
+                    let ok: uint8x16_t =
+                        vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
+                    if vminvq_u8(ok) == 0 {
+                        break;
+                    }
+                    if pos + 16 >= len {
+                        return true;
+                    }
+                    pos += 16;
+                    if pos + 16 > len {
+                        pos = len - 16;
+                    }
                 }
-                pos += 16;
             }
         }
     }
@@ -105,24 +113,32 @@ pub(crate) fn is_valid_header_name_simd(name: &str) -> bool {
             let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
             let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
             let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
-            while pos + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
-                let is_lower: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
-                let is_upper: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
-                let is_digit: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
-                let is_punct: __m128i =
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
-                let ok: __m128i = _mm_or_si128(
-                    _mm_or_si128(is_lower, is_upper),
-                    _mm_or_si128(is_digit, is_punct),
-                );
-                if _mm_movemask_epi8(ok) != 0xFFFF {
-                    break;
+            if len >= 16 {
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                    let is_lower: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
+                    let is_upper: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                    let is_digit: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                    let is_punct: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
+                    let ok: __m128i = _mm_or_si128(
+                        _mm_or_si128(is_lower, is_upper),
+                        _mm_or_si128(is_digit, is_punct),
+                    );
+                    if _mm_movemask_epi8(ok) != 0xFFFF {
+                        break;
+                    }
+                    if pos + 16 >= len {
+                        return true;
+                    }
+                    pos += 16;
+                    if pos + 16 > len {
+                        pos = len - 16;
+                    }
                 }
-                pos += 16;
             }
         }
     }
@@ -155,13 +171,21 @@ pub(crate) fn is_valid_header_value_simd(bytes: &[u8]) -> bool {
         unsafe {
             let vspace: uint8x16_t = vdupq_n_u8(0x20);
             let vdel: uint8x16_t = vdupq_n_u8(0x7f);
-            while pos + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
-                if vmaxvq_u8(bad) != 0 {
-                    break;
+            if len >= 16 {
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                    let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                    if vmaxvq_u8(bad) != 0 {
+                        break;
+                    }
+                    if pos + 16 >= len {
+                        return true;
+                    }
+                    pos += 16;
+                    if pos + 16 > len {
+                        pos = len - 16;
+                    }
                 }
-                pos += 16;
             }
         }
     }
@@ -172,14 +196,22 @@ pub(crate) fn is_valid_header_value_simd(bytes: &[u8]) -> bool {
         unsafe {
             let vspace: __m128i = _mm_set1_epi8(0x20);
             let vdel: __m128i = _mm_set1_epi8(0x7f);
-            while pos + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
-                let bad: __m128i =
-                    _mm_or_si128(_mm_cmpgt_epi8(vspace, chunk), _mm_cmpeq_epi8(chunk, vdel));
-                if _mm_movemask_epi8(bad) != 0 {
-                    break;
+            if len >= 16 {
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                    let bad: __m128i =
+                        _mm_or_si128(_mm_cmpgt_epi8(vspace, chunk), _mm_cmpeq_epi8(chunk, vdel));
+                    if _mm_movemask_epi8(bad) != 0 {
+                        break;
+                    }
+                    if pos + 16 >= len {
+                        return true;
+                    }
+                    pos += 16;
+                    if pos + 16 > len {
+                        pos = len - 16;
+                    }
                 }
-                pos += 16;
             }
         }
     }
@@ -344,13 +376,121 @@ pub(crate) fn redact_header_value(
     out
 }
 
+/// Reports whether a matching header key already exists without heap allocation, bypassing SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Header map to inspect.
+/// - `&str` - Pre-lowercased header name.
+/// - `&str` - Canonical wire header name for response fast lookup.
+/// - `bool` - `true` when operating on lowercase-normalized request headers.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any matching header key exists.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_matching_header_key(
+    headers: &RequestHeaders,
+    lower_name: &str,
+    wire_name: &str,
+    is_request: bool,
+) -> bool {
+    if headers.is_empty() {
+        return false;
+    }
+    if headers.capacity() <= 7 {
+        if is_request {
+            for key in headers.keys() {
+                if key.as_str() == lower_name {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for key in headers.keys() {
+            if key.eq_ignore_ascii_case(lower_name) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if headers.contains_key(lower_name) {
+        return true;
+    }
+    if is_request {
+        return false;
+    }
+    if headers.contains_key(wire_name) {
+        return true;
+    }
+    headers
+        .keys()
+        .any(|key: &String| key.eq_ignore_ascii_case(lower_name))
+}
+
+/// Finds a mutable header value deque matching `lower_name` without heap allocation, bypassing SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut RequestHeaders` - Header map to inspect.
+/// - `&str` - Pre-lowercased header name.
+/// - `&str` - Canonical wire header name for response fast lookup.
+/// - `bool` - `true` when operating on lowercase-normalized request headers.
+///
+/// # Returns
+///
+/// - `Option<&'a mut VecDeque<String>>` - Mutable reference to matching values deque if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_matching_header_mut<'a>(
+    headers: &'a mut RequestHeaders,
+    lower_name: &str,
+    wire_name: &str,
+    is_request: bool,
+) -> Option<&'a mut VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= 7 {
+        if is_request {
+            for (key, vals) in headers.iter_mut() {
+                if key.as_str() == lower_name {
+                    return Some(vals);
+                }
+            }
+            return None;
+        }
+        for (key, vals) in headers.iter_mut() {
+            if key.eq_ignore_ascii_case(lower_name) {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    if headers.contains_key(lower_name) {
+        return headers.get_mut(lower_name);
+    }
+    if is_request {
+        return None;
+    }
+    if headers.contains_key(wire_name) {
+        return headers.get_mut(wire_name);
+    }
+    for (key, vals) in headers.iter_mut() {
+        if key.eq_ignore_ascii_case(lower_name) {
+            return Some(vals);
+        }
+    }
+    None
+}
+
 /// Finds the existing map key matching `lower_name` (O(1) fast path first, case-insensitive scan fallback for responses).
 ///
 /// # Arguments
 ///
 /// - `&RequestHeaders` - Header map to inspect.
 /// - `&str` - Pre-lowercased header name.
-/// - `Option<&str>` - Optional canonical wire header name for response fast lookup.
 /// - `bool` - `true` when operating on lowercase-normalized request headers.
 ///
 /// # Returns
@@ -360,7 +500,6 @@ pub(crate) fn redact_header_value(
 pub(crate) fn find_matching_header_key(
     headers: &RequestHeaders,
     lower_name: &str,
-    wire_name: Option<&str>,
     is_request: bool,
 ) -> Option<String> {
     if headers.contains_key(lower_name) {
@@ -368,11 +507,6 @@ pub(crate) fn find_matching_header_key(
     }
     if is_request {
         return None;
-    }
-    if let Some(wire) = wire_name
-        && headers.contains_key(wire)
-    {
-        return Some(wire.to_owned());
     }
     headers
         .keys()
@@ -412,14 +546,33 @@ pub(crate) fn apply_compiled_action(
             } else {
                 wire_name.as_str()
             };
-            if !is_request {
+            if !is_request && !headers.is_empty() {
                 headers.retain(|k: &String, _: &mut VecDeque<String>| {
                     k.as_str() == target_key || !k.eq_ignore_ascii_case(lower_name)
                 });
             }
-            if let Some(existing) = headers.get_mut(target_key) {
-                existing.clear();
-                existing.push_back(value.clone());
+            let existing_slot: Option<&mut VecDeque<String>> = if headers.is_empty() {
+                None
+            } else if headers.capacity() <= 7 {
+                let mut found: Option<&mut VecDeque<String>> = None;
+                for (k, v) in headers.iter_mut() {
+                    if k.as_str() == target_key {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                found
+            } else {
+                headers.get_mut(target_key)
+            };
+            if let Some(existing) = existing_slot {
+                existing.truncate(1);
+                if let Some(first) = existing.front_mut() {
+                    first.clear();
+                    first.push_str(value);
+                } else {
+                    existing.push_back(value.clone());
+                }
             } else {
                 let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
                 deque.push_back(value.clone());
@@ -435,19 +588,20 @@ pub(crate) fn apply_compiled_action(
             if !active {
                 return (1, 0, 0);
             }
-            let existing_key: Option<String> =
-                find_matching_header_key(headers, lower_name, Some(wire_name.as_str()), is_request);
-            let target_key: String = existing_key.unwrap_or_else(|| {
-                if is_request {
+            if let Some(existing) =
+                find_matching_header_mut(headers, lower_name, wire_name.as_str(), is_request)
+            {
+                existing.push_back(value.clone());
+            } else {
+                let target_key: String = if is_request {
                     lower_name.clone()
                 } else {
                     wire_name.clone()
-                }
-            });
-            headers
-                .entry(target_key)
-                .or_insert_with(|| VecDeque::with_capacity(1))
-                .push_back(value.clone());
+                };
+                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                deque.push_back(value.clone());
+                headers.insert(target_key, deque);
+            }
             (1, 0, 0)
         }
         CompiledAction::SetIfMissing {
@@ -455,10 +609,7 @@ pub(crate) fn apply_compiled_action(
             wire_name,
             value,
         } => {
-            let exists: bool =
-                find_matching_header_key(headers, lower_name, Some(wire_name.as_str()), is_request)
-                    .is_some();
-            if exists {
+            if has_matching_header_key(headers, lower_name, wire_name.as_str(), is_request) {
                 return (0, 0, 0);
             }
             if active {
@@ -527,8 +678,7 @@ pub(crate) fn apply_compiled_action(
             to_lower,
             to_wire,
         } => {
-            let src_key: Option<String> =
-                find_matching_header_key(headers, from_lower, None, is_request);
+            let src_key: Option<String> = find_matching_header_key(headers, from_lower, is_request);
             let Some(found_src) = src_key else {
                 return (0, 0, 0);
             };

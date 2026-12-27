@@ -36,6 +36,7 @@ use std::arch::x86_64::{
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     fmt::{self, Debug, Formatter},
     fs::{File, OpenOptions},
     io::{self, BufWriter, Stdout, Write, stdout},

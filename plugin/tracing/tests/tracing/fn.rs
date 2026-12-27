@@ -686,3 +686,80 @@ async fn test_tracing_hooks_uninitialized_and_initialized() {
     drop(stream);
     drop(client);
 }
+
+#[test]
+fn test_tracing_long_request_id_and_large_header_and_attr_maps() {
+    let plugin: TracingPlugin = TracingPlugin {
+        config: TracingConfig::default(),
+        exporters: Arc::new(Vec::new()),
+    };
+    let long_id: String = "r".repeat(REQ_ID_STACK_CAP + 16);
+    let mut ctx_long_hook: Context = Context::default();
+    ctx_long_hook
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(X_REQUEST_ID.to_owned(), VecDeque::from([long_id.clone()]));
+    plugin.start_request_hook(&mut ctx_long_hook);
+    assert_eq!(
+        TracingPlugin::current(&ctx_long_hook)
+            .unwrap()
+            .get_request_id(),
+        &long_id
+    );
+    let mut ctx_long_start: Context = Context::default();
+    ctx_long_start
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(X_REQUEST_ID.to_owned(), VecDeque::from([long_id.clone()]));
+    let tc_long: TraceContext = plugin.start_request(&mut ctx_long_start);
+    assert_eq!(tc_long.get_request_id(), &long_id);
+
+    let mut ctx_large: Context = Context::default();
+    for i in 0..9usize {
+        ctx_large.set_attribute(format!("k_{i}"), i);
+        ctx_large
+            .get_mut_response()
+            .set_header(format!("X-Extra-{i}"), "v");
+    }
+    ctx_large
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_TRACEPARENT.to_owned(), VecDeque::new());
+    plugin.start_request_hook(&mut ctx_large);
+    plugin.start_request_hook(&mut ctx_large);
+    plugin.finish_request(&mut ctx_large);
+
+    let mut cfg_no_emit: TracingConfig = TracingConfig::default();
+    cfg_no_emit
+        .set_emit_traceparent(false)
+        .set_emit_request_id(false)
+        .set_emit_server_timing(true);
+    let plugin_timing_only: TracingPlugin = TracingPlugin {
+        config: cfg_no_emit,
+        exporters: Arc::new(Vec::new()),
+    };
+    plugin_timing_only.finish_request(&mut ctx_large);
+
+    let mut ctx_small_other: Context = Context::default();
+    ctx_small_other
+        .get_mut_response()
+        .set_header("X-Other", "1");
+    let (has_tp, has_req): (bool, bool) =
+        check_resp_headers_present(ctx_small_other.get_response().get_headers(), false, false);
+    assert!(!has_tp && !has_req);
+    let (has_tp_b, has_req_b): (bool, bool) =
+        check_resp_headers_present(ctx_small_other.get_response().get_headers(), false, true);
+    assert!(!has_tp_b && !has_req_b);
+    let mut ctx_large_resp: Context = Context::default();
+    for i in 0..9usize {
+        ctx_large_resp
+            .get_mut_response()
+            .set_header(format!("X-R-{i}"), "1");
+    }
+    let (h_tp2, h_req2): (bool, bool) =
+        check_resp_headers_present(ctx_large_resp.get_response().get_headers(), true, true);
+    assert!(!h_tp2 && !h_req2);
+    let (h_tp3, h_req3): (bool, bool) =
+        check_resp_headers_present(ctx_large_resp.get_response().get_headers(), false, false);
+    assert!(!h_tp3 && !h_req3);
+}

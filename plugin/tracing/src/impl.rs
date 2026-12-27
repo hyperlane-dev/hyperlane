@@ -247,40 +247,72 @@ impl TracingPlugin {
             }
         };
         let tracestate: Option<String> = raw_ts.map(str::to_owned);
-        let incoming_req_id: Option<String> = raw_req_id
-            .filter(|id: &&str| !id.trim().is_empty())
-            .map(str::to_owned);
+        let mut req_id_stack: [MaybeUninit<u8>; REQ_ID_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; REQ_ID_STACK_CAP];
+        let mut req_id_stack_len: usize = 0;
+        let mut req_id_overflow: Option<String> = None;
+        if let Some(id) = raw_req_id.filter(|id: &&str| !id.trim().is_empty()) {
+            let id_bytes: &[u8] = id.as_bytes();
+            if id_bytes.len() <= REQ_ID_STACK_CAP {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        id_bytes.as_ptr(),
+                        req_id_stack.as_mut_ptr().cast::<u8>(),
+                        id_bytes.len(),
+                    );
+                }
+                req_id_stack_len = id_bytes.len();
+            } else {
+                req_id_overflow = Some(id.to_owned());
+            }
+        }
         let emit_tp: bool = config.get_emit_traceparent();
         let emit_req: bool = config.get_emit_request_id();
+        let req_str: &str = if req_id_stack_len > 0 {
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    req_id_stack.as_ptr().cast::<u8>(),
+                    req_id_stack_len,
+                ))
+            }
+        } else if let Some(ref overflow) = req_id_overflow {
+            overflow.as_str()
+        } else {
+            unsafe { from_utf8_unchecked(&trace_bytes) }
+        };
         if emit_tp && emit_req {
             let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
                 [MaybeUninit::uninit(); TRACEPARENT_LEN];
-            let req_str: &str = incoming_req_id
-                .as_deref()
-                .unwrap_or_else(|| unsafe { from_utf8_unchecked(&trace_bytes) });
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
-            ctx.get_mut_response()
-                .set_headers_batch(&[(HEADER_TRACEPARENT, tp_str), (X_REQUEST_ID, req_str)]);
+            let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            set_resp_header_reuse(resp_headers, HEADER_TRACEPARENT, tp_str);
+            set_resp_header_reuse(resp_headers, X_REQUEST_ID, req_str);
         } else if emit_tp {
             let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
                 [MaybeUninit::uninit(); TRACEPARENT_LEN];
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
-            ctx.get_mut_response()
-                .set_header(HEADER_TRACEPARENT, tp_str);
+            set_resp_header_reuse(
+                ctx.get_mut_response().get_mut_headers(),
+                HEADER_TRACEPARENT,
+                tp_str,
+            );
         } else if emit_req {
-            let req_str: &str = incoming_req_id
-                .as_deref()
-                .unwrap_or_else(|| unsafe { from_utf8_unchecked(&trace_bytes) });
-            ctx.get_mut_response().set_header(X_REQUEST_ID, req_str);
+            set_resp_header_reuse(
+                ctx.get_mut_response().get_mut_headers(),
+                X_REQUEST_ID,
+                req_str,
+            );
         }
         PreparedTraceStart {
             trace_bytes,
             span_bytes,
             parent_bytes,
             sampled,
-            incoming_req_id,
+            req_id_stack,
+            req_id_stack_len,
+            req_id_overflow,
             tracestate,
         }
     }
@@ -328,7 +360,7 @@ impl TracingPlugin {
     /// - `&str` - 32-char lowercase hex trace ID.
     /// - `&str` - 16-char lowercase hex span ID.
     /// - `Option<&str>` - Optional 16-char parent span ID.
-    /// - `Option<String>` - Optional incoming `X-Request-Id`.
+    /// - `&str` - Resolved correlation `X-Request-Id` slice.
     /// - `bool` - W3C sampled flag.
     /// - `Option<String>` - Optional incoming `tracestate`.
     #[inline]
@@ -337,50 +369,54 @@ impl TracingPlugin {
         trace_str: &str,
         span_str: &str,
         parent_str: Option<&str>,
-        incoming_req_id: Option<String>,
+        req_id_str: &str,
         sampled: bool,
         tracestate: Option<String>,
     ) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if !attrs.is_empty()
-            && let Some(slot) = attrs.get_mut(ATTR_TRACE_CONTEXT_MAP_KEY)
-        {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<TraceContext>()
-            {
-                reuse_string(&mut existing.trace_id, trace_str);
-                reuse_string(&mut existing.span_id, span_str);
-                reuse_opt_string(&mut existing.parent_span_id, parent_str);
-                if let Some(req_id) = incoming_req_id {
-                    existing.request_id = req_id;
-                } else {
-                    reuse_string(&mut existing.request_id, trace_str);
+        if !attrs.is_empty() {
+            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+                let mut found: Option<&mut ArcAnySendSync> = None;
+                for (k, v) in attrs.iter_mut() {
+                    if k == ATTR_TRACE_CONTEXT_MAP_KEY {
+                        found = Some(v);
+                        break;
+                    }
                 }
-                existing.sampled = sampled;
-                existing.tracestate = tracestate;
+                found
+            } else {
+                attrs.get_mut(ATTR_TRACE_CONTEXT_MAP_KEY)
+            };
+            if let Some(slot) = slot_opt {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<TraceContext>()
+                {
+                    reuse_string(&mut existing.trace_id, trace_str);
+                    reuse_string(&mut existing.span_id, span_str);
+                    reuse_opt_string(&mut existing.parent_span_id, parent_str);
+                    reuse_string(&mut existing.request_id, req_id_str);
+                    existing.sampled = sampled;
+                    existing.tracestate = tracestate;
+                    return;
+                }
+                *slot = Arc::new(TraceContext {
+                    trace_id: trace_str.to_owned(),
+                    span_id: span_str.to_owned(),
+                    parent_span_id: parent_str.map(str::to_owned),
+                    request_id: req_id_str.to_owned(),
+                    sampled,
+                    tracestate,
+                });
                 return;
             }
-            let trace_id: String = trace_str.to_owned();
-            let request_id: String = incoming_req_id.unwrap_or_else(|| trace_id.clone());
-            *slot = Arc::new(TraceContext {
-                trace_id,
-                span_id: span_str.to_owned(),
-                parent_span_id: parent_str.map(str::to_owned),
-                request_id,
-                sampled,
-                tracestate,
-            });
-            return;
         }
-        let trace_id: String = trace_str.to_owned();
-        let request_id: String = incoming_req_id.unwrap_or_else(|| trace_id.clone());
         ctx.set_attribute(
             ATTR_TRACE_CONTEXT,
             TraceContext {
-                trace_id,
+                trace_id: trace_str.to_owned(),
                 span_id: span_str.to_owned(),
                 parent_span_id: parent_str.map(str::to_owned),
-                request_id,
+                request_id: req_id_str.to_owned(),
                 sampled,
                 tracestate,
             },
@@ -404,12 +440,24 @@ impl TracingPlugin {
             .parent_bytes
             .as_ref()
             .and_then(|pid: &[u8; 16]| from_utf8(pid).ok());
+        let req_id_str: &str = if prepared.req_id_stack_len > 0 {
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    prepared.req_id_stack.as_ptr().cast::<u8>(),
+                    prepared.req_id_stack_len,
+                ))
+            }
+        } else if let Some(ref overflow) = prepared.req_id_overflow {
+            overflow.as_str()
+        } else {
+            trace_str
+        };
         Self::store_trace_context_in_place(
             ctx,
             trace_str,
             span_str,
             parent_str,
-            prepared.incoming_req_id,
+            req_id_str,
             prepared.sampled,
             prepared.tracestate,
         );
@@ -438,7 +486,19 @@ impl TracingPlugin {
         let trace_id: String = trace_str.to_owned();
         let span_id: String = span_str.to_owned();
         let parent_span_id: Option<String> = parent_str.map(str::to_owned);
-        let request_id: String = prepared.incoming_req_id.unwrap_or_else(|| trace_id.clone());
+        let request_id: String = if prepared.req_id_stack_len > 0 {
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    prepared.req_id_stack.as_ptr().cast::<u8>(),
+                    prepared.req_id_stack_len,
+                ))
+            }
+            .to_owned()
+        } else if let Some(overflow) = prepared.req_id_overflow {
+            overflow
+        } else {
+            trace_id.clone()
+        };
         let trace_ctx: TraceContext = TraceContext {
             trace_id,
             span_id,
@@ -479,10 +539,12 @@ impl TracingPlugin {
             config, exporters, ..
         } = self;
         let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
-        let need_tp: bool =
-            config.get_emit_traceparent() && !resp_headers.contains_key(HEADER_TRACEPARENT);
-        let need_req_id: bool =
-            config.get_emit_request_id() && !resp_headers.contains_key(X_REQUEST_ID);
+        let emit_tp: bool = config.get_emit_traceparent();
+        let emit_req_id: bool = config.get_emit_request_id();
+        let (has_tp, has_req_id): (bool, bool) =
+            check_resp_headers_present(resp_headers, emit_tp, emit_req_id);
+        let need_tp: bool = emit_tp && !has_tp;
+        let need_req_id: bool = emit_req_id && !has_req_id;
         let need_timing: bool = config.get_emit_server_timing();
         let has_exporters: bool = !exporters.is_empty();
         if !need_tp && !need_req_id && !need_timing && !has_exporters {
@@ -499,18 +561,18 @@ impl TracingPlugin {
                 .unwrap_or(0);
             let mut timing_buf: [MaybeUninit<u8>; SERVER_TIMING_STACK_CAP] =
                 [MaybeUninit::uninit(); SERVER_TIMING_STACK_CAP];
-            let response: &mut Response = ctx.get_mut_response();
+            let resp_headers_mut: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
             if let Some(timing_str) = format_server_timing_stack(
                 config.get_server_timing_label(),
                 duration_us,
                 &mut timing_buf,
             ) {
-                response.set_header(SERVER_TIMING, timing_str);
+                set_resp_header_reuse(resp_headers_mut, SERVER_TIMING, timing_str);
             } else {
                 let dur_ms: f64 = (duration_us as f64) / 1_000.0;
                 let header_val: String =
                     format!("{};dur={dur_ms:.2}", config.get_server_timing_label());
-                response.set_header(SERVER_TIMING, &header_val);
+                set_resp_header_reuse(resp_headers_mut, SERVER_TIMING, &header_val);
             }
             return;
         }

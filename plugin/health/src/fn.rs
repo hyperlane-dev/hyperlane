@@ -32,7 +32,91 @@ pub(crate) fn format_u64_uninit(mut value: u64, digits: &mut [MaybeUninit<u8>; 2
     unsafe { from_raw_parts(digits.as_ptr().add(pos).cast::<u8>(), 20 - pos) }
 }
 
-/// Appends `text` as a JSON-escaped quoted string directly into `out`.
+/// Finds the first byte offset in `bytes` requiring JSON string escaping (`< 0x20`, `"` or `\`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Valid UTF-8 input slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - First byte index requiring escaping, or `None` when clean.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_json_escape_simd(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_q: uint8x16_t = unsafe { vdupq_n_u8(b'"') };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(b'\\') };
+        loop {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vcltq_u8(chunk, v_sp),
+                    vorrq_u8(vceqq_u8(chunk, v_q), vceqq_u8(chunk, v_bs)),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            if i + 16 >= len {
+                return None;
+            }
+            i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
+        let v_q: __m128i = unsafe { _mm_set1_epi8(b'"' as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(b'\\' as i8) };
+        loop {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_lo),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_bs)),
+                )
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() as usize));
+            }
+            if i + 16 >= len {
+                return None;
+            }
+            i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
+        }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Appends `text` as a JSON-escaped quoted string directly into `out` using 16-byte SIMD fast scanning.
 ///
 /// # Arguments
 ///
@@ -43,13 +127,16 @@ pub(crate) fn write_json_str(text: &str, out: &mut Vec<u8>) {
     let bytes: &[u8] = text.as_bytes();
     out.push(b'"');
     let mut start: usize = 0;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b >= 0x20 && b != b'"' && b != b'\\' {
-            continue;
-        }
-        if start < idx {
+    while start < bytes.len() {
+        let Some(rel) = find_json_escape_simd(&bytes[start..]) else {
+            out.extend_from_slice(&bytes[start..]);
+            break;
+        };
+        let idx: usize = start + rel;
+        if rel > 0 {
             out.extend_from_slice(&bytes[start..idx]);
         }
+        let b: u8 = bytes[idx];
         match b {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -65,9 +152,6 @@ pub(crate) fn write_json_str(text: &str, out: &mut Vec<u8>) {
             }
         }
         start = idx + 1;
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
     }
     out.push(b'"');
 }
@@ -92,27 +176,38 @@ pub(crate) fn serialize_health_report_json(report: &HealthReport) -> Vec<u8> {
         (HealthStatus::Down, false) => JSON_REPORT_DOWN_FALSE,
         (HealthStatus::Down, true) => JSON_REPORT_DOWN_TRUE,
     };
-    let mut out: Vec<u8> = Vec::with_capacity(prefix.len() + 2 + checks.len() * 64);
+    let mut cap: usize = prefix.len() + 2;
+    for check in checks.iter() {
+        let CheckReport { name, detail, .. } = check;
+        cap += 48 + name.len() + detail.as_ref().map_or(0, |d: &String| d.len() + 12);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
     out.extend_from_slice(prefix);
     let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     for (idx, check) in checks.iter().enumerate() {
         if idx > 0 {
             out.push(b',');
         }
+        let CheckReport {
+            name,
+            status,
+            detail,
+            latency_ms,
+        } = check;
         out.extend_from_slice(JSON_CHECK_NAME);
-        write_json_str(check.get_name(), &mut out);
-        let status_bytes: &[u8] = match check.get_status() {
+        write_json_str(name.as_str(), &mut out);
+        let status_bytes: &[u8] = match *status {
             HealthStatus::Up => JSON_CHECK_STATUS_UP,
             HealthStatus::Degraded => JSON_CHECK_STATUS_DEGRADED,
             HealthStatus::Down => JSON_CHECK_STATUS_DOWN,
         };
         out.extend_from_slice(status_bytes);
-        if let Some(detail) = check.try_get_detail() {
+        if let Some(detail_str) = detail {
             out.extend_from_slice(JSON_CHECK_DETAIL);
-            write_json_str(&detail, &mut out);
+            write_json_str(detail_str.as_str(), &mut out);
         }
         out.extend_from_slice(JSON_CHECK_LATENCY);
-        let lat_bytes: &[u8] = format_u64_uninit(check.get_latency_ms(), &mut digits);
+        let lat_bytes: &[u8] = format_u64_uninit(*latency_ms, &mut digits);
         out.extend_from_slice(lat_bytes);
         out.push(b'}');
     }

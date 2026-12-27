@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-b3-propagation"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path Zipkin B3 Distributed Trace Propagation middleware for Hyperlane supporting Single-Header (b3) and Multi-Header (X-B3-TraceId, X-B3-SpanId, X-B3-ParentSpanId, X-B3-Sampled, X-B3-Flags) formats, bidirectional W3C traceparent bridging, 16-byte NEON/SSE2 and 8-byte SWAR lowercase hex validation, 64-bit and 128-bit TraceId padding, deterministic and thread-local SplitMix64 bps sampling, Enforce (frozen HTTP/1.1 400 Bad Request wire + H2/H3 fallback) vs FallbackNew invalid-header handling, zero-alloc stack MaybeUninit header formatting, keep-alive Context slot reuse, zero-future synchronous hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "tracing", "b3", "zipkin", "observability"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

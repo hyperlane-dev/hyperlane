@@ -524,4 +524,12 @@ async fn test_health_hook_subprocess_child_cached() {
             Status::Reject
         );
     }
+
+    assert_eq!(find_json_escape_simd(b"0123456789abcdef"), None);
+    assert_eq!(find_json_escape_simd(b"0123456789abcdef0123"), None);
+    assert_eq!(find_json_escape_simd(b"0123456789abcdef012\""), Some(19));
+    assert_eq!(
+        find_json_escape_simd(b"0123456789abcdef0123456789abcdef"),
+        None
+    );
 }

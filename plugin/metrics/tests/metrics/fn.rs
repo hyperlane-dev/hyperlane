@@ -531,4 +531,59 @@ async fn test_metrics_plugin_and_hooks_lifecycle() {
     }
     let m_reused: String = take_metrics_wire_buf(64);
     return_metrics_wire_buf(m_reused);
+
+    assert!(constant_time_eq(b"0123456789abcdef", b"0123456789abcdef"));
+    assert!(constant_time_eq(
+        b"0123456789abcdef012345",
+        b"0123456789abcdef012345"
+    ));
+    assert!(!constant_time_eq(
+        b"0123456789abcdef012345",
+        b"0123456789abcdef01234X"
+    ));
+    assert!(constant_time_eq(
+        b"0123456789abcdef0123456789abcdef",
+        b"0123456789abcdef0123456789abcdef"
+    ));
+    assert!(!constant_time_eq(
+        b"0123456789abcdef0123456789abcdef",
+        b"0123456789abcdef0123456789abcdeX"
+    ));
+
+    let mut req_large: Request = Request::default();
+    for i in 0..9usize {
+        req_large
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert!(request_header_back(&req_large, AUTHORIZATION).is_none());
+    req_large.get_mut_headers().insert(
+        AUTHORIZATION.to_owned(),
+        VecDeque::from(["Bearer t".to_owned()]),
+    );
+    assert_eq!(
+        request_header_back(&req_large, AUTHORIZATION),
+        Some("Bearer t")
+    );
+
+    let mut req_small_miss: Request = Request::default();
+    req_small_miss
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(request_header_back(&req_small_miss, AUTHORIZATION).is_none());
+
+    let mut ctx_small_miss: Context = Context::default();
+    ctx_small_miss.set_attribute("other", 1usize);
+    assert!(get_metrics_started_at(&ctx_small_miss).is_none());
+    put_metrics_started_at(&mut ctx_small_miss, Instant::now());
+    assert!(get_metrics_started_at(&ctx_small_miss).is_some());
+
+    let mut ctx_large: Context = Context::default();
+    for i in 0..9usize {
+        ctx_large.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(get_metrics_started_at(&ctx_large).is_none());
+    put_metrics_started_at(&mut ctx_large, Instant::now());
+    put_metrics_started_at(&mut ctx_large, Instant::now());
+    assert!(get_metrics_started_at(&ctx_large).is_some());
 }

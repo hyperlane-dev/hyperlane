@@ -36,7 +36,7 @@ use std::arch::x86_64::{
 };
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     mem::MaybeUninit,
     slice::from_raw_parts,
     sync::{
@@ -49,7 +49,7 @@ use std::{
 use {
     hyperlane::{
         AUTHORIZATION, ArcAnySendSync, CONNECT, COOKIE, Context, DELETE, GET, HEAD, Method,
-        OPTIONS, PATCH, POST, PUT, Request, ServerHook, Status, Stream, TRACE,
+        OPTIONS, PATCH, POST, PUT, Request, RequestHeaders, ServerHook, Status, Stream, TRACE,
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},

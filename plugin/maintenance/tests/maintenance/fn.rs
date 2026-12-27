@@ -294,4 +294,48 @@ async fn test_maintenance_global_singleton_and_hook() {
         .get_mut_attributes()
         .insert(ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(), Arc::new(9u32));
     assert!(take_reject_decision(&mut slot_ctx).is_none());
+
+    let mut ctx_small_miss: Context = Context::default();
+    ctx_small_miss.set_attribute("other", 1usize);
+    assert!(take_reject_decision(&mut ctx_small_miss).is_none());
+    stash_reject_decision(&mut ctx_small_miss, MaintenanceDecision::RejectMaintenance);
+    assert_eq!(
+        take_reject_decision(&mut ctx_small_miss),
+        Some(MaintenanceDecision::RejectMaintenance)
+    );
+
+    let mut ctx_large: Context = Context::default();
+    for i in 0..9usize {
+        ctx_large.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(take_reject_decision(&mut ctx_large).is_none());
+    stash_reject_decision(&mut ctx_large, MaintenanceDecision::RejectReadOnly);
+    stash_reject_decision(&mut ctx_large, MaintenanceDecision::RejectMaintenance);
+    assert_eq!(
+        take_reject_decision(&mut ctx_large),
+        Some(MaintenanceDecision::RejectMaintenance)
+    );
+
+    let bypass_plugin: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_bypass_tokens("x-bypass", ["0123456789abcdef012345"]),
+    );
+    let mut req_large_hit: Request = Request::default();
+    for i in 0..9usize {
+        req_large_hit
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert!(!bypass_plugin.has_valid_bypass_token(&req_large_hit));
+    req_large_hit.get_mut_headers().insert(
+        "x-bypass".to_owned(),
+        VecDeque::from(["0123456789abcdef012345".to_owned()]),
+    );
+    assert!(bypass_plugin.has_valid_bypass_token(&req_large_hit));
+    let mut req_small_miss: Request = Request::default();
+    req_small_miss
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(!bypass_plugin.has_valid_bypass_token(&req_small_miss));
 }

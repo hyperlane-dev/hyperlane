@@ -29,6 +29,7 @@ use std::arch::x86_64::{
 };
 
 use std::{
+    collections::{HashMap, VecDeque},
     hint::black_box,
     sync::{
         Arc, OnceLock,
@@ -39,8 +40,8 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
-        HttpStatus, Method, RETRY_AFTER, Request, Response, ResponseError, ServerHook, Status,
-        Stream,
+        HttpStatus, Method, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

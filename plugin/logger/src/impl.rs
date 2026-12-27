@@ -562,29 +562,42 @@ impl LoggerPlugin {
         log::debug!("{}", data.as_ref());
     }
 
-    /// Stores the request arrival `Instant` in `ctx`, reusing any unique existing `Arc` slot in place.
+    /// Stores the request arrival `Instant` in `ctx`, reusing any unique existing `Arc` slot and bypassing SipHash on small maps.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Incoming request context.
     /// - `Instant` - Arrival timestamp.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn put_started_at(ctx: &mut Context, started: Instant) {
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTRIBUTE_STARTED_AT_MAP_KEY)
-        {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<Instant>()
-            {
-                *existing = started;
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if !attrs.is_empty() {
+            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+                let mut found: Option<&mut ArcAnySendSync> = None;
+                for (k, v) in attrs.iter_mut() {
+                    if k == ATTRIBUTE_STARTED_AT_MAP_KEY {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                found
+            } else {
+                attrs.get_mut(ATTRIBUTE_STARTED_AT_MAP_KEY)
+            };
+            if let Some(slot) = slot_opt {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<Instant>()
+                {
+                    *existing = started;
+                    return;
+                }
+                *slot = Arc::new(started);
                 return;
             }
-            *slot = Arc::new(started);
-            return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTRIBUTE_STARTED_AT_MAP_KEY.to_owned(), Arc::new(started));
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTRIBUTE_STARTED_AT_MAP_KEY.to_owned(), Arc::new(started));
     }
 
     /// Writes a line at the trace level.
@@ -759,11 +772,8 @@ impl ServerHook for ResponseLogger {
         {
             return Some(Status::Continue);
         }
-        let elapsed: u128 = ctx
-            .get_attributes()
-            .get(ATTRIBUTE_STARTED_AT_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
-            .map_or(0, |started_at: &Instant| started_at.elapsed().as_millis());
+        let elapsed: u128 = find_logger_started_at(ctx)
+            .map_or(0, |started_at: Instant| started_at.elapsed().as_millis());
         LoggerPlugin::log_http_access(
             config,
             ctx.get_request().get_method(),

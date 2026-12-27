@@ -295,10 +295,14 @@ impl EnvPlugin {
         }
         let total: usize = prefix.len() + key.len();
         if total <= ENV_KEY_STACK_CAP {
-            let mut stack: [u8; ENV_KEY_STACK_CAP] = [0u8; ENV_KEY_STACK_CAP];
-            stack[..prefix.len()].copy_from_slice(prefix.as_bytes());
-            stack[prefix.len()..total].copy_from_slice(key.as_bytes());
-            let resolved: &str = from_utf8(&stack[..total]).unwrap_or_default();
+            let mut stack: [MaybeUninit<u8>; ENV_KEY_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; ENV_KEY_STACK_CAP];
+            let resolved: &str = unsafe {
+                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+                copy_nonoverlapping(key.as_ptr(), dst.add(prefix.len()), key.len());
+                from_utf8_unchecked(from_raw_parts(dst.cast_const(), total))
+            };
             return values.get(resolved).map(String::as_str);
         }
         let resolved: String = self.full_key(key);
