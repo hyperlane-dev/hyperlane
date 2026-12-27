@@ -174,6 +174,10 @@ pub(crate) struct CompiledLocale {
     pub(crate) region: Option<String>,
     /// Auto-detected writing direction (`Ltr` or `Rtl`).
     pub(crate) direction: LocaleDirection,
+    /// Pre-cached `Arc<ResolvedLocale>` for `(AcceptLanguage, Exact, 1000)` fast path.
+    pub(crate) arc_al_exact: ArcAnySendSync,
+    /// Pre-cached `Arc<ResolvedLocale>` for `(Default, Fallback, 1000)` fast path.
+    pub(crate) arc_default: ArcAnySendSync,
 }
 
 /// Cache-line-aligned atomic telemetry stripe eliminating cross-core false sharing.

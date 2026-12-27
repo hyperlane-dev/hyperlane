@@ -637,11 +637,41 @@ impl GrpcPlugin {
         let Some(start_escape) = find_first_grpc_unsafe(bytes) else {
             return raw.to_owned();
         };
-        let mut out: String = String::with_capacity(bytes.len() + 16);
+        let len: usize = bytes.len();
+        if len * 3 <= GRPC_MSG_STACK_CAP {
+            let mut stack: [MaybeUninit<u8>; GRPC_MSG_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; GRPC_MSG_STACK_CAP];
+            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let lut: *const u8 = GRPC_HEX_UPPER_PAIR_LUT.as_ptr();
+            // SAFETY: Worst-case encoded length is `len * 3 <= GRPC_MSG_STACK_CAP` and output is pure ASCII.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, start_escape);
+                let mut out_off: usize = start_escape;
+                let mut idx: usize = start_escape;
+                while idx < len {
+                    let byte: u8 = bytes[idx];
+                    if (0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT {
+                        dst.add(out_off).write(byte);
+                        out_off += 1;
+                    } else {
+                        dst.add(out_off).write(ASCII_PERCENT);
+                        ptr::copy_nonoverlapping(
+                            lut.add((byte as usize) * 2),
+                            dst.add(out_off + 1),
+                            2,
+                        );
+                        out_off += 3;
+                    }
+                    idx += 1;
+                }
+                return from_utf8_unchecked(from_raw_parts(dst.cast_const(), out_off)).to_owned();
+            }
+        }
+        let mut out: String = String::with_capacity(len + 16);
         out.push_str(&raw[..start_escape]);
         let mut safe_start: usize = start_escape;
         let mut idx: usize = start_escape;
-        while idx < bytes.len() {
+        while idx < len {
             let byte: u8 = bytes[idx];
             if !((0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT) {
                 if safe_start < idx {
@@ -654,7 +684,7 @@ impl GrpcPlugin {
             }
             idx += 1;
         }
-        if safe_start < bytes.len() {
+        if safe_start < len {
             out.push_str(&raw[safe_start..]);
         }
         out
@@ -675,23 +705,23 @@ impl GrpcPlugin {
         while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
             bytes = &bytes[1..];
         }
-        let prefix: &[u8] = GRPC_CONTENT_TYPE.as_bytes();
-        let prefix_len: usize = prefix.len();
-        if bytes.len() < prefix_len {
+        if bytes.len() < 16 {
             return false;
         }
-        if &bytes[..prefix_len] != prefix && !bytes[..prefix_len].eq_ignore_ascii_case(prefix) {
+        // SAFETY: `bytes.len() >= 16`, so an unaligned 16-byte load is always in bounds.
+        let head: u128 = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<u128>()) };
+        if (head | GRPC_CT_CASE_MASK_U128) != GRPC_CT_PREFIX_U128 {
             return false;
         }
-        if bytes.len() == prefix_len {
+        if bytes.len() == 16 {
             return true;
         }
-        let next: u8 = bytes[prefix_len];
+        let next: u8 = bytes[16];
         if next == ASCII_PLUS || next == ASCII_SEMICOLON {
             return true;
         }
         if next.is_ascii_whitespace() {
-            let mut rest: &[u8] = &bytes[prefix_len + 1..];
+            let mut rest: &[u8] = &bytes[17..];
             while !rest.is_empty() && rest[0].is_ascii_whitespace() {
                 rest = &rest[1..];
             }
@@ -784,9 +814,14 @@ impl ServerHook for GrpcHook {
             return Status::Continue;
         }
         if !req.get_method().is_post() {
+            let is_http1_1: bool = req.get_version().is_http1_1();
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
+            if is_http1_1 {
+                let _: Result<(), ResponseError> = stream.try_send(GRPC_WIRE_405).await;
+                return Status::Reject;
+            }
             let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }

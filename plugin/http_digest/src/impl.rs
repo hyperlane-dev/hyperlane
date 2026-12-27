@@ -405,6 +405,10 @@ impl HttpDigestEngine {
         for raw_prefix in raw_exclude_prefixes {
             exclude_prefixes.push(normalize_route_prefix(raw_prefix.as_str())?);
         }
+        let mut exclude_methods_mask: u16 = 0;
+        for method in &exclude_methods {
+            exclude_methods_mask |= method_to_bit(method);
+        }
         let telemetry: Box<[HttpDigestTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| HttpDigestTelemetryStripe::default()));
         let inner: HttpDigestEngineInner = HttpDigestEngineInner {
@@ -420,6 +424,7 @@ impl HttpDigestEngine {
             exclude_paths: exclude_paths.into_boxed_slice(),
             exclude_prefixes: exclude_prefixes.into_boxed_slice(),
             exclude_methods: exclude_methods.into_boxed_slice(),
+            exclude_methods_mask,
             telemetry,
         };
         Ok(Self {
@@ -502,36 +507,7 @@ impl HttpDigestEngine {
         header_value: &str,
         body: &[u8],
     ) -> HttpDigestResult<DigestAlgorithm> {
-        let entries: Vec<DigestEntry> = parse_digest_dictionary(header_value)?;
-        if entries.is_empty() {
-            return Err(HttpDigestError::MalformedDigest);
-        }
-        let mut verified_alg: Option<DigestAlgorithm> = None;
-        for entry in &entries {
-            let alg: DigestAlgorithm = entry.get_algorithm();
-            let expected_b64: &[u8] = entry.get_base64().as_bytes();
-            let matched: bool = match alg {
-                DigestAlgorithm::Sha256 => {
-                    let mut buf: [MaybeUninit<u8>; SHA256_B64_LEN] =
-                        [const { MaybeUninit::uninit() }; SHA256_B64_LEN];
-                    let actual: &str = compute_sha256_b64_into(body, &mut buf);
-                    constant_time_eq(actual.as_bytes(), expected_b64)
-                }
-                DigestAlgorithm::Sha512 => {
-                    let mut buf: [MaybeUninit<u8>; SHA512_B64_LEN] =
-                        [const { MaybeUninit::uninit() }; SHA512_B64_LEN];
-                    let actual: &str = compute_sha512_b64_into(body, &mut buf);
-                    constant_time_eq(actual.as_bytes(), expected_b64)
-                }
-            };
-            if !matched {
-                return Err(HttpDigestError::MalformedDigest);
-            }
-            if verified_alg.is_none() {
-                verified_alg = Some(alg);
-            }
-        }
-        Ok(verified_alg.unwrap_or(DigestAlgorithm::Sha256))
+        verify_digest_header_zero_alloc(header_value, body)
     }
 
     /// Reports whether `path` is excluded from digest verification and signing.
@@ -570,7 +546,15 @@ impl HttpDigestEngine {
     /// - `bool` - `true` when `method` is in `exclude_methods`.
     #[inline]
     pub fn is_method_excluded(&self, method: &Method) -> bool {
-        self.inner_ref()
+        let inner: &HttpDigestEngineInner = self.inner_ref();
+        let bit: u16 = method_to_bit(method);
+        if (inner.exclude_methods_mask & bit) == 0 {
+            return false;
+        }
+        if bit != METHOD_BIT_OTHER {
+            return true;
+        }
+        inner
             .exclude_methods
             .iter()
             .any(|excluded: &Method| excluded == method)
@@ -598,36 +582,41 @@ impl HttpDigestEngine {
         }
     }
 
-    /// Extracts the incoming digest header value and kind to verify from `ctx`.
+    /// Borrows the incoming digest header value and kind to verify from `ctx` without allocating.
     ///
     /// # Arguments
     ///
-    /// - `&Context` - Active Hyperlane request context.
+    /// - `&'a Context` - Active Hyperlane request context.
     ///
     /// # Returns
     ///
-    /// - `Option<(DigestFieldKind, String)>` - Present header kind and value, or `None`.
-    fn extract_request_digest(&self, ctx: &Context) -> Option<(DigestFieldKind, String)> {
+    /// - `Option<(DigestFieldKind, &'a str)>` - Present header kind and borrowed value, or `None`.
+    fn extract_request_digest<'a>(&self, ctx: &'a Context) -> Option<(DigestFieldKind, &'a str)> {
         let inner: &HttpDigestEngineInner = self.inner_ref();
+        let headers: &RequestHeaders = ctx.get_request().get_headers();
+        if headers.is_empty() {
+            return None;
+        }
         match inner.verify_header {
-            DigestFieldKind::ContentDigest => ctx
-                .get_request()
-                .try_get_header_front(HEADER_CONTENT_DIGEST)
-                .map(|val: String| (DigestFieldKind::ContentDigest, val)),
-            DigestFieldKind::ReprDigest => ctx
-                .get_request()
-                .try_get_header_front(HEADER_REPR_DIGEST)
-                .map(|val: String| (DigestFieldKind::ReprDigest, val)),
+            DigestFieldKind::ContentDigest => headers
+                .get(HEADER_CONTENT_DIGEST)
+                .and_then(|vals: &VecDeque<String>| vals.front())
+                .map(|val: &String| (DigestFieldKind::ContentDigest, val.as_str())),
+            DigestFieldKind::ReprDigest => headers
+                .get(HEADER_REPR_DIGEST)
+                .and_then(|vals: &VecDeque<String>| vals.front())
+                .map(|val: &String| (DigestFieldKind::ReprDigest, val.as_str())),
             DigestFieldKind::Both => {
-                if let Some(val) = ctx
-                    .get_request()
-                    .try_get_header_front(HEADER_CONTENT_DIGEST)
+                if let Some(val) = headers
+                    .get(HEADER_CONTENT_DIGEST)
+                    .and_then(|vals: &VecDeque<String>| vals.front())
                 {
-                    return Some((DigestFieldKind::ContentDigest, val));
+                    return Some((DigestFieldKind::ContentDigest, val.as_str()));
                 }
-                ctx.get_request()
-                    .try_get_header_front(HEADER_REPR_DIGEST)
-                    .map(|val: String| (DigestFieldKind::ReprDigest, val))
+                headers
+                    .get(HEADER_REPR_DIGEST)
+                    .and_then(|vals: &VecDeque<String>| vals.front())
+                    .map(|val: &String| (DigestFieldKind::ReprDigest, val.as_str()))
             }
         }
     }
@@ -671,67 +660,51 @@ impl HttpDigestEngine {
     pub fn verify_request(&self, ctx: &mut Context) -> bool {
         let inner: &HttpDigestEngineInner = self.inner_ref();
         let stripe: &HttpDigestTelemetryStripe = &inner.telemetry[current_stripe_idx()];
-        let path: &str = ctx.get_request().get_path().as_str();
-        let method: Method = ctx.get_request().get_method().clone();
-        if self.is_path_excluded(path) || self.is_method_excluded(&method) {
+        let (excluded, body_too_large, required): (bool, bool, bool) = {
+            let req: &Request = ctx.get_request();
+            let path: &str = req.get_path().as_str();
+            let method: &Method = req.get_method();
+            let is_excl: bool = self.is_path_excluded(path) || self.is_method_excluded(method);
+            let too_big: bool = req.get_body().len() > inner.max_body_bytes;
+            let reqd: bool = !is_excl && !too_big && self.is_digest_required(method, path);
+            (is_excl, too_big, reqd)
+        };
+        if excluded || body_too_large {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(ATTR_HTTP_DIGEST_REPORT, HttpDigestReport::default());
+            set_report_attr_reusing_slot(ctx, cached_report_skipped());
             return true;
         }
-        let body_len: usize = ctx.get_request().get_body().len();
-        if body_len > inner.max_body_bytes {
-            stripe.skipped.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(ATTR_HTTP_DIGEST_REPORT, HttpDigestReport::default());
-            return true;
-        }
-        let required: bool = self.is_digest_required(&method, path);
         let should_enforce_reject: bool = inner.mode == DigestMode::Enforce
             && inner.failure_action != DigestFailureAction::Monitor;
-        let Some((header_kind, header_value)) = self.extract_request_digest(ctx) else {
+        let outcome: Option<(DigestFieldKind, HttpDigestResult<DigestAlgorithm>)> = self
+            .extract_request_digest(ctx)
+            .map(|(kind, val): (DigestFieldKind, &str)| {
+                let body: &[u8] = ctx.get_request().get_body();
+                (kind, Self::verify_digest_header(val, body))
+            });
+        let Some((header_kind, verify_res)) = outcome else {
             if !required {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(ATTR_HTTP_DIGEST_REPORT, HttpDigestReport::default());
+                set_report_attr_reusing_slot(ctx, cached_report_skipped());
                 return true;
             }
             stripe.missing_rejected.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(
-                ATTR_HTTP_DIGEST_REPORT,
-                HttpDigestReport {
-                    status: DigestVerifyStatus::Missing,
-                    algorithm: None,
-                    header_kind: None,
-                },
-            );
+            set_report_attr_reusing_slot(ctx, cached_report_missing());
             if should_enforce_reject {
                 return false;
             }
             stripe.monitored.fetch_add(1, Ordering::Relaxed);
             return true;
         };
-        let body: &[u8] = ctx.get_request().get_body().as_slice();
-        match Self::verify_digest_header(header_value.as_str(), body) {
+        match verify_res {
             Ok(alg) => {
                 stripe.verified.fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(
-                    ATTR_HTTP_DIGEST_REPORT,
-                    HttpDigestReport {
-                        status: DigestVerifyStatus::Verified,
-                        algorithm: Some(alg),
-                        header_kind: Some(header_kind),
-                    },
-                );
+                set_report_attr_reusing_slot(ctx, cached_report_verified(alg, header_kind));
                 true
             }
             Err(_) => {
                 stripe.failed.fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(
-                    ATTR_HTTP_DIGEST_REPORT,
-                    HttpDigestReport {
-                        status: DigestVerifyStatus::Failed,
-                        algorithm: None,
-                        header_kind: Some(header_kind),
-                    },
-                );
+                set_report_attr_reusing_slot(ctx, cached_report_failed(header_kind));
                 if should_enforce_reject {
                     return false;
                 }
@@ -771,40 +744,35 @@ impl HttpDigestEngine {
         }
     }
 
-    /// Signs one outgoing response header (`Content-Digest` or `Repr-Digest`) when policy and bounds permit.
+    /// Computes which `(emit_sha256, emit_sha512)` flags apply to `kind` on `ctx`, checking existing headers.
     ///
     /// # Arguments
     ///
-    /// - `&mut Context` - Active Hyperlane context.
+    /// - `&Context` - Active Hyperlane context.
     /// - `DigestFieldKind` - Single concrete header kind (`ContentDigest` or `ReprDigest`).
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when the header was written.
-    fn sign_single_header(&self, ctx: &mut Context, kind: DigestFieldKind) -> bool {
+    /// - `(bool, bool)` - Tuple of `(emit_sha256, emit_sha512)` (both `false` when skipped).
+    fn plan_single_header(&self, ctx: &Context, kind: DigestFieldKind) -> (bool, bool) {
         let inner: &HttpDigestEngineInner = self.inner_ref();
         let header_name: &str = match kind {
             DigestFieldKind::ReprDigest => HEADER_REPR_DIGEST,
             _ => HEADER_CONTENT_DIGEST,
         };
-        if !inner.overwrite_existing
-            && ctx
-                .get_response()
-                .get_headers()
-                .keys()
-                .any(|k: &String| k.eq_ignore_ascii_case(header_name))
-        {
-            return false;
+        if !inner.overwrite_existing {
+            let headers: &ResponseHeaders = ctx.get_response().get_headers();
+            if !headers.is_empty()
+                && (headers.contains_key(header_name)
+                    || headers
+                        .keys()
+                        .any(|k: &String| k.eq_ignore_ascii_case(header_name)))
+            {
+                return (false, false);
+            }
         }
         let prefs: WantDigestPreferences = Self::extract_want_preferences(ctx, kind);
-        let (emit_256, emit_512): (bool, bool) = self.resolve_signing_algorithms(prefs);
-        if !emit_256 && !emit_512 {
-            return false;
-        }
-        let value: String =
-            format_digest_header(ctx.get_response().get_body().as_slice(), emit_256, emit_512);
-        ctx.get_mut_response().set_header(header_name, value);
-        true
+        self.resolve_signing_algorithms(prefs)
     }
 
     /// Signs outgoing response `Content-Digest` and/or `Repr-Digest` headers honoring negotiation and bounds.
@@ -833,26 +801,67 @@ impl HttpDigestEngine {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
-        let emitted: usize = match inner.sign_header {
-            DigestFieldKind::ContentDigest => {
-                usize::from(self.sign_single_header(ctx, DigestFieldKind::ContentDigest))
+        let (cd_256, cd_512): (bool, bool) = match inner.sign_header {
+            DigestFieldKind::ContentDigest | DigestFieldKind::Both => {
+                self.plan_single_header(ctx, DigestFieldKind::ContentDigest)
             }
-            DigestFieldKind::ReprDigest => {
-                usize::from(self.sign_single_header(ctx, DigestFieldKind::ReprDigest))
-            }
-            DigestFieldKind::Both => {
-                let c_ok: usize =
-                    usize::from(self.sign_single_header(ctx, DigestFieldKind::ContentDigest));
-                let r_ok: usize =
-                    usize::from(self.sign_single_header(ctx, DigestFieldKind::ReprDigest));
-                c_ok + r_ok
-            }
+            DigestFieldKind::ReprDigest => (false, false),
         };
-        if emitted > 0 {
-            stripe.signed.fetch_add(emitted as u64, Ordering::Relaxed);
-        } else {
+        let (rd_256, rd_512): (bool, bool) = match inner.sign_header {
+            DigestFieldKind::ReprDigest | DigestFieldKind::Both => {
+                self.plan_single_header(ctx, DigestFieldKind::ReprDigest)
+            }
+            DigestFieldKind::ContentDigest => (false, false),
+        };
+        let need_256: bool = cd_256 || rd_256;
+        let need_512: bool = cd_512 || rd_512;
+        if !need_256 && !need_512 {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return 0;
         }
+        let mut b256: [MaybeUninit<u8>; SHA256_B64_LEN] =
+            [const { MaybeUninit::uninit() }; SHA256_B64_LEN];
+        let mut b512: [MaybeUninit<u8>; SHA512_B64_LEN] =
+            [const { MaybeUninit::uninit() }; SHA512_B64_LEN];
+        let s256: Option<&str> = if need_256 {
+            Some(compute_sha256_b64_into(
+                ctx.get_response().get_body(),
+                &mut b256,
+            ))
+        } else {
+            None
+        };
+        let s512: Option<&str> = if need_512 {
+            Some(compute_sha512_b64_into(
+                ctx.get_response().get_body(),
+                &mut b512,
+            ))
+        } else {
+            None
+        };
+        let mut emitted: usize = 0;
+        let mut stack: [MaybeUninit<u8>; DIGEST_HEADER_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; DIGEST_HEADER_STACK_CAP];
+        if cd_256 || cd_512 {
+            let val: &str = format_precomputed_digest_stack(
+                if cd_256 { s256 } else { None },
+                if cd_512 { s512 } else { None },
+                &mut stack,
+            );
+            ctx.get_mut_response()
+                .set_header(HEADER_CONTENT_DIGEST, val);
+            emitted += 1;
+        }
+        if rd_256 || rd_512 {
+            let val: &str = format_precomputed_digest_stack(
+                if rd_256 { s256 } else { None },
+                if rd_512 { s512 } else { None },
+                &mut stack,
+            );
+            ctx.get_mut_response().set_header(HEADER_REPR_DIGEST, val);
+            emitted += 1;
+        }
+        stripe.signed.fetch_add(emitted as u64, Ordering::Relaxed);
         emitted
     }
 

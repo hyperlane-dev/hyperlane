@@ -650,4 +650,38 @@ async fn test_grpc_hook_compressed_subprocess() {
         None
     );
     let _: usize = client_tcp.read(&mut drain).await.unwrap();
+
+    let mut h2_get_ctx: Context = Context::default();
+    h2_get_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path("/test.Svc/Echo".to_owned())
+        .get_mut_headers()
+        .insert(
+            CONTENT_TYPE.to_owned(),
+            VecDeque::from([GRPC_CONTENT_TYPE.to_owned()]),
+        );
+    let h2_hook: GrpcHook = GrpcHook::new(&mut stream, &mut h2_get_ctx).await;
+    assert_eq!(
+        h2_hook.handle(&mut stream, &mut h2_get_ctx).await,
+        Status::Reject
+    );
+    assert_eq!(h2_get_ctx.get_response().get_status_code(), 405);
+    let _: usize = client_tcp.read(&mut drain).await.unwrap();
+}
+
+#[test]
+fn wave9_grpc_simd_tail_and_long_percent_encode() {
+    let tail_unsafe: String = GrpcPlugin::percent_encode_grpc_message("0123456789abcdef0123%");
+    assert_eq!(tail_unsafe, "0123456789abcdef0123%25");
+
+    let long_prefix: String = "a".repeat(90);
+    let long_mid: String = format!("{long_prefix}%mid\nend");
+    let encoded_mid: String = GrpcPlugin::percent_encode_grpc_message(&long_mid);
+    assert_eq!(encoded_mid, format!("{long_prefix}%25mid%0Aend"));
+
+    let long_end_unsafe: String = format!("{long_prefix}x%");
+    let encoded_end: String = GrpcPlugin::percent_encode_grpc_message(&long_end_unsafe);
+    assert_eq!(encoded_end, format!("{long_prefix}x%25"));
 }

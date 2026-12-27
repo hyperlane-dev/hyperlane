@@ -920,3 +920,108 @@ fn remaining_negotiation_branches_100_percent_coverage() {
         Some("Accept-Language, Accept-Encoding, Accept-Charset, Accept")
     );
 }
+
+#[test]
+fn wave9_fast_path_and_branch_coverage() {
+    let invalid_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_default_profile(
+            NegotiationProfile::for_path("/").with_media_types(Vec::<String>::new()),
+        );
+    assert!(ContentNegotiationPlugin::init(invalid_cfg).is_err());
+
+    let engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/")
+                .with_media_types(["application/json", "text/html"])
+                .with_languages(["en-US", "en-GB"])
+                .with_encodings(["gzip", "identity"])
+                .with_charsets(["utf-8", "iso-8859-1"]),
+        ),
+    )
+    .unwrap();
+
+    let mut reuse_ctx: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    set_req_header(&mut reuse_ctx, ACCEPT, "*/*");
+    set_req_header(&mut reuse_ctx, ACCEPT_LANGUAGE, "en");
+    set_req_header(&mut reuse_ctx, ACCEPT_ENCODING, "*");
+    set_req_header(&mut reuse_ctx, ACCEPT_CHARSET, "iso-8859-1");
+    assert_eq!(
+        engine.evaluate_context(&mut reuse_ctx),
+        Ok(Status::Continue)
+    );
+    assert_eq!(
+        ContentNegotiationPlugin::get_result(&reuse_ctx)
+            .unwrap()
+            .try_get_charset()
+            .as_deref(),
+        Some("iso-8859-1")
+    );
+    set_req_header(&mut reuse_ctx, ACCEPT_CHARSET, "utf-8;q=0.5");
+    assert_eq!(
+        engine.evaluate_context(&mut reuse_ctx),
+        Ok(Status::Continue)
+    );
+    assert_eq!(
+        ContentNegotiationPlugin::get_result(&reuse_ctx)
+            .unwrap()
+            .get_charset_quality(),
+        500
+    );
+
+    let mut imp_id_ctx: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    set_req_header(&mut imp_id_ctx, ACCEPT, "application/json");
+    set_req_header(&mut imp_id_ctx, ACCEPT_ENCODING, "br;q=0");
+    assert_eq!(
+        engine.evaluate_context(&mut imp_id_ctx),
+        Ok(Status::Continue)
+    );
+    assert_eq!(
+        ContentNegotiationPlugin::get_result(&imp_id_ctx)
+            .unwrap()
+            .try_get_encoding()
+            .as_deref(),
+        Some("identity")
+    );
+
+    let mut cs_fail_ctx: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    set_req_header(&mut cs_fail_ctx, ACCEPT, "application/json");
+    set_req_header(&mut cs_fail_ctx, ACCEPT_CHARSET, "ascii, latin1");
+    assert!(engine.evaluate_context(&mut cs_fail_ctx).is_err());
+
+    let no_id_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/")
+                .with_media_types(["application/json"])
+                .with_encodings(["gzip"]),
+        ),
+    )
+    .unwrap();
+    let mut no_id_ctx: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    set_req_header(&mut no_id_ctx, ACCEPT, "application/json");
+    set_req_header(&mut no_id_ctx, ACCEPT_ENCODING, "br, deflate");
+    assert!(no_id_engine.evaluate_context(&mut no_id_ctx).is_err());
+
+    let monitor_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default()
+            .with_mode(NegotiationMode::Monitor)
+            .with_default_profile(
+                NegotiationProfile::for_path("/")
+                    .with_media_types(["application/json"])
+                    .with_languages(["en-US"]),
+            ),
+    )
+    .unwrap();
+    let mut mon_ctx: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    set_req_header(&mut mon_ctx, ACCEPT, "application/json");
+    set_req_header(&mut mon_ctx, ACCEPT_LANGUAGE, "ja-JP");
+    assert_eq!(
+        monitor_engine.evaluate_context(&mut mon_ctx),
+        Ok(Status::Continue)
+    );
+    let mon_res: NegotiationResult = ContentNegotiationPlugin::get_result(&mon_ctx).unwrap();
+    assert_eq!(
+        mon_res.try_get_media_type().as_deref(),
+        Some("application/json")
+    );
+    assert!(mon_res.try_get_language().is_none());
+}

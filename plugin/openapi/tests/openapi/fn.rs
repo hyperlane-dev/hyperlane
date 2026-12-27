@@ -472,4 +472,66 @@ async fn test_openapi_plugin_request_paths_and_global_hook() {
     );
     let h2_docs_resp: String = read_available(&mut client).await;
     assert!(h2_docs_resp.contains("text/html"));
+
+    let spec_etag: String = global.get_spec_etag().to_owned();
+    let mut reuse_ctx: Context = Context::default();
+    reuse_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http1_1)
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    set_req_headers(
+        reuse_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        &[spec_etag.as_str()],
+    );
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut reuse_ctx),
+        None
+    );
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut reuse_ctx),
+        None
+    );
+
+    let wrong_same_len: String = format!("W/\"{}\"", "0".repeat(spec_etag.len() - 2));
+    let x_prefix: String = format!("X/{spec_etag}");
+    let backslash_prefix: String = format!("W\\{spec_etag}");
+    let weak_match: String = format!("W/{spec_etag}");
+    let tail_comma_match: String = format!("\"0123456789abcdef01\", {spec_etag}");
+    let multi_star: String = "\"0000000000000000\", *".to_owned();
+    let multi_weak: String = format!("\"0000000000000000\", {weak_match}");
+    let multi_bad_weak: String = "\"0000000000000000\", W\\bad".to_owned();
+    let multi_bad_token: String = "\"0000000000000000\", bad".to_owned();
+
+    let mut req: Request = Request::default();
+    set_req_headers(&mut req, IF_NONE_MATCH, &["*"]);
+    assert!(matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[wrong_same_len.as_str()]);
+    assert!(!matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[x_prefix.as_str()]);
+    assert!(!matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[backslash_prefix.as_str()]);
+    assert!(!matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &["unquoted"]);
+    assert!(!matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[tail_comma_match.as_str()]);
+    assert!(matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[multi_star.as_str()]);
+    assert!(matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[multi_weak.as_str()]);
+    assert!(matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[multi_bad_weak.as_str()]);
+    assert!(!matches_spec_etag(&req, &spec_etag));
+    set_req_headers(&mut req, IF_NONE_MATCH, &[multi_bad_token.as_str()]);
+    assert!(!matches_spec_etag(&req, &spec_etag));
+
+    assert_eq!(
+        html_escape("a&b<c>d\"e'f"),
+        "a&amp;b&lt;c&gt;d&quot;e&#39;f"
+    );
+    assert_eq!(
+        html_escape("0123456789abcdef0123>mid<end"),
+        "0123456789abcdef0123&gt;mid&lt;end"
+    );
 }

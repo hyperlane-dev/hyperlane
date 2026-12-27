@@ -412,6 +412,45 @@ impl CompiledProfile {
         };
         let (wire_406_full, wire_406_head): (Vec<u8>, Vec<u8>) =
             build_406_wire(reject_content_type, vary_header.as_deref(), reject_body);
+        let default_matched_arc: ArcAnySendSync = Arc::new(NegotiationResult {
+            media_type: media_types
+                .first()
+                .map(|m: &CompiledMediaOffer| m.canonical.clone()),
+            media_quality: if media_types.is_empty() {
+                0
+            } else {
+                MAX_QUALITY_VALUE
+            },
+            language: languages
+                .first()
+                .map(|l: &CompiledTokenOffer| l.canonical.clone()),
+            language_quality: if languages.is_empty() {
+                0
+            } else {
+                MAX_QUALITY_VALUE
+            },
+            encoding: encodings
+                .first()
+                .map(|e: &CompiledTokenOffer| e.canonical.clone()),
+            encoding_quality: if encodings.is_empty() {
+                0
+            } else {
+                MAX_QUALITY_VALUE
+            },
+            charset: charsets
+                .first()
+                .map(|c: &CompiledTokenOffer| c.canonical.clone()),
+            charset_quality: if charsets.is_empty() {
+                0
+            } else {
+                MAX_QUALITY_VALUE
+            },
+            vary_mask,
+            used_fallback: false,
+            vary_header: vary_header.clone(),
+            set_content_type: profile.get_set_content_type(),
+            set_content_language: profile.get_set_content_language(),
+        });
         Ok(Self {
             media_types,
             languages,
@@ -422,8 +461,9 @@ impl CompiledProfile {
             vary_header,
             set_content_type: profile.get_set_content_type(),
             set_content_language: profile.get_set_content_language(),
-            wire_406_full,
-            wire_406_head,
+            wire_406_full: Arc::from(wire_406_full),
+            wire_406_head: Arc::from(wire_406_head),
+            default_matched_arc,
         })
     }
 }
@@ -529,11 +569,7 @@ impl ContentNegotiationEngine {
         inner.default_profile_idx
     }
 
-    /// Evaluates proactive content negotiation for `ctx`, storing [`NegotiationResult`] on match.
-    ///
-    /// Returns `Ok(Status::Continue)` when allowed or `Err(Option<Vec<u8>>)` on `406 Not Acceptable`,
-    /// carrying frozen HTTP/1.1 wire bytes when the connection speaks HTTP/1.x or `None` when
-    /// the structured `Response` was populated for HTTP/2 or HTTP/3.
+    /// Evaluates proactive content negotiation for `ctx`, returning frozen `Arc<[u8]>` wire bytes on `406`.
     ///
     /// # Arguments
     ///
@@ -541,8 +577,11 @@ impl ContentNegotiationEngine {
     ///
     /// # Returns
     ///
-    /// - `Result<Status, Option<Vec<u8>>>` - Pipeline continuation or `406` rejection payload.
-    pub fn evaluate_context(&self, ctx: &mut Context) -> Result<Status, Option<Vec<u8>>> {
+    /// - `Result<Status, Option<Arc<[u8]>>>` - Pipeline continuation or frozen `406` rejection payload.
+    pub(crate) fn evaluate_context_shared(
+        &self,
+        ctx: &mut Context,
+    ) -> Result<Status, Option<Arc<[u8]>>> {
         let Self { inner } = self;
         let stripe: &NegotiationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
         stripe.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -557,34 +596,24 @@ impl ContentNegotiationEngine {
             stripe.bypassed_total.fetch_add(1, Ordering::Relaxed);
             return Ok(Status::Continue);
         }
-        let mut result: NegotiationResult = NegotiationResult {
-            media_type: None,
-            media_quality: 0,
-            language: None,
-            language_quality: 0,
-            encoding: None,
-            encoding_quality: 0,
-            charset: None,
-            charset_quality: 0,
-            vary_mask: profile.vary_mask,
-            used_fallback: false,
-            vary_header: profile.vary_header.clone(),
-            set_content_type: profile.set_content_type,
-            set_content_language: profile.set_content_language,
-        };
+        let mut media_match: Option<(usize, u16)> = None;
+        let mut lang_match: Option<(usize, u16)> = None;
+        let mut enc_match: Option<(usize, u16)> = None;
+        let mut cs_match: Option<(usize, u16)> = None;
         let mut any_invalid: bool = false;
         let mut any_failed: bool = false;
+        let mut all_default_top: bool = true;
         if !profile.media_types.is_empty() {
-            let hdr: Option<String> = request.try_get_header_back(ACCEPT);
+            let hdr: Option<&str> = request_header_back(request, ACCEPT);
             match negotiate_media(
-                hdr.as_deref(),
+                hdr,
                 &profile.media_types,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
             ) {
                 Ok(Some((idx, q))) => {
-                    result.media_type = Some(profile.media_types[idx].canonical.clone());
-                    result.media_quality = q;
+                    media_match = Some((idx, q));
+                    all_default_top &= idx == 0 && q == MAX_QUALITY_VALUE;
                 }
                 Ok(None) => {
                     any_failed = true;
@@ -596,16 +625,16 @@ impl ContentNegotiationEngine {
             }
         }
         if !profile.languages.is_empty() {
-            let hdr: Option<String> = request.try_get_header_back(ACCEPT_LANGUAGE);
+            let hdr: Option<&str> = request_header_back(request, ACCEPT_LANGUAGE);
             match negotiate_language(
-                hdr.as_deref(),
+                hdr,
                 &profile.languages,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
             ) {
                 Ok(Some((idx, q))) => {
-                    result.language = Some(profile.languages[idx].canonical.clone());
-                    result.language_quality = q;
+                    lang_match = Some((idx, q));
+                    all_default_top &= idx == 0 && q == MAX_QUALITY_VALUE;
                 }
                 Ok(None) => {
                     any_failed = true;
@@ -617,17 +646,17 @@ impl ContentNegotiationEngine {
             }
         }
         if !profile.encodings.is_empty() {
-            let hdr: Option<String> = request.try_get_header_back(ACCEPT_ENCODING);
+            let hdr: Option<&str> = request_header_back(request, ACCEPT_ENCODING);
             match negotiate_token(
-                hdr.as_deref(),
+                hdr,
                 &profile.encodings,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
                 true,
             ) {
                 Ok(Some((idx, q))) => {
-                    result.encoding = Some(profile.encodings[idx].canonical.clone());
-                    result.encoding_quality = q;
+                    enc_match = Some((idx, q));
+                    all_default_top &= idx == 0 && q == MAX_QUALITY_VALUE;
                 }
                 Ok(None) => {
                     any_failed = true;
@@ -639,17 +668,17 @@ impl ContentNegotiationEngine {
             }
         }
         if !profile.charsets.is_empty() {
-            let hdr: Option<String> = request.try_get_header_back(ACCEPT_CHARSET);
+            let hdr: Option<&str> = request_header_back(request, ACCEPT_CHARSET);
             match negotiate_token(
-                hdr.as_deref(),
+                hdr,
                 &profile.charsets,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
                 false,
             ) {
                 Ok(Some((idx, q))) => {
-                    result.charset = Some(profile.charsets[idx].canonical.clone());
-                    result.charset_quality = q;
+                    cs_match = Some((idx, q));
+                    all_default_top &= idx == 0 && q == MAX_QUALITY_VALUE;
                 }
                 Ok(None) => {
                     any_failed = true;
@@ -665,35 +694,127 @@ impl ContentNegotiationEngine {
         }
         if !any_failed {
             stripe.matched_total.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(NEGOTIATION_ATTR_KEY, result);
+            if all_default_top {
+                set_attr_reusing_slot(
+                    ctx,
+                    NEGOTIATION_ATTR_MAP_KEY,
+                    Arc::clone(&profile.default_matched_arc),
+                );
+                return Ok(Status::Continue);
+            }
+            let result: NegotiationResult = NegotiationResult {
+                media_type: media_match
+                    .map(|(idx, _): (usize, u16)| profile.media_types[idx].canonical.clone()),
+                media_quality: media_match.map_or(0, |(_, q): (usize, u16)| q),
+                language: lang_match
+                    .map(|(idx, _): (usize, u16)| profile.languages[idx].canonical.clone()),
+                language_quality: lang_match.map_or(0, |(_, q): (usize, u16)| q),
+                encoding: enc_match
+                    .map(|(idx, _): (usize, u16)| profile.encodings[idx].canonical.clone()),
+                encoding_quality: enc_match.map_or(0, |(_, q): (usize, u16)| q),
+                charset: cs_match
+                    .map(|(idx, _): (usize, u16)| profile.charsets[idx].canonical.clone()),
+                charset_quality: cs_match.map_or(0, |(_, q): (usize, u16)| q),
+                vary_mask: profile.vary_mask,
+                used_fallback: false,
+                vary_header: profile.vary_header.clone(),
+                set_content_type: profile.set_content_type,
+                set_content_language: profile.set_content_language,
+            };
+            set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::new(result));
             return Ok(Status::Continue);
         }
         match inner.mode {
             NegotiationMode::FallbackDefault => {
-                if !profile.media_types.is_empty() && result.media_type.is_none() {
-                    result.media_type = Some(profile.media_types[0].canonical.clone());
-                    result.media_quality = MAX_QUALITY_VALUE;
-                }
-                if !profile.languages.is_empty() && result.language.is_none() {
-                    result.language = Some(profile.languages[0].canonical.clone());
-                    result.language_quality = MAX_QUALITY_VALUE;
-                }
-                if !profile.encodings.is_empty() && result.encoding.is_none() {
-                    result.encoding = Some(profile.encodings[0].canonical.clone());
-                    result.encoding_quality = MAX_QUALITY_VALUE;
-                }
-                if !profile.charsets.is_empty() && result.charset.is_none() {
-                    result.charset = Some(profile.charsets[0].canonical.clone());
-                    result.charset_quality = MAX_QUALITY_VALUE;
-                }
-                result.used_fallback = true;
+                let result: NegotiationResult = NegotiationResult {
+                    media_type: if profile.media_types.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            profile.media_types[media_match.map_or(0, |(i, _): (usize, u16)| i)]
+                                .canonical
+                                .clone(),
+                        )
+                    },
+                    media_quality: if profile.media_types.is_empty() {
+                        0
+                    } else {
+                        media_match.map_or(MAX_QUALITY_VALUE, |(_, q): (usize, u16)| q)
+                    },
+                    language: if profile.languages.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            profile.languages[lang_match.map_or(0, |(i, _): (usize, u16)| i)]
+                                .canonical
+                                .clone(),
+                        )
+                    },
+                    language_quality: if profile.languages.is_empty() {
+                        0
+                    } else {
+                        lang_match.map_or(MAX_QUALITY_VALUE, |(_, q): (usize, u16)| q)
+                    },
+                    encoding: if profile.encodings.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            profile.encodings[enc_match.map_or(0, |(i, _): (usize, u16)| i)]
+                                .canonical
+                                .clone(),
+                        )
+                    },
+                    encoding_quality: if profile.encodings.is_empty() {
+                        0
+                    } else {
+                        enc_match.map_or(MAX_QUALITY_VALUE, |(_, q): (usize, u16)| q)
+                    },
+                    charset: if profile.charsets.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            profile.charsets[cs_match.map_or(0, |(i, _): (usize, u16)| i)]
+                                .canonical
+                                .clone(),
+                        )
+                    },
+                    charset_quality: if profile.charsets.is_empty() {
+                        0
+                    } else {
+                        cs_match.map_or(MAX_QUALITY_VALUE, |(_, q): (usize, u16)| q)
+                    },
+                    vary_mask: profile.vary_mask,
+                    used_fallback: true,
+                    vary_header: profile.vary_header.clone(),
+                    set_content_type: profile.set_content_type,
+                    set_content_language: profile.set_content_language,
+                };
                 stripe.fallback_total.fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(NEGOTIATION_ATTR_KEY, result);
+                set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::new(result));
                 Ok(Status::Continue)
             }
             NegotiationMode::Monitor => {
+                let result: NegotiationResult = NegotiationResult {
+                    media_type: media_match
+                        .map(|(idx, _): (usize, u16)| profile.media_types[idx].canonical.clone()),
+                    media_quality: media_match.map_or(0, |(_, q): (usize, u16)| q),
+                    language: lang_match
+                        .map(|(idx, _): (usize, u16)| profile.languages[idx].canonical.clone()),
+                    language_quality: lang_match.map_or(0, |(_, q): (usize, u16)| q),
+                    encoding: enc_match
+                        .map(|(idx, _): (usize, u16)| profile.encodings[idx].canonical.clone()),
+                    encoding_quality: enc_match.map_or(0, |(_, q): (usize, u16)| q),
+                    charset: cs_match
+                        .map(|(idx, _): (usize, u16)| profile.charsets[idx].canonical.clone()),
+                    charset_quality: cs_match.map_or(0, |(_, q): (usize, u16)| q),
+                    vary_mask: profile.vary_mask,
+                    used_fallback: false,
+                    vary_header: profile.vary_header.clone(),
+                    set_content_type: profile.set_content_type,
+                    set_content_language: profile.set_content_language,
+                };
                 stripe.rejected_406_total.fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(NEGOTIATION_ATTR_KEY, result);
+                set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::new(result));
                 Ok(Status::Continue)
             }
             NegotiationMode::Enforce => {
@@ -704,10 +825,10 @@ impl ContentNegotiationEngine {
                     HttpVersion::Http1_1 | HttpVersion::Http1_0
                 );
                 if is_http1 {
-                    let wire: Vec<u8> = if is_head {
-                        profile.wire_406_head.clone()
+                    let wire: Arc<[u8]> = if is_head {
+                        Arc::clone(&profile.wire_406_head)
                     } else {
-                        profile.wire_406_full.clone()
+                        Arc::clone(&profile.wire_406_full)
                     };
                     return Err(Some(wire));
                 }
@@ -723,6 +844,24 @@ impl ContentNegotiationEngine {
                 Err(None)
             }
         }
+    }
+
+    /// Evaluates proactive content negotiation for `ctx`, storing [`NegotiationResult`] on match.
+    ///
+    /// Returns `Ok(Status::Continue)` when allowed or `Err(Option<Vec<u8>>)` on `406 Not Acceptable`,
+    /// carrying frozen HTTP/1.1 wire bytes when the connection speaks HTTP/1.x or `None` when
+    /// the structured `Response` was populated for HTTP/2 or HTTP/3.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, Option<Vec<u8>>>` - Pipeline continuation or `406` rejection payload.
+    pub fn evaluate_context(&self, ctx: &mut Context) -> Result<Status, Option<Vec<u8>>> {
+        self.evaluate_context_shared(ctx)
+            .map_err(|opt: Option<Arc<[u8]>>| opt.map(|w: Arc<[u8]>| w.to_vec()))
     }
 
     /// Merges negotiated `Vary` and optional representation headers onto the outgoing [`Response`].
@@ -887,11 +1026,11 @@ impl ServerHook for ContentNegotiationRequestHook {
         let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() else {
             return Some(Status::Continue);
         };
-        match engine.evaluate_context(ctx) {
+        match engine.evaluate_context_shared(ctx) {
             Ok(status) => Some(status),
             Err(None) => Some(Status::Reject),
             Err(Some(wire)) => {
-                ctx.set_attribute(PENDING_406_ATTR_KEY, wire);
+                set_attr_reusing_slot(ctx, PENDING_406_ATTR_MAP_KEY, Arc::new(wire));
                 None
             }
         }
@@ -908,8 +1047,11 @@ impl ServerHook for ContentNegotiationRequestHook {
     ///
     /// - `Self` - Constructed request hook.
     async fn new(_stream: &mut Stream, ctx: &mut Context) -> Self {
-        if let Some(wire) = ctx.try_get_attribute::<Vec<u8>, _>(PENDING_406_ATTR_KEY) {
-            ctx.remove_attribute(PENDING_406_ATTR_KEY);
+        if let Some(wire) = ctx
+            .get_mut_attributes()
+            .remove(PENDING_406_ATTR_MAP_KEY)
+            .and_then(|any: ArcAnySendSync| any.downcast_ref::<Arc<[u8]>>().cloned())
+        {
             return Self {
                 reject_wire: Some(wire),
             };
@@ -917,7 +1059,7 @@ impl ServerHook for ContentNegotiationRequestHook {
         let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() else {
             return Self { reject_wire: None };
         };
-        match engine.evaluate_context(ctx) {
+        match engine.evaluate_context_shared(ctx) {
             Err(Some(wire)) => Self {
                 reject_wire: Some(wire),
             },
@@ -941,7 +1083,7 @@ impl ServerHook for ContentNegotiationRequestHook {
         let Some(wire) = reject_wire else {
             return Status::Continue;
         };
-        let _: Result<(), ResponseError> = stream.try_send(wire).await;
+        let _: Result<(), ResponseError> = stream.try_send(&*wire).await;
         let _: Result<(), ResponseError> = stream.try_flush().await;
         Status::Reject
     }

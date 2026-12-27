@@ -585,6 +585,8 @@ fn test_wire_rejections_and_global_plugin_hooks_lifecycle() {
             ctx_401.get_response().get_status_code(),
             HttpStatus::Unauthorized.code()
         );
+        let invalid_init_cfg: HttpDigestConfig = HttpDigestConfig::default().with_max_body_bytes(0);
+        assert!(HttpDigestPlugin::init(invalid_init_cfg).is_err());
         let _installed: HttpDigestEngine =
             HttpDigestPlugin::init(HttpDigestConfig::default()).expect("init once");
         assert!(HttpDigestPlugin::is_initialized());
@@ -637,4 +639,94 @@ fn test_wire_rejections_and_global_plugin_hooks_lifecycle() {
         assert!(global_snap.get_verified() >= 1);
         assert!(global_snap.get_signed() >= 1);
     });
+}
+
+#[test]
+fn wave9_http_digest_branch_and_simd_coverage() {
+    let custom_purge: Method = Method::Unknown("PURGE".to_owned());
+    let custom_lock: Method = Method::Unknown("LOCK".to_owned());
+    let engine: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_exclude_method(Method::Head)
+            .with_exclude_method(Method::Connect)
+            .with_exclude_method(Method::Trace)
+            .with_exclude_method(custom_purge.clone())
+            .with_overwrite_existing(false)
+            .with_verify_header(DigestFieldKind::Both),
+    )
+    .expect("engine");
+    assert!(engine.is_method_excluded(&Method::Head));
+    assert!(engine.is_method_excluded(&Method::Connect));
+    assert!(engine.is_method_excluded(&Method::Trace));
+    assert!(engine.is_method_excluded(&custom_purge));
+    assert!(!engine.is_method_excluded(&custom_lock));
+
+    let body: &[u8] = b"wave9-body";
+    let sha256_hdr: String = HttpDigestEngine::compute_header_value(body, DigestAlgorithm::Sha256);
+    let sha512_hdr: String = HttpDigestEngine::compute_header_value(body, DigestAlgorithm::Sha512);
+
+    let mut reuse_ctx: Context = make_ctx(
+        Method::Post,
+        "/api/v1",
+        body,
+        &[(HEADER_REPR_DIGEST, sha256_hdr.as_str())],
+    );
+    assert!(engine.verify_request(&mut reuse_ctx));
+    assert!(engine.verify_request(&mut reuse_ctx));
+
+    let mut sha512_ctx: Context = make_ctx(
+        Method::Post,
+        "/api/v1",
+        body,
+        &[(HEADER_CONTENT_DIGEST, sha512_hdr.as_str())],
+    );
+    assert!(engine.verify_request(&mut sha512_ctx));
+
+    let mut bad_rd_ctx: Context = make_ctx(
+        Method::Post,
+        "/api/v1",
+        body,
+        &[(
+            HEADER_REPR_DIGEST,
+            "sha-256=:!7DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+        )],
+    );
+    assert!(!engine.verify_request(&mut bad_rd_ctx));
+
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header("", body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let too_many: String = (0..17)
+        .map(|_: usize| "unknown=:AAAA:")
+        .collect::<Vec<&str>>()
+        .join(", ");
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&too_many, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let dup_256: String = format!("{sha256_hdr}, {sha256_hdr}");
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&dup_256, body),
+        Ok(DigestAlgorithm::Sha256)
+    );
+    let dup_512: String = format!("{sha512_hdr}, {sha512_hdr}");
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&dup_512, body),
+        Ok(DigestAlgorithm::Sha512)
+    );
+
+    let mut sign_other_ctx: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    sign_other_ctx
+        .get_mut_response()
+        .set_header("x-other", "1")
+        .set_body(body);
+    assert!(engine.sign_response(&mut sign_other_ctx) > 0);
+
+    let mut sign_mixed_ctx: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    sign_mixed_ctx
+        .get_mut_response()
+        .set_header("Content-Digest", sha256_hdr.as_str())
+        .set_body(body);
+    assert_eq!(engine.sign_response(&mut sign_mixed_ctx), 0);
 }

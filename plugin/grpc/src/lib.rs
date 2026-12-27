@@ -42,7 +42,7 @@ use std::{
     pin::Pin,
     ptr,
     slice::from_raw_parts,
-    str::FromStr,
+    str::{FromStr, from_utf8_unchecked},
     sync::{Arc, OnceLock},
     time::Duration,
 };

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR scanning.
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -10,60 +10,75 @@ use super::*;
 /// # Returns
 ///
 /// - `Option<usize>` - Byte offset of the first match, or `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vneedle: uint8x16_t = vdupq_n_u8(needle);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
-                if vmaxvq_u8(eq) != 0 {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq_tail: uint8x16_t = vceqq_u8(tail, vneedle);
+                if vmaxvq_u8(eq_tail) != 0 {
                     let nibbles: u64 = vget_lane_u64(
-                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_tail), 4)),
                         0,
                     );
-                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
                 }
-                idx += 16;
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-                if mask != 0 {
-                    return Some(idx + (mask.trailing_zeros() as usize));
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        let _: usize = len;
         let mut idx: usize = 0;
         let spread: u64 = SWAR_LO_ONES * u64::from(needle);
         let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
@@ -204,29 +219,33 @@ pub(crate) fn parse_entity_tag_opaque(raw: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
-/// Evaluates `If-None-Match` headers on `request` against `current_etag` using SIMD quote/comma scanning.
+/// Evaluates `If-None-Match` headers on `request` against a validated quoted opaque tag slice (`"..."`).
 ///
 /// # Arguments
 ///
 /// - `&Request` - Incoming HTTP request.
-/// - `&str` - Current representation ETag (`"..."` or `W/"..."`).
+/// - `&[u8]` - Validated quoted opaque tag bytes (`"..."`).
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `If-None-Match` is valid and weakly matches `current_etag`.
-#[inline]
-pub(crate) fn matches_if_none_match_fast(request: &Request, current_etag: &str) -> bool {
+/// - `bool` - `true` when `If-None-Match` is valid and weakly matches `current`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_if_none_match_opaque(request: &Request, current: &[u8]) -> bool {
     let values: &VecDeque<String> = match request.get_headers().get(IF_NONE_MATCH) {
         Some(values) => values,
         None => return false,
     };
-    let current: &[u8] = match parse_entity_tag_opaque(current_etag.as_bytes()) {
-        Some((opaque, [])) => opaque,
-        _ => return false,
-    };
     if values.len() == 1 {
         let trimmed: &[u8] = trim_ows(values[0].as_bytes());
         if trimmed == [BYTE_ASTERISK] || trimmed == current {
+            return true;
+        }
+        if trimmed.len() == current.len() + 2
+            && trimmed[0] == WEAK_PREFIX_BYTES[0]
+            && trimmed[1] == WEAK_PREFIX_BYTES[1]
+            && &trimmed[2..] == current
+        {
             return true;
         }
     }
@@ -270,6 +289,26 @@ pub(crate) fn matches_if_none_match_fast(request: &Request, current_etag: &str) 
     matched
 }
 
+/// Evaluates `If-None-Match` headers on `request` against `current_etag` using SIMD quote/comma scanning.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `&str` - Current representation ETag (`"..."` or `W/"..."`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when `If-None-Match` is valid and weakly matches `current_etag`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_if_none_match_fast(request: &Request, current_etag: &str) -> bool {
+    let current: &[u8] = match parse_entity_tag_opaque(current_etag.as_bytes()) {
+        Some((opaque, [])) => opaque,
+        _ => return false,
+    };
+    matches_if_none_match_opaque(request, current)
+}
+
 /// Formats `digest` as a stack-allocated quoted strong ETag (`"<16 hex>"`).
 ///
 /// # Arguments
@@ -279,17 +318,18 @@ pub(crate) fn matches_if_none_match_fast(request: &Request, current_etag: &str) 
 /// # Returns
 ///
 /// - `[u8; 18]` - ASCII strong ETag bytes.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
     let mut out: MaybeUninit<[u8; 18]> = MaybeUninit::uninit();
     let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
     let bytes: [u8; 8] = digest.to_be_bytes();
+    let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
+    // SAFETY: All 18 bytes of `out` are initialized with ASCII quotes and hex digit pairs.
     unsafe {
         ptr.write(BYTE_QUOTE);
         for (i, &byte) in bytes.iter().enumerate() {
-            let pair: usize = (byte as usize) * 2;
-            ptr.add(1 + i * 2).write(HEX_PAIR_LUT[pair]);
-            ptr.add(2 + i * 2).write(HEX_PAIR_LUT[pair + 1]);
+            copy_nonoverlapping(lut.add((byte as usize) * 2), ptr.add(1 + i * 2), 2);
         }
         ptr.add(17).write(BYTE_QUOTE);
         out.assume_init()
@@ -305,22 +345,40 @@ pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
 /// # Returns
 ///
 /// - `[u8; 20]` - ASCII weak ETag bytes.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_weak_etag_stack(digest: u64) -> [u8; 20] {
     let mut out: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
     let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
     let bytes: [u8; 8] = digest.to_be_bytes();
+    let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
+    // SAFETY: All 20 bytes of `out` are initialized with `W/"`, 16 hex digits, and `"`.
     unsafe {
-        ptr.write(WEAK_PREFIX_BYTES[0]);
-        ptr.add(1).write(WEAK_PREFIX_BYTES[1]);
+        copy_nonoverlapping(WEAK_PREFIX_BYTES.as_ptr(), ptr, 2);
         ptr.add(2).write(BYTE_QUOTE);
         for (i, &byte) in bytes.iter().enumerate() {
-            let pair: usize = (byte as usize) * 2;
-            ptr.add(3 + i * 2).write(HEX_PAIR_LUT[pair]);
-            ptr.add(4 + i * 2).write(HEX_PAIR_LUT[pair + 1]);
+            copy_nonoverlapping(lut.add((byte as usize) * 2), ptr.add(3 + i * 2), 2);
         }
         ptr.add(19).write(BYTE_QUOTE);
         out.assume_init()
+    }
+}
+
+/// Stashes the cached `If-Match` rejection marker into `ctx`, reusing any existing keep-alive key slot.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_if_match_reject(ctx: &mut Context) {
+    let marker: ArcAnySendSync = Arc::clone(ETAG_REJECT_MARKER.get_or_init(|| Arc::new(true)));
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_IF_MATCH_REJECT) {
+        *slot = marker;
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_MAP_KEY_IF_MATCH_REJECT.to_owned(), marker);
     }
 }
 

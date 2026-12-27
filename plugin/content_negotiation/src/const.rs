@@ -79,8 +79,9 @@ pub const DEFAULT_REJECT_CONTENT_TYPE: &str = "application/problem+json; charset
 pub(crate) const NEGOTIATION_ATTR_MAP_KEY: &str =
     "External(\"hyperlane_content_negotiation_result\")";
 
-/// Internal `Context` attribute key passing frozen HTTP/1.1 `406` wire bytes from `try_handle_sync` to `new`.
-pub(crate) const PENDING_406_ATTR_KEY: &str = "hyperlane_content_negotiation_pending_406";
+/// Preformatted external context attribute map key passing frozen HTTP/1.1 `406` wire bytes from `try_handle_sync` to `new`.
+pub(crate) const PENDING_406_ATTR_MAP_KEY: &str =
+    "External(\"hyperlane_content_negotiation_pending_406\")";
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

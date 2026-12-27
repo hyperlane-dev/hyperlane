@@ -1,6 +1,47 @@
 use super::*;
 
-/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR scanning.
+/// Borrows the last value of lowercase request header `key` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Lowercased header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn request_header_back<'a>(request: &'a Request, key: &str) -> Option<&'a str> {
+    if request.get_headers().is_empty() {
+        return None;
+    }
+    request
+        .get_headers()
+        .get(key)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
+/// Inserts or updates a [`Context`] attribute slot reusing the existing key on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `ArcAnySendSync` - Shared attribute payload.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reusing_slot(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+    }
+}
+
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -10,62 +51,75 @@ use super::*;
 /// # Returns
 ///
 /// - `Option<usize>` - Byte offset of the first match, or `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vneedle: uint8x16_t = vdupq_n_u8(needle);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
-                if vmaxvq_u8(eq) != 0 {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq_tail: uint8x16_t = vceqq_u8(tail, vneedle);
+                if vmaxvq_u8(eq_tail) != 0 {
                     let nibbles: u64 = vget_lane_u64(
-                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_tail), 4)),
                         0,
                     );
-                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
                 }
-                idx += 16;
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-                if mask != 0 {
-                    return Some(idx + (mask.trailing_zeros() as usize));
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        let _: usize = len;
         let mut idx: usize = 0;
         let spread: u64 = SWAR_LO_ONES * u64::from(needle);
         let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
@@ -321,9 +375,18 @@ pub(crate) fn compile_token_offer(
             value: raw.to_owned(),
         });
     }
+    let lower: String = trimmed.to_ascii_lowercase();
+    let subtag_count: u8 = (lower
+        .as_bytes()
+        .iter()
+        .filter(|b: &&u8| **b == BYTE_ASCII_DASH)
+        .count()
+        + 1)
+    .min(120) as u8;
     Ok(CompiledTokenOffer {
         canonical: trimmed.to_owned(),
-        lower: trimmed.to_ascii_lowercase(),
+        lower,
+        subtag_count,
     })
 }
 
@@ -451,6 +514,16 @@ pub(crate) fn negotiate_media(
     if raw.len() > max_bytes {
         return Err(());
     }
+    if find_byte_simd(raw, b',').is_none() && find_byte_simd(raw, b';').is_none() {
+        let mut best: Option<(usize, u8)> = None;
+        for (idx, offer) in offers.iter().enumerate() {
+            let spec: u8 = match_media_specificity(raw, offer);
+            if spec > 0 && best.is_none_or(|(_, cur_spec): (usize, u8)| spec > cur_spec) {
+                best = Some((idx, spec));
+            }
+        }
+        return Ok(best.map(|(idx, _): (usize, u8)| (idx, MAX_QUALITY_VALUE)));
+    }
     let mut best_q: [u16; MAX_OFFERS_PER_DIMENSION] = [0; MAX_OFFERS_PER_DIMENSION];
     let mut best_spec: [u8; MAX_OFFERS_PER_DIMENSION] = [0; MAX_OFFERS_PER_DIMENSION];
     let mut rest: &[u8] = raw;
@@ -504,27 +577,24 @@ pub(crate) fn negotiate_media(
 /// # Arguments
 ///
 /// - `&[u8]` - Client language range token (for example `b"en-US"` or `b"zh-Hans"`).
-/// - `&[u8]` - Lowercase offered language tag bytes.
+/// - `&CompiledTokenOffer` - Pre-compiled offered language tag with precomputed `subtag_count`.
 ///
 /// # Returns
 ///
 /// - `u8` - Match specificity.
-#[inline(always)]
-fn match_language_specificity(range: &[u8], offer: &[u8]) -> u8 {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn match_language_specificity(range: &[u8], offer: &CompiledTokenOffer) -> u8 {
     if range == WILDCARD_TOKEN.as_bytes() {
         return 1;
     }
-    if range.eq_ignore_ascii_case(offer) {
-        let subtags: usize = offer
-            .iter()
-            .filter(|b: &&u8| **b == BYTE_ASCII_DASH)
-            .count()
-            + 1;
-        return (subtags.min(120) as u8) * 2 + 2;
+    let offer_bytes: &[u8] = offer.lower.as_bytes();
+    if range.eq_ignore_ascii_case(offer_bytes) {
+        return offer.subtag_count * 2 + 2;
     }
-    if offer.len() > range.len()
-        && offer[range.len()] == BYTE_ASCII_DASH
-        && offer[..range.len()].eq_ignore_ascii_case(range)
+    if offer_bytes.len() > range.len()
+        && offer_bytes[range.len()] == BYTE_ASCII_DASH
+        && offer_bytes[..range.len()].eq_ignore_ascii_case(range)
     {
         let subtags: usize = range
             .iter()
@@ -533,16 +603,11 @@ fn match_language_specificity(range: &[u8], offer: &[u8]) -> u8 {
             + 1;
         return (subtags.min(120) as u8) * 2;
     }
-    if range.len() > offer.len()
-        && range[offer.len()] == BYTE_ASCII_DASH
-        && range[..offer.len()].eq_ignore_ascii_case(offer)
+    if range.len() > offer_bytes.len()
+        && range[offer_bytes.len()] == BYTE_ASCII_DASH
+        && range[..offer_bytes.len()].eq_ignore_ascii_case(offer_bytes)
     {
-        let subtags: usize = offer
-            .iter()
-            .filter(|b: &&u8| **b == BYTE_ASCII_DASH)
-            .count()
-            + 1;
-        return (subtags.min(120) as u8) * 2;
+        return offer.subtag_count * 2;
     }
     0
 }
@@ -575,6 +640,16 @@ pub(crate) fn negotiate_language(
     if raw.len() > max_bytes {
         return Err(());
     }
+    if find_byte_simd(raw, b',').is_none() && find_byte_simd(raw, b';').is_none() {
+        let mut best: Option<(usize, u8)> = None;
+        for (idx, offer) in offers.iter().enumerate() {
+            let spec: u8 = match_language_specificity(raw, offer);
+            if spec > 0 && best.is_none_or(|(_, cur_spec): (usize, u8)| spec > cur_spec) {
+                best = Some((idx, spec));
+            }
+        }
+        return Ok(best.map(|(idx, _): (usize, u8)| (idx, MAX_QUALITY_VALUE)));
+    }
     let mut best_q: [u16; MAX_OFFERS_PER_DIMENSION] = [0; MAX_OFFERS_PER_DIMENSION];
     let mut best_spec: [u8; MAX_OFFERS_PER_DIMENSION] = [0; MAX_OFFERS_PER_DIMENSION];
     let mut rest: &[u8] = raw;
@@ -592,7 +667,7 @@ pub(crate) fn negotiate_language(
             }
             let (range, q): (&[u8], u16) = parse_weighted_token(part)?;
             for (idx, offer) in offers.iter().enumerate() {
-                let spec: u8 = match_language_specificity(range, offer.lower.as_bytes());
+                let spec: u8 = match_language_specificity(range, offer);
                 if spec > best_spec[idx] || (spec > 0 && spec == best_spec[idx] && q > best_q[idx])
                 {
                     best_spec[idx] = spec;
@@ -668,6 +743,24 @@ pub(crate) fn negotiate_token(
     }
     if raw.len() > max_bytes {
         return Err(());
+    }
+    if find_byte_simd(raw, b',').is_none() && find_byte_simd(raw, b';').is_none() {
+        if raw == WILDCARD_TOKEN.as_bytes() {
+            return Ok(Some((0, MAX_QUALITY_VALUE)));
+        }
+        for (idx, offer) in offers.iter().enumerate() {
+            if raw.eq_ignore_ascii_case(offer.lower.as_bytes()) {
+                return Ok(Some((idx, MAX_QUALITY_VALUE)));
+            }
+        }
+        if allow_implicit_identity
+            && let Some(id_idx) = offers
+                .iter()
+                .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY)
+        {
+            return Ok(Some((id_idx, 1)));
+        }
+        return Ok(None);
     }
     let mut best_q: [u16; MAX_OFFERS_PER_DIMENSION] = [0; MAX_OFFERS_PER_DIMENSION];
     let mut best_spec: [u8; MAX_OFFERS_PER_DIMENSION] = [0; MAX_OFFERS_PER_DIMENSION];

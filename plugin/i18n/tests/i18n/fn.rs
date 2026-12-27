@@ -717,6 +717,9 @@ fn test_i18n_global_plugin_and_hooks_lifecycle() {
             Status::Continue
         );
     });
+    let invalid_i18n_cfg: I18nConfig =
+        I18nConfig::default().with_supported_locales(Vec::<String>::new());
+    assert!(I18nPlugin::init(invalid_i18n_cfg).is_err());
     let installed: I18nEngine = I18nPlugin::init(
         I18nConfig::default()
             .with_supported_locales(["en-US", "fr-FR"])
@@ -775,4 +778,85 @@ fn test_i18n_global_plugin_and_hooks_lifecycle() {
     assert_eq!(snap.get_evaluated(), installed.metrics().get_evaluated());
     assert_eq!(snap.get_evaluated(), 2);
     assert_eq!(snap.get_response_headers_applied(), 2);
+
+    let mut ctx_q_half: Context = Context::default();
+    ctx_q_half.get_mut_request().set_path("/items".to_owned());
+    put_req_header(ctx_q_half.get_mut_request(), ACCEPT_LANGUAGE, "fr-FR;q=0.5");
+    assert_eq!(
+        I18nRequestHook::try_handle_sync(&mut stream, &mut ctx_q_half),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        I18nPlugin::locale(&ctx_q_half)
+            .expect("locale")
+            .get_quality(),
+        500
+    );
+}
+
+#[test]
+fn wave9_i18n_slot_reuse_and_long_vary() {
+    let engine: I18nEngine = I18nEngine::compile(
+        I18nConfig::default()
+            .with_supported_locales(["en-US", "fr-FR"])
+            .with_default_locale("en-US")
+            .with_propagate_request_headers(true),
+    )
+    .expect("engine");
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_path("/docs".to_owned());
+    put_req_header(ctx.get_mut_request(), ACCEPT_LANGUAGE, "fr-FR");
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx)
+            .expect("first")
+            .get_tag()
+            .as_str(),
+        "fr-FR"
+    );
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx)
+            .expect("same")
+            .get_tag()
+            .as_str(),
+        "fr-FR"
+    );
+    put_req_header(ctx.get_mut_request(), ACCEPT_LANGUAGE, "en-US");
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx)
+            .expect("diff")
+            .get_tag()
+            .as_str(),
+        "en-US"
+    );
+    let mut multi: VecDeque<String> = VecDeque::new();
+    multi.push_back("a".to_owned());
+    multi.push_back("b".to_owned());
+    let _: Option<VecDeque<String>> = ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(DEFAULT_REQUEST_LOCALE_HEADER.to_owned(), multi);
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx)
+            .expect("multi")
+            .get_tag()
+            .as_str(),
+        "en-US"
+    );
+    let long_vary: String = (0..20)
+        .map(|i: usize| format!("X-Custom-Vary-Header-{i:02}"))
+        .collect::<Vec<String>>()
+        .join(", ");
+    assert!(long_vary.len() > 256);
+    ctx.get_mut_response().set_header(VARY, long_vary.as_str());
+    assert!(engine.apply_response(&mut ctx));
+    assert!(
+        ctx.get_response()
+            .try_get_header_back(VARY)
+            .expect("vary")
+            .ends_with(", Accept-Language")
+    );
 }

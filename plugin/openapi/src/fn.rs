@@ -64,16 +64,238 @@ pub(crate) fn compute_strong_etag(bytes: &[u8]) -> String {
     let mut hasher: XxHash3_64 = XxHash3_64::default();
     hasher.write(bytes);
     let digest: u64 = hasher.finish();
-    let mut out: [u8; 18] = [b'"'; 18];
+    let mut out: [u8; 18] = [BYTE_QUOTE; 18];
     let raw: [u8; 8] = digest.to_be_bytes();
-    for i in 0..8usize {
-        out[1 + i * 2] = HEX_LOWER[(raw[i] >> 4) as usize];
-        out[2 + i * 2] = HEX_LOWER[(raw[i] & 0x0f) as usize];
+    let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
+    let dst: *mut u8 = out.as_mut_ptr();
+    // SAFETY: All 18 bytes of `out` are valid ASCII quotes and hex digit pairs.
+    unsafe {
+        for (i, &byte) in raw.iter().enumerate() {
+            copy_nonoverlapping(lut.add((byte as usize) * 2), dst.add(1 + i * 2), 2);
+        }
+        from_utf8_unchecked(&out).to_owned()
     }
-    from_utf8(&out).unwrap_or_default().to_owned()
 }
 
-/// Escapes HTML special characters in API titles embedded inside the interactive docs page.
+/// Finds the first index of an HTML-escapable byte (`&`, `<`, `>`, `"`, `'`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input UTF-8 byte slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first special HTML byte, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_html_special_simd(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let vamp: uint8x16_t = vdupq_n_u8(BYTE_AMP);
+                let vlt: uint8x16_t = vdupq_n_u8(BYTE_LT);
+                let vgt: uint8x16_t = vdupq_n_u8(BYTE_GT);
+                let vquot: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+                let vapos: uint8x16_t = vdupq_n_u8(BYTE_APOS);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let c: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(
+                            vorrq_u8(vceqq_u8(c, vamp), vceqq_u8(c, vlt)),
+                            vceqq_u8(c, vgt),
+                        ),
+                        vorrq_u8(vceqq_u8(c, vquot), vceqq_u8(c, vapos)),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let c: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let hit: uint8x16_t = vorrq_u8(
+                    vorrq_u8(
+                        vorrq_u8(vceqq_u8(c, vamp), vceqq_u8(c, vlt)),
+                        vceqq_u8(c, vgt),
+                    ),
+                    vorrq_u8(vceqq_u8(c, vquot), vceqq_u8(c, vapos)),
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vamp: __m128i = _mm_set1_epi8(BYTE_AMP as i8);
+                let vlt: __m128i = _mm_set1_epi8(BYTE_LT as i8);
+                let vgt: __m128i = _mm_set1_epi8(BYTE_GT as i8);
+                let vquot: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+                let vapos: __m128i = _mm_set1_epi8(BYTE_APOS as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let c: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(
+                            _mm_or_si128(_mm_cmpeq_epi8(c, vamp), _mm_cmpeq_epi8(c, vlt)),
+                            _mm_cmpeq_epi8(c, vgt),
+                        ),
+                        _mm_or_si128(_mm_cmpeq_epi8(c, vquot), _mm_cmpeq_epi8(c, vapos)),
+                    );
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let c: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(c, vamp), _mm_cmpeq_epi8(c, vlt)),
+                        _mm_cmpeq_epi8(c, vgt),
+                    ),
+                    _mm_or_si128(_mm_cmpeq_epi8(c, vquot), _mm_cmpeq_epi8(c, vapos)),
+                );
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+    }
+    bytes.iter().position(|&b: &u8| {
+        b == BYTE_AMP || b == BYTE_LT || b == BYTE_GT || b == BYTE_QUOTE || b == BYTE_APOS
+    })
+}
+
+/// Finds the first occurrence of `needle` inside `bytes` using overlapping-tail 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let c: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(c, vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let c: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq: uint8x16_t = vceqq_u8(c, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let c: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(c, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let c: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(c, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+    }
+    bytes.iter().position(|&b: &u8| b == needle)
+}
+
+/// Trims leading and trailing HTTP optional whitespace (`' '` and `'\t'`) from `bytes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw byte slice.
+///
+/// # Returns
+///
+/// - `&[u8]` - Trimmed byte slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == BYTE_SPACE || first == BYTE_TAB {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == BYTE_SPACE || last == BYTE_TAB {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Escapes HTML special characters in API titles embedded inside the interactive docs page using SIMD bulk span copies.
 ///
 /// # Arguments
 ///
@@ -83,21 +305,45 @@ pub(crate) fn compute_strong_etag(bytes: &[u8]) -> String {
 ///
 /// - `String` - HTML-escaped text.
 pub(crate) fn html_escape(input: &str) -> String {
-    let mut out: String = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
+    let bytes: &[u8] = input.as_bytes();
+    let Some(first) = find_html_special_simd(bytes) else {
+        return input.to_owned();
+    };
+    let mut out: String = String::with_capacity(input.len() + 16);
+    out.push_str(&input[..first]);
+    let mut pos: usize = first;
+    loop {
+        let byte: u8 = bytes[pos];
+        if byte == BYTE_AMP {
+            out.push_str("&amp;");
+        } else if byte == BYTE_LT {
+            out.push_str("&lt;");
+        } else if byte == BYTE_GT {
+            out.push_str("&gt;");
+        } else if byte == BYTE_QUOTE {
+            out.push_str("&quot;");
+        } else {
+            out.push_str("&#39;");
+        }
+        pos += 1;
+        if pos >= bytes.len() {
+            break;
+        }
+        match find_html_special_simd(&bytes[pos..]) {
+            Some(rel) => {
+                out.push_str(&input[pos..pos + rel]);
+                pos += rel;
+            }
+            None => {
+                out.push_str(&input[pos..]);
+                break;
+            }
         }
     }
     out
 }
 
-/// Evaluates `If-None-Match` against the precomputed strong `spec_etag` with zero-alloc fast paths.
+/// Evaluates `If-None-Match` against the precomputed strong `spec_etag` with SIMD comma scanning and weak fast paths.
 ///
 /// # Arguments
 ///
@@ -107,7 +353,8 @@ pub(crate) fn html_escape(input: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when the client's `If-None-Match` matches `spec_etag`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
     let headers: &RequestHeaders = request.get_headers();
     if headers.is_empty() {
@@ -116,40 +363,72 @@ pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
     let Some(values) = headers.get(IF_NONE_MATCH) else {
         return false;
     };
+    let target: &[u8] = spec_etag.as_bytes();
     if values.len() == 1 {
-        let first: &str = values[0].as_str();
-        let raw: &[u8] = first.as_bytes();
-        let mut start: usize = 0;
-        let mut end: usize = raw.len();
-        while start < end && (raw[start] == BYTE_SPACE || raw[start] == BYTE_TAB) {
-            start += 1;
-        }
-        while end > start && (raw[end - 1] == BYTE_SPACE || raw[end - 1] == BYTE_TAB) {
-            end -= 1;
-        }
-        let trimmed: &str = &first[start..end];
-        if trimmed == ETAG_WILDCARD || trimmed == spec_etag {
+        let trimmed: &[u8] = trim_ows(values[0].as_bytes());
+        if trimmed == ETAG_WILDCARD.as_bytes() || trimmed == target {
             return true;
         }
-        let tb: &[u8] = trimmed.as_bytes();
-        if tb.len() >= 2
-            && tb[0] == BYTE_QUOTE
-            && tb[tb.len() - 1] == BYTE_QUOTE
-            && !tb.contains(&BYTE_COMMA)
+        if trimmed.len() == target.len() + 2
+            && trimmed[0] == WEAK_PREFIX_BYTES[0]
+            && trimmed[1] == WEAK_PREFIX_BYTES[1]
+            && &trimmed[2..] == target
+        {
+            return true;
+        }
+        if trimmed.len() >= 2
+            && trimmed[0] == BYTE_QUOTE
+            && trimmed[trimmed.len() - 1] == BYTE_QUOTE
+            && find_byte_simd(&trimmed[1..trimmed.len() - 1], BYTE_COMMA).is_none()
         {
             return false;
         }
     }
-    request.matches_if_none_match(spec_etag)
+    let mut matched: bool = false;
+    for value in values {
+        let mut rest: &[u8] = value.as_bytes();
+        while !rest.is_empty() {
+            let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let cand: &[u8] = trim_ows(part);
+            if !cand.is_empty() {
+                if cand == ETAG_WILDCARD.as_bytes() {
+                    return true;
+                }
+                let opaque: &[u8] = if cand.len() >= 2
+                    && cand[0] == WEAK_PREFIX_BYTES[0]
+                    && cand[1] == WEAK_PREFIX_BYTES[1]
+                {
+                    &cand[2..]
+                } else {
+                    cand
+                };
+                if opaque.len() < 2
+                    || opaque[0] != BYTE_QUOTE
+                    || opaque[opaque.len() - 1] != BYTE_QUOTE
+                {
+                    return false;
+                }
+                if opaque == target {
+                    matched = true;
+                }
+            }
+            rest = next_rest;
+        }
+    }
+    matched
 }
 
-/// Stashes the matched OpenAPI prebuilt wire selector in `ctx` so `handle` avoids re-checking path/ETag.
+/// Stashes the matched OpenAPI prebuilt wire selector in `ctx` reusing any existing keep-alive key slot.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `u8` - Wire selector (`0 = spec_200`, `1 = spec_304`, `2 = docs_200`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
     let slot: &'static OnceLock<ArcAnySendSync> = match kind {
         OPENAPI_WIRE_SPEC_304 => &OPENAPI_WIRE_KIND_SPEC_304,
@@ -157,9 +436,12 @@ pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
         _ => &OPENAPI_WIRE_KIND_SPEC_200,
     };
     let marker: ArcAnySendSync = Arc::clone(slot.get_or_init(|| Arc::new(kind)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), marker);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(existing) = attrs.get_mut(ATTR_OPENAPI_WIRE_MAP_KEY) {
+        *existing = marker;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), marker);
+    }
 }
 
 /// Consumes any OpenAPI wire selector stashed by `OpenapiHook::try_handle_sync`.

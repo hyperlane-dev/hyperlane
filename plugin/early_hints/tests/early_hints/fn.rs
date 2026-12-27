@@ -552,6 +552,11 @@ async fn wire_103_emission_monitor_and_hooks_lifecycle() {
                 .with_link(EarlyHintLink::preload("/app.css", EarlyHintsAs::Style))
                 .with_link(EarlyHintLink::preconnect("https://cdn.example.com")),
         );
+    let invalid_global_cfg: EarlyHintsConfig = EarlyHintsConfig::default().with_exact_rule(
+        EarlyHintsRule::for_path("invalid-no-slash")
+            .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+    );
+    assert!(EarlyHintsPlugin::init(invalid_global_cfg).is_err());
     let installed: EarlyHintsEngine = EarlyHintsPlugin::init(global_cfg.clone()).unwrap();
     assert_eq!(
         EarlyHintsPlugin::init(global_cfg).err(),
@@ -603,6 +608,31 @@ async fn wire_103_emission_monitor_and_hooks_lifecycle() {
         EarlyHintsRequestHook::try_handle_sync(&mut stream_h2, &mut ctx_h2),
         Some(Status::Continue)
     );
+    let mut miss_g: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/no-match",
+        &[(ACCEPT, "text/html")],
+    );
+    assert_eq!(
+        EarlyHintsRequestHook::try_handle_sync(&mut stream_h1, &mut miss_g),
+        Some(Status::Continue)
+    );
+    let mut direct_g: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/home",
+        &[(ACCEPT, "text/html")],
+    );
+    let hook_g: EarlyHintsRequestHook =
+        EarlyHintsRequestHook::new(&mut stream_h1, &mut direct_g).await;
+    assert_eq!(
+        hook_g.handle(&mut stream_h1, &mut direct_g).await,
+        Status::Continue
+    );
+    let mut g_buf: Vec<u8> = vec![0u8; expected_wire.len()];
+    assert!(client_h1.read_exact(&mut g_buf).await.is_ok());
+    assert_eq!(g_buf.as_slice(), expected_wire);
     let mut ctx_h3: Context = make_request_ctx(
         Method::Get,
         HttpVersion::Http3,
@@ -629,9 +659,9 @@ async fn wire_103_emission_monitor_and_hooks_lifecycle() {
     assert!(installed.needs_async_wire_send(&ctx_h1));
     assert!(!installed.needs_async_wire_send(&ctx_h2));
     let snap: EarlyHintsMetricsSnapshot = EarlyHintsPlugin::metrics();
-    assert_eq!(snap.get_emitted(), 3);
-    assert_eq!(snap.get_skipped_route(), 1);
-    assert_eq!(snap.get_links_total(), 6);
+    assert_eq!(snap.get_emitted(), 4);
+    assert_eq!(snap.get_skipped_route(), 2);
+    assert_eq!(snap.get_links_total(), 8);
     assert_eq!(snap.get_response_links_injected(), 2);
 }
 
@@ -667,4 +697,169 @@ fn concurrent_striped_telemetry_is_exact() {
     let snap: EarlyHintsMetricsSnapshot = engine.metrics();
     assert_eq!(snap.get_emitted(), 256);
     assert_eq!(snap.get_links_total(), 256);
+}
+
+#[tokio::test]
+async fn wave9_simd_long_headers_and_hook_paths() {
+    let engine: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_allow_wildcard_accept(true)
+            .with_inject_response_link(true)
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/a")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            )
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/b")
+                    .with_link(EarlyHintLink::preload("/b.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+
+    let mut reuse_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[
+            (ACCEPT, "text/html"),
+            (
+                USER_AGENT,
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36",
+            ),
+        ],
+    );
+    assert_eq!(engine.evaluate(&mut reuse_ctx), EarlyHintsOutcome::Emitted);
+    reuse_ctx.get_mut_request().set_path("/b".to_owned());
+    assert_eq!(engine.evaluate(&mut reuse_ctx), EarlyHintsOutcome::Emitted);
+
+    let mut short_ua_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[(ACCEPT, "text/html"), (USER_AGENT, "x")],
+    );
+    assert_eq!(
+        engine.evaluate(&mut short_ua_ctx),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let mut tail_bot_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[
+            (ACCEPT, "text/html"),
+            (
+                USER_AGENT,
+                "0123456789abcdef0123456789abcdef0123456789abcBOT",
+            ),
+        ],
+    );
+    assert_eq!(
+        engine.evaluate(&mut tail_bot_ctx),
+        EarlyHintsOutcome::SkippedFilter
+    );
+
+    let mut chunk_bot_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[
+            (ACCEPT, "text/html"),
+            (USER_AGENT, "012345BOT0123456789abcdef0123456789abcdef"),
+        ],
+    );
+    assert_eq!(
+        engine.evaluate(&mut chunk_bot_ctx),
+        EarlyHintsOutcome::SkippedFilter
+    );
+
+    let pad: String = "x".repeat(540);
+    let long_accept_html: String = format!("{pad}, text/html");
+    let long_accept_wild: String = format!("{pad}, */*");
+    let long_accept_miss: String = format!("{pad}, application/json");
+    let long_ua_bot: String = format!("{pad}GoogleBot");
+    let long_ua_clean: String = format!("{pad}Safari/537.36");
+
+    let mut long_html_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[
+            (ACCEPT, long_accept_html.as_str()),
+            (USER_AGENT, long_ua_clean.as_str()),
+        ],
+    );
+    assert_eq!(
+        engine.evaluate(&mut long_html_ctx),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let mut long_wild_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[(ACCEPT, long_accept_wild.as_str())],
+    );
+    assert_eq!(
+        engine.evaluate(&mut long_wild_ctx),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let strict_engine: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_allow_wildcard_accept(false)
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/a")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    let mut long_wild_strict_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[(ACCEPT, long_accept_wild.as_str())],
+    );
+    assert_eq!(
+        strict_engine.evaluate(&mut long_wild_strict_ctx),
+        EarlyHintsOutcome::SkippedFilter
+    );
+
+    let mut long_miss_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[(ACCEPT, long_accept_miss.as_str())],
+    );
+    assert_eq!(
+        engine.evaluate(&mut long_miss_ctx),
+        EarlyHintsOutcome::SkippedFilter
+    );
+
+    let mut long_bot_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/a",
+        &[(ACCEPT, "text/html"), (USER_AGENT, long_ua_bot.as_str())],
+    );
+    assert_eq!(
+        engine.evaluate(&mut long_bot_ctx),
+        EarlyHintsOutcome::SkippedFilter
+    );
+
+    let (mut stream_a, mut client_a): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx_direct: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/a",
+        &[(ACCEPT, "text/html")],
+    );
+    assert_eq!(
+        engine.handle_request(&mut stream_a, &mut ctx_direct).await,
+        EarlyHintsOutcome::Emitted
+    );
+    let mut wire_buf: [u8; 256] = [0u8; 256];
+    let n_wire: usize = client_a.read(&mut wire_buf).await.unwrap();
+    assert!(wire_buf[..n_wire].starts_with(b"HTTP/1.1 103 Early Hints\r\n"));
 }
