@@ -88,15 +88,21 @@ pub(crate) const QUOTA_WARNING_OVERAGE: &str = "overage";
 /// Preformatted internal attribute map key for [`ATTR_QUOTA_SUBJECT`].
 pub(crate) const ATTR_QUOTA_SUBJECT_MAP_KEY: &str = "External(\"hyperlane.quota.subject\")";
 
-/// Context attribute key stashing the resolved caller key for response payload metering.
-pub(crate) const ATTR_QUOTA_RESOLVED_KEY: &str = "hyperlane.quota.resolved_key";
-
-/// Preformatted internal attribute map key for [`ATTR_QUOTA_RESOLVED_KEY`].
+/// Preformatted internal attribute map key for `hyperlane.quota.resolved_key`.
 pub(crate) const ATTR_QUOTA_RESOLVED_KEY_MAP_KEY: &str =
     "External(\"hyperlane.quota.resolved_key\")";
 
-/// Context attribute key stashing the resolved plan index for response payload metering.
-pub(crate) const ATTR_QUOTA_PLAN_IDX: &str = "hyperlane.quota.plan_idx";
+/// Preformatted internal attribute map key for `hyperlane.quota.plan_idx`.
+pub(crate) const ATTR_QUOTA_PLAN_IDX_MAP_KEY: &str = "External(\"hyperlane.quota.plan_idx\")";
+
+/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+
+/// Stack lowercase buffer capacity for zero-allocation mixed-case tier lookup.
+pub(crate) const TIER_LOWER_STACK_CAP: usize = 64;
+
+/// Stack key copy capacity for zero-allocation keep-alive response-metering key storage.
+pub(crate) const METER_KEY_STACK_CAP: usize = 128;
 
 /// Preformatted internal attribute map key for [`ATTR_QUOTA_DECISION`].
 pub(crate) const ATTR_QUOTA_DECISION_MAP_KEY: &str = "External(\"hyperlane.quota.decision\")";

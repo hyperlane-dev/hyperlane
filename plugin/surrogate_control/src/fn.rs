@@ -1,7 +1,7 @@
 use super::*;
 
 /// Scans `bytes` for ASCII control characters (`<= 0x20`, including `\r`, `\n`, `\0`, `\t`, and space)
-/// or `DEL` (`0x7F`) using 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
+/// or `DEL` (`0x7F`) using overlapping-tail 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
 ///
 /// # Arguments
 ///
@@ -10,51 +10,68 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - `true` when any control or whitespace byte is present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+                let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
-            let vzero: __m128i = _mm_setzero_si128();
-            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
-                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                if _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0 {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+                let vzero: __m128i = _mm_setzero_si128();
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
     }
@@ -412,9 +429,108 @@ pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` for `200`, `203`, `204`, `206`, `300`, `301`, `404`, and `410`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_cacheable_status(status_code: usize) -> bool {
-    CACHEABLE_STATUS_CODES.contains(&status_code)
+    status_code < CACHEABLE_STATUS_LUT.len() && CACHEABLE_STATUS_LUT[status_code]
+}
+
+/// Borrows the value queue for `lower_name` from `headers` without cloning, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Canonical lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Borrowed header values when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_values<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, vals) in headers.iter() {
+            if key.as_str() == lower_name {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    headers.get(lower_name)
+}
+
+/// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on empty or small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Stored attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Stores parsed [`SurrogateCapabilities`] in `ctx`, reusing any unique keep-alive `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `SurrogateCapabilities` - Parsed capabilities to attach.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_capabilities_slot(ctx: &mut Context, capabilities: SurrogateCapabilities) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == SURROGATE_CAPABILITIES_ATTR_MAP_KEY
+            })
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(SURROGATE_CAPABILITIES_ATTR_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<SurrogateCapabilities>()
+        {
+            *existing = capabilities;
+            return;
+        }
+        *slot = Arc::new(capabilities);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        SURROGATE_CAPABILITIES_ATTR_MAP_KEY.to_owned(),
+        Arc::new(capabilities),
+    );
 }
 
 /// Checks whether `headers` already contains a header matching `target` (ASCII case-insensitive).
@@ -427,8 +543,12 @@ pub(crate) fn is_cacheable_status(status_code: usize) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when any key matches `target` case-insensitively with at least one value.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_response_header_ci(headers: &ResponseHeaders, target: &str) -> bool {
+    if headers.is_empty() {
+        return false;
+    }
     let target_len: usize = target.len();
     headers
         .iter()
@@ -447,7 +567,8 @@ pub(crate) fn has_response_header_ci(headers: &ResponseHeaders, target: &str) ->
 /// # Returns
 ///
 /// - `bool` - `true` when at least one header entry was removed.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn remove_response_header_ci(headers: &mut ResponseHeaders, target: &str) -> bool {
     let before: usize = headers.len();
     let target_len: usize = target.len();
@@ -464,9 +585,13 @@ pub(crate) fn remove_response_header_ci(headers: &mut ResponseHeaders, target: &
 /// - `&mut Response` - Outgoing HTTP response.
 /// - `&str` - Canonical lowercase header name.
 /// - `&str` - Validated header value.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_single(response: &mut Response, name: &str, value: &str) {
-    let _: bool = remove_response_header_ci(response.get_mut_headers(), name);
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if !headers.is_empty() {
+        let _: bool = remove_response_header_ci(headers, name);
+    }
     response.set_header(name, value);
 }
 

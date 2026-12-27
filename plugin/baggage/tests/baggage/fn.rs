@@ -606,3 +606,154 @@ async fn test_baggage_plugin_global_lifecycle_and_hooks() {
     assert!(final_metrics.get_rejected_requests() >= 1);
     assert!(final_metrics.get_response_headers_written() >= 1);
 }
+
+#[test]
+fn test_baggage_fast_paths_large_maps_and_slot_reuse_edges() {
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    assert!(find_request_header_values(&small_hdrs, BAGGAGE_HEADER_NAME).is_none());
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("k=v".to_owned());
+    let _: Option<VecDeque<String>> = small_hdrs.insert("x-other".to_owned(), dq.clone());
+    assert!(find_request_header_values(&small_hdrs, BAGGAGE_HEADER_NAME).is_none());
+    for i in 0..6usize {
+        let _: Option<VecDeque<String>> = small_hdrs.insert(format!("x-h-{i}"), dq.clone());
+    }
+    assert!(find_request_header_values(&small_hdrs, BAGGAGE_HEADER_NAME).is_none());
+    let _: Option<VecDeque<String>> = small_hdrs.insert(BAGGAGE_HEADER_NAME.to_owned(), dq.clone());
+    assert!(find_request_header_values(&small_hdrs, BAGGAGE_HEADER_NAME).is_some());
+
+    let mut ctx: Context = Context::default();
+    assert!(find_baggage_ref(ctx.get_attributes()).is_none());
+    ctx.set_attribute("k0", 1u8);
+    assert!(find_baggage_ref(ctx.get_attributes()).is_none());
+    mutate_baggage_slot(&mut ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(7);
+    });
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes())
+            .unwrap()
+            .get_raw_bytes(),
+        7
+    );
+    let shared: ArcAnySendSync =
+        Arc::clone(ctx.get_attributes().get(BAGGAGE_ATTR_MAP_KEY).unwrap());
+    mutate_baggage_slot(&mut ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(9);
+    });
+    drop(shared);
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes())
+            .unwrap()
+            .get_raw_bytes(),
+        9
+    );
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(BAGGAGE_ATTR_MAP_KEY.to_owned(), Arc::new(42u8));
+    mutate_baggage_slot(&mut ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(11);
+    });
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes())
+            .unwrap()
+            .get_raw_bytes(),
+        11
+    );
+    for i in 1..7usize {
+        ctx.set_attribute(format!("pad_{i}"), i);
+    }
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes())
+            .unwrap()
+            .get_raw_bytes(),
+        11
+    );
+    mutate_baggage_slot(&mut ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(13);
+    });
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes())
+            .unwrap()
+            .get_raw_bytes(),
+        13
+    );
+    let mut big_miss: Context = Context::default();
+    for i in 0..7usize {
+        big_miss.set_attribute(format!("m_{i}"), i);
+    }
+    assert!(find_baggage_ref(big_miss.get_attributes()).is_none());
+    mutate_baggage_slot(&mut big_miss, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(5);
+    });
+
+    let mut resp: Response = Response::default();
+    set_response_header_in_place(&mut resp, BAGGAGE_HEADER_NAME, "a=1");
+    set_response_header_in_place(&mut resp, BAGGAGE_HEADER_NAME, "a=1");
+    set_response_header_in_place(&mut resp, BAGGAGE_HEADER_NAME, "a=2");
+    assert_eq!(
+        resp.try_get_header_front(BAGGAGE_HEADER_NAME).as_deref(),
+        Some("a=2")
+    );
+    let _: Option<VecDeque<String>> = resp
+        .get_mut_headers()
+        .insert("x-empty-bag".to_owned(), VecDeque::new());
+    set_response_header_in_place(&mut resp, "x-empty-bag", "b=3");
+    assert_eq!(
+        resp.try_get_header_front("x-empty-bag").as_deref(),
+        Some("b=3")
+    );
+    set_response_header_in_place(&mut resp, "x-new-bag", "c=4");
+    assert_eq!(
+        resp.try_get_header_front("x-new-bag").as_deref(),
+        Some("c=4")
+    );
+
+    let mut sb: StackBaggageBuf = StackBaggageBuf::new();
+    let long_seg: String = "a".repeat(600);
+    sb.push_str(long_seg.as_str());
+    assert_eq!(sb.as_str().len(), 600);
+
+    let eng: BaggageEngine = BaggageEngine::from_config(
+        BaggageConfig::default()
+            .with_default_entry(BaggageEntry::pair("env", "prod"))
+            .with_echo_response_header(true),
+    )
+    .unwrap();
+    let mut absent_ctx: Context = Context::default();
+    assert_eq!(
+        eng.process_request_sync(&mut absent_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        eng.process_request_sync(&mut absent_ctx),
+        Some(Status::Continue)
+    );
+    mutate_baggage_slot(&mut absent_ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(5);
+    });
+    assert_eq!(
+        eng.process_request_sync(&mut absent_ctx),
+        Some(Status::Continue)
+    );
+    mutate_baggage_slot(&mut absent_ctx, &mut |b: &mut BaggageContext| {
+        b.set_truncated(true);
+    });
+    assert_eq!(
+        eng.process_request_sync(&mut absent_ctx),
+        Some(Status::Continue)
+    );
+    mutate_baggage_slot(&mut absent_ctx, &mut |b: &mut BaggageContext| {
+        b.set_sanitized(true);
+    });
+    assert_eq!(
+        eng.process_request_sync(&mut absent_ctx),
+        Some(Status::Continue)
+    );
+    mutate_baggage_slot(&mut absent_ctx, &mut |b: &mut BaggageContext| {
+        b.get_mut_entries().clear();
+    });
+    assert_eq!(
+        eng.process_request_sync(&mut absent_ctx),
+        Some(Status::Continue)
+    );
+}

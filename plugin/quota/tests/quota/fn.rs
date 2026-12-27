@@ -594,18 +594,171 @@ fn quota_shard_word_and_u64_stack_formatting_edges() {
         reset_after_secs: 60,
         retry_after_secs: 0,
     };
-    store_quota_decision(&mut ka_ctx, dec.clone());
-    store_quota_decision(&mut ka_ctx, dec.clone());
+    let summary: QuotaEvalSummary = QuotaEvalSummary {
+        outcome: dec.get_outcome(),
+        plan_idx: 0,
+        cost: dec.get_cost(),
+        limit: dec.get_limit(),
+        used: dec.get_used(),
+        remaining: dec.get_remaining(),
+        reset_after_secs: dec.get_reset_after_secs(),
+        retry_after_secs: dec.get_retry_after_secs(),
+    };
+    store_quota_state_in_place(&mut ka_ctx, summary, dec.get_plan().as_str(), None);
+    store_quota_state_in_place(&mut ka_ctx, summary, dec.get_plan().as_str(), None);
     let shared_d: ArcAnySendSync = Arc::clone(
         ka_ctx
             .get_attributes()
             .get(ATTR_QUOTA_DECISION_MAP_KEY)
             .unwrap(),
     );
-    store_quota_decision(&mut ka_ctx, dec.clone());
+    store_quota_state_in_place(&mut ka_ctx, summary, dec.get_plan().as_str(), None);
     drop(shared_d);
     ka_ctx
         .get_mut_attributes()
         .insert(ATTR_QUOTA_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
-    store_quota_decision(&mut ka_ctx, dec);
+    store_quota_state_in_place(&mut ka_ctx, summary, dec.get_plan().as_str(), None);
+
+    let mut multi_cfg: QuotaConfig =
+        QuotaConfig::with_default_plan_name("p0").with_response_bytes_per_unit(64);
+    for i in 0..6usize {
+        multi_cfg = multi_cfg.with_plan(QuotaPlan::new(format!("p{i}"), 60, 1000));
+    }
+    let multi_plugin: QuotaPlugin = QuotaPlugin::compile(multi_cfg).unwrap();
+    let long_key: String = "k".repeat(150);
+    let mut ctx_long: Context = make_ctx(
+        Method::Get,
+        "/api/data",
+        &[("x-api-key", long_key.as_str()), ("x-quota-tier", "P3")],
+        HttpVersion::Http1_1,
+    );
+    let d_long: QuotaDecision = multi_plugin.evaluate(&mut ctx_long);
+    assert_eq!(d_long.get_plan().as_str(), "p3");
+    let mut ctx_long_tier: Context = make_ctx(
+        Method::Get,
+        "/api/data",
+        &[("x-api-key", "u1"), ("x-quota-tier", &"T".repeat(80))],
+        HttpVersion::Http1_1,
+    );
+    let d_fallback: QuotaDecision = multi_plugin.evaluate(&mut ctx_long_tier);
+    assert_eq!(d_fallback.get_plan().as_str(), "p0");
+    let mut ctx_exact_tier: Context = make_ctx(
+        Method::Get,
+        "/api/data",
+        &[("x-api-key", "u2"), ("x-quota-tier", "p2")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        multi_plugin
+            .evaluate(&mut ctx_exact_tier)
+            .get_plan()
+            .as_str(),
+        "p2"
+    );
+
+    let mut ctx_subj: Context = make_ctx(Method::Get, "/api/data", &[], HttpVersion::Http1_1);
+    QuotaPlugin::attach_subject(&mut ctx_subj, QuotaSubject::new("sub-user").with_tier("p4"));
+    assert_eq!(
+        multi_plugin.evaluate(&mut ctx_subj).get_plan().as_str(),
+        "p4"
+    );
+
+    let mut ctx_empty_hdr: Context = Context::default();
+    let _: Option<VecDeque<String>> = ctx_empty_hdr
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-api-key".to_owned(), VecDeque::new());
+    let mut ws_dq: VecDeque<String> = VecDeque::new();
+    ws_dq.push_back("   ".to_owned());
+    let _: Option<VecDeque<String>> = ctx_empty_hdr
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-quota-tier".to_owned(), ws_dq);
+    assert_eq!(
+        request_key_tier_headers(ctx_empty_hdr.get_request(), "x-api-key", "x-quota-tier"),
+        (None, None)
+    );
+
+    let mut meter_ctx: Context = Context::default();
+    assert!(find_attr_ref(meter_ctx.get_attributes(), ATTR_QUOTA_DECISION_MAP_KEY).is_none());
+    meter_ctx.set_attribute("pad0", 1u8);
+    assert!(find_attr_ref(meter_ctx.get_attributes(), ATTR_QUOTA_DECISION_MAP_KEY).is_none());
+    store_quota_state_in_place(&mut meter_ctx, summary, "p0", Some(("k1", 0)));
+    store_quota_state_in_place(&mut meter_ctx, summary, "p1", Some(("k1", 1)));
+    store_quota_state_in_place(&mut meter_ctx, summary, "p1", Some(("k2", 2)));
+    let sk: ArcAnySendSync = Arc::clone(
+        meter_ctx
+            .get_attributes()
+            .get(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
+            .unwrap(),
+    );
+    let sp: ArcAnySendSync = Arc::clone(
+        meter_ctx
+            .get_attributes()
+            .get(ATTR_QUOTA_PLAN_IDX_MAP_KEY)
+            .unwrap(),
+    );
+    store_quota_state_in_place(&mut meter_ctx, summary, "p1", Some(("k3", 3)));
+    drop(sk);
+    drop(sp);
+    let _: Option<ArcAnySendSync> = meter_ctx
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = meter_ctx
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_quota_state_in_place(&mut meter_ctx, summary, "p1", Some(("k4", 4)));
+    for i in 1..7usize {
+        meter_ctx.set_attribute(format!("pad_{i}"), i);
+    }
+    assert!(find_attr_ref(meter_ctx.get_attributes(), ATTR_QUOTA_DECISION_MAP_KEY).is_some());
+    store_quota_state_in_place(&mut meter_ctx, summary, "p2", Some(("k5", 5)));
+    let mut big_miss_ctx: Context = Context::default();
+    for i in 0..7usize {
+        big_miss_ctx.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(find_attr_ref(big_miss_ctx.get_attributes(), ATTR_QUOTA_DECISION_MAP_KEY).is_none());
+    store_quota_state_in_place(&mut big_miss_ctx, summary, "p0", Some(("k6", 0)));
+
+    let mut cold_meter_ctx: Context = Context::default();
+    let _: &mut Response = cold_meter_ctx.get_mut_response().set_body(vec![b'x'; 128]);
+    store_quota_state_in_place(
+        &mut cold_meter_ctx,
+        summary,
+        "p0",
+        Some(("never-seen-key", 0)),
+    );
+    assert_eq!(multi_plugin.meter_response_bytes(&cold_meter_ctx), 2);
+
+    assert!(QuotaPlugin::init(QuotaConfig::with_default_plan_name("missing")).is_err());
+    let empty_req: Request = Request::default();
+    assert_eq!(
+        request_key_tier_headers(&empty_req, "x-api-key", "x-quota-tier"),
+        (None, None)
+    );
+    let mut ctx_tier_extra: Context = make_ctx(
+        Method::Get,
+        "/api/data",
+        &[
+            ("x-quota-tier", "p1"),
+            ("x-unrelated-1", "v1"),
+            ("x-unrelated-2", "v2"),
+        ],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        request_key_tier_headers(ctx_tier_extra.get_request(), "x-api-key", "x-quota-tier"),
+        (None, Some("p1"))
+    );
+    QuotaPlugin::attach_subject(&mut ctx_tier_extra, QuotaSubject::new("only-key-no-tier"));
+    assert_eq!(
+        multi_plugin
+            .evaluate(&mut ctx_tier_extra)
+            .get_plan()
+            .as_str(),
+        "p1"
+    );
+    let mut ctx_no_rej: Context = Context::default();
+    ctx_no_rej.set_attribute("other", 1u8);
+    assert!(take_quota_reject(&mut ctx_no_rej).is_none());
 }

@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-method-override"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise HTTP Method Override middleware for Hyperlane supporting HTML forms, legacy clients, and restrictive proxies with strict source-method gating (POST-only default), prioritized header and optional _method query extraction, 16-byte NEON/SSE2 and 8-byte SWAR RFC 7230 token scanning, canonical target-method bitmasks blocking TRACE/CONNECT smuggling, segment-bounded path rules, configurable ignore vs 405/400 rejection with frozen HTTP/1.1 wire frames and H2/H3/HEAD fallback, keep-alive Context slot reuse, deduplicated Vary and optional X-Original-Method response headers, zero-future synchronous hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "method-override", "rest", "middleware", "security"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

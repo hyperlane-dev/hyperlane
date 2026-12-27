@@ -19,8 +19,15 @@ pub const DEFAULT_MAX_VALUE_LEN: usize = 4096;
 /// Default HTTP `400 Bad Request` body returned when `BaggageMode::Enforce` rejects a header.
 pub const DEFAULT_REJECT_BODY: &str = "Invalid W3C baggage header";
 
-/// Internal context attribute key marking a synchronous rejection staged by `try_handle_sync`.
-pub(crate) const ATTR_BAGGAGE_REJECT_MARKER: &str = "hyperlane_baggage_reject_marker";
+/// Preformatted `Context` attribute map key for [`BAGGAGE_ATTR`].
+pub(crate) const BAGGAGE_ATTR_MAP_KEY: &str = "External(\"hyperlane_baggage_context\")";
+
+/// Preformatted `Context` attribute map key for staged synchronous rejection markers.
+pub(crate) const ATTR_BAGGAGE_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_baggage_reject_marker\")";
+
+/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
 
 /// Stack serialization buffer capacity (512 bytes) covering standard baggage headers without heap spills.
 pub(crate) const STACK_SERIALIZE_CAP: usize = 512;

@@ -476,7 +476,7 @@ pub(crate) fn parse_fetch_dest_bytes(raw: &[u8]) -> FetchDest {
     }
 }
 
-/// Extracts all W3C Fetch Metadata headers from `request` without allocating.
+/// Extracts all W3C Fetch Metadata headers from `request` in a single pass.
 ///
 /// # Arguments
 ///
@@ -488,14 +488,33 @@ pub(crate) fn parse_fetch_dest_bytes(raw: &[u8]) -> FetchDest {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn extract_fetch_metadata_headers(request: &Request) -> FetchMetadataHeaders {
-    let site: Option<FetchSite> = get_request_header_last(request, REQ_HEADER_SEC_FETCH_SITE)
-        .map(|val: &str| parse_fetch_site_bytes(val.as_bytes()));
-    let mode: Option<FetchMode> = get_request_header_last(request, REQ_HEADER_SEC_FETCH_MODE)
-        .map(|val: &str| parse_fetch_mode_bytes(val.as_bytes()));
-    let dest: Option<FetchDest> = get_request_header_last(request, REQ_HEADER_SEC_FETCH_DEST)
-        .map(|val: &str| parse_fetch_dest_bytes(val.as_bytes()));
-    let user_activated: bool = get_request_header_last(request, REQ_HEADER_SEC_FETCH_USER)
-        .is_some_and(|val: &str| val.trim_ascii() == TOKEN_USER_TRUE);
+    let headers: &RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return FetchMetadataHeaders::default();
+    }
+    let mut site: Option<FetchSite> = None;
+    let mut mode: Option<FetchMode> = None;
+    let mut dest: Option<FetchDest> = None;
+    let mut user_activated: bool = false;
+    for (key, vals) in headers.iter() {
+        let kb: &[u8] = key.as_bytes();
+        if kb.len() != SEC_FETCH_HEADER_LEN || &kb[..10] != SEC_FETCH_PREFIX {
+            continue;
+        }
+        let Some(val) = vals.back().map(String::as_str) else {
+            continue;
+        };
+        let suffix: &[u8] = &kb[10..];
+        if suffix == SEC_FETCH_SUFFIX_SITE {
+            site = Some(parse_fetch_site_bytes(val.as_bytes()));
+        } else if suffix == SEC_FETCH_SUFFIX_MODE {
+            mode = Some(parse_fetch_mode_bytes(val.as_bytes()));
+        } else if suffix == SEC_FETCH_SUFFIX_DEST {
+            dest = Some(parse_fetch_dest_bytes(val.as_bytes()));
+        } else if suffix == SEC_FETCH_SUFFIX_USER {
+            user_activated = val.trim_ascii() == TOKEN_USER_TRUE;
+        }
+    }
     FetchMetadataHeaders {
         site,
         mode,
@@ -617,7 +636,14 @@ pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
 /// - `bool` - `true` when `Vary` was inserted or updated.
 #[inline]
 pub(crate) fn merge_fetch_metadata_vary(response: &mut Response) -> bool {
-    let Some(values) = response.get_mut_headers().get_mut(VARY) else {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(DEFAULT_FETCH_METADATA_VARY.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(VARY.to_owned(), deque);
+        return true;
+    }
+    let Some(values) = headers.get_mut(VARY) else {
         let _: &mut Response = response.set_header(VARY, DEFAULT_FETCH_METADATA_VARY);
         return true;
     };
@@ -664,6 +690,108 @@ pub(crate) fn merge_fetch_metadata_vary(response: &mut Response) -> bool {
     true
 }
 
+/// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Stored attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Finds a mutable attribute slot by preformatted `map_key`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter_mut() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Inserts or updates a `Copy` attribute value in place, reusing unique keep-alive `Arc` slots.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+/// - `T` - Value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_attr_copy<T>(attrs: &mut HashMap<String, ArcAnySendSync>, map_key: &str, value: T)
+where
+    T: Copy + Send + Sync + 'static,
+{
+    if let Some(slot) = find_attr_mut(attrs, map_key) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<T>()
+        {
+            *existing = value;
+        } else {
+            *slot = Arc::new(value);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(value));
+}
+
+/// Stores both [`FetchMetadataDecision`] and [`FetchMetadataHeaders`] on `ctx`, reusing keep-alive `Arc` slots in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `FetchMetadataDecision` - Policy decision to store.
+/// - `FetchMetadataHeaders` - Parsed Fetch Metadata headers to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_fetch_metadata_attrs(
+    ctx: &mut Context,
+    decision: FetchMetadataDecision,
+    headers: FetchMetadataHeaders,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    put_attr_copy(attrs, ATTR_DECISION_MAP_KEY, decision);
+    put_attr_copy(attrs, ATTR_HEADERS_MAP_KEY, headers);
+}
+
 /// Marks `ctx` with a zero-sized rejection marker staged by [`FetchMetadataRequestHook::try_handle_sync`].
 ///
 /// # Arguments
@@ -672,10 +800,11 @@ pub(crate) fn merge_fetch_metadata_vary(response: &mut Response) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_reject_pending(ctx: &mut Context) {
-    let _: &mut Context = ctx.set_attribute(
-        ATTR_FETCH_METADATA_REJECT_PENDING,
-        FetchMetadataRejectPending,
-    );
+    let marker: ArcAnySendSync =
+        Arc::clone(REJECT_PENDING_ARC.get_or_init(|| Arc::new(FetchMetadataRejectPending)));
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_REJECT_MAP_KEY.to_owned(), marker);
 }
 
 /// Consumes a staged synchronous rejection marker from `ctx`, returning whether one was present.
@@ -690,11 +819,9 @@ pub(crate) fn store_reject_pending(ctx: &mut Context) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_pending(ctx: &mut Context) -> bool {
-    let present: bool = ctx
-        .try_get_attribute::<FetchMetadataRejectPending, _>(ATTR_FETCH_METADATA_REJECT_PENDING)
-        .is_some();
-    if present {
-        let _: &mut Context = ctx.remove_attribute(ATTR_FETCH_METADATA_REJECT_PENDING);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return false;
     }
-    present
+    attrs.remove(ATTR_REJECT_MAP_KEY).is_some()
 }

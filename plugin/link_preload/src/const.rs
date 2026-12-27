@@ -13,6 +13,18 @@ pub const HEADER_LINK: &str = "Link";
 /// Lowercase request header name inspected for incoming RFC 8288 web links.
 pub(crate) const HEADER_LINK_LOWER: &str = "link";
 
+/// Preformatted `Context` attribute map key for [`ATTR_INCOMING_LINKS`].
+pub(crate) const ATTR_INCOMING_LINKS_MAP_KEY: &str = "External(\"link_preload_incoming\")";
+
+/// Preformatted `Context` attribute map key for [`ATTR_DYNAMIC_LINKS`].
+pub(crate) const ATTR_DYNAMIC_LINKS_MAP_KEY: &str = "External(\"link_preload_dynamic\")";
+
+/// Maximum exact-path rule count stored in a flat linear array before falling back to `HashMap`.
+pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
+
+/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+
 /// Title-case `Content-Type` header name checked as fallback on response headers.
 pub(crate) const HEADER_CONTENT_TYPE_TITLE: &str = "Content-Type";
 

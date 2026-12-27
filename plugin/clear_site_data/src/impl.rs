@@ -1144,10 +1144,22 @@ impl ClearSiteDataEngine {
                 }
             }
         }
-        let exact_rules: HashMap<Box<str>, ExactRuleList> = exact_map
+        let exact_rules_map: HashMap<Box<str>, ExactRuleList> = exact_map
             .into_iter()
             .map(|(k, v): (Box<str>, Vec<CompiledClearRule>)| (k, v.into_boxed_slice()))
             .collect();
+        let (exact_small, exact_rules): ExactRulePartition =
+            if exact_rules_map.len() <= EXACT_LINEAR_THRESHOLD {
+                (
+                    exact_rules_map
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                    HashMap::new(),
+                )
+            } else {
+                (Box::new([]), exact_rules_map)
+            };
         let mut prefix_vec: Vec<CompiledPrefixClearRule> = prefix_map
             .into_iter()
             .map(
@@ -1172,12 +1184,14 @@ impl ClearSiteDataEngine {
         for prefix in config.get_exclude_prefixes() {
             exclude_prefixes.push(normalize_path_pattern(prefix)?);
         }
-        let has_rules: bool = !exact_rules.is_empty() || !prefix_vec.is_empty();
+        let has_rules: bool =
+            !exact_small.is_empty() || !exact_rules.is_empty() || !prefix_vec.is_empty();
         let has_exclusions: bool = !exclude_paths.is_empty() || !exclude_prefixes.is_empty();
         let telemetry: Box<[ClearSiteDataTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| ClearSiteDataTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(ClearSiteDataEngineInner {
+                exact_small,
                 exact_rules,
                 prefix_rules: prefix_vec.into_boxed_slice(),
                 has_rules,
@@ -1260,7 +1274,20 @@ impl ClearSiteDataEngine {
             return None;
         }
         let method_bit: u16 = method_to_bit(request.get_method());
-        if let Some(rules) = inner.exact_rules.get(lookup) {
+        if !inner.exact_small.is_empty() {
+            for (pattern, rules) in inner.exact_small.iter() {
+                if pattern.as_ref() == lookup {
+                    for rule in rules.iter() {
+                        if rule.matches_request(request, method_bit) {
+                            return Some(rule);
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if !inner.exact_rules.is_empty()
+            && let Some(rules) = inner.exact_rules.get(lookup)
+        {
             for rule in rules.iter() {
                 if rule.matches_request(request, method_bit) {
                     return Some(rule);
@@ -1297,7 +1324,7 @@ impl ClearSiteDataEngine {
         };
         stripe.rule_matched.fetch_add(1, Ordering::Relaxed);
         let decision: MatchedClearDecision = matched_rule.to_decision();
-        let _: &mut Context = ctx.set_attribute(ATTR_MATCHED_CLEAR_SITE_DATA, decision);
+        put_matched_decision_slot(ctx, decision);
         Status::Continue
     }
 
@@ -1312,18 +1339,23 @@ impl ClearSiteDataEngine {
     /// - `Status` - Always [`Status::Continue`].
     #[inline]
     pub fn process_response_sync(&self, ctx: &mut Context) -> Status {
-        let matched: Option<MatchedClearDecision> =
-            ctx.try_get_attribute(ATTR_MATCHED_CLEAR_SITE_DATA);
-        let dynamic: Option<String> = ctx.try_get_attribute(ATTR_DYNAMIC_CLEAR_SITE_DATA);
-        if matched.is_none() && dynamic.is_none() {
+        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+        if attrs.is_empty() {
+            return Status::Continue;
+        }
+        let matched_ref: Option<&MatchedClearDecision> = find_attr_ref(attrs, ATTR_MATCHED_MAP_KEY)
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<MatchedClearDecision>());
+        let dynamic_ref: Option<&String> = find_attr_ref(attrs, ATTR_DYNAMIC_MAP_KEY)
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<String>());
+        if matched_ref.is_none() && dynamic_ref.is_none() {
             return Status::Continue;
         }
         let Self { inner } = self;
         let stripe: &ClearSiteDataTelemetryStripe = self.stripe();
-        if dynamic.is_some() {
+        if dynamic_ref.is_some() {
             stripe.dynamic_triggered.fetch_add(1, Ordering::Relaxed);
         }
-        let (effective_success, effective_https): (bool, bool) = match &matched {
+        let (effective_success, effective_https): (bool, bool) = match matched_ref {
             Some(decision) => (decision.only_on_success, decision.only_on_https),
             None => (inner.only_on_success, inner.only_on_https),
         };
@@ -1344,13 +1376,27 @@ impl ClearSiteDataEngine {
             stripe.skipped_insecure.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         }
-        let existing_opt: Option<String> = existing_clear_site_data_header(ctx);
-        if inner.skip_if_present && existing_opt.is_some() {
+        let existing_ref: Option<&str> =
+            existing_clear_site_data_header_ref(ctx.get_response().get_headers());
+        if inner.skip_if_present && existing_ref.is_some() {
             stripe.skipped_present.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         }
-        let (candidate, candidate_wildcard): (String, bool) = match matched {
-            Some(rule_dec) => match dynamic {
+        if let Some(rule_dec) = matched_ref
+            && dynamic_ref.is_none()
+            && !(inner.header_mode == ClearSiteDataHeaderMode::Append && existing_ref.is_some())
+        {
+            let frozen: Arc<str> = Arc::clone(&rule_dec.frozen_header);
+            let is_wild: bool = rule_dec.is_wildcard;
+            set_clear_site_data_header_in_place(ctx.get_mut_response(), frozen.as_ref());
+            stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
+            if is_wild {
+                stripe.wildcard_emitted.fetch_add(1, Ordering::Relaxed);
+            }
+            return Status::Continue;
+        }
+        let (candidate, candidate_wildcard): (String, bool) = match matched_ref {
+            Some(rule_dec) => match dynamic_ref {
                 Some(dyn_val) => {
                     if rule_dec.is_wildcard || dyn_val.as_str() == HEADER_VALUE_WILDCARD {
                         (HEADER_VALUE_WILDCARD.to_owned(), true)
@@ -1364,21 +1410,19 @@ impl ClearSiteDataEngine {
                 None => (rule_dec.frozen_header.to_string(), rule_dec.is_wildcard),
             },
             None => {
-                let dyn_val: String = dynamic.unwrap_or_default();
-                let is_wild: bool = dyn_val.as_str() == HEADER_VALUE_WILDCARD;
-                (dyn_val, is_wild)
+                let dyn_val: &str = dynamic_ref.map_or("", String::as_str);
+                let is_wild: bool = dyn_val == HEADER_VALUE_WILDCARD;
+                (dyn_val.to_owned(), is_wild)
             }
         };
-        let (final_header, final_wildcard): (String, bool) = match (inner.header_mode, existing_opt)
+        let (final_header, final_wildcard): (String, bool) = match (inner.header_mode, existing_ref)
         {
             (ClearSiteDataHeaderMode::Append, Some(existing)) => {
-                merge_clear_site_data_headers(existing.as_str(), candidate.as_str())
+                merge_clear_site_data_headers(existing, candidate.as_str())
             }
             _ => (candidate, candidate_wildcard),
         };
-        let _: &mut Response = ctx
-            .get_mut_response()
-            .set_header(HEADER_CLEAR_SITE_DATA, final_header);
+        set_clear_site_data_header_in_place(ctx.get_mut_response(), final_header.as_str());
         stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
         if final_wildcard {
             stripe.wildcard_emitted.fetch_add(1, Ordering::Relaxed);

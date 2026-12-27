@@ -869,3 +869,94 @@ async fn test_hooks_uninitialized_initialized_h1_wire_and_h2_fallback() {
         engine.metrics().get_total_requests()
     );
 }
+
+#[test]
+fn test_fetch_metadata_large_exempt_maps_and_slot_reuse_edges() {
+    let mut req: Request = make_request(
+        Method::Get,
+        "/p",
+        &[("sec-fetch-xxxx", "noop"), ("x-fourteen-hdr", "noop")],
+    );
+    let _: Option<VecDeque<String>> = req
+        .get_mut_headers()
+        .insert("sec-fetch-site".to_owned(), VecDeque::new());
+    let parsed: FetchMetadataHeaders = extract_fetch_metadata_headers(&req);
+    assert!(parsed.get_site().is_none());
+
+    let mut cfg: FetchMetadataConfig = FetchMetadataConfig::default();
+    for i in 0..10usize {
+        cfg = cfg.with_exempt_path(
+            FetchMetadataPathRule::exact(format!("/public-{i}")).with_methods(METHOD_BIT_GET),
+        );
+    }
+    let big_eng: FetchMetadataEngine = FetchMetadataEngine::compile(cfg).unwrap();
+    let req_ok: Request = make_request(
+        Method::Get,
+        "/public-4",
+        &[("Sec-Fetch-Site", "cross-site")],
+    );
+    assert_eq!(
+        big_eng.evaluate(&req_ok).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+    let req_bad_m: Request = make_request(
+        Method::Post,
+        "/public-4",
+        &[("Sec-Fetch-Site", "cross-site")],
+    );
+    assert_eq!(
+        big_eng.evaluate(&req_bad_m).0,
+        FetchMetadataDecision::BlockCrossSite
+    );
+    let req_miss: Request =
+        make_request(Method::Get, "/private", &[("Sec-Fetch-Site", "cross-site")]);
+    assert_eq!(
+        big_eng.evaluate(&req_miss).0,
+        FetchMetadataDecision::BlockCrossSite
+    );
+
+    let mut ctx: Context = Context::default();
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_DECISION_MAP_KEY).is_none());
+    ctx.set_attribute("p0", 1u8);
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_DECISION_MAP_KEY).is_none());
+    put_fetch_metadata_attrs(
+        &mut ctx,
+        FetchMetadataDecision::AllowSameOrigin,
+        FetchMetadataHeaders::default(),
+    );
+    let shared: ArcAnySendSync =
+        Arc::clone(ctx.get_attributes().get(ATTR_DECISION_MAP_KEY).unwrap());
+    put_fetch_metadata_attrs(
+        &mut ctx,
+        FetchMetadataDecision::AllowSameSite,
+        FetchMetadataHeaders::default(),
+    );
+    drop(shared);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_DECISION_MAP_KEY.to_owned(), Arc::new(7u8));
+    put_fetch_metadata_attrs(
+        &mut ctx,
+        FetchMetadataDecision::AllowNavigation,
+        FetchMetadataHeaders::default(),
+    );
+    for i in 1..7usize {
+        ctx.set_attribute(format!("pad_{i}"), i);
+    }
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_DECISION_MAP_KEY).is_some());
+    put_fetch_metadata_attrs(
+        &mut ctx,
+        FetchMetadataDecision::AllowSameOrigin,
+        FetchMetadataHeaders::default(),
+    );
+    let mut big_miss: Context = Context::default();
+    for i in 0..7usize {
+        big_miss.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(find_attr_ref(big_miss.get_attributes(), ATTR_DECISION_MAP_KEY).is_none());
+    put_fetch_metadata_attrs(
+        &mut big_miss,
+        FetchMetadataDecision::AllowSameOrigin,
+        FetchMetadataHeaders::default(),
+    );
+}

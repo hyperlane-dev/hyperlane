@@ -830,3 +830,157 @@ async fn global_plugin_hooks_sync_async_and_end_to_end_http_wire() {
     assert!(global_snap.get_total_requests() >= 3);
     assert!(global_snap.get_capability_parsed() >= 3);
 }
+
+#[test]
+fn surrogate_control_large_maps_lut_and_non_empty_response_edges() {
+    assert!(!is_cacheable_status(600));
+    assert!(is_cacheable_status(200));
+
+    let mut req_hdrs: RequestHeaders = RequestHeaders::default();
+    assert!(find_request_header_values(&req_hdrs, SURROGATE_CAPABILITY_HEADER).is_none());
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("edge=\"Surrogate/1.0\"".to_owned());
+    let _: Option<VecDeque<String>> = req_hdrs.insert("x-a".to_owned(), dq.clone());
+    assert!(find_request_header_values(&req_hdrs, SURROGATE_CAPABILITY_HEADER).is_none());
+    for i in 0..6usize {
+        let _: Option<VecDeque<String>> = req_hdrs.insert(format!("x-{i}"), dq.clone());
+    }
+    assert!(find_request_header_values(&req_hdrs, SURROGATE_CAPABILITY_HEADER).is_none());
+    let _: Option<VecDeque<String>> = req_hdrs.insert(SURROGATE_CAPABILITY_HEADER.to_owned(), dq);
+    assert!(find_request_header_values(&req_hdrs, SURROGATE_CAPABILITY_HEADER).is_some());
+
+    let mut ctx: Context = Context::default();
+    assert!(find_attr_ref(ctx.get_attributes(), SURROGATE_CAPABILITIES_ATTR_MAP_KEY).is_none());
+    ctx.set_attribute("p0", 1u8);
+    assert!(find_attr_ref(ctx.get_attributes(), SURROGATE_CAPABILITIES_ATTR_MAP_KEY).is_none());
+    put_capabilities_slot(&mut ctx, SurrogateCapabilities::default());
+    put_capabilities_slot(&mut ctx, SurrogateCapabilities::default());
+    let shared: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(SURROGATE_CAPABILITIES_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    put_capabilities_slot(&mut ctx, SurrogateCapabilities::default());
+    drop(shared);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        SURROGATE_CAPABILITIES_ATTR_MAP_KEY.to_owned(),
+        Arc::new(2u8),
+    );
+    put_capabilities_slot(&mut ctx, SurrogateCapabilities::default());
+    for i in 1..7usize {
+        ctx.set_attribute(format!("pad_{i}"), i);
+    }
+    assert!(find_attr_ref(ctx.get_attributes(), SURROGATE_CAPABILITIES_ATTR_MAP_KEY).is_some());
+    put_capabilities_slot(&mut ctx, SurrogateCapabilities::default());
+    let mut big_miss: Context = Context::default();
+    for i in 0..7usize {
+        big_miss.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(
+        find_attr_ref(
+            big_miss.get_attributes(),
+            SURROGATE_CAPABILITIES_ATTR_MAP_KEY
+        )
+        .is_none()
+    );
+    put_capabilities_slot(&mut big_miss, SurrogateCapabilities::default());
+
+    let mut empty_resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    assert!(!has_response_header_ci(
+        &empty_resp_hdrs,
+        SURROGATE_CONTROL_HEADER
+    ));
+    let _: Option<VecDeque<String>> =
+        empty_resp_hdrs.insert(SURROGATE_CONTROL_HEADER.to_owned(), VecDeque::new());
+    assert!(!has_response_header_ci(
+        &empty_resp_hdrs,
+        SURROGATE_CONTROL_HEADER
+    ));
+    let mut resp_single: Response = Response::default();
+    set_response_header_single(&mut resp_single, SURROGATE_CONTROL_HEADER, "max-age=10");
+    set_response_header_single(&mut resp_single, SURROGATE_CONTROL_HEADER, "max-age=20");
+
+    let full_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_default_policy(SurrogatePolicy::default().with_max_age_secs(300))
+        .with_surrogate_key("static-k")
+        .with_emit_cache_tag(true)
+        .with_cdn_cache_control("max-age=300")
+        .with_browser_cache_control("max-age=30")
+        .with_skip_if_present(false)
+        .build()
+        .unwrap();
+    let mut ctx_nonempty_static: Context = make_context("/item", 200);
+    let _: &mut Response = ctx_nonempty_static
+        .get_mut_response()
+        .set_header("x-pre", "1");
+    assert!(full_eng.apply_response(&mut ctx_nonempty_static));
+    assert!(first_header(&ctx_nonempty_static, SURROGATE_KEY_HEADER).is_some());
+    assert!(first_header(&ctx_nonempty_static, CACHE_TAG_HEADER).is_some());
+    assert!(first_header(&ctx_nonempty_static, CDN_CACHE_CONTROL_HEADER).is_some());
+    assert!(first_header(&ctx_nonempty_static, CACHE_CONTROL_HEADER).is_some());
+
+    let mut ctx_nonempty_dyn: Context = make_context("/item", 200);
+    let _: &mut Response = ctx_nonempty_dyn.get_mut_response().set_header("x-pre", "1");
+    SurrogateControlPlugin::add_keys(&mut ctx_nonempty_dyn, &["dyn-k"]);
+    assert!(full_eng.apply_response(&mut ctx_nonempty_dyn));
+    assert!(
+        first_header(&ctx_nonempty_dyn, SURROGATE_KEY_HEADER)
+            .unwrap()
+            .contains("dyn-k")
+    );
+
+    let no_tag_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_default_policy(SurrogatePolicy::default().with_max_age_secs(60))
+        .with_emit_cache_tag(false)
+        .build()
+        .unwrap();
+    let mut ctx_dyn_notag: Context = make_context("/item", 200);
+    SurrogateControlPlugin::add_keys(&mut ctx_dyn_notag, &["only-sk"]);
+    assert!(no_tag_eng.apply_response(&mut ctx_dyn_notag));
+    let mut ctx_dyn_notag_pre: Context = make_context("/item", 200);
+    let _: &mut Response = ctx_dyn_notag_pre
+        .get_mut_response()
+        .set_header("x-pre", "1");
+    SurrogateControlPlugin::add_keys(&mut ctx_dyn_notag_pre, &["only-sk"]);
+    assert!(no_tag_eng.apply_response(&mut ctx_dyn_notag_pre));
+
+    let empty_rule_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_default_policy(SurrogatePolicy::default())
+        .without_browser_cache_control()
+        .build()
+        .unwrap();
+    let mut ctx_noop: Context = make_context("/noop", 200);
+    assert!(!empty_rule_eng.apply_response(&mut ctx_noop));
+    let mut ctx_noop_dyn_bad: Context = make_context("/noop", 200);
+    SurrogateControlPlugin::add_keys(&mut ctx_noop_dyn_bad, &["bad key"]);
+    assert!(!empty_rule_eng.apply_response(&mut ctx_noop_dyn_bad));
+    let mut ctx_noop_dyn_bad_pre: Context = make_context("/noop", 200);
+    let _: &mut Response = ctx_noop_dyn_bad_pre
+        .get_mut_response()
+        .set_header("x-pre", "1");
+    SurrogateControlPlugin::add_keys(&mut ctx_noop_dyn_bad_pre, &["bad key"]);
+    assert!(!empty_rule_eng.apply_response(&mut ctx_noop_dyn_bad_pre));
+
+    let no_tag_static_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_default_policy(SurrogatePolicy::default().with_max_age_secs(60))
+        .with_surrogate_key("only-static")
+        .with_emit_cache_tag(false)
+        .build()
+        .unwrap();
+    let mut ctx_static_notag: Context = make_context("/item", 200);
+    assert!(no_tag_static_eng.apply_response(&mut ctx_static_notag));
+    let mut ctx_static_notag_pre: Context = make_context("/item", 200);
+    let _: &mut Response = ctx_static_notag_pre
+        .get_mut_response()
+        .set_header("x-pre", "1");
+    assert!(no_tag_static_eng.apply_response(&mut ctx_static_notag_pre));
+    let mut ctx_noop_pre: Context = make_context("/noop", 200);
+    let _: &mut Response = ctx_noop_pre.get_mut_response().set_header("x-pre", "1");
+    assert!(!empty_rule_eng.apply_response(&mut ctx_noop_pre));
+    assert!(
+        SurrogateControlPlugin::init(
+            SurrogateControlConfig::default().with_surrogate_key("bad key")
+        )
+        .is_err()
+    );
+}

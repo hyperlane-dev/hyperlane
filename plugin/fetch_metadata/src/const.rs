@@ -70,20 +70,38 @@ pub const METHOD_BIT_ANY: u16 = METHOD_BIT_GET
     | METHOD_BIT_CONNECT
     | METHOD_BIT_OTHER;
 
-/// Internal [`Context`] attribute key marking a synchronous rejection staged by `try_handle_sync`.
-pub(crate) const ATTR_FETCH_METADATA_REJECT_PENDING: &str = "fetch_metadata_reject_pending";
+/// Preformatted `Context` attribute map key for [`ATTR_FETCH_METADATA_DECISION`].
+pub(crate) const ATTR_DECISION_MAP_KEY: &str = "External(\"fetch_metadata_decision\")";
 
-/// Lowercase `sec-fetch-site` lookup key inside [`Request`] header maps.
-pub(crate) const REQ_HEADER_SEC_FETCH_SITE: &str = "sec-fetch-site";
+/// Preformatted `Context` attribute map key for [`ATTR_FETCH_METADATA_HEADERS`].
+pub(crate) const ATTR_HEADERS_MAP_KEY: &str = "External(\"fetch_metadata_headers\")";
 
-/// Lowercase `sec-fetch-mode` lookup key inside [`Request`] header maps.
-pub(crate) const REQ_HEADER_SEC_FETCH_MODE: &str = "sec-fetch-mode";
+/// Preformatted `Context` attribute map key for [`ATTR_FETCH_METADATA_REJECT_PENDING`].
+pub(crate) const ATTR_REJECT_MAP_KEY: &str = "External(\"fetch_metadata_reject_pending\")";
 
-/// Lowercase `sec-fetch-dest` lookup key inside [`Request`] header maps.
-pub(crate) const REQ_HEADER_SEC_FETCH_DEST: &str = "sec-fetch-dest";
+/// Common 10-byte lowercase prefix shared by all four W3C `Sec-Fetch-*` request headers.
+pub(crate) const SEC_FETCH_PREFIX: &[u8; 10] = b"sec-fetch-";
 
-/// Lowercase `sec-fetch-user` lookup key inside [`Request`] header maps.
-pub(crate) const REQ_HEADER_SEC_FETCH_USER: &str = "sec-fetch-user";
+/// Exact byte length of every W3C `Sec-Fetch-{Site,Mode,Dest,User}` header name (`14`).
+pub(crate) const SEC_FETCH_HEADER_LEN: usize = 14;
+
+/// 4-byte suffix of `sec-fetch-site`.
+pub(crate) const SEC_FETCH_SUFFIX_SITE: &[u8; 4] = b"site";
+
+/// 4-byte suffix of `sec-fetch-mode`.
+pub(crate) const SEC_FETCH_SUFFIX_MODE: &[u8; 4] = b"mode";
+
+/// 4-byte suffix of `sec-fetch-dest`.
+pub(crate) const SEC_FETCH_SUFFIX_DEST: &[u8; 4] = b"dest";
+
+/// 4-byte suffix of `sec-fetch-user`.
+pub(crate) const SEC_FETCH_SUFFIX_USER: &[u8; 4] = b"user";
+
+/// Maximum exact-path exemption count stored in a flat linear slice before falling back to `HashMap`.
+pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
+
+/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
 
 /// Lowercase `origin` request header key inspected for CORS preflight detection.
 pub(crate) const REQ_HEADER_ORIGIN: &str = "origin";

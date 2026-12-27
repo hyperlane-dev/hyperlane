@@ -896,7 +896,9 @@ fn guards_https_detection_status_skip_present_and_append_merge() {
         .get_mut_response()
         .set_header("x-unrelated", "1")
         .set_header("x-same-len-15ch", "1");
-    assert!(existing_clear_site_data_header(&ctx_other_resp).is_none());
+    assert!(
+        existing_clear_site_data_header_ref(ctx_other_resp.get_response().get_headers()).is_none()
+    );
     let (merged_wild, is_w): (String, bool) =
         merge_clear_site_data_headers("\"cache\"", "\"cookies\", \"*\"");
     assert_eq!(merged_wild, HEADER_VALUE_WILDCARD);
@@ -1194,4 +1196,127 @@ fn plugin_global_init_hooks_and_async_fallback() {
     assert_eq!(snap.get_total_requests(), 1);
     assert_eq!(snap.get_rule_matched(), 1);
     assert_eq!(snap.get_headers_injected(), 1);
+}
+
+#[test]
+fn clear_site_data_large_rules_maps_and_slot_edges() {
+    let mut req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("1".to_owned());
+    let _: Option<VecDeque<String>> = req_hdrs.insert("x-trigger".to_owned(), dq.clone());
+    assert_eq!(request_header_back(&req_hdrs, "x-trigger"), Some("1"));
+
+    let mut req_empty_val: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_empty_val
+        .get_mut_headers()
+        .insert("x-forwarded-proto".to_owned(), VecDeque::new());
+    set_req_header(&mut req_empty_val, "x-url-scheme", "http");
+    set_req_header(&mut req_empty_val, "front-end-https", "off");
+    set_req_header(&mut req_empty_val, "forwarded", "proto=http");
+    set_req_header(&mut req_empty_val, "host", "example.com");
+    set_req_header(&mut req_empty_val, "x-non-host", "1");
+    assert!(!is_request_secure_context(&req_empty_val, true, true));
+    assert!(!is_request_secure_context(&req_empty_val, false, true));
+
+    assert!(
+        ClearSiteDataPlugin::init(ClearSiteDataConfig::builder().with_rule(
+            ClearSiteDataPathRule::exact(
+                "bad-no-slash",
+                ClearSiteDataMethodMask::post(),
+                ClearSiteDataDirectives::logout()
+            )
+        ))
+        .is_err()
+    );
+    let mut ctx_bad_raw: Context = Context::default();
+    assert!(ClearSiteDataPlugin::trigger_raw(&mut ctx_bad_raw, "bad\r\n").is_err());
+
+    let pref_only_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(
+        ClearSiteDataConfig::builder().with_rule(ClearSiteDataPathRule::prefix(
+            "/admin",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        )),
+    )
+    .unwrap();
+    let mut ctx_pref_only: Context = make_https_context(Method::Post, "/admin/reset", 200);
+    assert_eq!(
+        pref_only_eng.process_request_sync(&mut ctx_pref_only),
+        Status::Continue
+    );
+
+    let mut ctx: Context = Context::default();
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_MATCHED_MAP_KEY).is_none());
+    ctx.set_attribute("p0", 1u8);
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_MATCHED_MAP_KEY).is_none());
+    let dec: MatchedClearDecision = MatchedClearDecision {
+        frozen_header: HEADER_VALUE_LOGOUT.into(),
+        only_on_success: true,
+        only_on_https: true,
+        is_wildcard: false,
+    };
+    put_matched_decision_slot(&mut ctx, dec.clone());
+    put_matched_decision_slot(&mut ctx, dec.clone());
+    let shared: ArcAnySendSync =
+        Arc::clone(ctx.get_attributes().get(ATTR_MATCHED_MAP_KEY).unwrap());
+    put_matched_decision_slot(&mut ctx, dec.clone());
+    drop(shared);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_MATCHED_MAP_KEY.to_owned(), Arc::new(3u8));
+    put_matched_decision_slot(&mut ctx, dec.clone());
+    for i in 1..7usize {
+        ctx.set_attribute(format!("pad_{i}"), i);
+    }
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_MATCHED_MAP_KEY).is_some());
+    put_matched_decision_slot(&mut ctx, dec.clone());
+    let mut big_miss: Context = Context::default();
+    for i in 0..7usize {
+        big_miss.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(find_attr_ref(big_miss.get_attributes(), ATTR_MATCHED_MAP_KEY).is_none());
+    put_matched_decision_slot(&mut big_miss, dec);
+
+    let mut resp: Response = Response::default();
+    set_clear_site_data_header_in_place(&mut resp, HEADER_VALUE_LOGOUT);
+    set_clear_site_data_header_in_place(&mut resp, HEADER_VALUE_LOGOUT);
+    set_clear_site_data_header_in_place(&mut resp, HEADER_VALUE_WILDCARD);
+    let _: Option<VecDeque<String>> = resp
+        .get_mut_headers()
+        .insert(HEADER_CLEAR_SITE_DATA.to_owned(), VecDeque::new());
+    set_clear_site_data_header_in_place(&mut resp, HEADER_VALUE_LOGOUT);
+    let mut resp2: Response = Response::default();
+    let _: &mut Response = resp2.set_header("x-other", "1");
+    set_clear_site_data_header_in_place(&mut resp2, HEADER_VALUE_LOGOUT);
+
+    let mut cfg: ClearSiteDataConfig = ClearSiteDataConfig::builder();
+    for i in 0..10usize {
+        cfg = cfg.with_rule(ClearSiteDataPathRule::exact(
+            format!("/logout-{i}"),
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ));
+    }
+    let big_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(cfg).unwrap();
+    let mut ctx_hit: Context = make_https_context(Method::Post, "/logout-3", 200);
+    assert_eq!(big_eng.process_request_sync(&mut ctx_hit), Status::Continue);
+    assert_eq!(
+        big_eng.process_response_sync(&mut ctx_hit),
+        Status::Continue
+    );
+    let mut ctx_wrong_m: Context = make_https_context(Method::Get, "/logout-3", 200);
+    assert_eq!(
+        big_eng.process_request_sync(&mut ctx_wrong_m),
+        Status::Continue
+    );
+    let mut ctx_miss: Context = make_https_context(Method::Post, "/unknown", 200);
+    ctx_miss.set_attribute("unrelated", 1u8);
+    assert_eq!(
+        big_eng.process_request_sync(&mut ctx_miss),
+        Status::Continue
+    );
+    assert_eq!(
+        big_eng.process_response_sync(&mut ctx_miss),
+        Status::Continue
+    );
 }

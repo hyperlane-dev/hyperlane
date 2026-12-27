@@ -782,11 +782,24 @@ impl LinkPreloadEngine {
             exclude_prefixes.push(normalize_path_pattern(prefix)?);
         }
         let has_exclusions: bool = !exclude_paths.is_empty() || !exclude_prefixes.is_empty();
+        let (exact_small, exact_rules): ExactLinkPartition =
+            if exact_rules.len() <= EXACT_LINEAR_THRESHOLD {
+                (
+                    exact_rules
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                    HashMap::new(),
+                )
+            } else {
+                (Box::new([]), exact_rules)
+            };
         let telemetry: Box<[LinkPreloadTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| LinkPreloadTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(LinkPreloadEngineInner {
                 global_set,
+                exact_small,
                 exact_rules,
                 prefix_rules: prefix_rules.into_boxed_slice(),
                 only_on_success: config.get_only_on_success(),
@@ -856,7 +869,8 @@ impl LinkPreloadEngine {
     /// # Returns
     ///
     /// - `Option<&CompiledLinkSet>` - Matched link set, if any.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn resolve_static_links(&self, path: &str) -> Option<&CompiledLinkSet> {
         let Self { inner } = self;
         let normalized: &str = path.trim_end_matches(BYTE_SLASH as char);
@@ -865,7 +879,15 @@ impl LinkPreloadEngine {
         } else {
             normalized
         };
-        if let Some(exact) = inner.exact_rules.get(lookup) {
+        if !inner.exact_small.is_empty() {
+            for (pattern, set) in inner.exact_small.iter() {
+                if pattern.as_ref() == lookup {
+                    return Some(set);
+                }
+            }
+        } else if !inner.exact_rules.is_empty()
+            && let Some(exact) = inner.exact_rules.get(lookup)
+        {
             return Some(exact);
         }
         for rule in inner.prefix_rules.iter() {
@@ -893,21 +915,24 @@ impl LinkPreloadEngine {
         if !inner.parse_incoming_links {
             return Status::Continue;
         }
-        if self.is_excluded(ctx.get_request().get_path()) {
+        let req_path: &str = ctx.get_request().get_path().as_str();
+        if self.is_excluded(req_path) {
             return Status::Continue;
         }
-        let Some(raw_header) = ctx.get_request().try_get_header_front(HEADER_LINK_LOWER) else {
+        let Some(raw_header) =
+            find_request_header_front(ctx.get_request().get_headers(), HEADER_LINK_LOWER)
+        else {
             return Status::Continue;
         };
         let (parsed, rejected): (Vec<ParsedIncomingLink>, u64) =
-            parse_incoming_link_header(&raw_header);
+            parse_incoming_link_header(raw_header);
         if rejected > 0 {
             stripe
                 .sanitized_rejected
                 .fetch_add(rejected, Ordering::Relaxed);
         }
         if !parsed.is_empty() {
-            let _: &mut Context = ctx.set_attribute(ATTR_INCOMING_LINKS, parsed);
+            put_incoming_links_slot(ctx, parsed);
         }
         Status::Continue
     }
@@ -935,29 +960,27 @@ impl LinkPreloadEngine {
                 return Status::Continue;
             }
         }
-        let existing_link: Option<String> = ctx
-            .get_response()
-            .try_get_header_front(HEADER_LINK)
-            .or_else(|| ctx.get_response().try_get_header_front(HEADER_LINK_LOWER));
-        if inner.skip_if_present && existing_link.is_some() {
+        let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
+        let existing_link_ref: Option<&str> =
+            find_response_header_front_pair(resp_headers, HEADER_LINK, HEADER_LINK_LOWER);
+        if inner.skip_if_present && existing_link_ref.is_some() {
             return Status::Continue;
         }
-        let dynamic_links: Vec<String> = ctx
-            .try_get_attribute(ATTR_DYNAMIC_LINKS)
-            .unwrap_or_default();
+        let dynamic_links_ref: Option<&Vec<String>> =
+            find_attr_ref(ctx.get_attributes(), ATTR_DYNAMIC_LINKS_MAP_KEY)
+                .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Vec<String>>())
+                .filter(|v: &&Vec<String>| !v.is_empty());
         let static_set: Option<&CompiledLinkSet> =
             self.resolve_static_links(ctx.get_request().get_path());
         let static_allowed: Option<&CompiledLinkSet> = match static_set {
             Some(set) => {
                 if set.only_on_html {
-                    let ct: Option<String> = ctx
-                        .get_response()
-                        .try_get_header_front(CONTENT_TYPE)
-                        .or_else(|| {
-                            ctx.get_response()
-                                .try_get_header_front(HEADER_CONTENT_TYPE_TITLE)
-                        });
-                    let is_html: bool = ct.as_deref().is_some_and(is_html_content_type);
+                    let ct: Option<&str> = find_response_header_front_pair(
+                        resp_headers,
+                        CONTENT_TYPE,
+                        HEADER_CONTENT_TYPE_TITLE,
+                    );
+                    let is_html: bool = ct.is_some_and(is_html_content_type);
                     if is_html {
                         Some(set)
                     } else {
@@ -970,13 +993,13 @@ impl LinkPreloadEngine {
             }
             None => None,
         };
-        if static_allowed.is_none() && dynamic_links.is_empty() {
+        if static_allowed.is_none() && dynamic_links_ref.is_none() {
             return Status::Continue;
         }
-        let has_existing_merge: bool = inner.append_to_existing && existing_link.is_some();
+        let has_existing_merge: bool = inner.append_to_existing && existing_link_ref.is_some();
         if let Some(set) = static_allowed
             && !has_existing_merge
-            && dynamic_links.is_empty()
+            && dynamic_links_ref.is_none()
         {
             ctx.get_mut_response()
                 .set_header(HEADER_LINK, set.frozen_header.as_ref());
@@ -986,8 +1009,14 @@ impl LinkPreloadEngine {
                 .fetch_add(set.entries.len() as u64, Ordering::Relaxed);
             return Status::Continue;
         }
+        let existing_owned: Option<String> = if has_existing_merge {
+            existing_link_ref.map(str::to_owned)
+        } else {
+            None
+        };
+        let dynamic_links: Vec<String> = dynamic_links_ref.cloned().unwrap_or_default();
         let max_links: usize = inner.max_links_per_response;
-        let existing_str: &str = existing_link.as_deref().unwrap_or_default();
+        let existing_str: &str = existing_owned.as_deref().unwrap_or_default();
         let existing_parts: Vec<&str> = if has_existing_merge {
             split_link_header_entries(existing_str)
         } else {

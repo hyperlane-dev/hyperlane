@@ -335,7 +335,7 @@ pub(crate) fn build_reject_wire(body: &str) -> Box<[u8]> {
     wire.into_boxed_slice()
 }
 
-/// Serializes `entries` into a W3C Baggage header string via a 512-byte stack `MaybeUninit` buffer.
+/// Serializes `entries` into a [`StackBaggageBuf`] without allocating when total length fits in 512 bytes.
 ///
 /// # Arguments
 ///
@@ -343,8 +343,10 @@ pub(crate) fn build_reject_wire(body: &str) -> Box<[u8]> {
 ///
 /// # Returns
 ///
-/// - `String` - Canonical comma-separated W3C Baggage header value.
-pub(crate) fn serialize_baggage_entries(entries: &[BaggageEntry]) -> String {
+/// - `StackBaggageBuf` - Stack-backed serialized baggage buffer.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn serialize_baggage_entries_buf(entries: &[BaggageEntry]) -> StackBaggageBuf {
     let mut stack: StackBaggageBuf = StackBaggageBuf::new();
     for (idx, entry) in entries.iter().enumerate() {
         if idx > 0 {
@@ -362,7 +364,20 @@ pub(crate) fn serialize_baggage_entries(entries: &[BaggageEntry]) -> String {
             }
         }
     }
-    stack.into_string()
+    stack
+}
+
+/// Serializes `entries` into a W3C Baggage header string via a 512-byte stack `MaybeUninit` buffer.
+///
+/// # Arguments
+///
+/// - `&[BaggageEntry]` - Ordered baggage entries to serialize.
+///
+/// # Returns
+///
+/// - `String` - Canonical comma-separated W3C Baggage header value.
+pub(crate) fn serialize_baggage_entries(entries: &[BaggageEntry]) -> String {
+    serialize_baggage_entries_buf(entries).into_string()
 }
 
 /// Validates a single [`BaggageEntry`] against configured key/value length and W3C syntax constraints.
@@ -539,6 +554,132 @@ pub(crate) fn parse_single_member(
     })
 }
 
+/// Borrows the value queue for `lower_name` from `headers`, avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Canonical lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Borrowed header values when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_values<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, vals) in headers.iter() {
+            if key.as_str() == lower_name {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    headers.get(lower_name)
+}
+
+/// Finds an immutable [`BaggageContext`] reference on `attrs`, avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+///
+/// # Returns
+///
+/// - `Option<&'a BaggageContext>` - Borrowed baggage context, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_baggage_ref(attrs: &HashMap<String, ArcAnySendSync>) -> Option<&BaggageContext> {
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == BAGGAGE_ATTR_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)?
+    } else {
+        attrs.get(BAGGAGE_ATTR_MAP_KEY)?
+    };
+    slot.downcast_ref::<BaggageContext>()
+}
+
+/// Mutates or initializes the per-request [`BaggageContext`] slot on `ctx` in place, reusing keep-alive `Arc` storage.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&mut dyn FnMut(&mut BaggageContext)` - Callback mutating the reused or newly allocated [`BaggageContext`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mutate_baggage_slot(ctx: &mut Context, f: &mut dyn FnMut(&mut BaggageContext)) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == BAGGAGE_ATTR_MAP_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(BAGGAGE_ATTR_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<BaggageContext>()
+        {
+            f(existing);
+            return;
+        }
+        let mut next: BaggageContext = slot
+            .downcast_ref::<BaggageContext>()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut next);
+        *slot = Arc::new(next);
+        return;
+    }
+    let mut fresh: BaggageContext = BaggageContext::default();
+    f(&mut fresh);
+    let _: Option<ArcAnySendSync> = attrs.insert(BAGGAGE_ATTR_MAP_KEY.to_owned(), Arc::new(fresh));
+}
+
+/// Sets a single-value response header on `response`, fast-pathing empty header maps and reusing existing slots.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase response header name.
+/// - `&str` - Serialized header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+        return;
+    }
+    if let Some(vals) = headers.get_mut(name)
+        && let Some(first) = vals.front_mut()
+    {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+        return;
+    }
+    let _: &mut Response = response.set_header(name, value);
+}
+
 /// Checks whether a response already carries `header_name` (case-insensitive).
 ///
 /// # Arguments
@@ -552,6 +693,9 @@ pub(crate) fn parse_single_member(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn response_has_header(headers: &ResponseHeaders, header_name: &str) -> bool {
+    if headers.is_empty() {
+        return false;
+    }
     headers
         .iter()
         .any(|(name, values): (&String, &VecDeque<String>)| {
@@ -567,7 +711,11 @@ pub(crate) fn response_has_header(headers: &ResponseHeaders, header_name: &str) 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stage_reject_marker(ctx: &mut Context) {
-    let _: &mut Context = ctx.set_attribute(ATTR_BAGGAGE_REJECT_MARKER, BaggageRejectMarker);
+    let marker: ArcAnySendSync =
+        Arc::clone(REJECT_MARKER_ARC.get_or_init(|| Arc::new(BaggageRejectMarker)));
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_BAGGAGE_REJECT_MAP_KEY.to_owned(), marker);
 }
 
 /// Consumes and reports whether [`BaggageRequestHook::try_handle_sync`] staged a rejection on `ctx`.
@@ -582,11 +730,9 @@ pub(crate) fn stage_reject_marker(ctx: &mut Context) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_marker(ctx: &mut Context) -> bool {
-    let staged: bool = ctx
-        .try_get_attribute_ref::<BaggageRejectMarker, _>(ATTR_BAGGAGE_REJECT_MARKER)
-        .is_some();
-    if staged {
-        let _: &mut Context = ctx.remove_attribute(ATTR_BAGGAGE_REJECT_MARKER);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return false;
     }
-    staged
+    attrs.remove(ATTR_BAGGAGE_REJECT_MAP_KEY).is_some()
 }

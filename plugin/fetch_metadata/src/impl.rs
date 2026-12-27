@@ -608,6 +608,18 @@ impl FetchMetadataEngine {
             });
         }
         let has_exemptions: bool = !exact_exempt.is_empty() || !prefix_entries.is_empty();
+        let (exact_small, exact_exempt): ExactExemptPartition =
+            if exact_exempt.len() <= EXACT_LINEAR_THRESHOLD {
+                (
+                    exact_exempt
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                    HashMap::new(),
+                )
+            } else {
+                (Box::new([]), exact_exempt)
+            };
         let inject_vary: bool = config.get_inject_vary();
         let reject_body_bytes: Box<[u8]> = config.get_reject_body().as_bytes().into();
         let prebuilt_reject_wire: Box<[u8]> = build_reject_wire_response(
@@ -627,6 +639,7 @@ impl FetchMetadataEngine {
                 allow_missing_headers: config.get_allow_missing_headers(),
                 allow_cors_preflight: config.get_allow_cors_preflight(),
                 inject_vary,
+                exact_small,
                 exact_exempt,
                 prefix_exempt: prefix_entries.into_boxed_slice(),
                 has_exemptions,
@@ -835,7 +848,17 @@ impl FetchMetadataEngine {
         } else {
             trimmed
         };
-        if let Some(&allowed_methods) = inner.exact_exempt.get(normalized)
+        if !inner.exact_small.is_empty() {
+            for (pattern, allowed_methods) in inner.exact_small.iter() {
+                if pattern.as_ref() == normalized {
+                    if (allowed_methods & method_bit) != 0 {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        } else if !inner.exact_exempt.is_empty()
+            && let Some(&allowed_methods) = inner.exact_exempt.get(normalized)
             && (allowed_methods & method_bit) != 0
         {
             return true;
@@ -865,8 +888,7 @@ impl FetchMetadataEngine {
         let Self { inner } = self;
         let (decision, headers): (FetchMetadataDecision, FetchMetadataHeaders) =
             self.evaluate(ctx.get_request());
-        let _: &mut Context = ctx.set_attribute(ATTR_FETCH_METADATA_DECISION, decision);
-        let _: &mut Context = ctx.set_attribute(ATTR_FETCH_METADATA_HEADERS, headers);
+        put_fetch_metadata_attrs(ctx, decision, headers);
         if decision.is_allowed() || inner.mode == FetchMetadataMode::ReportOnly {
             return Some(Status::Continue);
         }
@@ -896,8 +918,7 @@ impl FetchMetadataEngine {
         }
         let (decision, headers): (FetchMetadataDecision, FetchMetadataHeaders) =
             self.evaluate(ctx.get_request());
-        let _: &mut Context = ctx.set_attribute(ATTR_FETCH_METADATA_DECISION, decision);
-        let _: &mut Context = ctx.set_attribute(ATTR_FETCH_METADATA_HEADERS, headers);
+        put_fetch_metadata_attrs(ctx, decision, headers);
         if decision.is_allowed() || inner.mode == FetchMetadataMode::ReportOnly {
             return Status::Continue;
         }
@@ -1039,7 +1060,8 @@ impl FetchMetadataPlugin {
     /// - `Option<FetchMetadataDecision>` - Recorded decision or `None`.
     #[must_use]
     pub fn decision(ctx: &Context) -> Option<FetchMetadataDecision> {
-        ctx.try_get_attribute(ATTR_FETCH_METADATA_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_DECISION_MAP_KEY)
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<FetchMetadataDecision>().copied())
     }
 
     /// Reads the [`FetchMetadataHeaders`] parsed onto `ctx` by [`FetchMetadataRequestHook`], if any.
@@ -1053,7 +1075,8 @@ impl FetchMetadataPlugin {
     /// - `Option<FetchMetadataHeaders>` - Parsed headers or `None`.
     #[must_use]
     pub fn headers(ctx: &Context) -> Option<FetchMetadataHeaders> {
-        ctx.try_get_attribute(ATTR_FETCH_METADATA_HEADERS)
+        find_attr_ref(ctx.get_attributes(), ATTR_HEADERS_MAP_KEY)
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<FetchMetadataHeaders>().copied())
     }
 }
 

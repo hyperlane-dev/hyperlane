@@ -49,6 +49,15 @@ pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPE_COUNT - 1;
 /// Exact-entry count threshold above which an `XxHash3_64` set replaces linear deduplication.
 pub(crate) const DEDUP_SET_THRESHOLD: usize = 8;
 
+/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+
+/// Preformatted `Context` attribute map key for [`SURROGATE_CAPABILITIES_ATTR`].
+pub(crate) const SURROGATE_CAPABILITIES_ATTR_MAP_KEY: &str = "External(\"surrogate_capabilities\")";
+
+/// Preformatted `Context` attribute map key for [`SURROGATE_DYNAMIC_KEYS_ATTR`].
+pub(crate) const SURROGATE_DYNAMIC_KEYS_ATTR_MAP_KEY: &str = "External(\"surrogate_dynamic_keys\")";
+
 /// Maximum permitted byte length of a configured path prefix.
 pub(crate) const MAX_PREFIX_LEN: usize = 2048;
 
@@ -70,8 +79,19 @@ pub(crate) const MAX_CAPABILITY_ENTRIES: usize = 32;
 /// Maximum permitted byte length of a single capability token inside `content="..."` or `Surrogate-Capability`.
 pub(crate) const MAX_CAPABILITY_TOKEN_LEN: usize = 64;
 
-/// RFC 9110 default heuristically cacheable status codes (`200`, `203`, `204`, `206`, `300`, `301`, `404`, `410`).
-pub(crate) const CACHEABLE_STATUS_CODES: [usize; 8] = [200, 203, 204, 206, 300, 301, 404, 410];
+/// Lookup table for RFC 9110 default heuristically cacheable status codes (`200`, `203`, `204`, `206`, `300`, `301`, `404`, `410`).
+pub(crate) const CACHEABLE_STATUS_LUT: [bool; 512] = {
+    let mut lut: [bool; 512] = [false; 512];
+    lut[200] = true;
+    lut[203] = true;
+    lut[204] = true;
+    lut[206] = true;
+    lut[300] = true;
+    lut[301] = true;
+    lut[404] = true;
+    lut[410] = true;
+    lut
+};
 
 /// Response header names stripped when `strip_downstream_headers` is active.
 pub(crate) const STRIPPABLE_SURROGATE_HEADERS: [&str; 4] = [

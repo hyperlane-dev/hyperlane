@@ -522,6 +522,47 @@ pub(crate) fn is_localhost_host(host: &str) -> bool {
         && bare[bare.len() - suffix_len..].eq_ignore_ascii_case(HOST_DOT_LOCALHOST)
 }
 
+/// Checks whether an RFC 7239 `Forwarded` header value advertises `proto=https` on its first hop.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Forwarded` header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the first hop specifies `proto=https`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn forwarded_is_https(forwarded: &str) -> bool {
+    let first_hop: &str = match find_byte_simd(forwarded.as_bytes(), BYTE_COMMA) {
+        Some(pos) => &forwarded[..pos],
+        None => forwarded,
+    };
+    let mut rest: &[u8] = first_hop.as_bytes();
+    loop {
+        let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_SEMICOLON) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &[u8] = part.trim_ascii();
+        if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
+            && trimmed[..FORWARDED_PROTO_PREFIX.len()]
+                .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX.as_bytes())
+        {
+            let val_bytes: &[u8] = &trimmed[FORWARDED_PROTO_PREFIX.len()..];
+            // SAFETY: `first_hop` is valid UTF-8 and was split only on ASCII bytes.
+            let val_str: &str = unsafe { from_utf8_unchecked(val_bytes) };
+            if unquote_param(val_str).eq_ignore_ascii_case(SCHEME_HTTPS) {
+                return true;
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        rest = next;
+    }
+}
+
 /// Detects whether `request` arrived over a W3C §3.1 secure context (HTTPS/TLS/HTTP3, optional trusted proxy headers, or optional localhost loopback).
 ///
 /// # Arguments
@@ -546,91 +587,165 @@ pub(crate) fn is_request_secure_context(
     if headers.is_empty() {
         return false;
     }
-    if trust_forwarded_proto {
-        if let Some(proto) = request_header_back(headers, HEADER_X_FORWARDED_PROTO) {
-            let first: &str = match find_byte_simd(proto.as_bytes(), BYTE_COMMA) {
-                Some(pos) => &proto[..pos],
-                None => proto,
-            };
-            if first.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
-                return true;
-            }
-        }
-        if let Some(scheme) = request_header_back(headers, HEADER_X_URL_SCHEME)
-            && scheme.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS)
-        {
-            return true;
-        }
-        if let Some(fe_https) = request_header_back(headers, HEADER_FRONT_END_HTTPS)
-            && fe_https.trim_ascii().eq_ignore_ascii_case(VALUE_ON)
-        {
-            return true;
-        }
-        if let Some(forwarded) = request_header_back(headers, HEADER_FORWARDED) {
-            let first_hop: &str = match find_byte_simd(forwarded.as_bytes(), BYTE_COMMA) {
-                Some(pos) => &forwarded[..pos],
-                None => forwarded,
-            };
-            let mut rest: &[u8] = first_hop.as_bytes();
-            loop {
-                let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_SEMICOLON) {
-                    Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-                    None => (rest, &[]),
+    for (key, vals) in headers.iter() {
+        let Some(val) = vals.back().map(String::as_str) else {
+            continue;
+        };
+        if trust_forwarded_proto {
+            if key.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) {
+                let first: &str = match find_byte_simd(val.as_bytes(), BYTE_COMMA) {
+                    Some(pos) => &val[..pos],
+                    None => val,
                 };
-                let trimmed: &[u8] = part.trim_ascii();
-                if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
-                    && trimmed[..FORWARDED_PROTO_PREFIX.len()]
-                        .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX.as_bytes())
-                {
-                    let val_bytes: &[u8] = &trimmed[FORWARDED_PROTO_PREFIX.len()..];
-                    // SAFETY: `first_hop` is valid UTF-8 and was split only on ASCII bytes.
-                    let val_str: &str = unsafe { from_utf8_unchecked(val_bytes) };
-                    if unquote_param(val_str).eq_ignore_ascii_case(SCHEME_HTTPS) {
-                        return true;
-                    }
+                if first.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
+                    return true;
                 }
-                if next.is_empty() {
-                    break;
+                continue;
+            }
+            if key.eq_ignore_ascii_case(HEADER_X_URL_SCHEME) {
+                if val.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
+                    return true;
                 }
-                rest = next;
+                continue;
+            }
+            if key.eq_ignore_ascii_case(HEADER_FRONT_END_HTTPS) {
+                if val.trim_ascii().eq_ignore_ascii_case(VALUE_ON) {
+                    return true;
+                }
+                continue;
+            }
+            if key.eq_ignore_ascii_case(HEADER_FORWARDED) {
+                if forwarded_is_https(val) {
+                    return true;
+                }
+                continue;
             }
         }
-    }
-    if allow_localhost_http
-        && let Some(host) = request_header_back(headers, HEADER_HOST)
-        && is_localhost_host(host)
-    {
-        return true;
+        if allow_localhost_http && key.eq_ignore_ascii_case(HEADER_HOST) && is_localhost_host(val) {
+            return true;
+        }
     }
     false
 }
 
-/// Checks whether a response already carries a `Clear-Site-Data` header and returns its current value if non-empty.
+/// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
 ///
 /// # Arguments
 ///
-/// - `&Context` - Active Hyperlane request context.
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Existing response `Clear-Site-Data` value, if present.
-#[inline]
-pub(crate) fn existing_clear_site_data_header(ctx: &Context) -> Option<String> {
-    let response_headers: &ResponseHeaders = ctx.get_response().get_headers();
+/// - `Option<&'a ArcAnySendSync>` - Stored attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Stores a matched [`MatchedClearDecision`] in `ctx`, reusing any unique keep-alive `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `MatchedClearDecision` - Matched rule decision to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_matched_decision_slot(ctx: &mut Context, decision: MatchedClearDecision) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_MATCHED_MAP_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_MATCHED_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<MatchedClearDecision>()
+        {
+            *existing = decision;
+            return;
+        }
+        *slot = Arc::new(decision);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_MATCHED_MAP_KEY.to_owned(), Arc::new(decision));
+}
+
+/// Borrows any existing `Clear-Site-Data` response header value without allocating.
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing response header map.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Borrowed existing response `Clear-Site-Data` value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn existing_clear_site_data_header_ref(
+    response_headers: &ResponseHeaders,
+) -> Option<&str> {
     if response_headers.is_empty() {
         return None;
     }
-    if let Some(values) = response_headers.get(HEADER_CLEAR_SITE_DATA) {
-        return values.back().cloned();
-    }
-    for (key, values) in response_headers {
+    for (key, values) in response_headers.iter() {
         if key.len() == HEADER_CLEAR_SITE_DATA.len()
             && key.eq_ignore_ascii_case(HEADER_CLEAR_SITE_DATA)
         {
-            return values.back().cloned();
+            return values.back().map(String::as_str);
         }
     }
     None
+}
+
+/// Sets `Clear-Site-Data` on `response`, fast-pathing empty headers and reusing existing slots in place.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Canonical `Clear-Site-Data` value to emit.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_clear_site_data_header_in_place(response: &mut Response, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_CLEAR_SITE_DATA.to_owned(), deque);
+        return;
+    }
+    if let Some(vals) = headers.get_mut(HEADER_CLEAR_SITE_DATA)
+        && let Some(first) = vals.front_mut()
+    {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+        return;
+    }
+    let _: &mut Response = response.set_header(HEADER_CLEAR_SITE_DATA, value);
 }
 
 /// Merges two W3C `Clear-Site-Data` header values into a deduplicated canonical string using a 512-byte stack fast path.
