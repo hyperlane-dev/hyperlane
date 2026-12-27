@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-response-mask"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead SIMD PII, PCI-DSS, and secret response body and header redaction middleware plugin for Hyperlane combining 16-byte ARM64 NEON, x86_64 SSE2/SSSE3, and 64-bit SWAR trigger prefiltering, exact Luhn-verified credit card PAN masking, SSN masking, email local-part redaction, JWT bearer token scrubbing, sensitive JSON key-value redaction with 256-bit first-byte and length prefilters, response header redaction or stripping, MIME and compression gating, max_scan_bytes DoS caps, segment-bounded path exclusions, monitor_only audit mode, keep-alive summary slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "pii", "redaction", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

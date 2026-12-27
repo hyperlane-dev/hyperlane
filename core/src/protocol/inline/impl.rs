@@ -514,6 +514,107 @@ impl<'a> InlineRequestFuture<'a> {
             ))
     }
 
+    /// Marks the pipeline complete after a hook rejection and computes keep-alive eligibility.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether keep-alive remains enabled for the connection.
+    #[cold]
+    #[inline(never)]
+    fn reject_and_finish_keep_alive(&mut self) -> bool {
+        let Self {
+            phase,
+            stream,
+            ctx,
+            check_keep_alive,
+            keep_alive,
+            ..
+        } = self;
+        *phase = InlinePipelinePhase::Done;
+        let stream_ref: &Stream = unsafe { stream.as_ref() };
+        let ctx_ref: &Context = unsafe { ctx.as_ref() };
+        Self::finish_keep_alive(stream_ref, ctx_ref, *check_keep_alive, *keep_alive)
+    }
+
+    /// Outlined resume path for a suspended in-place inline hook future.
+    ///
+    /// # Arguments
+    ///
+    /// - `InlinePollFn` - Poll function pointer for the pinned inline future.
+    /// - `unsafe fn(*mut u8)` - Drop function pointer for the pinned inline future.
+    /// - `&mut task::Context<'_>` - Current task waker context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Poll<bool>>` - `None` to advance to the next hook, or `Some(Poll)` to suspend or finish.
+    #[cold]
+    #[inline(never)]
+    fn poll_pending_inline(
+        &mut self,
+        poll_entry: InlinePollFn,
+        drop_entry: unsafe fn(*mut u8),
+        cx: &mut task::Context<'_>,
+    ) -> Option<Poll<bool>> {
+        let rejected: bool = {
+            let Self { state, storage, .. } = self;
+            let ptr: *mut u8 = storage.as_mut_bytes_ptr();
+            // SAFETY: `storage` holds the pinned active hook future.
+            match unsafe { poll_entry(ptr, cx) } {
+                Poll::Ready(status) => {
+                    *state = InlinePollState::Uninit;
+                    // SAFETY: Completed future is dropped once before advancing.
+                    unsafe {
+                        drop_entry(ptr);
+                    }
+                    status.is_reject()
+                }
+                Poll::Pending => return Some(Poll::Pending),
+            }
+        };
+        if rejected {
+            return Some(Poll::Ready(self.reject_and_finish_keep_alive()));
+        }
+        None
+    }
+
+    /// Outlined dispatch path for dynamic boxed [`ServerHookHandler`] hooks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&ServerHookHandler` - Dynamic closure handler to invoke.
+    /// - `&mut task::Context<'_>` - Current task waker context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Poll<bool>>` - `None` to advance immediately, or `Some(Poll)` to suspend or finish.
+    #[cold]
+    #[inline(never)]
+    fn dispatch_dynamic_hook(
+        &mut self,
+        handler: &ServerHookHandler,
+        cx: &mut task::Context<'_>,
+    ) -> Option<Poll<bool>> {
+        let rejected: bool = {
+            let Self {
+                stream, ctx, state, ..
+            } = self;
+            let stream_mut: &mut Stream = unsafe { stream.as_mut() };
+            let ctx_mut: &mut Context = unsafe { ctx.as_mut() };
+            let mut future: FutureBox<Status> = handler(stream_mut, ctx_mut);
+            match future.as_mut().poll(cx) {
+                Poll::Ready(status) => status.is_reject(),
+                Poll::Pending => {
+                    *state = InlinePollState::Boxed(future);
+                    return Some(Poll::Pending);
+                }
+            }
+        };
+        if rejected {
+            return Some(Poll::Ready(self.reject_and_finish_keep_alive()));
+        }
+        None
+    }
+
     /// Starts and polls one compiled hook, returning `Some(poll)` when the pipeline suspends or terminates.
     ///
     /// # Arguments
@@ -531,72 +632,38 @@ impl<'a> InlineRequestFuture<'a> {
         hook: &CompiledHook,
         cx: &mut task::Context<'_>,
     ) -> Option<Poll<bool>> {
-        let Self {
-            stream,
-            ctx,
-            phase,
-            state,
-            storage,
-            check_keep_alive,
-            keep_alive,
-            ..
-        } = self;
         match hook {
             CompiledHook::Inline { start, .. } => {
-                let stream_addr: usize = stream.addr();
-                let ctx_addr: usize = ctx.addr();
-                let slot: *mut u8 = storage.as_mut_bytes_ptr();
-                let slot_len: usize = InlineStorage::<INLINE_FUTURE_WORDS>::capacity_bytes();
-                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                    InlineStartOutcome::Ready(status) => {
-                        if status.is_reject() {
-                            *phase = InlinePipelinePhase::Done;
-                            let stream_ref: &Stream = unsafe { stream.as_ref() };
-                            let ctx_ref: &Context = unsafe { ctx.as_ref() };
-                            return Some(Poll::Ready(Self::finish_keep_alive(
-                                stream_ref,
-                                ctx_ref,
-                                *check_keep_alive,
-                                *keep_alive,
-                            )));
+                let rejected: bool = {
+                    let Self {
+                        stream,
+                        ctx,
+                        state,
+                        storage,
+                        ..
+                    } = self;
+                    let stream_addr: usize = stream.addr();
+                    let ctx_addr: usize = ctx.addr();
+                    let slot: *mut u8 = storage.as_mut_bytes_ptr();
+                    let slot_len: usize = InlineStorage::<INLINE_FUTURE_WORDS>::capacity_bytes();
+                    match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                        InlineStartOutcome::Ready(status) => status.is_reject(),
+                        InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                            *state = InlinePollState::Inline { poll_fn, drop_fn };
+                            return Some(Poll::Pending);
                         }
-                        None
-                    }
-                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                        *state = InlinePollState::Inline { poll_fn, drop_fn };
-                        Some(Poll::Pending)
-                    }
-                    InlineStartOutcome::PendingBoxed(future) => {
-                        *state = InlinePollState::Boxed(future);
-                        Some(Poll::Pending)
-                    }
-                }
-            }
-            CompiledHook::Dynamic(handler) => {
-                let stream_mut: &mut Stream = unsafe { stream.as_mut() };
-                let ctx_mut: &mut Context = unsafe { ctx.as_mut() };
-                let mut future: FutureBox<Status> = handler(stream_mut, ctx_mut);
-                match future.as_mut().poll(cx) {
-                    Poll::Ready(status) => {
-                        if status.is_reject() {
-                            *phase = InlinePipelinePhase::Done;
-                            let stream_ref: &Stream = unsafe { stream.as_ref() };
-                            let ctx_ref: &Context = unsafe { ctx.as_ref() };
-                            return Some(Poll::Ready(Self::finish_keep_alive(
-                                stream_ref,
-                                ctx_ref,
-                                *check_keep_alive,
-                                *keep_alive,
-                            )));
+                        InlineStartOutcome::PendingBoxed(future) => {
+                            *state = InlinePollState::Boxed(future);
+                            return Some(Poll::Pending);
                         }
-                        None
                     }
-                    Poll::Pending => {
-                        *state = InlinePollState::Boxed(future);
-                        Some(Poll::Pending)
-                    }
+                };
+                if rejected {
+                    return Some(Poll::Ready(self.reject_and_finish_keep_alive()));
                 }
+                None
             }
+            CompiledHook::Dynamic(handler) => self.dispatch_dynamic_hook(handler, cx),
         }
     }
 }
@@ -637,64 +704,29 @@ impl Future for InlineRequestFuture<'_> {
         // SAFETY: `storage` is never moved once initialized; field projections preserve pinning.
         let this: &mut Self = unsafe { self.get_unchecked_mut() };
         let pipeline: &CompiledPipeline = {
-            let Self {
-                pipeline,
-                stream,
-                ctx,
-                phase,
-                keep_alive,
-                check_keep_alive,
-                state,
-                storage,
-                ..
-            } = this;
-            match state {
-                InlinePollState::Inline { poll_fn, drop_fn } => {
-                    let poll_entry: InlinePollFn = *poll_fn;
-                    let drop_entry: unsafe fn(*mut u8) = *drop_fn;
-                    let ptr: *mut u8 = storage.as_mut_bytes_ptr();
-                    // SAFETY: `storage` holds the pinned active hook future.
-                    match unsafe { poll_entry(ptr, cx) } {
+            let pending_inline: Option<PendingInlineEntry> = {
+                let Self { state, .. } = this;
+                match state {
+                    InlinePollState::Uninit => None,
+                    InlinePollState::Inline { poll_fn, drop_fn } => Some((*poll_fn, *drop_fn)),
+                    InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
                         Poll::Ready(status) => {
                             *state = InlinePollState::Uninit;
-                            // SAFETY: Completed future is dropped once before advancing.
-                            unsafe {
-                                drop_entry(ptr);
-                            }
                             if status.is_reject() {
-                                *phase = InlinePipelinePhase::Done;
-                                let stream_ref: &Stream = unsafe { stream.as_ref() };
-                                let ctx_ref: &Context = unsafe { ctx.as_ref() };
-                                return Poll::Ready(Self::finish_keep_alive(
-                                    stream_ref,
-                                    ctx_ref,
-                                    *check_keep_alive,
-                                    *keep_alive,
-                                ));
+                                return Poll::Ready(this.reject_and_finish_keep_alive());
                             }
+                            None
                         }
                         Poll::Pending => return Poll::Pending,
-                    }
+                    },
                 }
-                InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
-                    Poll::Ready(status) => {
-                        *state = InlinePollState::Uninit;
-                        if status.is_reject() {
-                            *phase = InlinePipelinePhase::Done;
-                            let stream_ref: &Stream = unsafe { stream.as_ref() };
-                            let ctx_ref: &Context = unsafe { ctx.as_ref() };
-                            return Poll::Ready(Self::finish_keep_alive(
-                                stream_ref,
-                                ctx_ref,
-                                *check_keep_alive,
-                                *keep_alive,
-                            ));
-                        }
-                    }
-                    Poll::Pending => return Poll::Pending,
-                },
-                InlinePollState::Uninit => {}
+            };
+            if let Some((poll_entry, drop_entry)) = pending_inline
+                && let Some(result) = this.poll_pending_inline(poll_entry, drop_entry, cx)
+            {
+                return result;
             }
+            let Self { pipeline, .. } = this;
             pipeline
         };
         loop {

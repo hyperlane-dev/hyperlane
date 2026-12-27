@@ -3,6 +3,9 @@ use super::*;
 /// Function pointer that polls a type-erased inline hook state stored in an inline slot.
 pub(crate) type InlinePollFn = unsafe fn(*mut u8, &mut task::Context<'_>) -> Poll<Status>;
 
+/// Function-pointer pair resuming and dropping an active suspended inline hook future.
+pub(crate) type PendingInlineEntry = (InlinePollFn, unsafe fn(*mut u8));
+
 /// Factory function that constructs and performs the first poll of a type-erased inline hook future.
 pub(crate) type InlineStartFn =
     fn(usize, usize, *mut u8, usize, &mut task::Context<'_>) -> InlineStartOutcome;
