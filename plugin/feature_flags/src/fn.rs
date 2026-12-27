@@ -11,7 +11,114 @@ pub(crate) fn current_feature_flags_stripe() -> usize {
     FEATURE_FLAGS_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Computes `XxHash3_64` over `prefix || subject` using a 128-byte stack buffer for single-shot hashing.
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Checks whether `subject` belongs to a small linear slice or hash set without unnecessary hashing.
+///
+/// # Arguments
+///
+/// - `&[Box<str>]` - Small linear subject slice.
+/// - `&HashSetXxHash3_64<String>` - Overflow hash set.
+/// - `&str` - Candidate subject key.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `subject` is present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn subject_list_contains(
+    small: &[Box<str>],
+    set: &HashSetXxHash3_64<String>,
+    subject: &str,
+) -> bool {
+    if !small.is_empty() {
+        let sb: &[u8] = subject.as_bytes();
+        let slen: usize = sb.len();
+        for item in small {
+            let ib: &[u8] = item.as_bytes();
+            if ib.len() == slen && ib == sb {
+                return true;
+            }
+        }
+        return false;
+    }
+    !set.is_empty() && set.contains(subject)
+}
+
+/// Computes `XxHash3_64` directly over `prefix || subject` without an intermediate stack copy.
 ///
 /// # Arguments
 ///
@@ -24,25 +131,9 @@ pub(crate) fn current_feature_flags_stripe() -> usize {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn hash_prefix_and_subject(prefix: &[u8], subject: &str) -> u64 {
-    let subj: &[u8] = subject.as_bytes();
-    let total: usize = prefix.len() + subj.len();
-    if total <= STACK_HASH_BUF_CAP {
-        let mut stack: [MaybeUninit<u8>; STACK_HASH_BUF_CAP] =
-            [const { MaybeUninit::uninit() }; STACK_HASH_BUF_CAP];
-        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-        // SAFETY: `total <= STACK_HASH_BUF_CAP` guarantees non-overlapping in-bounds writes.
-        unsafe {
-            copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
-            copy_nonoverlapping(subj.as_ptr(), dst.add(prefix.len()), subj.len());
-            let slice_bytes: &[u8] = slice::from_raw_parts(dst, total);
-            let mut hasher: XxHash3_64 = XxHash3_64::default();
-            hasher.write(slice_bytes);
-            return hasher.finish();
-        }
-    }
     let mut hasher: XxHash3_64 = XxHash3_64::default();
     hasher.write(prefix);
-    hasher.write(subj);
+    hasher.write(subject.as_bytes());
     hasher.finish()
 }
 
@@ -286,14 +377,40 @@ pub(crate) fn build_prebuilt_gate_wires(
 ///
 /// - `CompiledFlag` - Compiled read-optimized flag.
 pub(crate) fn compile_flag(def: &FlagDefinition) -> CompiledFlag {
-    let mut allowlist: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
-    for item in def.get_allowlist() {
-        let _: bool = allowlist.insert(item.clone());
-    }
-    let mut blocklist: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
-    for item in def.get_blocklist() {
-        let _: bool = blocklist.insert(item.clone());
-    }
+    let (allowlist_small, allowlist): (Box<[Box<str>]>, HashSetXxHash3_64<String>) =
+        if def.get_allowlist().len() <= SUBJECT_LIST_SMALL_MAX {
+            let small: Box<[Box<str>]> = def
+                .get_allowlist()
+                .iter()
+                .map(|s: &String| Box::from(s.as_str()))
+                .collect::<Vec<Box<str>>>()
+                .into_boxed_slice();
+            (small, HashSetXxHash3_64Factory::hash_set_xx_hash3_64())
+        } else {
+            let mut set: HashSetXxHash3_64<String> =
+                HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+            for item in def.get_allowlist() {
+                let _: bool = set.insert(item.clone());
+            }
+            (Box::new([]), set)
+        };
+    let (blocklist_small, blocklist): (Box<[Box<str>]>, HashSetXxHash3_64<String>) =
+        if def.get_blocklist().len() <= SUBJECT_LIST_SMALL_MAX {
+            let small: Box<[Box<str>]> = def
+                .get_blocklist()
+                .iter()
+                .map(|s: &String| Box::from(s.as_str()))
+                .collect::<Vec<Box<str>>>()
+                .into_boxed_slice();
+            (small, HashSetXxHash3_64Factory::hash_set_xx_hash3_64())
+        } else {
+            let mut set: HashSetXxHash3_64<String> =
+                HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+            for item in def.get_blocklist() {
+                let _: bool = set.insert(item.clone());
+            }
+            (Box::new([]), set)
+        };
     let rules: Box<[CompiledRule]> = def
         .get_rules()
         .iter()
@@ -344,7 +461,9 @@ pub(crate) fn compile_flag(def: &FlagDefinition) -> CompiledFlag {
         enabled: def.get_enabled(),
         kill_switch: def.get_kill_switch(),
         rollout_bps: def.get_rollout_bps().min(ROLLOUT_BASIS_POINTS),
+        allowlist_small,
         allowlist,
+        blocklist_small,
         blocklist,
         rules,
         variant_thresholds: variant_thresholds.into_boxed_slice(),
@@ -398,6 +517,18 @@ pub(crate) fn compile_snapshot(config: FeatureFlagsConfig, generation: u64) -> F
         })
         .collect::<Vec<CompiledGate>>()
         .into_boxed_slice();
+    let mut gate_first_mask: u64 = 0;
+    let mut has_root_gate: bool = false;
+    let mut min_gate_prefix_len: usize = usize::MAX;
+    for gate in gates.iter() {
+        let pb: &[u8] = gate.path_prefix.as_bytes();
+        min_gate_prefix_len = min_gate_prefix_len.min(pb.len());
+        if pb.len() == 1 {
+            has_root_gate = true;
+        } else {
+            gate_first_mask |= mask64_bit(pb[1]);
+        }
+    }
     FlagSnapshot {
         subject_header_lower: config.get_subject_header().to_ascii_lowercase(),
         subject_cookie: config.subject_cookie.clone(),
@@ -409,6 +540,9 @@ pub(crate) fn compile_snapshot(config: FeatureFlagsConfig, generation: u64) -> F
         flag_index,
         ordered: ordered_vec.into_boxed_slice(),
         gates,
+        gate_first_mask,
+        has_root_gate,
+        min_gate_prefix_len,
     }
 }
 
@@ -508,9 +642,7 @@ pub(crate) fn format_response_header(evaluations: &FeatureFlagEvaluations) -> St
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_gate_rejection_index(ctx: &mut Context, gate_index: usize) {
-    if let Some(existing) = ctx
-        .get_attributes()
-        .get(ATTR_FEATURE_FLAGS_GATE_PENDING)
+    if let Some(existing) = find_attr_ref(ctx.get_attributes(), ATTR_FEATURE_FLAGS_GATE_PENDING)
         .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<PendingGateRejectionSlot>())
     {
         existing.gate_index.store(gate_index, Ordering::Relaxed);
@@ -536,10 +668,9 @@ pub(crate) fn store_gate_rejection_index(ctx: &mut Context, gate_index: usize) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_gate_rejection_index(ctx: &Context) -> Option<usize> {
-    let slot: &PendingGateRejectionSlot = ctx
-        .get_attributes()
-        .get(ATTR_FEATURE_FLAGS_GATE_PENDING)
-        .and_then(|entry: &ArcAnySendSync| entry.downcast_ref::<PendingGateRejectionSlot>())?;
+    let slot: &PendingGateRejectionSlot =
+        find_attr_ref(ctx.get_attributes(), ATTR_FEATURE_FLAGS_GATE_PENDING)
+            .and_then(|entry: &ArcAnySendSync| entry.downcast_ref::<PendingGateRejectionSlot>())?;
     let idx: usize = slot.gate_index.swap(usize::MAX, Ordering::Relaxed);
     (idx != usize::MAX).then_some(idx)
 }

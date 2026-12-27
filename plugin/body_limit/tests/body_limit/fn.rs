@@ -327,3 +327,98 @@ fn test_body_limit_wave10_fast_paths_and_slot_reuse() {
         BodyLimitDecision::Allow { limit_bytes: 10 }
     ));
 }
+
+#[test]
+fn test_body_limit_wave20_full_coverage() {
+    assert_eq!(trim_ascii_fast(b""), b"");
+    assert_eq!(trim_ascii_fast(b" abc "), b"abc");
+    assert_eq!(trim_ascii_fast(b"abc "), b"abc");
+    assert_eq!(trim_ascii_fast(b"abc"), b"abc");
+    assert_eq!(find_semi_simd(b"0123456789abcde;tail"), Some(15));
+    assert_eq!(find_semi_simd(b"0123456789abcdef01;tail"), Some(18));
+    assert_eq!(find_semi_simd(b"0123456789abcdef0123456789abcdef"), None);
+    assert_eq!(find_semi_simd(b"short;x"), Some(5));
+    assert_eq!(find_semi_simd(b"short"), None);
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> = big_hdrs.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["application/json; charset=utf-8".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_hdrs.insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["100".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> =
+        big_hdrs.insert("x-extra".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        scan_ct_and_cl(&big_hdrs, true),
+        (Some("application/json; charset=utf-8"), Some("100"))
+    );
+    assert_eq!(
+        scan_ct_and_cl(&big_hdrs, false),
+        (Some("application/json; charset=utf-8"), None)
+    );
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> =
+        small_hdrs.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(scan_ct_and_cl(&small_hdrs, false), (None, None));
+    assert_eq!(scan_ct_and_cl(&small_hdrs, true), (None, None));
+    assert_eq!(
+        scan_ct_and_cl(&RequestHeaders::default(), true),
+        (None, None)
+    );
+    let mime_no_cl_plugin: BodyLimitPlugin = BodyLimitPlugin::new({
+        let mut cfg: BodyLimitConfig = BodyLimitConfig::default()
+            .with_default_max_bytes(1024)
+            .with_mime_limit("application/json", 64);
+        cfg.set_check_content_length(false);
+        cfg
+    });
+    let mut req_mime_nocl: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_mime_nocl.get_mut_headers().insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["application/json".to_owned()]),
+    );
+    assert!(matches!(
+        mime_no_cl_plugin.evaluate(&req_mime_nocl),
+        BodyLimitDecision::Allow { limit_bytes: 64 }
+    ));
+    let pref_only: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_default_max_bytes(1024)
+            .with_prefix_limit("/upload", 4096),
+    );
+    let mut req_non_pref: Request = Request::default();
+    req_non_pref.set_path("/other".to_owned());
+    assert_eq!(pref_only.effective_limit(&req_non_pref), 1024);
+    let plain_plugin: BodyLimitPlugin = BodyLimitPlugin::new(BodyLimitConfig::default());
+    assert_eq!(
+        plain_plugin.effective_limit(&req_non_pref),
+        DEFAULT_MAX_BODY_BYTES
+    );
+    let mut req_pref: Request = Request::default();
+    req_pref.set_path("/upload/a".to_owned());
+    assert_eq!(pref_only.effective_limit(&req_pref), 4096);
+    assert!(matches!(
+        pref_only.evaluate(&req_non_pref),
+        BodyLimitDecision::Allow { limit_bytes: 1024 }
+    ));
+    let mut large_ctx: Context = Context::default();
+    for idx in 0usize..24usize {
+        large_ctx.set_attribute(format!("k{idx}"), idx);
+    }
+    assert!(!take_body_limit_reject(&large_ctx));
+    stash_body_limit_reject(&mut large_ctx);
+    stash_body_limit_reject(&mut large_ctx);
+    assert!(take_body_limit_reject(&large_ctx));
+    assert!(!take_body_limit_reject(&large_ctx));
+    let mut small_ctx: Context = Context::default();
+    small_ctx.set_attribute("other", 1u8);
+    assert!(!take_body_limit_reject(&small_ctx));
+    let _: Option<ArcAnySendSync> = small_ctx
+        .get_mut_attributes()
+        .insert(ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(!take_body_limit_reject(&small_ctx));
+    stash_body_limit_reject(&mut small_ctx);
+    assert!(take_body_limit_reject(&small_ctx));
+}

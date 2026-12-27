@@ -136,6 +136,9 @@ pub(crate) const EXEMPT_SET_THRESHOLD: usize = 8;
 /// Maximum ASN list length scanned linearly before upgrading to an `XxHash3_64` hash set.
 pub(crate) const ASN_SMALL_THRESHOLD: usize = 8;
 
+/// Maximum sorted interval bucket length scanned linearly before switching to binary search.
+pub(crate) const LINEAR_BUCKET_THRESHOLD: usize = 8;
+
 /// Maximum map capacity eligible for zero-hash linear scan fast paths.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 

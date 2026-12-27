@@ -181,15 +181,85 @@ pub(crate) fn dfa_class_to_flag(code: u8) -> u32 {
     }
 }
 
-/// Reports whether the running `x86_64` CPU supports SSSE3 (`pshufb`) instructions.
+/// Reports whether the running `x86_64` CPU supports SSSE3 (`pshufb`) instructions via `CPUID`.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when SSSE3 is available at runtime.
+/// - `bool` - `true` when SSSE3 (`ECX` bit 9) is available at runtime.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_x86_ssse3() -> bool {
-    is_x86_feature_detected!("ssse3")
+    // SAFETY: `CPUID` leaf 1 is universally supported on all `x86_64` CPUs.
+    let ecx: u32 = __cpuid(1).ecx;
+    (ecx & (1u32 << 9)) != 0
+}
+
+/// Maps printable ASCII bytes (`0x20..=0x7F`) into a case-folded 64-entry Teddy LUT index (`0..=63`).
+///
+/// # Arguments
+///
+/// - `u8` - Printable ASCII byte (`0x20..=0x7F`).
+///
+/// # Returns
+///
+/// - `usize` - Case-folded index in `0..64`.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn teddy_fold_ascii_idx(byte: u8) -> usize {
+    let v: u8 = byte.wrapping_sub(0x20);
+    if v >= 0x40 {
+        usize::from(v - 0x20)
+    } else {
+        usize::from(v)
+    }
+}
+
+/// Folds 16 raw bytes into case-folded `0..=63` Teddy LUT indices (non-printable bytes stay `>= 64`).
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Raw 16-byte input vector.
+/// - `uint8x16_t` - Broadcast `0x20` vector.
+/// - `uint8x16_t` - Broadcast `0x40` vector.
+///
+/// # Returns
+///
+/// - `uint8x16_t` - Vector of indices ready for `vqtbl4q_u8`.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn neon_fold_ascii(
+    chunk: uint8x16_t,
+    v20: uint8x16_t,
+    v40: uint8x16_t,
+) -> uint8x16_t {
+    unsafe {
+        let v: uint8x16_t = vsubq_u8(chunk, v20);
+        let in_lower: uint8x16_t = vcltq_u8(vsubq_u8(v, v40), v20);
+        vsubq_u8(v, vandq_u8(in_lower, v20))
+    }
+}
+
+/// Sets a bucket bit in `lo`/`hi` 16-byte SSSE3 nibble tables for both ASCII cases of `byte`.
+///
+/// # Arguments
+///
+/// - `&mut [u8; 16]` - Low-nibble table.
+/// - `&mut [u8; 16]` - High-nibble table.
+/// - `u8` - Pattern byte.
+/// - `u8` - Single-bit bucket mask.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_teddy_nibble_ci(lo_tbl: &mut [u8; 16], hi_tbl: &mut [u8; 16], byte: u8, bit: u8) {
+    let lower: u8 = byte.to_ascii_lowercase();
+    let upper: u8 = byte.to_ascii_uppercase();
+    lo_tbl[usize::from(lower & 0x0F)] |= bit;
+    hi_tbl[usize::from(lower >> 4)] |= bit;
+    lo_tbl[usize::from(upper & 0x0F)] |= bit;
+    hi_tbl[usize::from(upper >> 4)] |= bit;
 }
 
 /// Compiles case-insensitive `(pattern, dfa_class)` pairs into an alphabet-compressed flat-table Aho-Corasick DFA.
@@ -325,11 +395,98 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
             }
         }
     }
+    let mut use_teddy3: bool = true;
+    for (pat, _) in patterns {
+        let pb: &[u8] = pat.as_bytes();
+        if pb.len() < 3 || !pb[..3].iter().all(|b: &u8| (*b).wrapping_sub(0x20) < 0x60) {
+            use_teddy3 = false;
+            break;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    let (teddy_t0, teddy_t1, teddy_t2): ([u8; 64], [u8; 64], [u8; 64]) = {
+        let mut t0: [u8; 64] = [0u8; 64];
+        let mut t1: [u8; 64] = [0u8; 64];
+        let mut t2: [u8; 64] = [0u8; 64];
+        if use_teddy3 {
+            let mut bucket: usize = 0;
+            for (pat, _) in patterns {
+                let pb: &[u8] = pat.as_bytes();
+                let bit: u8 = 1u8 << (bucket & 7);
+                t0[teddy_fold_ascii_idx(pb[0])] |= bit;
+                t1[teddy_fold_ascii_idx(pb[1])] |= bit;
+                t2[teddy_fold_ascii_idx(pb[2])] |= bit;
+                bucket += 1;
+            }
+            for &(tok, _) in &hint_tokens {
+                let bit: u8 = 1u8 << (bucket & 7);
+                t0[teddy_fold_ascii_idx(tok[0])] |= bit;
+                t1[teddy_fold_ascii_idx(tok[1])] |= bit;
+                t2[teddy_fold_ascii_idx(tok[2])] |= bit;
+                bucket += 1;
+            }
+        }
+        (t0, t1, t2)
+    };
+    #[cfg(target_arch = "x86_64")]
+    let [
+        teddy_lo0,
+        teddy_hi0,
+        teddy_lo1,
+        teddy_hi1,
+        teddy_lo2,
+        teddy_hi2,
+    ]: [[u8; 16]; 6] = {
+        let mut lo0: [u8; 16] = [0u8; 16];
+        let mut hi0: [u8; 16] = [0u8; 16];
+        let mut lo1: [u8; 16] = [0u8; 16];
+        let mut hi1: [u8; 16] = [0u8; 16];
+        let mut lo2: [u8; 16] = [0u8; 16];
+        let mut hi2: [u8; 16] = [0u8; 16];
+        if use_teddy3 {
+            let mut bucket: usize = 0;
+            for (pat, _) in patterns {
+                let pb: &[u8] = pat.as_bytes();
+                let bit: u8 = 1u8 << (bucket & 7);
+                set_teddy_nibble_ci(&mut lo0, &mut hi0, pb[0], bit);
+                set_teddy_nibble_ci(&mut lo1, &mut hi1, pb[1], bit);
+                set_teddy_nibble_ci(&mut lo2, &mut hi2, pb[2], bit);
+                bucket += 1;
+            }
+            for &(tok, _) in &hint_tokens {
+                let bit: u8 = 1u8 << (bucket & 7);
+                set_teddy_nibble_ci(&mut lo0, &mut hi0, tok[0], bit);
+                set_teddy_nibble_ci(&mut lo1, &mut hi1, tok[1], bit);
+                set_teddy_nibble_ci(&mut lo2, &mut hi2, tok[2], bit);
+                bucket += 1;
+            }
+        }
+        [lo0, hi0, lo1, hi1, lo2, hi2]
+    };
     UaDfa {
         class_map,
         transitions: transitions.into_boxed_slice(),
         root_start_lo,
         root_start_hi,
+        use_teddy3,
+        #[cfg(target_arch = "aarch64")]
+        teddy_t0,
+        #[cfg(target_arch = "aarch64")]
+        teddy_t1,
+        #[cfg(target_arch = "aarch64")]
+        teddy_t2,
+        #[cfg(target_arch = "x86_64")]
+        teddy_lo0,
+        #[cfg(target_arch = "x86_64")]
+        teddy_hi0,
+        #[cfg(target_arch = "x86_64")]
+        teddy_lo1,
+        #[cfg(target_arch = "x86_64")]
+        teddy_hi1,
+        #[cfg(target_arch = "x86_64")]
+        teddy_lo2,
+        #[cfg(target_arch = "x86_64")]
+        teddy_hi2,
     }
 }
 
@@ -415,18 +572,32 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) ->
     false
 }
 
-/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+/// Sets the bit for `byte` inside a 256-bit prefilter mask.
 ///
 /// # Arguments
 ///
-/// - `u8` - Byte value to map.
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether the bit for `byte` is set inside a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit prefilter mask.
+/// - `u8` - Byte value to test.
 ///
 /// # Returns
 ///
-/// - `u64` - Single-bit 64-bit mask.
-#[inline(always)]
-pub(crate) fn mask64_bit(byte: u8) -> u64 {
-    1u64 << (byte & 63)
+/// - `bool` - `true` when the bit is set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_has(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
 }
 
 /// Looks up the first value of lowercase header `name` inside `headers` without allocating.
@@ -439,7 +610,8 @@ pub(crate) fn mask64_bit(byte: u8) -> u64 {
 /// # Returns
 ///
 /// - `Option<&'a str>` - First value slice, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn first_header_value<'a>(headers: &'a RequestHeaders, name: &str) -> Option<&'a str> {
     headers
         .get(name)
@@ -447,7 +619,7 @@ pub(crate) fn first_header_value<'a>(headers: &'a RequestHeaders, name: &str) ->
         .map(String::as_str)
 }
 
-/// Extracts all bot-detection and optional proxy headers using `XxHash3_64` direct lookups.
+/// Extracts all bot-detection and optional proxy headers in a single pass on small maps.
 ///
 /// # Arguments
 ///
@@ -465,6 +637,43 @@ pub(crate) fn scan_bot_headers<'a>(
 ) -> ScannedBotHeaders<'a> {
     let mut out: ScannedBotHeaders<'a> = ScannedBotHeaders::default();
     if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        out.scanned_sec_headers = true;
+        for (key, values) in headers.iter() {
+            let Some(first) = values.front() else {
+                continue;
+            };
+            match key.len() {
+                6 if key.as_str() == ACCEPT => {
+                    out.has_accept = true;
+                }
+                9 => {
+                    if key.as_str() == HEADER_SEC_CH_UA {
+                        out.has_sec_ch_ua = true;
+                    } else if need_proxy && key.as_str() == X_REAL_IP {
+                        out.x_real_ip = Some(first.as_str());
+                    }
+                }
+                10 if key.as_str() == USER_AGENT => {
+                    out.user_agent = Some(first.as_str());
+                }
+                14 if key.as_str() == HEADER_SEC_FETCH_MODE
+                    || key.as_str() == HEADER_SEC_FETCH_SITE =>
+                {
+                    out.has_sec_fetch = true;
+                }
+                15 => {
+                    if key.as_str() == ACCEPT_LANGUAGE {
+                        out.has_accept_language = true;
+                    } else if need_proxy && key.as_str() == X_FORWARDED_FOR {
+                        out.x_forwarded_for = Some(first.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
         return out;
     }
     out.user_agent = first_header_value(headers, USER_AGENT);
@@ -521,12 +730,21 @@ pub(crate) fn compute_header_anomalies_from_scan(
         let is_chrome_like: bool = (ua_hints & UA_HINT_CHROME_EDGE) != 0;
         let is_modern_browser: bool = is_chrome_like || (ua_hints & UA_HINT_FIREFOX) != 0;
         if is_modern_browser {
-            let has_sec_fetch: bool = first_header_value(headers, HEADER_SEC_FETCH_MODE).is_some()
-                || first_header_value(headers, HEADER_SEC_FETCH_SITE).is_some();
+            let has_sec_fetch: bool = if scanned.scanned_sec_headers {
+                scanned.has_sec_fetch
+            } else {
+                first_header_value(headers, HEADER_SEC_FETCH_MODE).is_some()
+                    || first_header_value(headers, HEADER_SEC_FETCH_SITE).is_some()
+            };
             if !has_sec_fetch {
                 mask |= ANOMALY_MISSING_SEC_FETCH;
             }
-            if is_chrome_like && first_header_value(headers, HEADER_SEC_CH_UA).is_none() {
+            let has_sec_ch_ua: bool = if scanned.scanned_sec_headers {
+                scanned.has_sec_ch_ua
+            } else {
+                first_header_value(headers, HEADER_SEC_CH_UA).is_some()
+            };
+            if is_chrome_like && !has_sec_ch_ua {
                 mask |= ANOMALY_MISSING_SEC_CH_UA;
             }
             if request.get_version().is_http1_0() {
@@ -767,7 +985,7 @@ pub(crate) fn format_score_stack(mut value: u16, buf: &mut [u8; 8]) -> &str {
     unsafe { from_utf8_unchecked(&buf[pos..]) }
 }
 
-/// Formats a `u16` anomaly bitmask as `0xNN` into a caller stack buffer without heap allocation.
+/// Formats a `u16` anomaly bitmask as `0xNNNN` into a caller stack buffer without heap allocation.
 ///
 /// # Arguments
 ///
@@ -777,7 +995,8 @@ pub(crate) fn format_score_stack(mut value: u16, buf: &mut [u8; 8]) -> &str {
 /// # Returns
 ///
 /// - `&str` - Borrowed `0xNNNN` lowercase hexadecimal ASCII slice.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_anomalies_stack(mask: u16, buf: &mut [u8; 6]) -> &str {
     buf[0] = HEX_PREFIX_BYTES[0];
     buf[1] = HEX_PREFIX_BYTES[1];

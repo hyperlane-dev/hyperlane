@@ -160,24 +160,35 @@ impl BodyLimitPlugin {
     ///
     /// - `Self` - Compiled body limit plugin.
     pub fn new(config: BodyLimitConfig) -> Self {
-        let mut prefix_rules: Vec<(String, usize)> = config
+        let mut prefix_rules: Vec<(Box<[u8]>, usize)> = config
             .get_prefix_limits()
             .iter()
-            .map(|r: &PrefixBodyLimit| (normalize_prefix(r.get_prefix()), r.get_max_bytes()))
+            .map(|r: &PrefixBodyLimit| {
+                (
+                    normalize_prefix(r.get_prefix())
+                        .into_bytes()
+                        .into_boxed_slice(),
+                    r.get_max_bytes(),
+                )
+            })
             .collect();
-        prefix_rules.sort_by_key(|a: &(String, usize)| Reverse(a.0.len()));
-        let mut mime_rules: Vec<(String, usize)> = config
+        prefix_rules.sort_by_key(|a: &(Box<[u8]>, usize)| Reverse(a.0.len()));
+        let mut mime_rules: Vec<(Box<[u8]>, usize)> = config
             .get_mime_limits()
             .iter()
             .filter(|r: &&MimeBodyLimit| !r.get_mime_prefix().trim().is_empty())
             .map(|r: &MimeBodyLimit| {
                 (
-                    r.get_mime_prefix().trim().to_ascii_lowercase(),
+                    r.get_mime_prefix()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .into_bytes()
+                        .into_boxed_slice(),
                     r.get_max_bytes(),
                 )
             })
             .collect();
-        mime_rules.sort_by_key(|a: &(String, usize)| Reverse(a.0.len()));
+        mime_rules.sort_by_key(|a: &(Box<[u8]>, usize)| Reverse(a.0.len()));
         let mut resp: Response = Response::default();
         resp.set_status_code(config.get_reject_status().code())
             .set_header(CONTENT_TYPE, config.get_reject_content_type())
@@ -189,8 +200,7 @@ impl BodyLimitPlugin {
         let mut prefix_first_mask: u64 = 0;
         let mut has_root_prefix: bool = false;
         let mut min_prefix_len: usize = usize::MAX;
-        for (prefix, _) in &prefix_rules {
-            let pb: &[u8] = prefix.as_bytes();
+        for (pb, _) in &prefix_rules {
             min_prefix_len = min_prefix_len.min(pb.len());
             if pb.len() == 1 {
                 has_root_prefix = true;
@@ -201,12 +211,11 @@ impl BodyLimitPlugin {
         let mut mime_first_mask: u64 = 0;
         let mut min_mime_len: usize = usize::MAX;
         let mut mime_rules_clean: bool = true;
-        for (mime, _) in &mime_rules {
-            let mb: &[u8] = mime.as_bytes();
+        for (mb, _) in &mime_rules {
             min_mime_len = min_mime_len.min(mb.len());
             if mb
                 .iter()
-                .any(|&b: &u8| b == b';' || b.is_ascii_whitespace())
+                .any(|&b: &u8| b == ASCII_SEMI || b.is_ascii_whitespace())
             {
                 mime_rules_clean = false;
             }
@@ -285,7 +294,8 @@ impl BodyLimitPlugin {
     /// # Returns
     ///
     /// - `Option<usize>` - Matched prefix limit in bytes, or `None`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn match_prefix_limit(&self, path: &str) -> Option<usize> {
         let Self {
             prefix_rules,
@@ -302,7 +312,7 @@ impl BodyLimitPlugin {
             return None;
         }
         for (prefix, limit) in prefix_rules.iter() {
-            if path_matches_prefix(path, prefix) {
+            if path_matches_prefix_bytes(pb, prefix) {
                 return Some(*limit);
             }
         }
@@ -318,7 +328,8 @@ impl BodyLimitPlugin {
     /// # Returns
     ///
     /// - `Option<usize>` - Matched MIME limit in bytes, or `None`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn match_mime_limit(&self, raw_ct: &str) -> Option<usize> {
         let Self {
             mime_rules,
@@ -328,16 +339,15 @@ impl BodyLimitPlugin {
             ..
         } = self;
         let mb: &[u8] = if *mime_rules_clean {
-            raw_ct.trim_ascii().as_bytes()
+            trim_ascii_fast(raw_ct.as_bytes())
         } else {
             extract_media_type_str(raw_ct)?.as_bytes()
         };
         if mb.len() < *min_mime_len || (*mime_first_mask & mask64_bit(mb[0])) == 0 {
             return None;
         }
-        for (mime_prefix, limit) in mime_rules.iter() {
-            let mpb: &[u8] = mime_prefix.as_bytes();
-            if mb.len() >= mpb.len() && mb[..mpb.len()].eq_ignore_ascii_case(mpb) {
+        for (mpb, limit) in mime_rules.iter() {
+            if mb.len() >= mpb.len() && eq_ignore_ascii_case_lower(&mb[..mpb.len()], mpb) {
                 return Some(*limit);
             }
         }
@@ -391,10 +401,27 @@ impl BodyLimitPlugin {
     #[inline(always)]
     pub fn evaluate(&self, request: &Request) -> BodyLimitDecision {
         let Self {
+            default_max_bytes,
             check_content_length,
+            has_overrides,
+            mime_rules,
             ..
         } = self;
-        let limit: usize = self.effective_limit(request);
+        let headers: &RequestHeaders = request.get_headers();
+        let (limit, cl_scanned, pre_cl): (usize, bool, Option<&str>) = if !*has_overrides {
+            (*default_max_bytes, false, None)
+        } else if let Some(pref_limit) = self.match_prefix_limit(request.get_path()) {
+            (pref_limit, false, None)
+        } else if !mime_rules.is_empty() {
+            let (raw_ct, raw_cl): (Option<&str>, Option<&str>) =
+                scan_ct_and_cl(headers, *check_content_length);
+            let resolved: usize = raw_ct
+                .and_then(|ct: &str| self.match_mime_limit(ct))
+                .unwrap_or(*default_max_bytes);
+            (resolved, true, raw_cl)
+        } else {
+            (*default_max_bytes, false, None)
+        };
         if limit == 0 {
             return BodyLimitDecision::Allow { limit_bytes: 0 };
         }
@@ -405,15 +432,21 @@ impl BodyLimitPlugin {
                 observed_bytes: body_len,
             };
         }
-        if *check_content_length
-            && let Some(raw_cl) = find_header_back(request.get_headers(), CONTENT_LENGTH)
-            && let Some(declared) = parse_content_length_str(raw_cl)
-            && declared > limit
-        {
-            return BodyLimitDecision::Reject {
-                limit_bytes: limit,
-                observed_bytes: declared,
+        if *check_content_length {
+            let raw_cl_opt: Option<&str> = if cl_scanned {
+                pre_cl
+            } else {
+                find_header_back(headers, CONTENT_LENGTH)
             };
+            if let Some(raw_cl) = raw_cl_opt
+                && let Some(declared) = parse_content_length_str(raw_cl)
+                && declared > limit
+            {
+                return BodyLimitDecision::Reject {
+                    limit_bytes: limit,
+                    observed_bytes: declared,
+                };
+            }
         }
         BodyLimitDecision::Allow { limit_bytes: limit }
     }
@@ -479,12 +512,7 @@ impl ServerHook for BodyLimitHook {
         let Some(plugin) = BodyLimitPlugin::get() else {
             return Status::Continue;
         };
-        if !ctx.get_attributes().is_empty()
-            && ctx
-                .get_mut_attributes()
-                .remove(ATTR_BODY_LIMIT_REJECT_MAP_KEY)
-                .is_some()
-        {
+        if take_body_limit_reject(ctx) {
             let _: Result<(), ResponseError> =
                 stream.try_send(plugin.get_prebuilt_reject_wire()).await;
             return Status::Reject;

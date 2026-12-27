@@ -966,3 +966,133 @@ fn test_bot_guard_simd_dfa_and_case_insensitive_edges() {
     let two_exempt_bot: BotGuardEngine = BotGuardEngine::compile(two_exempt_cfg).unwrap();
     assert!(!two_exempt_bot.inner.is_exempt("/h_other", &Method::Get));
 }
+
+#[test]
+fn test_bot_guard_wave20_full_coverage() {
+    let mut short_pat_cfg: BotGuardConfig = BotGuardConfig::default();
+    short_pat_cfg.set_enable_builtin_crawlers(false);
+    short_pat_cfg.set_enable_builtin_malicious(false);
+    short_pat_cfg.set_enable_builtin_headless(false);
+    short_pat_cfg.set_custom_deny_bots(vec!["zz".to_owned()]);
+    let short_eng: BotGuardEngine = BotGuardEngine::compile(short_pat_cfg).unwrap();
+    let (cat_clean, _): (BotCategory, u8) = short_eng
+        .inner
+        .ua_dfa
+        .classify_with_hints(b"abcdefghijklmnopqrstuvwx0123456789");
+    assert_eq!(cat_clean, BotCategory::Standard);
+    let (cat_hit, _): (BotCategory, u8) = short_eng
+        .inner
+        .ua_dfa
+        .classify_with_hints(b"abcdefghijklmnopzz0123456789");
+    assert_eq!(cat_hit, BotCategory::MaliciousBot);
+    let mut non_ascii_pat_cfg: BotGuardConfig = BotGuardConfig::default();
+    non_ascii_pat_cfg.set_custom_deny_bots(vec!["a\u{00e9}bc".to_owned()]);
+    let non_ascii_eng: BotGuardEngine = BotGuardEngine::compile(non_ascii_pat_cfg).unwrap();
+    let (cat_na, _): (BotCategory, u8) = non_ascii_eng
+        .inner
+        .ua_dfa
+        .classify_with_hints(b"clean-browser-agent-0123456789");
+    assert_eq!(cat_na, BotCategory::Standard);
+    let mut empty_val_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = empty_val_req
+        .get_mut_headers()
+        .insert("x-6chr".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = empty_val_req
+        .get_mut_headers()
+        .insert(ACCEPT.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = empty_val_req
+        .get_mut_headers()
+        .insert("x-9bytes!".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = empty_val_req
+        .get_mut_headers()
+        .insert("x-10bytes!".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = empty_val_req.get_mut_headers().insert(
+        "x-14bytes-name".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = empty_val_req.get_mut_headers().insert(
+        "x-15bytes-name!".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = empty_val_req
+        .get_mut_headers()
+        .insert(X_REAL_IP.to_owned(), VecDeque::from(["1.2.3.4".to_owned()]));
+    let _: Option<VecDeque<String>> = empty_val_req.get_mut_headers().insert(
+        X_FORWARDED_FOR.to_owned(),
+        VecDeque::from(["1.2.3.4".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = empty_val_req.get_mut_headers().insert(
+        HEADER_SEC_FETCH_SITE.to_owned(),
+        VecDeque::from(["same-origin".to_owned()]),
+    );
+    let scan_noproxy: ScannedBotHeaders<'_> = scan_bot_headers(empty_val_req.get_headers(), false);
+    assert!(scan_noproxy.has_sec_fetch);
+    assert!(scan_noproxy.x_real_ip.is_none());
+    assert!(scan_noproxy.x_forwarded_for.is_none());
+    let scan_proxy: ScannedBotHeaders<'_> = scan_bot_headers(empty_val_req.get_headers(), true);
+    assert_eq!(scan_proxy.x_real_ip, Some("1.2.3.4"));
+    assert_eq!(scan_proxy.x_forwarded_for, Some("1.2.3.4"));
+    let mut large_req: Request = Request::default();
+    for idx in 0usize..24usize {
+        let _: Option<VecDeque<String>> = large_req
+            .get_mut_headers()
+            .insert(format!("x-hdr-{idx}"), VecDeque::from(["1".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        USER_AGENT.to_owned(),
+        VecDeque::from(["Mozilla/5.0 Chrome/120.0".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = large_req
+        .get_mut_headers()
+        .insert(ACCEPT.to_owned(), VecDeque::from(["*/*".to_owned()]));
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        ACCEPT_LANGUAGE.to_owned(),
+        VecDeque::from(["en".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        X_FORWARDED_FOR.to_owned(),
+        VecDeque::from(["2.2.2.2".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = large_req
+        .get_mut_headers()
+        .insert(X_REAL_IP.to_owned(), VecDeque::from(["3.3.3.3".to_owned()]));
+    let scan_big_no: ScannedBotHeaders<'_> = scan_bot_headers(large_req.get_headers(), false);
+    assert!(!scan_big_no.scanned_sec_headers);
+    let an_missing: u16 = compute_header_anomalies_from_scan(
+        &large_req,
+        &scan_big_no,
+        256,
+        UA_HINT_MOZILLA5 | UA_HINT_CHROME_EDGE,
+    );
+    assert!((an_missing & ANOMALY_MISSING_SEC_FETCH) != 0);
+    assert!((an_missing & ANOMALY_MISSING_SEC_CH_UA) != 0);
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        HEADER_SEC_FETCH_SITE.to_owned(),
+        VecDeque::from(["none".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        HEADER_SEC_CH_UA.to_owned(),
+        VecDeque::from(["\"Chromium\"".to_owned()]),
+    );
+    let scan_big_yes: ScannedBotHeaders<'_> = scan_bot_headers(large_req.get_headers(), true);
+    assert_eq!(scan_big_yes.x_real_ip, Some("3.3.3.3"));
+    let an_present: u16 = compute_header_anomalies_from_scan(
+        &large_req,
+        &scan_big_yes,
+        256,
+        UA_HINT_MOZILLA5 | UA_HINT_CHROME_EDGE,
+    );
+    assert_eq!(an_present, ANOMALY_NONE);
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        HEADER_SEC_FETCH_MODE.to_owned(),
+        VecDeque::from(["navigate".to_owned()]),
+    );
+    let scan_big_mode: ScannedBotHeaders<'_> = scan_bot_headers(large_req.get_headers(), true);
+    let an_mode: u16 = compute_header_anomalies_from_scan(
+        &large_req,
+        &scan_big_mode,
+        256,
+        UA_HINT_MOZILLA5 | UA_HINT_CHROME_EDGE,
+    );
+    assert_eq!(an_mode, ANOMALY_NONE);
+}

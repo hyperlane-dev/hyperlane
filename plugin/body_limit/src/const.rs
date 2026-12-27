@@ -20,5 +20,11 @@ pub(crate) const ASCII_SLASH: u8 = b'/';
 /// ASCII digit zero byte (`0`).
 pub(crate) const ASCII_ZERO: u8 = b'0';
 
+/// ASCII space byte (`0x20`) used for fast trim boundary checks.
+pub(crate) const ASCII_SPACE: u8 = b' ';
+
+/// ASCII semicolon delimiter byte (`;`).
+pub(crate) const ASCII_SEMI: u8 = b';';
+
 /// Maximum map capacity eligible for zero-hash linear scan fast paths.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;

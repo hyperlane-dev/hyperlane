@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-replay-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path cryptographic anti-replay nonce and timestamp window middleware plugin for Hyperlane with SIMD/SWAR ASCII nonce validation, SWAR Unix timestamp parsing, 64-shard cache-line-aligned bounded replay tables with lazy TTL eviction, scoped WYHASH deduplication, 256-bit prefix prefilter masks, frozen HTTP/1.1 400/401/409 wire responses, keep-alive Context slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "replay", "nonce", "security", "hyperlane"]
+categories = ["authentication", "network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

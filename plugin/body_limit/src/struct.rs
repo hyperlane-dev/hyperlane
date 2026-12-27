@@ -42,6 +42,12 @@ pub struct BodyLimitConfig {
     pub(crate) reject_body: Vec<u8>,
 }
 
+/// Keep-alive reusable attribute slot tracking a pending synchronous `413` rejection.
+pub(crate) struct PendingBodyLimitReject {
+    /// Atomic flag set to `true` when `try_handle_sync` deferred a rejection to `handle`.
+    pub(crate) pending: AtomicBool,
+}
+
 /// Precompiled zero-allocation request body size guard backing [`BodyLimitHook`].
 #[derive(Clone, Debug)]
 pub struct BodyLimitPlugin {
@@ -64,9 +70,9 @@ pub struct BodyLimitPlugin {
     /// Minimum byte length among configured MIME rules (`usize::MAX` when empty).
     pub(crate) min_mime_len: usize,
     /// Normalized prefix rules sorted longest-prefix first.
-    pub(crate) prefix_rules: Box<[(String, usize)]>,
+    pub(crate) prefix_rules: Box<[(Box<[u8]>, usize)]>,
     /// Lowercased MIME prefix rules sorted longest-prefix first.
-    pub(crate) mime_rules: Box<[(String, usize)]>,
+    pub(crate) mime_rules: Box<[(Box<[u8]>, usize)]>,
     /// Pre-serialized `413 Payload Too Large` HTTP wire buffer.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
     /// Retained configuration.

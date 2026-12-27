@@ -667,3 +667,63 @@ async fn edge_cases_full_line_and_branch_coverage() {
         Status::Continue
     );
 }
+
+#[test]
+fn test_feature_flags_wave20_full_coverage() {
+    let mut allow_many: Vec<String> = Vec::new();
+    let mut block_many: Vec<String> = Vec::new();
+    for idx in 0usize..10usize {
+        allow_many.push(format!("allow-{idx}"));
+        block_many.push(format!("block-{idx}"));
+    }
+    let flag_def: FlagDefinition = FlagDefinition::new("big-list")
+        .with_enabled(true)
+        .with_allowlist(allow_many)
+        .with_blocklist(block_many);
+    let plugin: FeatureFlagsPlugin = FeatureFlagsPlugin::new(
+        FeatureFlagsConfig::default()
+            .with_flag(flag_def)
+            .with_gate(RouteFlagGate::new("/gated", "big-list")),
+    );
+    let mut req_allow: Request = Request::default();
+    req_allow.set_path("/gated/v1".to_owned());
+    let _: Option<VecDeque<String>> = req_allow.get_mut_headers().insert(
+        "x-user-id".to_owned(),
+        VecDeque::from(["allow-5".to_owned()]),
+    );
+    assert!(plugin.evaluate_flag("big-list", &req_allow).get_enabled());
+    let mut req_block: Request = Request::default();
+    req_block.set_path("/zzzzzz".to_owned());
+    let _: Option<VecDeque<String>> = req_block.get_mut_headers().insert(
+        "x-user-id".to_owned(),
+        VecDeque::from(["block-3".to_owned()]),
+    );
+    assert!(!plugin.evaluate_flag("big-list", &req_block).get_enabled());
+    let mut ctx_zzz: Context = Context::default();
+    ctx_zzz.set_request(req_block);
+    assert_eq!(
+        plugin.handle_request_sync(&mut ctx_zzz),
+        Some(Status::Continue)
+    );
+    assert!(FeatureFlagsPlugin::evaluations_from_context(&ctx_zzz).is_some());
+    let root_gate_plugin: FeatureFlagsPlugin = FeatureFlagsPlugin::new(
+        FeatureFlagsConfig::default()
+            .with_flag(FlagDefinition::new("root-flag").with_enabled(true))
+            .with_gate(RouteFlagGate::new("/", "root-flag")),
+    );
+    let mut ctx_root_gate: Context = Context::default();
+    ctx_root_gate.get_mut_request().set_path("/any".to_owned());
+    assert_eq!(
+        root_gate_plugin.handle_request_sync(&mut ctx_root_gate),
+        Some(Status::Continue)
+    );
+    let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::with_capacity(32);
+    let _: Option<ArcAnySendSync> = large_attrs.insert("k".to_owned(), Arc::new(1u8));
+    assert!(find_attr_ref(&large_attrs, "k").is_some());
+    assert!(find_attr_ref(&large_attrs, "miss").is_none());
+    assert!(find_attr_slot_mut(&mut large_attrs, "k").is_some());
+    assert!(find_attr_slot_mut(&mut large_attrs, "miss").is_none());
+    let mut empty_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    assert!(find_attr_ref(&empty_attrs, "k").is_none());
+    assert!(find_attr_slot_mut(&mut empty_attrs, "k").is_none());
+}

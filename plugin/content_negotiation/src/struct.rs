@@ -116,6 +116,42 @@ pub struct ContentNegotiationMetricsSnapshot {
     pub(crate) vary_injected_total: u64,
 }
 
+/// Borrowed per-dimension negotiation draft stored into a keep-alive [`NegotiationResult`] slot.
+#[derive(Clone, Copy)]
+pub(crate) struct NegotiationDraft<'a> {
+    /// Selected media type slice, if negotiated.
+    pub(crate) media_type: Option<&'a str>,
+    /// Selected media quality score (`0..=1000`).
+    pub(crate) media_quality: u16,
+    /// Selected BCP-47 language slice, if negotiated.
+    pub(crate) language: Option<&'a str>,
+    /// Selected language quality score (`0..=1000`).
+    pub(crate) language_quality: u16,
+    /// Selected encoding token slice, if negotiated.
+    pub(crate) encoding: Option<&'a str>,
+    /// Selected encoding quality score (`0..=1000`).
+    pub(crate) encoding_quality: u16,
+    /// Selected charset token slice, if negotiated.
+    pub(crate) charset: Option<&'a str>,
+    /// Selected charset quality score (`0..=1000`).
+    pub(crate) charset_quality: u16,
+    /// Whether fallback default was used.
+    pub(crate) used_fallback: bool,
+}
+
+/// Borrowed negotiation headers extracted in a single linear pass on small header maps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannedNegHeaders<'a> {
+    /// Borrowed last `Accept` header value, if present.
+    pub(crate) accept: Option<&'a str>,
+    /// Borrowed last `Accept-Language` header value, if present.
+    pub(crate) accept_language: Option<&'a str>,
+    /// Borrowed last `Accept-Encoding` header value, if present.
+    pub(crate) accept_encoding: Option<&'a str>,
+    /// Borrowed last `Accept-Charset` header value, if present.
+    pub(crate) accept_charset: Option<&'a str>,
+}
+
 /// Pre-parsed offered media type split into lowercase `type` and `subtype`.
 pub(crate) struct CompiledMediaOffer {
     /// Canonical normalized offer string returned to handlers.
@@ -124,6 +160,8 @@ pub(crate) struct CompiledMediaOffer {
     pub(crate) kind: String,
     /// Lowercase media subtype after `/`.
     pub(crate) subtype: String,
+    /// Precomputed byte offset of `/` inside `canonical`.
+    pub(crate) slash_pos: usize,
 }
 
 /// Pre-parsed offered token normalized to lowercase ASCII for fast matching.
@@ -144,6 +182,8 @@ pub(crate) struct CompiledProfile {
     pub(crate) languages: Vec<CompiledTokenOffer>,
     /// Pre-parsed content coding offers in server preference order.
     pub(crate) encodings: Vec<CompiledTokenOffer>,
+    /// Precomputed offer index of `"identity"` inside `encodings`, if present.
+    pub(crate) identity_offer_idx: Option<usize>,
     /// Pre-parsed charset offers in server preference order.
     pub(crate) charsets: Vec<CompiledTokenOffer>,
     /// Allowed HTTP method bitmask.
@@ -205,7 +245,17 @@ pub(crate) struct ContentNegotiationEngineInner {
     pub(crate) mode: NegotiationMode,
     /// Compiled profile table.
     pub(crate) profiles: Vec<CompiledProfile>,
-    /// `O(1)` exact-path lookup mapping normalized path -> profile index.
+    /// Whether any exact-path profile is configured.
+    pub(crate) has_exact: bool,
+    /// 256-bit first-byte prefilter mask over byte 1 of exact route paths.
+    pub(crate) exact_first_mask: [u64; 4],
+    /// Minimum byte length among exact route paths.
+    pub(crate) min_exact_len: usize,
+    /// Maximum byte length among exact route paths.
+    pub(crate) max_exact_len: usize,
+    /// Flat linear exact-path table when `exact_count <= EXACT_SMALL_MAX`.
+    pub(crate) exact_small: Box<[(Box<str>, usize)]>,
+    /// `O(1)` exact-path lookup mapping normalized path -> profile index when count exceeds [`EXACT_SMALL_MAX`].
     pub(crate) exact_map: HashMapXxHash3_64<String, usize>,
     /// Flat segment-bounded prefix trie arena (index 0 is root).
     pub(crate) prefix_nodes: Vec<PrefixTrieNode>,

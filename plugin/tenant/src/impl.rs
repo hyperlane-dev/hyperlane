@@ -220,6 +220,18 @@ impl TenantPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let mut exempt_first_mask: u64 = 0;
+        let mut has_root_exempt: bool = false;
+        let mut min_exempt_prefix_len: usize = usize::MAX;
+        for prefix in exempt_prefixes.iter() {
+            let pb: &[u8] = prefix.as_bytes();
+            min_exempt_prefix_len = min_exempt_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_exempt = true;
+            } else {
+                exempt_first_mask |= mask64_bit(pb[1]);
+            }
+        }
         let mut registry: HashMapXxHash3_64<String, TenantRecord> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]> =
@@ -258,6 +270,26 @@ impl TenantPlugin {
             }
             registry.insert(rec.get_id().clone(), rec.clone());
         }
+        let (tenants_small_ids, tenants_small_vals): (Box<[Box<str>]>, Box<[SmallTenantVal]>) =
+            if registry.len() <= TENANT_SMALL_MAX {
+                let mut ids: Vec<Box<str>> = Vec::with_capacity(registry.len());
+                let mut vals: Vec<SmallTenantVal> = Vec::with_capacity(registry.len());
+                for rec in config.get_tenants() {
+                    if let Some(latest) = registry.remove(rec.get_id()) {
+                        let id: &String = latest.get_id();
+                        let prebuilt: Option<[ArcAnySendSync; 4]> = prebuilt_contexts.remove(id);
+                        ids.push(Box::from(id.as_str()));
+                        vals.push(SmallTenantVal {
+                            status: latest.get_status(),
+                            plan: Box::from(latest.get_plan().as_str()),
+                            prebuilt,
+                        });
+                    }
+                }
+                (ids.into_boxed_slice(), vals.into_boxed_slice())
+            } else {
+                (Box::new([]), Box::new([]))
+            };
         let missing_wire: Vec<u8> =
             build_error_wire(HttpStatus::BadRequest, DEFAULT_MISSING_TENANT_BODY);
         let unknown_wire: Vec<u8> =
@@ -269,7 +301,12 @@ impl TenantPlugin {
             header_lower,
             dot_base_domain,
             normalized_path_prefix,
+            exempt_first_mask,
+            has_root_exempt,
+            min_exempt_prefix_len,
             exempt_prefixes,
+            tenants_small_ids,
+            tenants_small_vals,
             registry,
             prebuilt_contexts,
             resolver,
@@ -277,6 +314,23 @@ impl TenantPlugin {
             unknown_wire,
             suspended_wire,
         }
+    }
+
+    /// Installs the global [`TenantPlugin`] with an optional dynamic resolver once.
+    ///
+    /// # Arguments
+    ///
+    /// - `TenantConfig` - Tenant configuration.
+    /// - `Option<Arc<dyn TenantResolver>>` - Optional dynamic tenant resolver.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the global plugin.
+    fn init_inner(
+        config: TenantConfig,
+        resolver: Option<Arc<dyn TenantResolver>>,
+    ) -> &'static Self {
+        TENANT_PLUGIN.get_or_init(|| Self::new(config, resolver))
     }
 
     /// Initializes the global [`TenantPlugin`] singleton once.
@@ -289,7 +343,7 @@ impl TenantPlugin {
     ///
     /// - `&'static Self` - Reference to the global plugin.
     pub fn init(config: TenantConfig) -> &'static Self {
-        TENANT_PLUGIN.get_or_init(|| Self::new(config, None))
+        Self::init_inner(config, None)
     }
 
     /// Initializes the global [`TenantPlugin`] singleton with a custom [`TenantResolver`].
@@ -306,7 +360,7 @@ impl TenantPlugin {
         config: TenantConfig,
         resolver: Arc<dyn TenantResolver>,
     ) -> &'static Self {
-        TENANT_PLUGIN.get_or_init(|| Self::new(config, Some(resolver)))
+        Self::init_inner(config, Some(resolver))
     }
 
     /// Returns the initialized global [`TenantPlugin`], if configured.
@@ -319,6 +373,37 @@ impl TenantPlugin {
         TENANT_PLUGIN.get()
     }
 
+    /// Reports whether `path` matches any configured exempt prefix using the prefilter mask.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when exempt.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn is_path_exempt(&self, path: &str) -> bool {
+        let Self {
+            exempt_first_mask,
+            has_root_exempt,
+            min_exempt_prefix_len,
+            exempt_prefixes,
+            ..
+        } = self;
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < *min_exempt_prefix_len {
+            return false;
+        }
+        if !*has_root_exempt && (*exempt_first_mask & mask64_bit(pb[1])) == 0 {
+            return false;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|p: &String| path_matches_prefix(path, p))
+    }
+
     /// Looks up a mutable attribute slot for [`ATTR_TENANT_CONTEXT_MAP_KEY`], avoiding SipHash on small maps.
     ///
     /// # Arguments
@@ -328,18 +413,21 @@ impl TenantPlugin {
     /// # Returns
     ///
     /// - `Option<&mut ArcAnySendSync>` - Existing attribute slot, if present.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn find_tenant_slot_mut(
         attrs: &mut HashMap<String, ArcAnySendSync>,
     ) -> Option<&mut ArcAnySendSync> {
         if attrs.is_empty() {
             return None;
         }
-        if attrs.len() <= 2 && attrs.capacity() <= 16 {
-            return attrs
-                .iter_mut()
-                .find(|(k, _): &(&String, &mut ArcAnySendSync)| *k == ATTR_TENANT_CONTEXT_MAP_KEY)
-                .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+        if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            for (k, slot) in attrs.iter_mut() {
+                if k.as_str() == ATTR_TENANT_CONTEXT_MAP_KEY {
+                    return Some(slot);
+                }
+            }
+            return None;
         }
         attrs.get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
     }
@@ -442,7 +530,8 @@ impl TenantPlugin {
     pub(crate) fn try_resolve_into_context_sync(&self, ctx: &mut Context) -> Option<Status> {
         let Self {
             config,
-            exempt_prefixes,
+            tenants_small_ids,
+            tenants_small_vals,
             registry,
             prebuilt_contexts,
             resolver,
@@ -451,22 +540,58 @@ impl TenantPlugin {
         let outcome: SyncTenantOutcome = {
             let request: &Request = ctx.get_request();
             let path: &str = request.get_path();
-            if !exempt_prefixes.is_empty()
-                && exempt_prefixes
-                    .iter()
-                    .any(|p: &String| path_matches_prefix(path, p))
-            {
+            if self.is_path_exempt(path) {
                 SyncTenantOutcome::Exempt
             } else if let Some((tenant_id, source)) = self.extract_tenant(request) {
-                if !prebuilt_contexts.is_empty()
+                let source_idx: usize = match source {
+                    TenantSource::Header => 0,
+                    TenantSource::Subdomain => 1,
+                    TenantSource::PathPrefix => 2,
+                    TenantSource::Default => 3,
+                };
+                if !tenants_small_ids.is_empty() {
+                    let tb: &[u8] = tenant_id.as_bytes();
+                    let tlen: usize = tb.len();
+                    let mut small_idx: Option<usize> = None;
+                    for (idx, id) in tenants_small_ids.iter().enumerate() {
+                        let eb: &[u8] = id.as_bytes();
+                        if eb.len() == tlen && eb == tb {
+                            small_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = small_idx {
+                        if let Some(ref arcs) = tenants_small_vals[idx].prebuilt {
+                            SyncTenantOutcome::Prebuilt(Arc::clone(&arcs[source_idx]))
+                        } else {
+                            SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
+                        }
+                    } else if let Some(custom) = resolver
+                        && let Some(rec) = custom.resolve(tenant_id)
+                    {
+                        let TenantRecord { id, status, plan }: TenantRecord = rec;
+                        match status {
+                            TenantStatus::Active => SyncTenantOutcome::Dynamic(TenantContext {
+                                tenant_id: id,
+                                plan,
+                                source,
+                            }),
+                            TenantStatus::Suspended => {
+                                SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
+                            }
+                        }
+                    } else if config.get_require_known() {
+                        SyncTenantOutcome::Reject(TenantRejectKind::Unknown)
+                    } else {
+                        SyncTenantOutcome::Dynamic(TenantContext {
+                            tenant_id: tenant_id.to_owned(),
+                            plan: String::new(),
+                            source,
+                        })
+                    }
+                } else if !prebuilt_contexts.is_empty()
                     && let Some(arcs) = prebuilt_contexts.get(tenant_id)
                 {
-                    let source_idx: usize = match source {
-                        TenantSource::Header => 0,
-                        TenantSource::Subdomain => 1,
-                        TenantSource::PathPrefix => 2,
-                        TenantSource::Default => 3,
-                    };
                     SyncTenantOutcome::Prebuilt(Arc::clone(&arcs[source_idx]))
                 } else if !registry.is_empty() && registry.contains_key(tenant_id) {
                     SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
@@ -527,23 +652,37 @@ impl TenantPlugin {
     pub fn resolve(&self, request: &Request) -> TenantResolution {
         let Self {
             config,
-            exempt_prefixes,
+            tenants_small_ids,
+            tenants_small_vals,
             registry,
             resolver,
             ..
         } = self;
         let path: &str = request.get_path();
-        if !exempt_prefixes.is_empty()
-            && exempt_prefixes
-                .iter()
-                .any(|p: &String| path_matches_prefix(path, p))
-        {
+        if self.is_path_exempt(path) {
             return TenantResolution::Exempt;
         }
         let Some((tenant_id, source)) = self.extract_tenant(request) else {
             return TenantResolution::Missing;
         };
-        if !registry.is_empty()
+        if !tenants_small_ids.is_empty() {
+            let tb: &[u8] = tenant_id.as_bytes();
+            let tlen: usize = tb.len();
+            for (idx, id) in tenants_small_ids.iter().enumerate() {
+                let eb: &[u8] = id.as_bytes();
+                if eb.len() == tlen && eb == tb {
+                    let val: &SmallTenantVal = &tenants_small_vals[idx];
+                    return match val.status {
+                        TenantStatus::Active => TenantResolution::Resolved(TenantContext {
+                            tenant_id: id.to_string(),
+                            plan: val.plan.to_string(),
+                            source,
+                        }),
+                        TenantStatus::Suspended => TenantResolution::Suspended,
+                    };
+                }
+            }
+        } else if !registry.is_empty()
             && let Some(rec) = registry.get(tenant_id)
         {
             return match rec.get_status() {

@@ -96,7 +96,7 @@ impl Default for BotGuardConfig {
 
 /// Inherent implementation of [`UaDfa`].
 impl UaDfa {
-    /// Classifies `ua_bytes` and collects browser-fingerprint hints using portable 4-byte nibble-LUT root skipping.
+    /// Classifies `ua_bytes` and collects browser-fingerprint hints using 4-byte nibble-LUT root skipping.
     ///
     /// # Arguments
     ///
@@ -114,6 +114,7 @@ impl UaDfa {
             transitions,
             root_start_lo,
             root_start_hi,
+            ..
         } = self;
         let t_ptr: *const u32 = transitions.as_ptr();
         let cm_ptr: *const u8 = class_map.as_ptr();
@@ -156,7 +157,7 @@ impl UaDfa {
         (dfa_acc_to_category(acc), hints)
     }
 
-    /// Classifies `ua_bytes` and collects browser-fingerprint hints using 16-byte `x86_64` SSSE3 `pshufb` skipping.
+    /// Classifies `ua_bytes` and collects browser-fingerprint hints using `x86_64` SSSE3 3-byte Teddy or 1-byte `pshufb` skipping.
     ///
     /// # Arguments
     ///
@@ -173,6 +174,13 @@ impl UaDfa {
             transitions,
             root_start_lo,
             root_start_hi,
+            use_teddy3,
+            teddy_lo0,
+            teddy_hi0,
+            teddy_lo1,
+            teddy_hi1,
+            teddy_lo2,
+            teddy_hi2,
         } = self;
         let t_ptr: *const u32 = transitions.as_ptr();
         let cm_ptr: *const u8 = class_map.as_ptr();
@@ -182,31 +190,75 @@ impl UaDfa {
         let mut state: usize = 0;
         let mut acc: u32 = 0;
         unsafe {
-            let vlo_tbl: __m128i = _mm_loadu_si128(root_start_lo.as_ptr().cast::<__m128i>());
-            let vhi_tbl: __m128i = _mm_loadu_si128(root_start_hi.as_ptr().cast::<__m128i>());
             let v0f: __m128i = _mm_set1_epi8(0x0F);
             let vzero: __m128i = _mm_setzero_si128();
-            while idx < len {
-                if state == 0 && idx + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
-                    let lo: __m128i = _mm_and_si128(chunk, v0f);
-                    let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
-                    let hits: __m128i =
-                        _mm_and_si128(_mm_shuffle_epi8(vlo_tbl, lo), _mm_shuffle_epi8(vhi_tbl, hi));
-                    let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
-                    let hit_mask: u32 = (!zero_mask as u32) & 0xFFFF;
-                    if hit_mask == 0 {
-                        idx += 16;
-                        continue;
+            if *use_teddy3 {
+                let vlo0: __m128i = _mm_loadu_si128(teddy_lo0.as_ptr().cast::<__m128i>());
+                let vhi0: __m128i = _mm_loadu_si128(teddy_hi0.as_ptr().cast::<__m128i>());
+                let vlo1: __m128i = _mm_loadu_si128(teddy_lo1.as_ptr().cast::<__m128i>());
+                let vhi1: __m128i = _mm_loadu_si128(teddy_hi1.as_ptr().cast::<__m128i>());
+                let vlo2: __m128i = _mm_loadu_si128(teddy_lo2.as_ptr().cast::<__m128i>());
+                let vhi2: __m128i = _mm_loadu_si128(teddy_hi2.as_ptr().cast::<__m128i>());
+                while idx < len {
+                    if state == 0 && idx + 18 <= len {
+                        let c0: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
+                        let c1: __m128i = _mm_loadu_si128(in_ptr.add(idx + 1).cast::<__m128i>());
+                        let c2: __m128i = _mm_loadu_si128(in_ptr.add(idx + 2).cast::<__m128i>());
+                        let m0: __m128i = _mm_and_si128(
+                            _mm_shuffle_epi8(vlo0, _mm_and_si128(c0, v0f)),
+                            _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16(c0, 4), v0f)),
+                        );
+                        let m1: __m128i = _mm_and_si128(
+                            _mm_shuffle_epi8(vlo1, _mm_and_si128(c1, v0f)),
+                            _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16(c1, 4), v0f)),
+                        );
+                        let m2: __m128i = _mm_and_si128(
+                            _mm_shuffle_epi8(vlo2, _mm_and_si128(c2, v0f)),
+                            _mm_shuffle_epi8(vhi2, _mm_and_si128(_mm_srli_epi16(c2, 4), v0f)),
+                        );
+                        let hits: __m128i = _mm_and_si128(_mm_and_si128(m0, m1), m2);
+                        let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
+                        let hit_mask: u32 = (!zero_mask as u32) & 0xFFFF;
+                        if hit_mask == 0 {
+                            idx += 16;
+                            continue;
+                        }
+                        idx += hit_mask.trailing_zeros() as usize;
                     }
-                    idx += hit_mask.trailing_zeros() as usize;
+                    let byte: u8 = *in_ptr.add(idx);
+                    idx += 1;
+                    let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
+                    let packed: u32 = *t_ptr.add(state + sym);
+                    state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                    acc |= packed;
                 }
-                let byte: u8 = *in_ptr.add(idx);
-                idx += 1;
-                let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
-                let packed: u32 = *t_ptr.add(state + sym);
-                state = (packed & DFA_STATE_OFFSET_MASK) as usize;
-                acc |= packed;
+            } else {
+                let vlo_tbl: __m128i = _mm_loadu_si128(root_start_lo.as_ptr().cast::<__m128i>());
+                let vhi_tbl: __m128i = _mm_loadu_si128(root_start_hi.as_ptr().cast::<__m128i>());
+                while idx < len {
+                    if state == 0 && idx + 16 <= len {
+                        let chunk: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
+                        let lo: __m128i = _mm_and_si128(chunk, v0f);
+                        let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
+                        let hits: __m128i = _mm_and_si128(
+                            _mm_shuffle_epi8(vlo_tbl, lo),
+                            _mm_shuffle_epi8(vhi_tbl, hi),
+                        );
+                        let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
+                        let hit_mask: u32 = (!zero_mask as u32) & 0xFFFF;
+                        if hit_mask == 0 {
+                            idx += 16;
+                            continue;
+                        }
+                        idx += hit_mask.trailing_zeros() as usize;
+                    }
+                    let byte: u8 = *in_ptr.add(idx);
+                    idx += 1;
+                    let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
+                    let packed: u32 = *t_ptr.add(state + sym);
+                    state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                    acc |= packed;
+                }
             }
         }
         let hints: u8 = ((acc >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
@@ -275,6 +327,10 @@ impl UaDfa {
                 transitions,
                 root_start_lo,
                 root_start_hi,
+                use_teddy3,
+                teddy_t0,
+                teddy_t1,
+                teddy_t2,
             } = self;
             let t_ptr: *const u32 = transitions.as_ptr();
             let cm_ptr: *const u8 = class_map.as_ptr();
@@ -284,32 +340,83 @@ impl UaDfa {
             let mut state: usize = 0;
             let mut acc: u32 = 0;
             unsafe {
-                let vlo_tbl: uint8x16_t = vld1q_u8(root_start_lo.as_ptr());
-                let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
-                let v0f: uint8x16_t = vdupq_n_u8(0x0F);
-                while idx < len {
-                    if state == 0 && idx + 16 <= len {
-                        let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                        let lo: uint8x16_t = vandq_u8(chunk, v0f);
-                        let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
-                        let hits: uint8x16_t =
-                            vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
-                        let nz: uint8x16_t = vtstq_u8(hits, hits);
-                        let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
-                            vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
-                        ));
-                        if mask64 == 0 {
-                            idx += 16;
-                            continue;
+                if *use_teddy3 && len >= 18 {
+                    let t0: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(teddy_t0.as_ptr()),
+                        vld1q_u8(teddy_t0.as_ptr().add(16)),
+                        vld1q_u8(teddy_t0.as_ptr().add(32)),
+                        vld1q_u8(teddy_t0.as_ptr().add(48)),
+                    );
+                    let t1: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(teddy_t1.as_ptr()),
+                        vld1q_u8(teddy_t1.as_ptr().add(16)),
+                        vld1q_u8(teddy_t1.as_ptr().add(32)),
+                        vld1q_u8(teddy_t1.as_ptr().add(48)),
+                    );
+                    let t2: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(teddy_t2.as_ptr()),
+                        vld1q_u8(teddy_t2.as_ptr().add(16)),
+                        vld1q_u8(teddy_t2.as_ptr().add(32)),
+                        vld1q_u8(teddy_t2.as_ptr().add(48)),
+                    );
+                    let v20: uint8x16_t = vdupq_n_u8(0x20);
+                    let v40: uint8x16_t = vdupq_n_u8(0x40);
+                    while idx < len {
+                        if state == 0 && idx + 18 <= len {
+                            let f0: uint8x16_t =
+                                neon_fold_ascii(vld1q_u8(in_ptr.add(idx)), v20, v40);
+                            let f2: uint8x16_t =
+                                neon_fold_ascii(vld1q_u8(in_ptr.add(idx + 2)), v20, v40);
+                            let f1: uint8x16_t = vextq_u8::<1>(f0, vextq_u8::<14>(f2, f2));
+                            let hits: uint8x16_t = vandq_u8(
+                                vandq_u8(vqtbl4q_u8(t0, f0), vqtbl4q_u8(t1, f1)),
+                                vqtbl4q_u8(t2, f2),
+                            );
+                            let nz: uint8x16_t = vtstq_u8(hits, hits);
+                            let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                                vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                            ));
+                            if mask64 == 0 {
+                                idx += 16;
+                                continue;
+                            }
+                            idx += (mask64.trailing_zeros() >> 2) as usize;
                         }
-                        idx += (mask64.trailing_zeros() >> 2) as usize;
+                        let byte: u8 = *in_ptr.add(idx);
+                        idx += 1;
+                        let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
+                        let packed: u32 = *t_ptr.add(state + sym);
+                        state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                        acc |= packed;
                     }
-                    let byte: u8 = *in_ptr.add(idx);
-                    idx += 1;
-                    let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
-                    let packed: u32 = *t_ptr.add(state + sym);
-                    state = (packed & DFA_STATE_OFFSET_MASK) as usize;
-                    acc |= packed;
+                } else {
+                    let vlo_tbl: uint8x16_t = vld1q_u8(root_start_lo.as_ptr());
+                    let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
+                    let v0f: uint8x16_t = vdupq_n_u8(0x0F);
+                    while idx < len {
+                        if state == 0 && idx + 16 <= len {
+                            let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                            let lo: uint8x16_t = vandq_u8(chunk, v0f);
+                            let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
+                            let hits: uint8x16_t =
+                                vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
+                            let nz: uint8x16_t = vtstq_u8(hits, hits);
+                            let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                                vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                            ));
+                            if mask64 == 0 {
+                                idx += 16;
+                                continue;
+                            }
+                            idx += (mask64.trailing_zeros() >> 2) as usize;
+                        }
+                        let byte: u8 = *in_ptr.add(idx);
+                        idx += 1;
+                        let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
+                        let packed: u32 = *t_ptr.add(state + sym);
+                        state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                        acc |= packed;
+                    }
                 }
             }
             let hints: u8 = ((acc >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
@@ -448,7 +555,7 @@ impl BotGuardEngineInner {
         let plen: usize = pb.len();
         if !include_prefixes.is_empty() {
             let can_match_include: bool = plen >= *min_include_prefix_len
-                && (*has_root_include_prefix || (*include_prefix_mask & mask64_bit(pb[1])) != 0);
+                && (*has_root_include_prefix || mask256_has(include_prefix_mask, pb[1]));
             if !can_match_include
                 || !include_prefixes
                     .iter()
@@ -459,7 +566,7 @@ impl BotGuardEngineInner {
         }
         if plen >= *min_exempt_len
             && plen <= *max_exempt_len
-            && (plen < 2 || (*exempt_first_mask & mask64_bit(pb[1])) != 0)
+            && (plen < 2 || mask256_has(exempt_first_mask, pb[1]))
         {
             if let Some(set) = exempt_set {
                 if set.contains(path) {
@@ -473,7 +580,7 @@ impl BotGuardEngineInner {
             }
         }
         plen >= *min_exempt_prefix_len
-            && (*has_root_exempt_prefix || (*exempt_prefix_mask & mask64_bit(pb[1])) != 0)
+            && (*has_root_exempt_prefix || mask256_has(exempt_prefix_mask, pb[1]))
             && exempt_prefixes
                 .iter()
                 .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
@@ -672,7 +779,7 @@ impl BotGuardEngine {
         let has_exemption_rules: bool = !normalized_exempt_paths.is_empty()
             || !normalized_exempt_prefixes.is_empty()
             || !normalized_include_prefixes.is_empty();
-        let mut exempt_first_mask: u64 = 0;
+        let mut exempt_first_mask: [u64; 4] = [0u64; 4];
         let mut min_exempt_len: usize = usize::MAX;
         let mut max_exempt_len: usize = 0;
         for path in &normalized_exempt_paths {
@@ -684,10 +791,10 @@ impl BotGuardEngine {
                 max_exempt_len = pb.len();
             }
             if pb.len() >= 2 {
-                exempt_first_mask |= mask64_bit(pb[1]);
+                mask256_set(&mut exempt_first_mask, pb[1]);
             }
         }
-        let mut exempt_prefix_mask: u64 = 0;
+        let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
         let mut has_root_exempt_prefix: bool = false;
         let mut min_exempt_prefix_len: usize = usize::MAX;
         for prefix in &normalized_exempt_prefixes {
@@ -696,10 +803,10 @@ impl BotGuardEngine {
             if pb.len() == 1 {
                 has_root_exempt_prefix = true;
             } else {
-                exempt_prefix_mask |= mask64_bit(pb[1]);
+                mask256_set(&mut exempt_prefix_mask, pb[1]);
             }
         }
-        let mut include_prefix_mask: u64 = 0;
+        let mut include_prefix_mask: [u64; 4] = [0u64; 4];
         let mut has_root_include_prefix: bool = false;
         let mut min_include_prefix_len: usize = usize::MAX;
         for prefix in &normalized_include_prefixes {
@@ -708,7 +815,7 @@ impl BotGuardEngine {
             if pb.len() == 1 {
                 has_root_include_prefix = true;
             } else {
-                include_prefix_mask |= mask64_bit(pb[1]);
+                mask256_set(&mut include_prefix_mask, pb[1]);
             }
         }
         let (exempt_small, exempt_set): CompiledExemptPaths =

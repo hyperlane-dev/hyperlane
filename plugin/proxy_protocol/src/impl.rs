@@ -136,6 +136,66 @@ impl ProxyProtocolParser {
                 consumed,
             ));
         }
+        if body.len() > 5 && &body[..4] == PROXY_V1_TCP4 && body[4] == b' ' {
+            let mut pos: usize = 5;
+            let src_start: usize = pos;
+            while pos < body.len() && body[pos] != b' ' {
+                pos += 1;
+            }
+            if pos >= body.len() {
+                return Err(ProxyProtocolError::InvalidLength);
+            }
+            let src_slice: &[u8] = &body[src_start..pos];
+            pos += 1;
+            let dst_start: usize = pos;
+            while pos < body.len() && body[pos] != b' ' {
+                pos += 1;
+            }
+            if pos >= body.len() {
+                return Err(ProxyProtocolError::InvalidLength);
+            }
+            let dst_slice: &[u8] = &body[dst_start..pos];
+            pos += 1;
+            let src_port_start: usize = pos;
+            while pos < body.len() && body[pos] != b' ' {
+                pos += 1;
+            }
+            if pos >= body.len() {
+                return Err(ProxyProtocolError::InvalidLength);
+            }
+            let src_port_slice: &[u8] = &body[src_port_start..pos];
+            let dst_port_slice: &[u8] = &body[pos + 1..];
+            if dst_port_slice.contains(&b' ') {
+                return Err(ProxyProtocolError::InvalidLength);
+            }
+            let src: Ipv4Addr =
+                parse_ipv4_strict_bytes(src_slice).ok_or(ProxyProtocolError::InvalidAddress)?;
+            let dst: Ipv4Addr =
+                parse_ipv4_strict_bytes(dst_slice).ok_or(ProxyProtocolError::InvalidAddress)?;
+            let src_port: u16 = parse_strict_port(src_port_slice)?;
+            let dst_port: u16 = parse_strict_port(dst_port_slice)?;
+            return Ok((
+                ProxyHeader {
+                    version: ProxyVersion::V1,
+                    command: ProxyCommand::Proxy,
+                    family: ProxyAddressFamily::Inet,
+                    transport: ProxyTransport::Stream,
+                    source_ip: Some(IpAddr::V4(src)),
+                    destination_ip: Some(IpAddr::V4(dst)),
+                    source_port: Some(src_port),
+                    destination_port: Some(dst_port),
+                    unix_source: None,
+                    unix_destination: None,
+                    alpn: None,
+                    authority: None,
+                    netns: None,
+                    ssl: None,
+                    crc32c_verified: false,
+                    tlvs: Vec::new(),
+                },
+                consumed,
+            ));
+        }
         let mut parts: [&[u8]; 5] = [&[]; 5];
         let mut part_count: usize = 0;
         let mut start: usize = 0;
@@ -154,13 +214,6 @@ impl ProxyProtocolParser {
         }
         parts[4] = &body[start..];
         let (family, src_ip, dst_ip): (ProxyAddressFamily, IpAddr, IpAddr) = match parts[0] {
-            PROXY_V1_TCP4 => {
-                let src: Ipv4Addr =
-                    parse_ipv4_strict_bytes(parts[1]).ok_or(ProxyProtocolError::InvalidAddress)?;
-                let dst: Ipv4Addr =
-                    parse_ipv4_strict_bytes(parts[2]).ok_or(ProxyProtocolError::InvalidAddress)?;
-                (ProxyAddressFamily::Inet, IpAddr::V4(src), IpAddr::V4(dst))
-            }
             PROXY_V1_TCP6 => {
                 let src: Ipv6Addr = from_utf8(parts[1])
                     .ok()
@@ -280,12 +333,44 @@ impl ProxyProtocolParser {
                 if payload_len < PROXY_V2_IPV6_ADDR_LEN {
                     return Err(ProxyProtocolError::InvalidLength);
                 }
-                let mut src_octets: [u8; 16] = [0u8; 16];
-                let mut dst_octets: [u8; 16] = [0u8; 16];
-                src_octets.copy_from_slice(&payload[0..16]);
-                dst_octets.copy_from_slice(&payload[16..32]);
-                source_ip = Some(IpAddr::V6(Ipv6Addr::from(src_octets)));
-                destination_ip = Some(IpAddr::V6(Ipv6Addr::from(dst_octets)));
+                let src_bits: u128 = u128::from_be_bytes([
+                    payload[0],
+                    payload[1],
+                    payload[2],
+                    payload[3],
+                    payload[4],
+                    payload[5],
+                    payload[6],
+                    payload[7],
+                    payload[8],
+                    payload[9],
+                    payload[10],
+                    payload[11],
+                    payload[12],
+                    payload[13],
+                    payload[14],
+                    payload[15],
+                ]);
+                let dst_bits: u128 = u128::from_be_bytes([
+                    payload[16],
+                    payload[17],
+                    payload[18],
+                    payload[19],
+                    payload[20],
+                    payload[21],
+                    payload[22],
+                    payload[23],
+                    payload[24],
+                    payload[25],
+                    payload[26],
+                    payload[27],
+                    payload[28],
+                    payload[29],
+                    payload[30],
+                    payload[31],
+                ]);
+                source_ip = Some(IpAddr::V6(Ipv6Addr::from(src_bits)));
+                destination_ip = Some(IpAddr::V6(Ipv6Addr::from(dst_bits)));
                 source_port = Some(u16::from_be_bytes([payload[32], payload[33]]));
                 destination_port = Some(u16::from_be_bytes([payload[34], payload[35]]));
                 PROXY_V2_IPV6_ADDR_LEN
@@ -1032,6 +1117,7 @@ impl ProxyProtocolEngine {
         let max_hops: usize = config.get_max_trusted_hops();
         let mut hops: usize = 0;
         let mut candidate: Option<(IpAddr, Option<u16>)> = None;
+        let mut done: bool = false;
         for raw_val in values.iter().rev() {
             for entry in raw_val.rsplit(',') {
                 let Some(parsed) = parse_forwarded_ip_port(entry) else {
@@ -1040,12 +1126,11 @@ impl ProxyProtocolEngine {
                 hops += 1;
                 candidate = Some(parsed);
                 if !trusted_table.contains(parsed.0) || hops >= max_hops {
+                    done = true;
                     break;
                 }
             }
-            if let Some((ip, _)) = candidate
-                && (!trusted_table.contains(ip) || hops >= max_hops)
-            {
+            if done {
                 break;
             }
         }
@@ -1127,15 +1212,21 @@ impl ProxyProtocolEngine {
             if raw.ends_with('\n') {
                 self.parse_raw_header(raw.as_bytes())?.0
             } else {
-                let mut line_buf: [u8; PROXY_V1_MAX_LEN] = [0u8; PROXY_V1_MAX_LEN];
+                let mut line_buf: [MaybeUninit<u8>; PROXY_V1_MAX_LEN] =
+                    [const { MaybeUninit::uninit() }; PROXY_V1_MAX_LEN];
                 let raw_len: usize = raw.len();
                 if raw_len + PROXY_V1_CRLF.len() > PROXY_V1_MAX_LEN {
                     let _: u64 = stripe.rejected_malformed.fetch_add(1, Ordering::Relaxed);
                     return Err(ProxyProtocolError::LineTooLong);
                 }
-                line_buf[..raw_len].copy_from_slice(raw.as_bytes());
-                line_buf[raw_len..raw_len + 2].copy_from_slice(PROXY_V1_CRLF);
-                self.parse_raw_header(&line_buf[..raw_len + 2])?.0
+                let dst_ptr: *mut u8 = line_buf.as_mut_ptr().cast::<u8>();
+                // SAFETY: `raw_len + 2 <= PROXY_V1_MAX_LEN` guarantees in-bounds writes.
+                let line_slice: &[u8] = unsafe {
+                    copy_nonoverlapping(raw.as_ptr(), dst_ptr, raw_len);
+                    copy_nonoverlapping(PROXY_V1_CRLF.as_ptr(), dst_ptr.add(raw_len), 2);
+                    slice::from_raw_parts(dst_ptr, raw_len + 2)
+                };
+                self.parse_raw_header(line_slice)?.0
             }
         } else {
             let mut hex_buf: [u8; MAX_HEX_PROXY_HEADER_BYTES] = [0u8; MAX_HEX_PROXY_HEADER_BYTES];

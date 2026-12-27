@@ -31,9 +31,40 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// # Returns
 ///
 /// - `u64` - Single-bit 64-bit mask.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn mask64_bit(byte: u8) -> u64 {
     1u64 << (byte & 63)
+}
+
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
 }
 
 /// Reports whether `path` matches normalized `prefix` on a segment boundary.
@@ -326,11 +357,11 @@ pub(crate) fn release_and_recycle_hook_permit(ctx: &mut Context) {
     let Ok(mut permit_arc) = raw_arc.downcast::<ConcurrencyPermit>() else {
         return;
     };
-    permit_arc.release();
     if let Some(permit_mut) = Arc::get_mut(&mut permit_arc)
         && let Some(ref mut inner_arc) = permit_mut.inner
         && let Some(inner_mut) = Arc::get_mut(inner_arc)
     {
+        inner_mut.release_unique();
         inner_mut.limiter = LimiterRef::Empty;
         inner_mut.sem_permits = None;
         inner_mut.acquired_at_us_plus_one = 0;
@@ -350,7 +381,9 @@ pub(crate) fn release_and_recycle_hook_permit(ctx: &mut Context) {
                 },
             );
         }
+        return;
     }
+    permit_arc.release();
 }
 
 /// Updates the lock-free EWMA latency starting from a preloaded `prev` value.
@@ -424,14 +457,12 @@ pub(crate) fn record_adaptive_sample(
     adaptive: AdaptiveShedConfig,
     sample_us: u64,
 ) {
-    let prev: u64 = inner.ewma_latency_us.value.load(Ordering::Relaxed);
-    update_ewma_from(&inner.ewma_latency_us.value, sample_us, prev);
-    let cur_limit: usize = inner.effective_limit.value.load(Ordering::Relaxed);
+    update_ewma_from(&inner.ewma_latency_us.value, sample_us, 0);
     update_effective_limit_from(
         &inner.effective_limit.value,
         inner.max_in_flight,
         adaptive,
         sample_us,
-        cur_limit,
+        0,
     );
 }

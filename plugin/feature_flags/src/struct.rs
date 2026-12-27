@@ -181,9 +181,13 @@ pub(crate) struct CompiledFlag {
     pub(crate) kill_switch: bool,
     /// Clamped rollout basis points (`0..=10_000`).
     pub(crate) rollout_bps: u32,
-    /// Exact `O(1)` subject allowlist.
+    /// Small linear subject allowlist (`len <= SUBJECT_LIST_SMALL_MAX`).
+    pub(crate) allowlist_small: Box<[Box<str>]>,
+    /// Exact `O(1)` subject allowlist (`len > SUBJECT_LIST_SMALL_MAX`).
     pub(crate) allowlist: HashSetXxHash3_64<String>,
-    /// Exact `O(1)` subject blocklist.
+    /// Small linear subject blocklist (`len <= SUBJECT_LIST_SMALL_MAX`).
+    pub(crate) blocklist_small: Box<[Box<str>]>,
+    /// Exact `O(1)` subject blocklist (`len > SUBJECT_LIST_SMALL_MAX`).
     pub(crate) blocklist: HashSetXxHash3_64<String>,
     /// Compiled ordered targeting rules.
     pub(crate) rules: Box<[CompiledRule]>,
@@ -229,6 +233,12 @@ pub(crate) struct FlagSnapshot {
     pub(crate) ordered: Box<[CompiledFlag]>,
     /// Compiled route flag gates.
     pub(crate) gates: Box<[CompiledGate]>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root route gates.
+    pub(crate) gate_first_mask: u64,
+    /// Whether a root `"/"` route gate exists.
+    pub(crate) has_root_gate: bool,
+    /// Minimum byte length among configured route gate prefixes (`usize::MAX` when empty).
+    pub(crate) min_gate_prefix_len: usize,
     /// Lowercased subject header key for `O(1)` lookup.
     pub(crate) subject_header_lower: String,
     /// Optional subject cookie key.

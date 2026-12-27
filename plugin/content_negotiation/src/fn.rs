@@ -1,5 +1,33 @@
 use super::*;
 
+/// Sets the bit corresponding to `byte` in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether the bit corresponding to `byte` is set in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit mask.
+/// - `u8` - Byte value to test.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit is set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_has(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
 /// Borrows the last value of lowercase request header `key` without allocating.
 ///
 /// # Arguments
@@ -13,14 +41,156 @@ use super::*;
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(request: &'a Request, key: &str) -> Option<&'a str> {
-    if request.get_headers().is_empty() {
-        return None;
-    }
     request
         .get_headers()
         .get(key)
-        .and_then(|vals: &VecDeque<String>| vals.back())
+        .and_then(VecDeque::back)
         .map(String::as_str)
+}
+
+/// Extracts all requested negotiation headers in a single pass on small header maps.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `u8` - Active `VARY_BIT_*` bitmask for the matched profile.
+///
+/// # Returns
+///
+/// - `ScannedNegHeaders<'a>` - Borrowed negotiation header slices.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_neg_headers<'a>(request: &'a Request, vary_mask: u8) -> ScannedNegHeaders<'a> {
+    let mut out: ScannedNegHeaders<'a> = ScannedNegHeaders::default();
+    let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (name, vals) in headers.iter() {
+            match name.len() {
+                6 if (vary_mask & VARY_BIT_ACCEPT) != 0 && name.as_str() == ACCEPT => {
+                    out.accept = vals.back().map(String::as_str);
+                }
+                14 if (vary_mask & VARY_BIT_ACCEPT_CHARSET) != 0
+                    && name.as_str() == ACCEPT_CHARSET =>
+                {
+                    out.accept_charset = vals.back().map(String::as_str);
+                }
+                15 => {
+                    if (vary_mask & VARY_BIT_ACCEPT_LANGUAGE) != 0
+                        && name.as_str() == ACCEPT_LANGUAGE
+                    {
+                        out.accept_language = vals.back().map(String::as_str);
+                    } else if (vary_mask & VARY_BIT_ACCEPT_ENCODING) != 0
+                        && name.as_str() == ACCEPT_ENCODING
+                    {
+                        out.accept_encoding = vals.back().map(String::as_str);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    if (vary_mask & VARY_BIT_ACCEPT) != 0 {
+        out.accept = request_header_back(request, ACCEPT);
+    }
+    if (vary_mask & VARY_BIT_ACCEPT_LANGUAGE) != 0 {
+        out.accept_language = request_header_back(request, ACCEPT_LANGUAGE);
+    }
+    if (vary_mask & VARY_BIT_ACCEPT_ENCODING) != 0 {
+        out.accept_encoding = request_header_back(request, ACCEPT_ENCODING);
+    }
+    if (vary_mask & VARY_BIT_ACCEPT_CHARSET) != 0 {
+        out.accept_charset = request_header_back(request, ACCEPT_CHARSET);
+    }
+    out
+}
+
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Updates an `Option<String>` field in place from `src`, avoiding heap allocations when capacity suffices.
+///
+/// # Arguments
+///
+/// - `&mut Option<String>` - Destination optional string slot.
+/// - `Option<&str>` - Desired value slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn assign_opt_str(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst, src) {
+        (Some(existing), Some(val)) => {
+            if existing.as_str() != val {
+                existing.clear();
+                existing.push_str(val);
+            }
+        }
+        (slot, Some(val)) => {
+            *slot = Some(val.to_owned());
+        }
+        (slot, None) => {
+            *slot = None;
+        }
+    }
 }
 
 /// Inserts or updates a [`Context`] attribute slot reusing the existing key on keep-alive connections.
@@ -34,11 +204,81 @@ pub(crate) fn request_header_back<'a>(request: &'a Request, key: &str) -> Option
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_attr_reusing_slot(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    if let Some(slot) = find_attr_slot_mut(attrs, map_key) {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
     }
+}
+
+/// Writes a [`NegotiationResult`] into `ctx`, mutating any unique existing keep-alive `Arc` in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&NegotiationDraft<'_>` - Borrowed negotiated dimension selections.
+/// - `&CompiledProfile` - Matched profile metadata.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_negotiation_result_reusing_slot(
+    ctx: &mut Context,
+    draft: &NegotiationDraft<'_>,
+    profile: &CompiledProfile,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, NEGOTIATION_ATTR_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<NegotiationResult>()
+        {
+            assign_opt_str(&mut existing.media_type, draft.media_type);
+            existing.media_quality = draft.media_quality;
+            assign_opt_str(&mut existing.language, draft.language);
+            existing.language_quality = draft.language_quality;
+            assign_opt_str(&mut existing.encoding, draft.encoding);
+            existing.encoding_quality = draft.encoding_quality;
+            assign_opt_str(&mut existing.charset, draft.charset);
+            existing.charset_quality = draft.charset_quality;
+            existing.vary_mask = profile.vary_mask;
+            existing.used_fallback = draft.used_fallback;
+            assign_opt_str(&mut existing.vary_header, profile.vary_header.as_deref());
+            existing.set_content_type = profile.set_content_type;
+            existing.set_content_language = profile.set_content_language;
+            return;
+        }
+        *slot = Arc::new(NegotiationResult {
+            media_type: draft.media_type.map(str::to_owned),
+            media_quality: draft.media_quality,
+            language: draft.language.map(str::to_owned),
+            language_quality: draft.language_quality,
+            encoding: draft.encoding.map(str::to_owned),
+            encoding_quality: draft.encoding_quality,
+            charset: draft.charset.map(str::to_owned),
+            charset_quality: draft.charset_quality,
+            vary_mask: profile.vary_mask,
+            used_fallback: draft.used_fallback,
+            vary_header: profile.vary_header.clone(),
+            set_content_type: profile.set_content_type,
+            set_content_language: profile.set_content_language,
+        });
+        return;
+    }
+    let result: NegotiationResult = NegotiationResult {
+        media_type: draft.media_type.map(str::to_owned),
+        media_quality: draft.media_quality,
+        language: draft.language.map(str::to_owned),
+        language_quality: draft.language_quality,
+        encoding: draft.encoding.map(str::to_owned),
+        encoding_quality: draft.encoding_quality,
+        charset: draft.charset.map(str::to_owned),
+        charset_quality: draft.charset_quality,
+        vary_mask: profile.vary_mask,
+        used_fallback: draft.used_fallback,
+        vary_header: profile.vary_header.clone(),
+        set_content_type: profile.set_content_type,
+        set_content_language: profile.set_content_language,
+    };
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(NEGOTIATION_ATTR_MAP_KEY.to_owned(), Arc::new(result));
 }
 
 /// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or 8-byte SWAR scanning.
@@ -150,8 +390,16 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 /// # Returns
 ///
 /// - `&[u8]` - Trimmed slice.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    let len: usize = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    if bytes[0] > b' ' && bytes[len - 1] > b' ' {
+        return bytes;
+    }
     while let Some(&first) = bytes.first() {
         if first == b' ' || first == b'\t' {
             bytes = &bytes[1..];
@@ -178,15 +426,63 @@ pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
 /// # Returns
 ///
 /// - `Option<u16>` - Parsed fixed-point quality score, or `None` if malformed.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_qvalue(raw: &[u8]) -> Option<u16> {
     let bytes: &[u8] = trim_ows(raw);
-    match bytes.first().copied()? {
+    let len: usize = bytes.len();
+    if len == 0 || len > 5 {
+        return None;
+    }
+    match bytes[0] {
+        BYTE_ASCII_ZERO => match len {
+            1 => Some(ZERO_QUALITY_VALUE),
+            2 => {
+                if bytes[1] == BYTE_ASCII_DOT {
+                    Some(ZERO_QUALITY_VALUE)
+                } else {
+                    None
+                }
+            }
+            3 => {
+                if bytes[1] != BYTE_ASCII_DOT {
+                    return None;
+                }
+                let d0: u8 = bytes[2].wrapping_sub(BYTE_ASCII_ZERO);
+                if d0 > 9 {
+                    return None;
+                }
+                Some(u16::from(d0) * 100)
+            }
+            4 => {
+                if bytes[1] != BYTE_ASCII_DOT {
+                    return None;
+                }
+                let d0: u8 = bytes[2].wrapping_sub(BYTE_ASCII_ZERO);
+                let d1: u8 = bytes[3].wrapping_sub(BYTE_ASCII_ZERO);
+                if d0 > 9 || d1 > 9 {
+                    return None;
+                }
+                Some(u16::from(d0) * 100 + u16::from(d1) * 10)
+            }
+            _ => {
+                if bytes[1] != BYTE_ASCII_DOT {
+                    return None;
+                }
+                let d0: u8 = bytes[2].wrapping_sub(BYTE_ASCII_ZERO);
+                let d1: u8 = bytes[3].wrapping_sub(BYTE_ASCII_ZERO);
+                let d2: u8 = bytes[4].wrapping_sub(BYTE_ASCII_ZERO);
+                if d0.max(d1).max(d2) > 9 {
+                    return None;
+                }
+                Some(u16::from(d0) * 100 + u16::from(d1) * 10 + u16::from(d2))
+            }
+        },
         BYTE_ASCII_ONE => {
-            if bytes.len() == 1 {
+            if len == 1 {
                 return Some(MAX_QUALITY_VALUE);
             }
-            if bytes[1] != BYTE_ASCII_DOT || bytes.len() > 5 {
+            if bytes[1] != BYTE_ASCII_DOT {
                 return None;
             }
             for &digit in &bytes[2..] {
@@ -195,25 +491,6 @@ pub(crate) fn parse_qvalue(raw: &[u8]) -> Option<u16> {
                 }
             }
             Some(MAX_QUALITY_VALUE)
-        }
-        BYTE_ASCII_ZERO => {
-            if bytes.len() == 1 {
-                return Some(ZERO_QUALITY_VALUE);
-            }
-            if bytes[1] != BYTE_ASCII_DOT || bytes.len() > 5 {
-                return None;
-            }
-            let frac: &[u8] = &bytes[2..];
-            let mut score: u16 = 0;
-            let mut scale: u16 = 100;
-            for &digit in frac {
-                if !digit.is_ascii_digit() {
-                    return None;
-                }
-                score += u16::from(digit - BYTE_ASCII_ZERO) * scale;
-                scale /= 10;
-            }
-            Some(score)
         }
         _ => None,
     }
@@ -329,11 +606,13 @@ pub(crate) fn compile_media_offer(raw: &str) -> Result<CompiledMediaOffer, Negot
     }
     let lower_kind: String = kind.to_ascii_lowercase();
     let lower_subtype: String = subtype.to_ascii_lowercase();
+    let slash_pos: usize = lower_kind.len();
     let canonical: String = format!("{lower_kind}/{lower_subtype}");
     Ok(CompiledMediaOffer {
         canonical,
         kind: lower_kind,
         subtype: lower_subtype,
+        slash_pos,
     })
 }
 
@@ -647,6 +926,46 @@ fn next_weighted_member(rest: &[u8]) -> Result<(&[u8], u16, &[u8]), ()> {
     }
 }
 
+/// Computes RFC 9110 media-range specificity from pre-split `(req_kind, req_sub)` tokens.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full client media range token.
+/// - `&[u8]` - Type portion before `/`.
+/// - `&[u8]` - Subtype portion after `/`.
+/// - `&CompiledMediaOffer` - Server offered media type.
+///
+/// # Returns
+///
+/// - `u8` - Match specificity (`0..=3`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn match_media_split_specificity(
+    range: &[u8],
+    req_kind: &[u8],
+    req_sub: &[u8],
+    offer: &CompiledMediaOffer,
+) -> u8 {
+    let canonical_bytes: &[u8] = offer.canonical.as_bytes();
+    if range == canonical_bytes {
+        return 3;
+    }
+    let kind_bytes: &[u8] = offer.kind.as_bytes();
+    if req_kind.len() != kind_bytes.len()
+        || (req_kind != kind_bytes && !req_kind.eq_ignore_ascii_case(kind_bytes))
+    {
+        return 0;
+    }
+    if req_sub == WILDCARD_TOKEN.as_bytes() {
+        return 2;
+    }
+    let sub_bytes: &[u8] = offer.subtype.as_bytes();
+    if req_sub.len() == sub_bytes.len() && req_sub.eq_ignore_ascii_case(sub_bytes) {
+        return 3;
+    }
+    0
+}
+
 /// Computes RFC 9110 media-range specificity (`3` exact, `2` `type/*`, `1` `*/*`, `0` no match).
 ///
 /// # Arguments
@@ -667,21 +986,16 @@ fn match_media_specificity(range: &[u8], offer: &CompiledMediaOffer) -> u8 {
     if range == WILDCARD_MEDIA_TYPE.as_bytes() || range == WILDCARD_TOKEN.as_bytes() {
         return 1;
     }
+    if range.len() == canonical_bytes.len()
+        && range[offer.slash_pos] == b'/'
+        && range.eq_ignore_ascii_case(canonical_bytes)
+    {
+        return 3;
+    }
     let Some(slash) = find_byte_simd(range, b'/') else {
         return 0;
     };
-    let req_kind: &[u8] = &range[..slash];
-    let req_sub: &[u8] = &range[slash + 1..];
-    if !req_kind.eq_ignore_ascii_case(offer.kind.as_bytes()) {
-        return 0;
-    }
-    if req_sub == WILDCARD_TOKEN.as_bytes() {
-        return 2;
-    }
-    if req_sub.eq_ignore_ascii_case(offer.subtype.as_bytes()) {
-        return 3;
-    }
-    0
+    match_media_split_specificity(range, &range[..slash], &range[slash + 1..], offer)
 }
 
 /// Negotiates the best media type from `Accept` against `offers` with zero heap allocation.
@@ -733,12 +1047,24 @@ pub(crate) fn negotiate_media(
             if tokens > max_tokens {
                 return Err(());
             }
-            for (idx, offer) in offers.iter().enumerate() {
-                let spec: u8 = match_media_specificity(range, offer);
-                if spec > best_spec[idx] || (spec > 0 && spec == best_spec[idx] && q > best_q[idx])
-                {
-                    best_spec[idx] = spec;
-                    best_q[idx] = q;
+            if range == WILDCARD_MEDIA_TYPE.as_bytes() || range == WILDCARD_TOKEN.as_bytes() {
+                for idx in 0..offers.len() {
+                    if 1 > best_spec[idx] || (best_spec[idx] == 1 && q > best_q[idx]) {
+                        best_spec[idx] = 1;
+                        best_q[idx] = q;
+                    }
+                }
+            } else if let Some(slash) = find_byte_simd(range, b'/') {
+                let req_kind: &[u8] = &range[..slash];
+                let req_sub: &[u8] = &range[slash + 1..];
+                for (idx, offer) in offers.iter().enumerate() {
+                    let spec: u8 = match_media_split_specificity(range, req_kind, req_sub, offer);
+                    if spec > best_spec[idx]
+                        || (spec > 0 && spec == best_spec[idx] && q > best_q[idx])
+                    {
+                        best_spec[idx] = spec;
+                        best_q[idx] = q;
+                    }
                 }
             }
         }
@@ -886,9 +1212,9 @@ pub(crate) fn negotiate_language(
     Ok(chosen.map(|(idx, q, _): (usize, u16, u8)| (idx, q)))
 }
 
-/// Negotiates `Accept-Encoding` or `Accept-Charset` against `offers` with zero heap allocation.
+/// Negotiates `Accept-Encoding` or `Accept-Charset` against `offers` with precomputed identity index.
 ///
-/// When `allow_implicit_identity` is `true` (`Accept-Encoding`), RFC 9110 §12.5.3 keeps
+/// When `identity_offer_idx` is `Some(idx)` (`Accept-Encoding`), RFC 9110 §12.5.3 keeps
 /// `identity` acceptable unless explicitly rejected with `identity;q=0` or `*;q=0`.
 ///
 /// # Arguments
@@ -898,23 +1224,21 @@ pub(crate) fn negotiate_language(
 /// - `usize` - Maximum comma-separated tokens parsed.
 /// - `usize` - Maximum header byte length accepted.
 /// - `bool` - Whether implicit `identity` acceptability applies (`true` for `Accept-Encoding`).
+/// - `Option<usize>` - Precomputed offer index of `"identity"`, if present.
 ///
 /// # Returns
 ///
 /// - `Result<Option<(usize, u16)>, ()>` - `Ok(Some((offer_idx, q)))`, `Ok(None)` on `406`, or `Err(())` on invalid header.
-pub(crate) fn negotiate_token(
+pub(crate) fn negotiate_token_with_identity(
     header: Option<&str>,
     offers: &[CompiledTokenOffer],
     max_tokens: usize,
     max_bytes: usize,
     allow_implicit_identity: bool,
+    identity_offer_idx: Option<usize>,
 ) -> Result<Option<(usize, u16)>, ()> {
     let Some(raw_str) = header else {
-        if allow_implicit_identity
-            && let Some(id_idx) = offers
-                .iter()
-                .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY)
-        {
+        if allow_implicit_identity && let Some(id_idx) = identity_offer_idx {
             return Ok(Some((id_idx, MAX_QUALITY_VALUE)));
         }
         return Ok(Some((0, MAX_QUALITY_VALUE)));
@@ -922,10 +1246,7 @@ pub(crate) fn negotiate_token(
     let raw: &[u8] = trim_ows(raw_str.as_bytes());
     if raw.is_empty() {
         if allow_implicit_identity {
-            let id_idx: Option<usize> = offers
-                .iter()
-                .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY);
-            return Ok(id_idx.map(|idx: usize| (idx, MAX_QUALITY_VALUE)));
+            return Ok(identity_offer_idx.map(|idx: usize| (idx, MAX_QUALITY_VALUE)));
         }
         return Ok(Some((0, MAX_QUALITY_VALUE)));
     }
@@ -942,11 +1263,7 @@ pub(crate) fn negotiate_token(
                 return Ok(Some((idx, MAX_QUALITY_VALUE)));
             }
         }
-        if allow_implicit_identity
-            && let Some(id_idx) = offers
-                .iter()
-                .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY)
-        {
+        if allow_implicit_identity && let Some(id_idx) = identity_offer_idx {
             return Ok(Some((id_idx, 1)));
         }
         return Ok(None);
@@ -1000,14 +1317,50 @@ pub(crate) fn negotiate_token(
     }
     if chosen.is_none()
         && allow_implicit_identity
-        && let Some(id_idx) = offers
-            .iter()
-            .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY)
+        && let Some(id_idx) = identity_offer_idx
         && best_spec[id_idx] == 0
     {
         return Ok(Some((id_idx, 1)));
     }
     Ok(chosen.map(|(idx, q, _): (usize, u16, u8)| (idx, q)))
+}
+
+/// Negotiates `Accept-Encoding` or `Accept-Charset` against `offers` (test helper wrapper).
+///
+/// # Arguments
+///
+/// - `Option<&str>` - Raw header value, if present.
+/// - `&[CompiledTokenOffer]` - Server-ordered token offers.
+/// - `usize` - Maximum comma-separated tokens parsed.
+/// - `usize` - Maximum header byte length accepted.
+/// - `bool` - Whether implicit `identity` acceptability applies (`true` for `Accept-Encoding`).
+///
+/// # Returns
+///
+/// - `Result<Option<(usize, u16)>, ()>` - `Ok(Some((offer_idx, q)))`, `Ok(None)` on `406`, or `Err(())` on invalid header.
+#[cfg(test)]
+pub(crate) fn negotiate_token(
+    header: Option<&str>,
+    offers: &[CompiledTokenOffer],
+    max_tokens: usize,
+    max_bytes: usize,
+    allow_implicit_identity: bool,
+) -> Result<Option<(usize, u16)>, ()> {
+    let identity_idx: Option<usize> = if allow_implicit_identity {
+        offers
+            .iter()
+            .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY)
+    } else {
+        None
+    };
+    negotiate_token_with_identity(
+        header,
+        offers,
+        max_tokens,
+        max_bytes,
+        allow_implicit_identity,
+        identity_idx,
+    )
 }
 
 /// Inserts a normalized prefix profile into the segment-bounded prefix trie.
@@ -1088,6 +1441,10 @@ pub(crate) fn lookup_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option
 /// - `u8` - Bitmask of negotiated headers (`VARY_BIT_*`).
 /// - `&str` - Pre-formatted `Vary` header value used when no prior `Vary` exists.
 pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebuilt: &str) {
+    if response.get_headers().is_empty() {
+        response.set_header(VARY, prebuilt);
+        return;
+    }
     let Some(existing) = response
         .get_mut_headers()
         .get_mut(VARY)

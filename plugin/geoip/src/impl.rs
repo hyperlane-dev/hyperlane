@@ -740,23 +740,48 @@ impl TrustedProxyTable {
     /// # Returns
     ///
     /// - `bool` - `true` when `ip` matches a trusted proxy CIDR.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         let Self { v4, v6 } = self;
         match ip {
             IpAddr::V4(addr) => {
-                if v4.is_empty() {
+                let len: usize = v4.len();
+                if len == 0 {
                     return false;
                 }
                 let val: u32 = u32::from(addr);
+                if len <= LINEAR_BUCKET_THRESHOLD {
+                    for &(start, end) in v4.iter() {
+                        if val < start {
+                            return false;
+                        }
+                        if val <= end {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 let idx: usize = v4.partition_point(|&(start, _): &(u32, u32)| start <= val);
                 idx > 0 && val <= v4[idx - 1].1
             }
             IpAddr::V6(addr) => {
-                if v6.is_empty() {
+                let len: usize = v6.len();
+                if len == 0 {
                     return false;
                 }
                 let val: u128 = u128::from(addr);
+                if len <= LINEAR_BUCKET_THRESHOLD {
+                    for &(start, end) in v6.iter() {
+                        if val < start {
+                            return false;
+                        }
+                        if val <= end {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 let idx: usize = v6.partition_point(|&(start, _): &(u128, u128)| start <= val);
                 idx > 0 && val <= v6[idx - 1].1
             }
@@ -803,11 +828,22 @@ impl GeoCidrDb {
                 let bucket: V4BucketMeta = v4_buckets[(entry & DIR16_INDEX_MASK) as usize];
                 let lo: u16 = raw as u16;
                 let start: usize = bucket.start as usize;
-                let end: usize = start + bucket.len as usize;
-                let slice: &[V4SubSpan] = &v4_sub[start..end];
-                let pos: usize = slice.partition_point(|span: &V4SubSpan| span.start_lo <= lo);
-                if pos > 0 && lo <= slice[pos - 1].end_lo {
-                    return Some(records[(slice[pos - 1].record_idx - 1) as usize]);
+                let len: usize = bucket.len as usize;
+                let slice: &[V4SubSpan] = &v4_sub[start..start + len];
+                if len <= LINEAR_BUCKET_THRESHOLD {
+                    for span in slice {
+                        if lo < span.start_lo {
+                            break;
+                        }
+                        if lo <= span.end_lo {
+                            return Some(records[(span.record_idx - 1) as usize]);
+                        }
+                    }
+                } else {
+                    let pos: usize = slice.partition_point(|span: &V4SubSpan| span.start_lo <= lo);
+                    if pos > 0 && lo <= slice[pos - 1].end_lo {
+                        return Some(records[(slice[pos - 1].record_idx - 1) as usize]);
+                    }
                 }
                 if bucket.fallback_record != 0 {
                     return Some(records[(bucket.fallback_record - 1) as usize]);
@@ -823,6 +859,17 @@ impl GeoCidrDb {
                 let start: usize = v6_offsets[bucket_idx] as usize;
                 let end: usize = v6_offsets[bucket_idx + 1] as usize;
                 let slice: &[V6Span] = &v6_spans[start..end];
+                if slice.len() <= LINEAR_BUCKET_THRESHOLD {
+                    for span in slice {
+                        if raw < span.start {
+                            return None;
+                        }
+                        if raw <= span.end {
+                            return Some(records[(span.record_idx - 1) as usize]);
+                        }
+                    }
+                    return None;
+                }
                 let pos: usize = slice.partition_point(|span: &V6Span| span.start <= raw);
                 if pos > 0 && raw <= slice[pos - 1].end {
                     return Some(records[(slice[pos - 1].record_idx - 1) as usize]);

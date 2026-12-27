@@ -82,6 +82,12 @@ pub(crate) const NEGOTIATION_ATTR_MAP_KEY: &str =
 /// Maximum trie node child count using a flat linear array before switching to `HashMapXxHash3_64`.
 pub(crate) const PREFIX_SMALL_CHILDREN_MAX: usize = 8;
 
+/// Maximum exact route count scanned linearly before switching to `HashMapXxHash3_64`.
+pub(crate) const EXACT_SMALL_MAX: usize = 8;
+
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Maximum pre-allocated `(media_idx, encoding_idx)` result matrix entries per dual-dimension profile.
 pub(crate) const DUAL_CACHE_MAX_ENTRIES: usize = 16;
 

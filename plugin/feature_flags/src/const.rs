@@ -41,8 +41,11 @@ pub(crate) const ATTR_FEATURE_FLAGS_GATE_PENDING: &str = "hyperlane.feature_flag
 pub(crate) const ATTR_FEATURE_FLAGS_MAP_KEY: &str =
     "External(\"hyperlane.feature_flags.evaluations\")";
 
-/// Stack buffer size in bytes for single-shot `XxHash3_64` rollout/variant bucketing.
-pub(crate) const STACK_HASH_BUF_CAP: usize = 128;
+/// Maximum allowlist/blocklist length scanned linearly before upgrading to `HashSetXxHash3_64`.
+pub(crate) const SUBJECT_LIST_SMALL_MAX: usize = 8;
+
+/// Maximum attribute map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Stack buffer size in bytes for zero-allocation feature-flags summary response header formatting.
 pub(crate) const STACK_HEADER_BUF_CAP: usize = 512;
