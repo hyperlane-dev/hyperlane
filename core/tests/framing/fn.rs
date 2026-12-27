@@ -118,6 +118,26 @@ fn request_target_distinguishes_absent_and_empty_queries() {
     assert_eq!(request_target("/path", None), "/path");
 }
 
+#[test]
+fn pooled_query_parser_preserves_embedded_equals_and_flags() {
+    let mut querys: RequestQuerys = RequestQuerys::default();
+    let mut pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    fill_request_querys_from_pool("token=abc==&flag&=ignored&k=v", &mut querys, &mut pool);
+    assert_eq!(
+        querys
+            .get("token")
+            .and_then(|vals: &VecDeque<String>| vals.front().map(String::as_str)),
+        Some("abc==")
+    );
+    assert_eq!(querys.get("flag").map(VecDeque::len), Some(0));
+    assert_eq!(
+        querys
+            .get("k")
+            .and_then(|vals: &VecDeque<String>| vals.front().map(String::as_str)),
+        Some("v")
+    );
+}
+
 fn authority_headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut headers: HeaderMap = HeaderMap::new();
     for (name, value) in pairs {

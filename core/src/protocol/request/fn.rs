@@ -151,7 +151,7 @@ pub(crate) fn stage_new_protocol_header(
 /// - `String` - Normalized lowercase header name.
 /// - `VecDeque<String>` - Single-value header deque.
 /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
-#[inline(always)]
+#[inline(never)]
 fn insert_staged_protocol_header(
     headers: &mut RequestHeaders,
     name: String,
@@ -592,7 +592,7 @@ pub(crate) fn split_authority_port(authority: &str) -> (&str, Option<&str>) {
 /// - `&str` - The query string.
 /// - `&mut RequestQuerys` - The map to fill.
 /// - `&mut Vec<(String, VecDeque<String>)>` - Reusable entry pool.
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn fill_request_querys_from_pool(
     query: &str,
     querys: &mut RequestQuerys,
@@ -603,19 +603,41 @@ pub(crate) fn fill_request_querys_from_pool(
     }
     let mut seen_mask: u64 = if querys.is_empty() { 0 } else { u64::MAX };
     let mut param_count: usize = 0;
-    for pair in query.split(AND) {
+    let bytes: &[u8] = query.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos < len {
         if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
             break;
         }
-        if let Some((key, value)) = pair.split_once(EQUAL) {
-            if !key.is_empty() {
-                param_count += 1;
-                insert_pooled_map_entry(querys, pool, &mut seen_mask, key, value);
+        let mut eq_pos: Option<usize> = None;
+        let mut end: usize = pos;
+        while end < len {
+            let b: u8 = bytes[end];
+            if b == AND_U8 {
+                break;
             }
-        } else if !pair.is_empty() {
-            param_count += 1;
-            insert_pooled_empty_query_entry(querys, pool, pair);
+            if b == EQUAL_U8 && eq_pos.is_none() {
+                eq_pos = Some(end);
+            }
+            end += 1;
         }
+        if let Some(eq) = eq_pos {
+            if eq > pos {
+                param_count += 1;
+                insert_pooled_map_entry(
+                    querys,
+                    pool,
+                    &mut seen_mask,
+                    &query[pos..eq],
+                    &query[eq + 1..end],
+                );
+            }
+        } else if end > pos {
+            param_count += 1;
+            insert_pooled_empty_query_entry(querys, pool, &query[pos..end]);
+        }
+        pos = if end < len { end + 1 } else { len };
     }
 }
 
@@ -690,13 +712,25 @@ pub(crate) fn contains_continue_member(value: &[u8]) -> bool {
 ///
 /// - `Result<usize, RequestError>` - The declared length, or the refusal.
 pub(crate) fn parse_ascii_length(value: &str) -> Result<usize, RequestError> {
-    let digits: &str = value.trim();
-    if digits.is_empty() || !digits.bytes().all(|byte: u8| byte.is_ascii_digit()) {
+    let bytes: &[u8] = value.trim().as_bytes();
+    if bytes.is_empty() {
         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
     }
-    digits
-        .parse::<usize>()
-        .map_err(|_: ParseIntError| RequestError::InvalidContentLength(HttpStatus::BadRequest))
+    let mut acc: usize = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+        }
+        let digit: usize = (byte - ZERO_STR_U8) as usize;
+        let Some(next) = acc
+            .checked_mul(10)
+            .and_then(|v: usize| v.checked_add(digit))
+        else {
+            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+        };
+        acc = next;
+    }
+    Ok(acc)
 }
 
 /// Reports whether a status code forbids a response body.

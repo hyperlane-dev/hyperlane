@@ -444,7 +444,9 @@ impl H3QuicConn {
     pub(crate) fn stop_recv_id(&self, id: StreamId, error_code: VarInt) {
         let Self { cell } = self;
         let mut inner: H3ConnLockGuard<'_> = cell.lock();
-        inner.blocked_readers.remove(&id);
+        if !inner.blocked_readers.is_empty() {
+            inner.blocked_readers.remove(&id);
+        }
         if !inner.closed {
             let _: Result<(), _> = inner.proto.recv_stream(id).stop(error_code);
             inner.dirty_transmit = true;
@@ -703,7 +705,9 @@ impl H3QuicSendStream {
         }
         *finished = true;
         let mut inner: H3ConnLockGuard<'_> = cell.lock();
-        inner.blocked_writers.remove(id);
+        if !inner.blocked_writers.is_empty() {
+            inner.blocked_writers.remove(id);
+        }
         if !inner.closed {
             let _: Result<(), _> = inner.proto.send_stream(*id).reset(code);
             inner.dirty_transmit = true;
@@ -883,7 +887,9 @@ impl H3QuicRecvStream {
         }
         *finished = true;
         let mut inner: H3ConnLockGuard<'_> = cell.lock();
-        inner.blocked_readers.remove(id);
+        if !inner.blocked_readers.is_empty() {
+            inner.blocked_readers.remove(id);
+        }
         if !inner.closed {
             let _: Result<(), _> = inner.proto.recv_stream(*id).stop(error_code);
             inner.dirty_transmit = true;

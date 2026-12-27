@@ -933,6 +933,26 @@ pub(super) fn wake_if_external(waker: Waker, current: &Waker) {
     }
 }
 
+/// Wakes and removes a blocked stream waker when present, skipping the map lookup when empty.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<StreamId, Waker>` - Blocked reader or writer waker table.
+/// - `StreamId` - Stream identifier whose readiness event just fired.
+/// - `&Waker` - Current driver task waker.
+#[inline]
+pub(crate) fn wake_blocked_stream(
+    map: &mut HashMap<StreamId, Waker>,
+    id: StreamId,
+    cur_waker: &Waker,
+) {
+    if !map.is_empty()
+        && let Some(waker) = map.remove(&id)
+    {
+        wake_if_external(waker, cur_waker);
+    }
+}
+
 /// Wakes and clears a parked waker slot only when it targets a different task than `current`.
 ///
 /// Retaining the stored waker when `will_wake(current)` holds avoids cloning the task waker
@@ -1438,16 +1458,12 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                         if id.dir() == Dir::Uni {
                             cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                         }
-                        if let Some(waker) = inner.blocked_readers.remove(&id) {
-                            wake_if_external(waker, cur_waker);
-                        }
+                        wake_blocked_stream(&mut inner.blocked_readers, id, cur_waker);
                     }
                     Event::Stream(StreamEvent::Writable { id })
                     | Event::Stream(StreamEvent::Stopped { id, .. }) => {
                         saw_driver_event = true;
-                        if let Some(waker) = inner.blocked_writers.remove(&id) {
-                            wake_if_external(waker, cur_waker);
-                        }
+                        wake_blocked_stream(&mut inner.blocked_writers, id, cur_waker);
                     }
                     Event::ConnectionLost { .. } => {
                         handshake_deadline = None;

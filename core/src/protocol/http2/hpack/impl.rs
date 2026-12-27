@@ -250,6 +250,161 @@ impl HpackFieldAcc<'_, '_> {
         }
     }
 
+    /// Outlined handler for non-path/non-authority HPACK pseudo-headers (`:method`, `:scheme`, or invalid).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Decoded pseudo-header name starting with `:`.
+    /// - `&str` - Decoded pseudo-header value.
+    /// - `bool` - Whether the entry came from the RFC 7541 static table.
+    #[inline(never)]
+    fn ingest_other_pseudo(&mut self, name_slice: &str, val_slice: &str, is_static: bool) {
+        let Self {
+            method,
+            scheme,
+            scheme_owned,
+            seen_regular_header,
+            first_req_error,
+            ..
+        } = self;
+        if *seen_regular_header {
+            *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+            return;
+        }
+        match name_slice {
+            HPACK_PSEUDO_METHOD => {
+                if method.is_some() || val_slice.is_empty() {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return;
+                }
+                if !is_static
+                    && !val_slice
+                        .bytes()
+                        .all(|byte: u8| H3_TOKEN_TABLE[byte as usize])
+                {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return;
+                }
+                *method = Some(match val_slice.as_bytes() {
+                    WIRE_METHOD_GET => Method::Get,
+                    WIRE_METHOD_POST => Method::Post,
+                    WIRE_METHOD_PUT => Method::Put,
+                    WIRE_METHOD_DELETE => Method::Delete,
+                    WIRE_METHOD_HEAD => Method::Head,
+                    WIRE_METHOD_OPTIONS => Method::Options,
+                    WIRE_METHOD_PATCH => Method::Patch,
+                    WIRE_METHOD_CONNECT => Method::Connect,
+                    WIRE_METHOD_TRACE => Method::Trace,
+                    _ => Method::Unknown(val_slice.to_owned()),
+                });
+            }
+            HPACK_PSEUDO_SCHEME => {
+                if scheme.is_some() || scheme_owned.is_some() || val_slice.is_empty() {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return;
+                }
+                if val_slice == HTTP_SCHEME {
+                    *scheme = Some(HTTP_SCHEME);
+                } else if val_slice == HTTPS_SCHEME {
+                    *scheme = Some(HTTPS_SCHEME);
+                } else {
+                    *scheme_owned = Some(val_slice.to_owned());
+                }
+            }
+            _ => {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+        }
+    }
+
+    /// Outlined validation for special HPACK regular headers (`te`, `host`, `expect`, `content-length`, and forbidden connection headers).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Lowercase special header name.
+    /// - `&str` - Decoded header value.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when validation succeeded and the header should be stored.
+    #[inline(never)]
+    fn validate_special_regular(&mut self, name_slice: &str, val_slice: &str) -> bool {
+        let Self {
+            cached_authority,
+            max_body_size,
+            has_authority,
+            authority_matches_cached,
+            host_buf,
+            has_host,
+            host_matches_cached,
+            host_owned,
+            declared_content_length,
+            expect_continue,
+            first_req_error,
+            ..
+        } = self;
+        match name_slice.len() {
+            2 => {
+                if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return false;
+                }
+            }
+            4 => {
+                if *has_host {
+                    *first_req_error = Some(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
+                    return false;
+                }
+                *has_host = true;
+                if !cached_authority.is_empty()
+                    && (!*has_authority || *authority_matches_cached)
+                    && val_slice == *cached_authority
+                {
+                    *host_matches_cached = true;
+                } else {
+                    let bytes: &[u8] = val_slice.as_bytes();
+                    if !host_buf.try_extend_from_slice(bytes) {
+                        *host_owned = Some(val_slice.to_owned());
+                    }
+                }
+            }
+            6 => {
+                if contains_continue_member(val_slice.as_bytes()) {
+                    *expect_continue = true;
+                }
+            }
+            14 => {
+                if declared_content_length.is_some() {
+                    *first_req_error =
+                        Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                    return false;
+                }
+                match parse_ascii_length(val_slice) {
+                    Ok(parsed_len) => {
+                        if *max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                            && parsed_len > *max_body_size
+                        {
+                            *first_req_error = Some(RequestError::ContentLengthTooLarge(
+                                HttpStatus::PayloadTooLarge,
+                            ));
+                            return false;
+                        }
+                        *declared_content_length = Some(parsed_len);
+                    }
+                    Err(err) => {
+                        *first_req_error = Some(err);
+                        return false;
+                    }
+                }
+            }
+            _ => {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return false;
+            }
+        }
+        true
+    }
+
     /// Ingests one decoded HPACK header field into the request accumulator using its pre-classified tag.
     ///
     /// # Arguments
@@ -267,40 +422,10 @@ impl HpackFieldAcc<'_, '_> {
         tag: u8,
     ) {
         let Self {
-            request,
-            target,
-            local_pool,
-            cached_authority,
-            max_header_list_size,
-            max_header_count,
-            max_key_size,
-            max_val_size,
-            max_body_size,
-            has_header_limits,
             total_list_size,
-            method,
-            scheme,
-            scheme_owned,
-            has_path,
-            is_root_path,
-            authority_buf,
-            has_authority,
-            authority_matches_cached,
-            authority_owned,
-            host_buf,
-            has_host,
-            host_matches_cached,
-            host_owned,
-            declared_content_length,
-            expect_continue,
-            seen_regular_header,
-            header_count,
-            reuse_headers,
-            touched_mask,
-            new_stack,
-            new_overflow,
-            header_seen_mask,
+            max_header_list_size,
             first_req_error,
+            ..
         } = self;
         *total_list_size = total_list_size
             .saturating_add(name_slice.len())
@@ -319,10 +444,21 @@ impl HpackFieldAcc<'_, '_> {
         }
         if tag != HPACK_TAG_PLAIN_REGULAR {
             if tag == HPACK_TAG_SPECIAL && name_slice.is_empty() {
+                let Self {
+                    first_req_error, ..
+                } = self;
                 *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
                 return;
             }
             if tag == HPACK_TAG_PATH {
+                let Self {
+                    seen_regular_header,
+                    has_path,
+                    is_root_path,
+                    target,
+                    first_req_error,
+                    ..
+                } = self;
                 if *seen_regular_header || *has_path || val_slice.is_empty() {
                     *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
                     return;
@@ -336,6 +472,16 @@ impl HpackFieldAcc<'_, '_> {
                 return;
             }
             if tag == HPACK_TAG_AUTHORITY {
+                let Self {
+                    seen_regular_header,
+                    has_authority,
+                    cached_authority,
+                    authority_matches_cached,
+                    authority_buf,
+                    authority_owned,
+                    first_req_error,
+                    ..
+                } = self;
                 if *seen_regular_header || *has_authority {
                     *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
                     return;
@@ -352,137 +498,54 @@ impl HpackFieldAcc<'_, '_> {
                 return;
             }
             if name_slice.starts_with(':') {
-                if *seen_regular_header {
-                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                self.ingest_other_pseudo(name_slice, val_slice, is_static);
+                return;
+            }
+        }
+        {
+            let Self {
+                seen_regular_header,
+                header_count,
+                has_header_limits,
+                max_header_count,
+                max_key_size,
+                max_val_size,
+                first_req_error,
+                ..
+            } = self;
+            *seen_regular_header = true;
+            *header_count += 1;
+            if *has_header_limits {
+                if *header_count > *max_header_count {
+                    *first_req_error = Some(RequestError::TooManyHeaders(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    ));
                     return;
                 }
-                match name_slice {
-                    HPACK_PSEUDO_METHOD => {
-                        if method.is_some() || val_slice.is_empty() {
-                            *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                            return;
-                        }
-                        if !is_static
-                            && !val_slice
-                                .bytes()
-                                .all(|byte: u8| H3_TOKEN_TABLE[byte as usize])
-                        {
-                            *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                            return;
-                        }
-                        *method = Some(match val_slice.as_bytes() {
-                            WIRE_METHOD_GET => Method::Get,
-                            WIRE_METHOD_POST => Method::Post,
-                            WIRE_METHOD_PUT => Method::Put,
-                            WIRE_METHOD_DELETE => Method::Delete,
-                            WIRE_METHOD_HEAD => Method::Head,
-                            WIRE_METHOD_OPTIONS => Method::Options,
-                            WIRE_METHOD_PATCH => Method::Patch,
-                            WIRE_METHOD_CONNECT => Method::Connect,
-                            WIRE_METHOD_TRACE => Method::Trace,
-                            _ => Method::Unknown(val_slice.to_owned()),
-                        });
-                    }
-                    HPACK_PSEUDO_SCHEME => {
-                        if scheme.is_some() || scheme_owned.is_some() || val_slice.is_empty() {
-                            *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                            return;
-                        }
-                        if val_slice == HTTP_SCHEME {
-                            *scheme = Some(HTTP_SCHEME);
-                        } else if val_slice == HTTPS_SCHEME {
-                            *scheme = Some(HTTPS_SCHEME);
-                        } else {
-                            *scheme_owned = Some(val_slice.to_owned());
-                        }
-                    }
-                    _ => {
-                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
+                if name_slice.len() > *max_key_size {
+                    *first_req_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
+                    return;
                 }
-                return;
-            }
-        }
-        *seen_regular_header = true;
-        *header_count += 1;
-        if *has_header_limits {
-            if *header_count > *max_header_count {
-                *first_req_error = Some(RequestError::TooManyHeaders(
-                    HttpStatus::RequestHeaderFieldsTooLarge,
-                ));
-                return;
-            }
-            if name_slice.len() > *max_key_size {
-                *first_req_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
-                return;
-            }
-            if val_slice.len() > *max_val_size {
-                *first_req_error = Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
-                return;
-            }
-        }
-        if tag == HPACK_TAG_SPECIAL {
-            match name_slice.len() {
-                2 => {
-                    if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
-                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                        return;
-                    }
-                }
-                4 => {
-                    if *has_host {
-                        *first_req_error =
-                            Some(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
-                        return;
-                    }
-                    *has_host = true;
-                    if !cached_authority.is_empty()
-                        && (!*has_authority || *authority_matches_cached)
-                        && val_slice == *cached_authority
-                    {
-                        *host_matches_cached = true;
-                    } else {
-                        let bytes: &[u8] = val_slice.as_bytes();
-                        if !host_buf.try_extend_from_slice(bytes) {
-                            *host_owned = Some(val_slice.to_owned());
-                        }
-                    }
-                }
-                6 => {
-                    if contains_continue_member(val_slice.as_bytes()) {
-                        *expect_continue = true;
-                    }
-                }
-                14 => {
-                    if declared_content_length.is_some() {
-                        *first_req_error =
-                            Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-                        return;
-                    }
-                    match parse_ascii_length(val_slice) {
-                        Ok(parsed_len) => {
-                            if *max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                                && parsed_len > *max_body_size
-                            {
-                                *first_req_error = Some(RequestError::ContentLengthTooLarge(
-                                    HttpStatus::PayloadTooLarge,
-                                ));
-                                return;
-                            }
-                            *declared_content_length = Some(parsed_len);
-                        }
-                        Err(err) => {
-                            *first_req_error = Some(err);
-                            return;
-                        }
-                    }
-                }
-                _ => {
-                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                if val_slice.len() > *max_val_size {
+                    *first_req_error =
+                        Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
                     return;
                 }
             }
         }
+        if tag == HPACK_TAG_SPECIAL && !self.validate_special_regular(name_slice, val_slice) {
+            return;
+        }
+        let Self {
+            request,
+            local_pool,
+            reuse_headers,
+            touched_mask,
+            new_stack,
+            new_overflow,
+            header_seen_mask,
+            ..
+        } = self;
         if *reuse_headers {
             if !try_update_reused_protocol_header(
                 request.get_mut_headers(),

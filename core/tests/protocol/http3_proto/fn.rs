@@ -1149,4 +1149,18 @@ async fn test_h3_proto_endpoint_live_edge_cases() {
     let first_half: BytesMut = take_udp_datagram_chunk(&mut multi_buf, 3);
     assert_eq!(first_half.as_ref(), b"abc");
     assert_eq!(multi_buf.as_ref(), b"def");
+
+    let w_state: Arc<ProtoTestWaker> = Arc::new(ProtoTestWaker(AtomicUsize::new(0)));
+    let cur_waker: Waker = Waker::from(Arc::clone(&w_state));
+    let other_state: Arc<ProtoTestWaker> = Arc::new(ProtoTestWaker(AtomicUsize::new(0)));
+    let other_waker: Waker = Waker::from(Arc::clone(&other_state));
+    let mut blocked: HashMap<StreamId, Waker> = HashMap::new();
+    let sid_a: StreamId = StreamId::from(VarInt::from_u32(0));
+    let sid_b: StreamId = StreamId::from(VarInt::from_u32(4));
+    wake_blocked_stream(&mut blocked, sid_a, &cur_waker);
+    let _: Option<Waker> = blocked.insert(sid_a, other_waker);
+    wake_blocked_stream(&mut blocked, sid_b, &cur_waker);
+    assert_eq!(other_state.0.load(sync::atomic::Ordering::SeqCst), 0);
+    wake_blocked_stream(&mut blocked, sid_a, &cur_waker);
+    assert_eq!(other_state.0.load(sync::atomic::Ordering::SeqCst), 1);
 }
