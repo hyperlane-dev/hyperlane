@@ -11,3 +11,9 @@ pub(crate) type ExactRuleMap = HashMap<Box<str>, ExactRuleList>;
 
 /// Type alias for the partitioned `(small, map)` exact-path rule pair.
 pub(crate) type ExactRulePartition = (ExactRuleSmall, ExactRuleMap);
+
+/// Type alias for `(second_byte_mask, min_prefix_len, has_root_prefix)` path prefilter metadata.
+pub(crate) type SecondBytePrefixFilter = ([u64; 4], usize, bool);
+
+/// Type alias for single-pass `(matched_decision, dynamic_header)` context attribute lookup.
+pub(crate) type ClearAttrPair<'a> = (Option<&'a MatchedClearDecision>, Option<&'a String>);

@@ -55,11 +55,14 @@ pub const DEFAULT_GONE_BODY: &str = r#"{"error":"gone","message":"This API endpo
 /// Number of cache-line-aligned atomic telemetry stripes (`32`).
 pub(crate) const TELEMETRY_STRIPES: usize = 32;
 
+/// Maximum exact-path bucket count stored in a flat linear array before falling back to `HashMapXxHash3_64`.
+pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
+
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
+
 /// Bitmask mapping a monotonic thread counter into `0..TELEMETRY_STRIPES`.
 pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPES - 1;
-
-/// Stack buffer capacity in bytes for zero-allocation `Link` header merging.
-pub(crate) const LINK_STACK_MERGE_CAP: usize = 512;
 
 /// Exact byte length of an RFC 9110 IMF-fixdate HTTP-date string (`Sun, 06 Nov 1994 08:49:37 GMT`).
 pub(crate) const IMF_DATE_LEN: usize = 29;

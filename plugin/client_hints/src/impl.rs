@@ -720,12 +720,30 @@ impl ClientHintsEngine {
         compiled_rules.sort_by(|a: &CompiledPathRule, b: &CompiledPathRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let mut path_rule_mask: [u64; 4] = [0u64; 4];
+        let mut path_rule_min_len: usize = usize::MAX;
+        let mut path_rule_has_root: bool = false;
+        for rule in &compiled_rules {
+            let bytes: &[u8] = rule.prefix.as_bytes();
+            if bytes.len() <= 1 {
+                path_rule_has_root = true;
+                continue;
+            }
+            let b: usize = usize::from(bytes[1]);
+            path_rule_mask[b >> 6] |= 1u64 << (b & 63);
+            if bytes.len() < path_rule_min_len {
+                path_rule_min_len = bytes.len();
+            }
+        }
         let telemetry: Box<[ClientHintsTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| ClientHintsTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(ClientHintsEngineInner {
                 default_policy,
                 path_rules: compiled_rules.into_boxed_slice(),
+                path_rule_mask,
+                path_rule_min_len,
+                path_rule_has_root,
                 merge_vary: config.get_merge_vary(),
                 only_on_https: config.get_only_on_https(),
                 trust_forwarded_proto: config.get_trust_forwarded_proto(),
@@ -753,6 +771,18 @@ impl ClientHintsEngine {
         let mut snapshot: ClientHintsSnapshot = ClientHintsSnapshot::default();
         let mut count: usize = 0;
         for (name, values) in headers.iter() {
+            let Some(&first_byte) = name.as_bytes().first() else {
+                continue;
+            };
+            if first_byte != b's'
+                && first_byte != b'd'
+                && first_byte != b'w'
+                && first_byte != b'v'
+                && first_byte != b'r'
+                && first_byte != b'e'
+            {
+                continue;
+            }
             let val: &str = values.back().map_or("", String::as_str);
             match name.as_str() {
                 REQ_SEC_CH_UA => {
@@ -919,11 +949,24 @@ impl ClientHintsEngine {
         let mut matched_rule: bool = false;
         if !inner.path_rules.is_empty() {
             let path: &str = ctx.get_request().get_path();
-            for rule in inner.path_rules.iter() {
-                if path_matches_prefix(path, rule.prefix.as_ref()) {
-                    policy = &rule.policy;
-                    matched_rule = true;
-                    break;
+            let may_match: bool = if inner.path_rule_has_root {
+                true
+            } else {
+                let bytes: &[u8] = path.as_bytes();
+                if bytes.len() < inner.path_rule_min_len {
+                    false
+                } else {
+                    let b: usize = usize::from(bytes[1]);
+                    (inner.path_rule_mask[b >> 6] & (1u64 << (b & 63))) != 0
+                }
+            };
+            if may_match {
+                for rule in inner.path_rules.iter() {
+                    if path_matches_prefix(path, rule.prefix.as_ref()) {
+                        policy = &rule.policy;
+                        matched_rule = true;
+                        break;
+                    }
                 }
             }
         }
@@ -963,19 +1006,21 @@ impl ClientHintsEngine {
             }
             return;
         }
-        if inner.skip_if_present && response.get_headers().contains_key(HEADER_ACCEPT_CH) {
+        if inner.skip_if_present
+            && response_contains_key_compact(response.get_headers(), HEADER_ACCEPT_CH)
+        {
             return;
         }
         if let Some(ref accept_ch) = policy.accept_ch_header {
-            response.set_header(HEADER_ACCEPT_CH, accept_ch.as_ref());
+            set_response_header_in_place(response, HEADER_ACCEPT_CH, accept_ch.as_ref());
             stripe.accept_ch_injected.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(ref critical_ch) = policy.critical_ch_header {
-            response.set_header(HEADER_CRITICAL_CH, critical_ch.as_ref());
+            set_response_header_in_place(response, HEADER_CRITICAL_CH, critical_ch.as_ref());
             stripe.critical_ch_injected.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(ref lifetime) = policy.lifetime_header {
-            response.set_header(HEADER_ACCEPT_CH_LIFETIME, lifetime.as_ref());
+            set_response_header_in_place(response, HEADER_ACCEPT_CH_LIFETIME, lifetime.as_ref());
         }
         if inner.merge_vary
             && let Some(ref vary_joined) = policy.vary_joined

@@ -497,12 +497,20 @@ impl DeprecationEngine {
             });
             target_map.entry(norm_path).or_default().push(rule_idx);
         }
+        let mut exact_small_vec: Vec<(Box<str>, Box<[usize]>)> = Vec::new();
         let mut exact_map: HashMapXxHash3_64<Box<str>, Box<[usize]>> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
-        exact_map.reserve(exact_staging.len());
-        for (path, indices) in exact_staging {
-            let _: Option<Box<[usize]>> =
-                exact_map.insert(path.into_boxed_str(), indices.into_boxed_slice());
+        if exact_staging.len() <= EXACT_LINEAR_THRESHOLD {
+            exact_small_vec.reserve(exact_staging.len());
+            for (path, indices) in exact_staging {
+                exact_small_vec.push((path.into_boxed_str(), indices.into_boxed_slice()));
+            }
+        } else {
+            exact_map.reserve(exact_staging.len());
+            for (path, indices) in exact_staging {
+                let _: Option<Box<[usize]>> =
+                    exact_map.insert(path.into_boxed_str(), indices.into_boxed_slice());
+            }
         }
         let mut prefix_vec: Vec<CompiledPrefixBucket> = Vec::with_capacity(prefix_staging.len());
         for (prefix, indices) in prefix_staging {
@@ -517,15 +525,34 @@ impl DeprecationEngine {
                 .cmp(&a.prefix.len())
                 .then_with(|| a.prefix.cmp(&b.prefix))
         });
-        let has_exact: bool = !exact_map.is_empty();
+        let mut prefix_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
+        let mut prefix_has_root: bool = false;
+        for bucket in &prefix_vec {
+            let bytes: &[u8] = bucket.prefix.as_bytes();
+            if bytes.len() <= 1 {
+                prefix_has_root = true;
+                continue;
+            }
+            let b: usize = usize::from(bytes[1]);
+            prefix_mask[b >> 6] |= 1u64 << (b & 63);
+            if bytes.len() < prefix_min_len {
+                prefix_min_len = bytes.len();
+            }
+        }
+        let has_exact: bool = !exact_small_vec.is_empty() || !exact_map.is_empty();
         let has_prefixes: bool = !prefix_vec.is_empty();
         let telemetry: Box<[DeprecationTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| DeprecationTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(DeprecationEngineInner {
                 rules: compiled_rules.into_boxed_slice(),
+                exact_small: exact_small_vec.into_boxed_slice(),
                 exact_map,
                 prefix_buckets: prefix_vec.into_boxed_slice(),
+                prefix_mask,
+                prefix_min_len,
+                prefix_has_root,
                 has_exact,
                 has_prefixes,
                 preserve_existing_link: config.get_preserve_existing_link(),
@@ -569,21 +596,45 @@ impl DeprecationEngine {
         let Self { inner } = self;
         let norm_path: &str = normalize_request_path(path);
         let method_bit: u16 = method_to_bit(method);
-        if inner.has_exact
-            && let Some(indices) = inner.exact_map.get(norm_path)
-        {
-            for &idx in indices.iter() {
-                if (inner.rules[idx].methods & method_bit) != 0 {
-                    return Some(idx);
+        if inner.has_exact {
+            if !inner.exact_small.is_empty() {
+                for (pattern, indices) in inner.exact_small.iter() {
+                    if pattern.as_ref() == norm_path {
+                        for &idx in indices.iter() {
+                            if (inner.rules[idx].methods & method_bit) != 0 {
+                                return Some(idx);
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if let Some(indices) = inner.exact_map.get(norm_path) {
+                for &idx in indices.iter() {
+                    if (inner.rules[idx].methods & method_bit) != 0 {
+                        return Some(idx);
+                    }
                 }
             }
         }
         if inner.has_prefixes {
-            for bucket in inner.prefix_buckets.iter() {
-                if matches_segment_prefix(norm_path, &bucket.prefix) {
-                    for &idx in bucket.rule_indices.iter() {
-                        if (inner.rules[idx].methods & method_bit) != 0 {
-                            return Some(idx);
+            let may_match: bool = if inner.prefix_has_root {
+                true
+            } else {
+                let bytes: &[u8] = norm_path.as_bytes();
+                if bytes.len() < inner.prefix_min_len {
+                    false
+                } else {
+                    let b: usize = usize::from(bytes[1]);
+                    (inner.prefix_mask[b >> 6] & (1u64 << (b & 63))) != 0
+                }
+            };
+            if may_match {
+                for bucket in inner.prefix_buckets.iter() {
+                    if matches_segment_prefix(norm_path, &bucket.prefix) {
+                        for &idx in bucket.rule_indices.iter() {
+                            if (inner.rules[idx].methods & method_bit) != 0 {
+                                return Some(idx);
+                            }
                         }
                     }
                 }
@@ -759,13 +810,8 @@ impl DeprecationEngine {
         if ctx.get_attributes().is_empty() {
             return false;
         }
-        let matched_slot: Option<MatchedRuleSlot> = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_MATCH)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedRuleSlot>())
-            .copied();
-        let dynamic_arc: Option<ArcAnySendSync> =
-            ctx.get_attributes().get(ATTR_MAP_KEY_DYNAMIC).cloned();
+        let (matched_slot, dynamic_arc): DeprecationAttrPair =
+            find_deprecation_attrs_pair(ctx.get_attributes());
         if matched_slot.is_none() && dynamic_arc.is_none() {
             return false;
         }

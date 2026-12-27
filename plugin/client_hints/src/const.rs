@@ -276,3 +276,15 @@ pub(crate) const TCHAR_LUT: [bool; 256] = {
 
 /// Two-digit ASCII decimal lookup table for branch-light `u64` stack formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact RFC 9110 `tchar` header token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_TCHAR_LO_LUT: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact RFC 9110 `tchar` header token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_TCHAR_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];

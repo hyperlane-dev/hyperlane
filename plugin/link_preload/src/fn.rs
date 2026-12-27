@@ -10,7 +10,7 @@ pub(crate) fn current_telemetry_stripe_index() -> usize {
     TELEMETRY_STRIPE_INDEX.with(|idx: &usize| *idx)
 }
 
-/// Checks whether `bytes` contains forbidden URI characters (`<= 0x20`, `0x7F`, `<`, or `>`) using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
+/// Checks whether `bytes` contains forbidden URI characters (`<= 0x20`, `0x7F`, `<`, or `>`) using overlapping-tail 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -22,9 +22,8 @@ pub(crate) fn current_telemetry_stripe_index() -> usize {
 #[inline(always)]
 pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
@@ -32,19 +31,26 @@ pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
             let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
             let vlt: uint8x16_t = vdupq_n_u8(BYTE_LT);
             let vgt: uint8x16_t = vdupq_n_u8(BYTE_GT);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let m1: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
                 let m2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vlt), vceqq_u8(chunk, vgt));
                 if vmaxvq_u8(vorrq_u8(m1, m2)) != 0 {
                     return true;
                 }
+                if idx + 16 >= len {
+                    return false;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -53,7 +59,8 @@ pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
             let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
             let vlt: __m128i = _mm_set1_epi8(BYTE_LT as i8);
             let vgt: __m128i = _mm_set1_epi8(BYTE_GT as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let is_ctl_or_sp: __m128i =
                     _mm_or_si128(_mm_cmplt_epi8(chunk, vspace), _mm_cmpeq_epi8(chunk, vspace));
@@ -66,10 +73,17 @@ pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
                 if _mm_movemask_epi8(_mm_or_si128(is_non_neg_ctl, is_angle)) != 0 {
                     return true;
                 }
+                if idx + 16 >= len {
+                    return false;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
+    let mut idx: usize = 0;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let r_lt: u64 = u64::from_ne_bytes([BYTE_LT; 8]);
@@ -113,7 +127,7 @@ pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
     false
 }
 
-/// Checks whether `bytes` contains forbidden quoted-parameter characters (`< 0x20`, `0x7F`, `"`, or `\`) using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
+/// Checks whether `bytes` contains forbidden quoted-parameter characters (`< 0x20`, `0x7F`, `"`, or `\`) using overlapping-tail 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -125,9 +139,8 @@ pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
 #[inline(always)]
 pub(crate) fn has_unsafe_param_bytes(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
@@ -135,19 +148,26 @@ pub(crate) fn has_unsafe_param_bytes(bytes: &[u8]) -> bool {
             let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
             let vquote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
             let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let m1: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vctl), vceqq_u8(chunk, vdel));
                 let m2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs));
                 if vmaxvq_u8(vorrq_u8(m1, m2)) != 0 {
                     return true;
                 }
+                if idx + 16 >= len {
+                    return false;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -156,7 +176,8 @@ pub(crate) fn has_unsafe_param_bytes(bytes: &[u8]) -> bool {
             let vquote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
             let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
             let vzero: __m128i = _mm_set1_epi8(0);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let is_ctl: __m128i = _mm_or_si128(
                     _mm_cmplt_epi8(chunk, vzero),
@@ -167,10 +188,17 @@ pub(crate) fn has_unsafe_param_bytes(bytes: &[u8]) -> bool {
                 if _mm_movemask_epi8(_mm_or_si128(is_ctl, is_esc)) != 0 {
                     return true;
                 }
+                if idx + 16 >= len {
+                    return false;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
+    let mut idx: usize = 0;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let r_quote: u64 = u64::from_ne_bytes([BYTE_QUOTE; 8]);
@@ -284,7 +312,7 @@ pub(crate) fn validate_quoted_param(value: &str) -> Result<(), LinkPreloadError>
     Ok(())
 }
 
-/// Validates a BCP 47 `hreflang` token parameter.
+/// Validates a BCP 47 `hreflang` token parameter using exact 6-instruction NEON `vqtbl1q_u8` LUTs or scalar fallback.
 ///
 /// # Arguments
 ///
@@ -295,10 +323,38 @@ pub(crate) fn validate_quoted_param(value: &str) -> Result<(), LinkPreloadError>
 /// - `Result<(), LinkPreloadError>` - `Ok(())` when non-empty and strictly alphanumeric/hyphen.
 #[inline(always)]
 pub(crate) fn validate_hreflang(value: &str) -> Result<(), LinkPreloadError> {
-    if value.is_empty() {
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    if len == 0 {
         return Err(LinkPreloadError::InvalidParameter(value.to_owned()));
     }
-    for &byte in value.as_bytes() {
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_HREFLANG_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_HREFLANG_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
+                    return Err(LinkPreloadError::InvalidParameter(value.to_owned()));
+                }
+                if idx + 16 >= len {
+                    return Ok(());
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
+    }
+    for &byte in bytes {
         let valid: bool = (BYTE_LOWER_A..=BYTE_LOWER_Z).contains(&byte)
             || (BYTE_UPPER_A..=BYTE_UPPER_Z).contains(&byte)
             || (BYTE_DIGIT_0..=BYTE_DIGIT_9).contains(&byte)
@@ -308,6 +364,68 @@ pub(crate) fn validate_hreflang(value: &str) -> Result<(), LinkPreloadError> {
         }
     }
     Ok(())
+}
+
+/// Builds a 256-bit second-byte prefilter mask (`prefix[1]`), minimum prefix length, and root-prefix flag over normalized `/`-anchored prefixes.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized prefix strings.
+///
+/// # Returns
+///
+/// - `SecondBytePrefixFilter` - `(mask, min_prefix_len, has_root_prefix)`.
+pub(crate) fn build_second_byte_prefix_filter<'a, I>(prefixes: I) -> SecondBytePrefixFilter
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut min_len: usize = usize::MAX;
+    let mut has_root: bool = false;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        let b: usize = usize::from(bytes[1]);
+        mask[b >> 6] |= 1u64 << (b & 63);
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+    }
+    (mask, min_len, has_root)
+}
+
+/// Checks in O(1) whether `lookup` can possibly match a prefix table guarded by a second-byte prefilter.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit mask of valid second bytes (`prefix[1]`).
+/// - `usize` - Minimum length across non-root prefixes.
+/// - `bool` - Whether a root `"/"` prefix is present.
+/// - `&str` - Normalized request path starting with `'/'`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when scanning the prefix table is required.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_second_byte_prefix_filter(
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+    lookup: &str,
+) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = lookup.as_bytes();
+    if bytes.len() < min_len {
+        return false;
+    }
+    let b: usize = usize::from(bytes[1]);
+    (mask[b >> 6] & (1u64 << (b & 63))) != 0
 }
 
 /// Normalizes a path pattern by validating its leading slash and stripping trailing slashes (except `"/"`).
@@ -520,7 +638,7 @@ pub(crate) fn find_request_header_front<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, vals) in headers.iter() {
             if key.as_str() == lower_name {
                 return vals.front().map(String::as_str);
@@ -534,45 +652,90 @@ pub(crate) fn find_request_header_front<'a>(
         .map(String::as_str)
 }
 
-/// Borrows the first response header value matching `primary` or `alt` without allocating.
+/// Extracts both `Link` (`Link`/`link`) and `Content-Type` (`content-type`/`Content-Type`) response headers in a single pass on compact maps.
 ///
 /// # Arguments
 ///
 /// - `&'a ResponseHeaders` - Outgoing response header map.
-/// - `&str` - Primary expected header key casing.
-/// - `&str` - Alternate expected header key casing.
 ///
 /// # Returns
 ///
-/// - `Option<&'a str>` - Borrowed first header value when present.
+/// - `ResponseLinkCtPair<'a>` - Borrowed `(existing_link, content_type)` header values.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn find_response_header_front_pair<'a>(
+pub(crate) fn inspect_response_link_and_ct<'a>(
     headers: &'a ResponseHeaders,
-    primary: &str,
-    alt: &str,
-) -> Option<&'a str> {
+) -> ResponseLinkCtPair<'a> {
     if headers.is_empty() {
-        return None;
+        return (None, None);
     }
-    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
-        let mut alt_hit: Option<&'a str> = None;
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut link_primary: Option<&'a str> = None;
+        let mut link_alt: Option<&'a str> = None;
+        let mut ct_primary: Option<&'a str> = None;
+        let mut ct_alt: Option<&'a str> = None;
         for (key, vals) in headers.iter() {
             let ks: &str = key.as_str();
-            if ks == primary {
-                return vals.front().map(String::as_str);
-            }
-            if alt_hit.is_none() && ks == alt {
-                alt_hit = vals.front().map(String::as_str);
+            if ks == HEADER_LINK {
+                link_primary = vals.front().map(String::as_str);
+            } else if ks == HEADER_LINK_LOWER {
+                link_alt = vals.front().map(String::as_str);
+            } else if ks == CONTENT_TYPE {
+                ct_primary = vals.front().map(String::as_str);
+            } else if ks == HEADER_CONTENT_TYPE_TITLE {
+                ct_alt = vals.front().map(String::as_str);
             }
         }
-        return alt_hit;
+        return (link_primary.or(link_alt), ct_primary.or(ct_alt));
     }
-    headers
-        .get(primary)
-        .or_else(|| headers.get(alt))
+    let link_val: Option<&'a str> = headers
+        .get(HEADER_LINK)
+        .or_else(|| headers.get(HEADER_LINK_LOWER))
         .and_then(|vals: &VecDeque<String>| vals.front())
-        .map(String::as_str)
+        .map(String::as_str);
+    let ct_val: Option<&'a str> = headers
+        .get(CONTENT_TYPE)
+        .or_else(|| headers.get(HEADER_CONTENT_TYPE_TITLE))
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str);
+    (link_val, ct_val)
+}
+
+/// Sets the `Link` response header in place, reusing existing storage without SipHash on compact header maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Serialized `Link` header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_link_header_in_place(response: &mut Response, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_LINK.to_owned(), deque);
+        return;
+    }
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == HEADER_LINK)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(HEADER_LINK)
+    };
+    if let Some(vals) = existing
+        && let Some(first) = vals.front_mut()
+    {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+        return;
+    }
+    let _: &mut Response = response.set_header(HEADER_LINK, value);
 }
 
 /// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
@@ -594,7 +757,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -617,7 +780,7 @@ pub(crate) fn put_incoming_links_slot(ctx: &mut Context, parsed: Vec<ParsedIncom
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {

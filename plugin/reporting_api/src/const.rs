@@ -43,8 +43,8 @@ pub(crate) const MAX_BODY_SUMMARY_BYTES: usize = 512;
 /// Internal context attribute key storing keep-alive reusable pending ingest response state.
 pub(crate) const ATTR_PENDING_INGEST_KEY: &str = "hyperlane_plugin_reporting_api_pending";
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Canonical root path literal.
 pub(crate) const ROOT_PATH: &str = "/";
@@ -212,25 +212,44 @@ pub(crate) const BYTE_LOWER_A: u8 = b'a';
 /// ASCII lowercase `'z'` byte.
 pub(crate) const BYTE_LOWER_Z: u8 = b'z';
 
-/// ASCII `'0'` byte.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const BYTE_ZERO: u8 = b'0';
-
-/// ASCII `'9'` byte.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const BYTE_NINE: u8 = b'9';
-
 /// ASCII `'*'` byte.
 pub(crate) const BYTE_ASTERISK: u8 = b'*';
 
 /// ASCII `'_'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 
 /// ASCII `'-'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DASH: u8 = b'-';
 
 /// ASCII `'.'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DOT: u8 = b'.';
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact RFC 8941 dictionary key validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_SF_KEY_LO_LUT: [u8; 16] = [
+    0x12, 0x1A, 0x1A, 0x1A, 0x1A, 0x1A, 0x1A, 0x1A, 0x1A, 0x1A, 0x19, 0x08, 0x08, 0x09, 0x09, 0x0C,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact RFC 8941 dictionary key validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_SF_KEY_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x00, 0x04, 0x08, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact RFC 9110 `tchar` header token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_HTTP_TCHAR_LO_LUT: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact RFC 9110 `tchar` header token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_HTTP_TCHAR_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// ASCII `'!'` byte (lowest printable non-space ASCII byte `0x21`).
 pub(crate) const BYTE_PRINTABLE_MIN: u8 = 0x21;

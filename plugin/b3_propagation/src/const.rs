@@ -73,6 +73,9 @@ pub(crate) const TRACEPARENT_LEN: usize = 55;
 /// Threshold above which exact exempt paths switch from linear scan to `HashSetXxHash3_64`.
 pub(crate) const EXACT_SET_THRESHOLD: usize = 4;
 
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
+
 /// Root path literal `"/"`.
 pub(crate) const ROOT_PATH: &str = "/";
 

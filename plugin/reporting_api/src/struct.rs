@@ -182,6 +182,12 @@ pub(crate) struct ReportingApiEngineInner {
     pub(crate) default_policy: CompiledReportingPolicy,
     /// Longest-prefix-first compiled path override rules.
     pub(crate) path_rules: Box<[CompiledReportingPathRule]>,
+    /// 256-bit second-byte prefilter mask for `path_rules` (`prefix[1]` after leading `'/'`).
+    pub(crate) path_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `path_rules`.
+    pub(crate) path_rule_min_len: usize,
+    /// Whether `path_rules` contains a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
     /// Optional normalized exact path for the built-in report collector.
     pub(crate) ingest_path: Option<Box<str>>,
     /// Hard maximum collector request body length in bytes.

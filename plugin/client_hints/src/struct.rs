@@ -191,6 +191,12 @@ pub(crate) struct ClientHintsEngineInner {
     pub(crate) default_policy: CompiledHintPolicy,
     /// Longest-prefix-first compiled path override rules.
     pub(crate) path_rules: Box<[CompiledPathRule]>,
+    /// 256-bit second-byte prefilter mask for `path_rules` (`prefix[1]` after leading `'/'`).
+    pub(crate) path_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `path_rules`.
+    pub(crate) path_rule_min_len: usize,
+    /// Whether `path_rules` contains a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
     /// Whether response `Vary` merging is enabled.
     pub(crate) merge_vary: bool,
     /// Whether RFC 8942 §3.1 HTTPS-only guard is enabled.

@@ -48,25 +48,15 @@ pub(crate) fn is_valid_sf_key(name: &str) -> bool {
     if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(BYTE_LOWER_A);
-            let vlz: uint8x16_t = vdupq_n_u8(BYTE_LOWER_Z);
-            let v0: uint8x16_t = vdupq_n_u8(BYTE_ZERO);
-            let v9: uint8x16_t = vdupq_n_u8(BYTE_NINE);
-            let vunder: uint8x16_t = vdupq_n_u8(BYTE_UNDERSCORE);
-            let vdash: uint8x16_t = vdupq_n_u8(BYTE_DASH);
-            let vdot: uint8x16_t = vdupq_n_u8(BYTE_DOT);
-            let vast: uint8x16_t = vdupq_n_u8(BYTE_ASTERISK);
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_SF_KEY_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_SF_KEY_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
             let mut idx: usize = 0;
             loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let alpha_ok: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let digit_ok: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let punct_ok: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, vunder), vceqq_u8(chunk, vdash)),
-                    vorrq_u8(vceqq_u8(chunk, vdot), vceqq_u8(chunk, vast)),
-                );
-                let ok: uint8x16_t = vorrq_u8(alpha_ok, vorrq_u8(digit_ok, punct_ok));
-                if vminvq_u8(ok) == 0 {
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
                     return false;
                 }
                 if idx + 16 >= len {
@@ -264,7 +254,7 @@ pub(crate) fn is_valid_https_endpoint_url(url: &str) -> bool {
     is_safe_url_bytes_simd(url.as_bytes())
 }
 
-/// Validates an RFC 9110 HTTP header token name for NEL `request_headers` / `response_headers`.
+/// Validates an RFC 9110 HTTP header token name for NEL `request_headers` / `response_headers` using exact 6-instruction NEON `vqtbl1q_u8` LUTs or [`HTTP_TCHAR_LUT`].
 ///
 /// # Arguments
 ///
@@ -276,8 +266,35 @@ pub(crate) fn is_valid_https_endpoint_url(url: &str) -> bool {
 #[inline]
 pub(crate) fn is_valid_http_token(name: &str) -> bool {
     let bytes: &[u8] = name.as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_HTTP_TCHAR_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_HTTP_TCHAR_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
     }
     for &b in bytes {
         if !HTTP_TCHAR_LUT[b as usize] {
@@ -363,25 +380,120 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path_b.len() == pref_b.len() || path_b[pref_b.len()] == BYTE_SLASH
 }
 
-/// Borrows the last value of lowercased request header `name` without heap allocation.
+/// Extracts both `Content-Length` and `Content-Type` from `headers` in a single pass on compact maps.
 ///
 /// # Arguments
 ///
 /// - `&'a RequestHeaders` - Incoming request header map.
-/// - `&str` - Lowercased header name.
 ///
 /// # Returns
 ///
-/// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
-pub(crate) fn get_request_header_last<'a>(
-    headers: &'a RequestHeaders,
-    name: &str,
-) -> Option<&'a str> {
-    headers
-        .get(name)
+/// - `IngestHeaderPair<'a>` - Borrowed `(content_length, content_type)` header values.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_ingest_headers<'a>(headers: &'a RequestHeaders) -> IngestHeaderPair<'a> {
+    if headers.is_empty() {
+        return (None, None);
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut content_length: Option<&'a str> = None;
+        let mut content_type: Option<&'a str> = None;
+        for (key, vals) in headers.iter() {
+            let ks: &str = key.as_str();
+            if ks == CONTENT_LENGTH {
+                content_length = vals.back().map(String::as_str);
+            } else if ks == CONTENT_TYPE {
+                content_type = vals.back().map(String::as_str);
+            }
+        }
+        return (content_length, content_type);
+    }
+    let content_length: Option<&'a str> = headers
+        .get(CONTENT_LENGTH)
         .and_then(|vals: &VecDeque<String>| vals.back())
-        .map(String::as_str)
+        .map(String::as_str);
+    let content_type: Option<&'a str> = headers
+        .get(CONTENT_TYPE)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    (content_length, content_type)
+}
+
+/// Parses an unsigned ASCII decimal `usize` without `str::parse` overhead.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Content-Length` header value.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Parsed byte count, or `None` if malformed or overflowing.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_usize_ascii(raw: &str) -> Option<usize> {
+    let bytes: &[u8] = raw.trim_ascii().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: usize = 0;
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(b'0');
+        if d >= 10 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(usize::from(d))?;
+    }
+    Some(acc)
+}
+
+/// Sets a lowercase response header in place (optionally skipping when already present) without SipHash on compact header maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Frozen header value to write.
+/// - `bool` - When `true`, preserves an existing header value instead of overwriting it.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header was inserted or updated.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_response_header_in_place(
+    response: &mut Response,
+    name: &str,
+    value: &str,
+    skip_if_present: bool,
+) -> bool {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(vals) = existing {
+        if skip_if_present {
+            return false;
+        }
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            vals.truncate(1);
+            return true;
+        }
+        vals.push_back(value.to_owned());
+        return true;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+    true
 }
 
 /// Checks whether an RFC 7239 `Forwarded` header value advertises `proto=https`.
@@ -744,7 +856,7 @@ pub(crate) fn store_pending_ingest(ctx: &mut Context, kind: IngestResponseKind) 
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_PENDING_INGEST_KEY)
@@ -791,7 +903,7 @@ pub(crate) fn take_pending_ingest(ctx: &mut Context) -> Option<IngestResponseKin
     if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_PENDING_INGEST_KEY)

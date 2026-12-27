@@ -191,6 +191,14 @@ pub(crate) struct B3PropagationEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit second-byte prefilter mask for `exempt_prefixes` (`prefix[1]` after leading `'/'`).
+    pub(crate) exempt_prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `exempt_prefixes`.
+    pub(crate) exempt_prefix_min_len: usize,
+    /// Whether `exempt_prefixes` contains a root `"/"` exemption.
+    pub(crate) exempt_prefix_has_root: bool,
+    /// Fast flag skipping all exemption checks when no exempt paths or prefixes are configured.
+    pub(crate) has_exemptions: bool,
     /// Plain-text rejection body for HTTP/2 and HTTP/3 fallback responses.
     pub(crate) reject_body: String,
     /// Frozen pre-serialized HTTP/1.1 `400 Bad Request` wire frame.

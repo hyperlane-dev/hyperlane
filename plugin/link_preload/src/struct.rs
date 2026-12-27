@@ -188,6 +188,12 @@ pub(crate) struct LinkPreloadEngineInner {
     pub(crate) exact_rules: HashMap<Box<str>, CompiledLinkSet>,
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
+    /// 256-bit second-byte prefilter mask for `prefix_rules` (`prefix[1]` after leading `'/'`).
+    pub(crate) prefix_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `prefix_rules`.
+    pub(crate) prefix_rule_min_len: usize,
+    /// Whether `prefix_rules` contains a root `"/"` rule.
+    pub(crate) prefix_rule_has_root: bool,
     /// Whether only `2xx` responses are enriched.
     pub(crate) only_on_success: bool,
     /// Whether new links merge cleanly with an existing response `Link` header.
@@ -202,6 +208,12 @@ pub(crate) struct LinkPreloadEngineInner {
     pub(crate) exclude_paths: Box<[Box<str>]>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[Box<str>]>,
+    /// 256-bit second-byte prefilter mask for `exclude_prefixes` (`prefix[1]` after leading `'/'`).
+    pub(crate) exclude_prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `exclude_prefixes`.
+    pub(crate) exclude_prefix_min_len: usize,
+    /// Whether `exclude_prefixes` contains a root `"/"` exclusion.
+    pub(crate) exclude_prefix_has_root: bool,
     /// Fast flag skipping exclusion checks when no exclusions are configured.
     pub(crate) has_exclusions: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

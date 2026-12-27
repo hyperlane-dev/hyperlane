@@ -502,6 +502,23 @@ impl B3PropagationEngine {
         for raw in exempt_prefixes {
             normalized_prefixes.push(normalize_route_path(&raw)?);
         }
+        let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_prefix_min_len: usize = usize::MAX;
+        let mut exempt_prefix_has_root: bool = false;
+        for prefix in &normalized_prefixes {
+            let bytes: &[u8] = prefix.as_bytes();
+            if bytes.len() <= 1 {
+                exempt_prefix_has_root = true;
+                continue;
+            }
+            let b: usize = usize::from(bytes[1]);
+            exempt_prefix_mask[b >> 6] |= 1u64 << (b & 63);
+            if bytes.len() < exempt_prefix_min_len {
+                exempt_prefix_min_len = bytes.len();
+            }
+        }
+        let has_exemptions: bool =
+            !exempt_small.is_empty() || exempt_set.is_some() || !normalized_prefixes.is_empty();
         let reject_wire: Arc<[u8]> = build_reject_wire(&reject_body);
         let telemetry: Box<[B3TelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| B3TelemetryStripe::default()));
@@ -520,6 +537,10 @@ impl B3PropagationEngine {
                 exempt_small,
                 exempt_set,
                 exempt_prefixes: normalized_prefixes.into_boxed_slice(),
+                exempt_prefix_mask,
+                exempt_prefix_min_len,
+                exempt_prefix_has_root,
+                has_exemptions,
                 reject_body,
                 reject_wire,
                 telemetry,
@@ -561,6 +582,9 @@ impl B3PropagationEngine {
     #[inline]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
+        if !inner.has_exemptions {
+            return false;
+        }
         if let Some(ref set) = inner.exempt_set {
             if set.contains(path) {
                 return true;
@@ -570,6 +594,19 @@ impl B3PropagationEngine {
                 if exact.as_str() == path {
                     return true;
                 }
+            }
+        }
+        if inner.exempt_prefixes.is_empty() {
+            return false;
+        }
+        if !inner.exempt_prefix_has_root {
+            let bytes: &[u8] = path.as_bytes();
+            if bytes.len() < inner.exempt_prefix_min_len {
+                return false;
+            }
+            let b: usize = usize::from(bytes[1]);
+            if (inner.exempt_prefix_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
+                return false;
             }
         }
         inner

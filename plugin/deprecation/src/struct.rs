@@ -221,10 +221,18 @@ pub(crate) struct CompiledPrefixBucket {
 pub(crate) struct DeprecationEngineInner {
     /// Compiled lifecycle rules indexed by exact and prefix tables.
     pub(crate) rules: Box<[CompiledDeprecationRule]>,
+    /// Linear small-set exact-path buckets (`<= EXACT_LINEAR_THRESHOLD`) avoiding hash probing.
+    pub(crate) exact_small: ExactSmallBuckets,
     /// `O(1)` exact-path lookup mapping normalized path -> slice of rule indices.
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, Box<[usize]>>,
     /// Segment-bounded prefix buckets sorted longest-prefix first.
     pub(crate) prefix_buckets: Box<[CompiledPrefixBucket]>,
+    /// 256-bit second-byte prefilter mask for `prefix_buckets` (`prefix[1]` after leading `'/'`).
+    pub(crate) prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `prefix_buckets`.
+    pub(crate) prefix_min_len: usize,
+    /// Whether `prefix_buckets` contains a root `"/"` bucket.
+    pub(crate) prefix_has_root: bool,
     /// Fast flag skipping exact map lookup when no exact rules exist.
     pub(crate) has_exact: bool,
     /// Fast flag skipping prefix scan when no prefix rules exist.

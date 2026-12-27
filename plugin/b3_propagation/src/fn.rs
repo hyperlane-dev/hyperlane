@@ -48,7 +48,7 @@ pub(crate) fn next_nonzero_u64() -> u64 {
     raw | u64::from(raw == 0)
 }
 
-/// Encodes a 64-bit word as 16 lowercase hexadecimal ASCII bytes without heap allocation.
+/// Encodes a 64-bit word as 16 lowercase hexadecimal ASCII bytes without heap allocation using 6-instruction NEON `vqtbl1q_u8` on `aarch64`.
 ///
 /// # Arguments
 ///
@@ -62,14 +62,31 @@ pub(crate) fn next_nonzero_u64() -> u64 {
 pub(crate) fn encode_hex_u64(value: u64) -> [u8; 16] {
     let bytes: [u8; 8] = value.to_be_bytes();
     let mut out: [u8; 16] = [0u8; 16];
-    let mut i: usize = 0;
-    while i < 8 {
-        let b: u8 = bytes[i];
-        out[i * 2] = HEX_LOWER_LUT[usize::from(b >> 4)];
-        out[i * 2 + 1] = HEX_LOWER_LUT[usize::from(b & 0x0F)];
-        i += 1;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on `aarch64`; `bytes` is 8 bytes and `out`/`HEX_LOWER_LUT` are 16 bytes.
+        unsafe {
+            let v: uint8x8_t = vld1_u8(bytes.as_ptr());
+            let hi: uint8x8_t = vshr_n_u8(v, 4);
+            let lo: uint8x8_t = vand_u8(v, vdup_n_u8(0x0F));
+            let nibbles: uint8x16_t = vcombine_u8(vzip1_u8(hi, lo), vzip2_u8(hi, lo));
+            let lut: uint8x16_t = vld1q_u8(HEX_LOWER_LUT.as_ptr());
+            let hex: uint8x16_t = vqtbl1q_u8(lut, nibbles);
+            vst1q_u8(out.as_mut_ptr(), hex);
+        }
+        out
     }
-    out
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut i: usize = 0;
+        while i < 8 {
+            let b: u8 = bytes[i];
+            out[i * 2] = HEX_LOWER_LUT[usize::from(b >> 4)];
+            out[i * 2 + 1] = HEX_LOWER_LUT[usize::from(b & 0x0F)];
+            i += 1;
+        }
+        out
+    }
 }
 
 /// Encodes two 64-bit words as 32 lowercase hexadecimal ASCII bytes without heap allocation.
@@ -715,17 +732,25 @@ pub(crate) fn extract_b3_headers<'a>(
     if headers.is_empty() {
         return out;
     }
-    if headers.capacity() <= 7 {
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (k, v) in headers.iter() {
-            match k.as_str() {
-                B3_HEADER_SINGLE => out.single = v.back().map(String::as_str),
-                B3_HEADER_TRACE_ID => out.trace_id = v.back().map(String::as_str),
-                B3_HEADER_SPAN_ID => out.span_id = v.back().map(String::as_str),
-                B3_HEADER_PARENT_SPAN_ID => out.parent_span_id = v.back().map(String::as_str),
-                B3_HEADER_SAMPLED => out.sampled = v.back().map(String::as_str),
-                B3_HEADER_FLAGS => out.flags = v.back().map(String::as_str),
-                HEADER_TRACEPARENT if read_traceparent => {
+            match k.len() {
+                2 if k.as_str() == B3_HEADER_SINGLE => out.single = v.back().map(String::as_str),
+                10 if k.as_str() == B3_HEADER_FLAGS => out.flags = v.back().map(String::as_str),
+                11 if k.as_str() == B3_HEADER_SPAN_ID => {
+                    out.span_id = v.back().map(String::as_str);
+                }
+                11 if read_traceparent && k.as_str() == HEADER_TRACEPARENT => {
                     out.traceparent = v.back().map(String::as_str);
+                }
+                12 if k.as_str() == B3_HEADER_TRACE_ID => {
+                    out.trace_id = v.back().map(String::as_str);
+                }
+                12 if k.as_str() == B3_HEADER_SAMPLED => {
+                    out.sampled = v.back().map(String::as_str);
+                }
+                17 if k.as_str() == B3_HEADER_PARENT_SPAN_ID => {
+                    out.parent_span_id = v.back().map(String::as_str);
                 }
                 _ => {}
             }
@@ -857,7 +882,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= 7 {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (k, v) in attrs.iter() {
             if k == key {
                 return Some(v);
@@ -887,7 +912,7 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= 7 {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (k, v) in attrs.iter_mut() {
             if k == key {
                 return Some(v);
@@ -1063,7 +1088,7 @@ pub(crate) fn take_b3_rejected(ctx: &mut Context) -> bool {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
     if !headers.is_empty() {
-        let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= 7 {
+        let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
             let mut found: Option<&mut VecDeque<String>> = None;
             for (k, v) in headers.iter_mut() {
                 if k.as_str() == name {

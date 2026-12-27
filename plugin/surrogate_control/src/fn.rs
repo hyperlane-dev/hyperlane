@@ -92,7 +92,7 @@ pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
     }
 }
 
-/// Scans `bytes` for ASCII control characters strictly below space (`< 0x20`) or `DEL` (`0x7F`).
+/// Scans `bytes` for ASCII control characters strictly below space (`< 0x20`) or `DEL` (`0x7F`) using overlapping-tail 16-byte NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -103,12 +103,77 @@ pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
 /// - `bool` - `true` when any control byte is present.
 #[inline(always)]
 pub(crate) fn has_control_bytes(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .any(|&b: &u8| b < ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    #[cfg(target_arch = "aarch64")]
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+                let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
+                }
+            }
+        }
+        bytes
+            .iter()
+            .any(|&b: &u8| b < ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vlow_max: __m128i = _mm_set1_epi8((ASCII_SPACE_BYTE - 1) as i8);
+                let vzero: __m128i = _mm_setzero_si128();
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let lt_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vlow_max), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(_mm_or_si128(lt_space, is_del)) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
+                }
+            }
+        }
+        bytes
+            .iter()
+            .any(|&b: &u8| b < ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        bytes
+            .iter()
+            .any(|&b: &u8| b < ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    }
 }
 
-/// Validates a single `Surrogate-Key` or `Cache-Tag` token.
+/// Validates a single `Surrogate-Key` or `Cache-Tag` token in a single overlapping-tail SIMD pass.
 ///
 /// Rejects empty, oversized, non-ASCII, control, whitespace, comma, quote, and backslash bytes.
 ///
@@ -122,21 +187,88 @@ pub(crate) fn has_control_bytes(bytes: &[u8]) -> bool {
 #[inline(always)]
 pub(crate) fn is_valid_surrogate_key(key: &str) -> bool {
     let bytes: &[u8] = key.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_SURROGATE_KEY_LEN {
+    let len: usize = bytes.len();
+    if len == 0 || len > MAX_SURROGATE_KEY_LEN {
         return false;
     }
-    if has_control_or_whitespace_bytes(bytes) {
-        return false;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let mut idx: usize = 0;
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+            let vcomma: uint8x16_t = vdupq_n_u8(ASCII_COMMA_BYTE);
+            let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE_BYTE);
+            let vbs: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH_BYTE);
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad_range: uint8x16_t =
+                    vorrq_u8(vcleq_u8(chunk, vspace), vcgeq_u8(chunk, vdel));
+                let bad_punct: uint8x16_t = vorrq_u8(
+                    vceqq_u8(chunk, vcomma),
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs)),
+                );
+                if vmaxvq_u8(vorrq_u8(bad_range, bad_punct)) != 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let mut idx: usize = 0;
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+            let vzero: __m128i = _mm_setzero_si128();
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+            let vcomma: __m128i = _mm_set1_epi8(ASCII_COMMA_BYTE as i8);
+            let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
+            let vbs: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                let bad_punct: __m128i = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, vcomma),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vbs)),
+                );
+                if _mm_movemask_epi8(chunk) != 0
+                    || _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(le_space, is_del), bad_punct))
+                        != 0
+                {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
     }
     !bytes.iter().any(|&b: &u8| {
-        b >= ASCII_DEL_BYTE
+        b <= ASCII_SPACE_BYTE
+            || b >= ASCII_DEL_BYTE
             || b == ASCII_COMMA_BYTE
             || b == ASCII_QUOTE_BYTE
             || b == ASCII_BACKSLASH_BYTE
     })
 }
 
-/// Validates a single W3C capability token (for example `Surrogate/1.0` or `ESI/1.0`).
+/// Validates a single W3C capability token (for example `Surrogate/1.0` or `ESI/1.0`) in a single overlapping-tail SIMD pass.
 ///
 /// # Arguments
 ///
@@ -148,15 +280,77 @@ pub(crate) fn is_valid_surrogate_key(key: &str) -> bool {
 #[inline(always)]
 pub(crate) fn is_valid_capability_token(token: &str) -> bool {
     let bytes: &[u8] = token.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_CAPABILITY_TOKEN_LEN {
+    let len: usize = bytes.len();
+    if len == 0 || len > MAX_CAPABILITY_TOKEN_LEN {
         return false;
     }
-    if has_control_or_whitespace_bytes(bytes) {
-        return false;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let mut idx: usize = 0;
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+            let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE_BYTE);
+            let vbs: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH_BYTE);
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad_range: uint8x16_t =
+                    vorrq_u8(vcleq_u8(chunk, vspace), vcgeq_u8(chunk, vdel));
+                let bad_punct: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs));
+                if vmaxvq_u8(vorrq_u8(bad_range, bad_punct)) != 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
     }
-    !bytes
-        .iter()
-        .any(|&b: &u8| b >= ASCII_DEL_BYTE || b == ASCII_QUOTE_BYTE || b == ASCII_BACKSLASH_BYTE)
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let mut idx: usize = 0;
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+            let vzero: __m128i = _mm_setzero_si128();
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+            let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
+            let vbs: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                let bad_punct: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vbs));
+                if _mm_movemask_epi8(chunk) != 0
+                    || _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(le_space, is_del), bad_punct))
+                        != 0
+                {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
+    }
+    !bytes.iter().any(|&b: &u8| {
+        b <= ASCII_SPACE_BYTE
+            || b >= ASCII_DEL_BYTE
+            || b == ASCII_QUOTE_BYTE
+            || b == ASCII_BACKSLASH_BYTE
+    })
 }
 
 /// Normalizes and validates a segment-bounded path rule prefix starting with `/`.
@@ -339,6 +533,38 @@ pub(crate) fn merge_dynamic_keys(
     join_surrogate_key_headers(&merged, emit_cache_tag)
 }
 
+/// Appends an unsigned `u64` in ASCII decimal onto `out` using a 2-digit pair LUT without `format!`.
+///
+/// # Arguments
+///
+/// - `u64` - Unsigned integer to append.
+/// - `&mut String` - Destination string buffer.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn push_u64_decimal(mut val: u64, out: &mut String) {
+    let mut digits: [u8; 20] = [0; 20];
+    let mut pos: usize = digits.len();
+    while val >= 100 {
+        let pair: usize = ((val % 100) as usize) * 2;
+        val /= 100;
+        pos -= 2;
+        digits[pos] = DEC_PAIR_LUT[pair];
+        digits[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    }
+    if val >= 10 {
+        let pair: usize = (val as usize) * 2;
+        pos -= 2;
+        digits[pos] = DEC_PAIR_LUT[pair];
+        digits[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    } else {
+        pos -= 1;
+        digits[pos] = b'0' + (val as u8);
+    }
+    // SAFETY: `digits[pos..]` contains exclusively ASCII digits `'0'..='9'`.
+    let text: &str = unsafe { from_utf8_unchecked(&digits[pos..]) };
+    out.push_str(text);
+}
+
 /// Compiles a [`SurrogatePolicy`] into a precompiled frozen `Surrogate-Control` header value.
 ///
 /// # Arguments
@@ -351,50 +577,61 @@ pub(crate) fn merge_dynamic_keys(
 pub(crate) fn compile_surrogate_control(
     policy: &SurrogatePolicy,
 ) -> Result<Option<String>, SurrogateConfigError> {
-    let mut parts: Vec<String> = Vec::with_capacity(6);
+    let mut out: String = String::with_capacity(64);
     if policy.get_no_store() {
-        parts.push(DIR_NO_STORE.to_owned());
+        out.push_str(DIR_NO_STORE);
     } else if let Some(max_age) = policy.get_max_age_secs() {
-        parts.push(format!("{DIR_MAX_AGE_PREFIX}{max_age}"));
+        out.push_str(DIR_MAX_AGE_PREFIX);
+        push_u64_decimal(max_age, &mut out);
     }
     if policy.get_no_store_remote() {
-        parts.push(DIR_NO_STORE_REMOTE.to_owned());
+        if !out.is_empty() {
+            out.push_str(DIRECTIVE_SEP);
+        }
+        out.push_str(DIR_NO_STORE_REMOTE);
     }
     if let Some(swr) = policy.get_stale_while_revalidate_secs() {
-        parts.push(format!("{DIR_SWR_PREFIX}{swr}"));
+        if !out.is_empty() {
+            out.push_str(DIRECTIVE_SEP);
+        }
+        out.push_str(DIR_SWR_PREFIX);
+        push_u64_decimal(swr, &mut out);
     }
     if let Some(sie) = policy.get_stale_if_error_secs() {
-        parts.push(format!("{DIR_SIE_PREFIX}{sie}"));
+        if !out.is_empty() {
+            out.push_str(DIRECTIVE_SEP);
+        }
+        out.push_str(DIR_SIE_PREFIX);
+        push_u64_decimal(sie, &mut out);
     }
     let content_caps: &Vec<String> = policy.get_content_capabilities();
     if !content_caps.is_empty() {
-        let mut unique_caps: Vec<String> = Vec::with_capacity(content_caps.len());
+        let mut unique_caps: Vec<&str> = Vec::with_capacity(content_caps.len());
         for raw in content_caps {
             let trimmed: &str = raw.trim();
             if !is_valid_capability_token(trimmed) {
                 return Err(SurrogateConfigError::InvalidCapabilityToken);
             }
-            if !unique_caps
-                .iter()
-                .any(|existing: &String| existing == trimmed)
-            {
-                unique_caps.push(trimmed.to_owned());
+            if !unique_caps.contains(&trimmed) {
+                unique_caps.push(trimmed);
             }
         }
-        let mut content_dir: String = String::from(DIR_CONTENT_PREFIX);
+        if !out.is_empty() {
+            out.push_str(DIRECTIVE_SEP);
+        }
+        out.push_str(DIR_CONTENT_PREFIX);
         for (idx, cap) in unique_caps.iter().enumerate() {
             if idx > 0 {
-                content_dir.push(' ');
+                out.push(' ');
             }
-            content_dir.push_str(cap);
+            out.push_str(cap);
         }
-        content_dir.push('"');
-        parts.push(content_dir);
+        out.push('"');
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         return Ok(None);
     }
-    Ok(Some(parts.join(DIRECTIVE_SEP)))
+    Ok(Some(out))
 }
 
 /// Checks whether `path` matches `prefix` on an exact path-segment boundary.
@@ -454,7 +691,7 @@ pub(crate) fn find_request_header_values<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, vals) in headers.iter() {
             if key.as_str() == lower_name {
                 return Some(vals);
@@ -484,7 +721,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -507,7 +744,7 @@ pub(crate) fn put_capabilities_slot(ctx: &mut Context, capabilities: SurrogateCa
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
@@ -557,28 +794,7 @@ pub(crate) fn has_response_header_ci(headers: &ResponseHeaders, target: &str) ->
         })
 }
 
-/// Removes every header entry in `headers` matching `target` (ASCII case-insensitive).
-///
-/// # Arguments
-///
-/// - `&mut ResponseHeaders` - Outgoing response header map.
-/// - `&str` - Canonical lowercase header name to remove.
-///
-/// # Returns
-///
-/// - `bool` - `true` when at least one header entry was removed.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn remove_response_header_ci(headers: &mut ResponseHeaders, target: &str) -> bool {
-    let before: usize = headers.len();
-    let target_len: usize = target.len();
-    headers.retain(|name: &String, _: &mut VecDeque<String>| {
-        !(name.len() == target_len && name.eq_ignore_ascii_case(target))
-    });
-    headers.len() < before
-}
-
-/// Sets a single response header, replacing any existing case-insensitive duplicates cleanly.
+/// Sets a single response header in place, reusing existing storage without SipHash on compact maps and removing case-insensitive duplicates cleanly.
 ///
 /// # Arguments
 ///
@@ -589,14 +805,65 @@ pub(crate) fn remove_response_header_ci(headers: &mut ResponseHeaders, target: &
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_single(response: &mut Response, name: &str, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if !headers.is_empty() {
-        let _: bool = remove_response_header_ci(headers, name);
+    let target_len: usize = name.len();
+    let mut exact_updated: bool = false;
+    let mut has_ci_dup: bool = false;
+    for (key, vals) in headers.iter_mut() {
+        if key.len() != target_len {
+            continue;
+        }
+        if key.as_str() == name {
+            if let Some(first) = vals.front_mut() {
+                if first.as_str() != value {
+                    first.clear();
+                    first.push_str(value);
+                }
+                vals.truncate(1);
+            } else {
+                vals.push_back(value.to_owned());
+            }
+            exact_updated = true;
+        } else if key.eq_ignore_ascii_case(name) {
+            has_ci_dup = true;
+        }
     }
-    response.set_header(name, value);
+    if has_ci_dup {
+        headers.retain(|k: &String, _: &mut VecDeque<String>| {
+            !(k.len() == target_len && k.as_str() != name && k.eq_ignore_ascii_case(name))
+        });
+    }
+    if !exact_updated {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+    }
+}
+
+/// Reports whether `name` matches one of the four strippable internal surrogate headers.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate response header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `name` is `Surrogate-Control`, `Surrogate-Key`, `CDN-Cache-Control`, or `Cache-Tag` (ASCII case-insensitive).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn is_strippable_surrogate_header(name: &str) -> bool {
+    match name.len() {
+        9 => name.eq_ignore_ascii_case(CACHE_TAG_HEADER),
+        13 => name.eq_ignore_ascii_case(SURROGATE_KEY_HEADER),
+        17 => {
+            name.eq_ignore_ascii_case(SURROGATE_CONTROL_HEADER)
+                || name.eq_ignore_ascii_case(CDN_CACHE_CONTROL_HEADER)
+        }
+        _ => false,
+    }
 }
 
 /// Strips all internal surrogate response headers (`Surrogate-Control`, `Surrogate-Key`,
-/// `CDN-Cache-Control`, `Cache-Tag`) from `response`.
+/// `CDN-Cache-Control`, `Cache-Tag`) from `response` in a single pass.
 ///
 /// # Arguments
 ///
@@ -611,13 +878,9 @@ pub(crate) fn strip_surrogate_response_headers(response: &mut Response) -> bool 
     if headers.is_empty() {
         return false;
     }
-    let mut stripped_any: bool = false;
-    for target in STRIPPABLE_SURROGATE_HEADERS {
-        if remove_response_header_ci(headers, target) {
-            stripped_any = true;
-        }
-    }
-    stripped_any
+    let before: usize = headers.len();
+    headers.retain(|name: &String, _: &mut VecDeque<String>| !is_strippable_surrogate_header(name));
+    headers.len() < before
 }
 
 /// Parses one W3C `Surrogate-Capability` member (`device="tok1 tok2"`) into a [`SurrogateCapabilityEntry`].
