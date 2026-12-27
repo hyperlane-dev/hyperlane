@@ -1,6 +1,60 @@
 use super::*;
 
-/// Computes the exact 64-bit XXH3 digest of `data` without heap allocation for any input length.
+/// Reads a little-endian `u32` from `slice` starting at `offset`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source byte slice with at least `offset + 4` bytes.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u32` - Decoded little-endian 32-bit word.
+#[inline(always)]
+fn read_le_u32(slice: &[u8], offset: usize) -> u32 {
+    let mut bytes: [u8; 4] = [0u8; 4];
+    bytes.copy_from_slice(&slice[offset..offset + 4]);
+    u32::from_le_bytes(bytes)
+}
+
+/// Applies the XXH64 avalanche finalizer used for 0..=3 byte XXH3 inputs.
+///
+/// # Arguments
+///
+/// - `u64` - Input 64-bit word.
+///
+/// # Returns
+///
+/// - `u64` - Finalized 64-bit digest.
+#[inline(always)]
+fn xxh64_avalanche(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(XXH3_PRIME64_2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(XXH3_PRIME64_3);
+    h ^ (h >> 32)
+}
+
+/// Applies the XXH3 `rrmxmx` avalanche finalizer used for 4..=8 byte inputs.
+///
+/// # Arguments
+///
+/// - `u64` - Input 64-bit word.
+/// - `u64` - Input length in bytes.
+///
+/// # Returns
+///
+/// - `u64` - Finalized 64-bit digest.
+#[inline(always)]
+fn xxh3_rrmxmx(mut h: u64, len: u64) -> u64 {
+    h ^= h.rotate_left(49) ^ h.rotate_left(24);
+    h = h.wrapping_mul(XXH3_PRIME_MX2);
+    h ^= (h >> 35).wrapping_add(len);
+    h = h.wrapping_mul(XXH3_PRIME_MX2);
+    h ^ (h >> 28)
+}
+
+/// Computes the exact 64-bit XXH3 digest of `data` without heap allocation or streaming-state initialization.
 ///
 /// # Arguments
 ///
@@ -12,10 +66,60 @@ use super::*;
 #[inline]
 pub(crate) fn xxhash3_64_oneshot(data: &[u8]) -> u64 {
     let len: usize = data.len();
+    if len <= 16 {
+        if len > 8 {
+            let bitflip1: u64 =
+                read_le_u64(&XXH3_DEFAULT_SECRET, 24) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 32);
+            let bitflip2: u64 =
+                read_le_u64(&XXH3_DEFAULT_SECRET, 40) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 48);
+            let input_lo: u64 = read_le_u64(data, 0) ^ bitflip1;
+            let input_hi: u64 = read_le_u64(data, len - 8) ^ bitflip2;
+            let acc: u64 = (len as u64)
+                .wrapping_add(input_lo.swap_bytes())
+                .wrapping_add(input_hi)
+                .wrapping_add(xxh3_mul128_fold64(input_lo, input_hi));
+            return xxh3_avalanche(acc);
+        }
+        if len >= 4 {
+            let input1: u32 = read_le_u32(data, 0);
+            let input2: u32 = read_le_u32(data, len - 4);
+            let bitflip: u64 =
+                read_le_u64(&XXH3_DEFAULT_SECRET, 8) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 16);
+            let input64: u64 = u64::from(input2).wrapping_add(u64::from(input1) << 32);
+            return xxh3_rrmxmx(input64 ^ bitflip, len as u64);
+        }
+        if len > 0 {
+            let c1: u32 = u32::from(data[0]);
+            let c2: u32 = u32::from(data[len >> 1]);
+            let c3: u32 = u32::from(data[len - 1]);
+            let combined: u32 = (c1 << 16) | (c2 << 24) | c3 | ((len as u32) << 8);
+            let bitflip: u64 = u64::from(
+                read_le_u32(&XXH3_DEFAULT_SECRET, 0) ^ read_le_u32(&XXH3_DEFAULT_SECRET, 4),
+            );
+            return xxh64_avalanche(u64::from(combined) ^ bitflip);
+        }
+        let bitflip: u64 =
+            read_le_u64(&XXH3_DEFAULT_SECRET, 56) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 64);
+        return xxh64_avalanche(bitflip);
+    }
     if len <= XXH3_SHORT_LIMIT {
-        let mut hasher: XxHash3_64 = XxHash3_64::default();
-        hasher.write(data);
-        return hasher.finish();
+        let mut acc: u64 = (len as u64).wrapping_mul(XXH3_PRIME64_1);
+        if len > 32 {
+            if len > 64 {
+                if len > 96 {
+                    acc = acc.wrapping_add(xxh3_mix16b(&data[48..], &XXH3_DEFAULT_SECRET[96..]));
+                    acc = acc
+                        .wrapping_add(xxh3_mix16b(&data[len - 64..], &XXH3_DEFAULT_SECRET[112..]));
+                }
+                acc = acc.wrapping_add(xxh3_mix16b(&data[32..], &XXH3_DEFAULT_SECRET[64..]));
+                acc = acc.wrapping_add(xxh3_mix16b(&data[len - 48..], &XXH3_DEFAULT_SECRET[80..]));
+            }
+            acc = acc.wrapping_add(xxh3_mix16b(&data[16..], &XXH3_DEFAULT_SECRET[32..]));
+            acc = acc.wrapping_add(xxh3_mix16b(&data[len - 32..], &XXH3_DEFAULT_SECRET[48..]));
+        }
+        acc = acc.wrapping_add(xxh3_mix16b(data, &XXH3_DEFAULT_SECRET));
+        acc = acc.wrapping_add(xxh3_mix16b(&data[len - 16..], &XXH3_DEFAULT_SECRET[16..]));
+        return xxh3_avalanche(acc);
     }
     if len <= XXH3_MID_LIMIT {
         let mut acc: u64 = (len as u64).wrapping_mul(XXH3_PRIME64_1);
@@ -38,6 +142,36 @@ pub(crate) fn xxhash3_64_oneshot(data: &[u8]) -> u64 {
         return xxh3_avalanche(acc);
     }
     xxh3_hash_long(data)
+}
+
+/// Borrows the values of a lowercased request header using length-prechecked linear scan on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercased target header key.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Matching header values, if present.
+#[inline(always)]
+pub(crate) fn request_header_get_fast<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() <= SMALL_HEADER_LEN_LIMIT {
+        let key_len: usize = lower_key.len();
+        for (k, vals) in headers.iter() {
+            if k.len() == key_len && k.as_str() == lower_key {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    headers.get(lower_key)
 }
 
 /// Checks whether a status carries no body a content coding could apply to.
@@ -245,6 +379,11 @@ pub(crate) fn parse_accept_encoding_fast(value: &str) -> Option<Compress> {
         2 if trimmed.eq_ignore_ascii_case(CODING_BR) => return Some(Compress::Br),
         4 if trimmed.eq_ignore_ascii_case(CODING_GZIP) => return Some(Compress::Gzip),
         7 if trimmed.eq_ignore_ascii_case(CODING_DEFLATE) => return Some(Compress::Deflate),
+        13 if trimmed == COMMON_AE_GZIP_DEFLATE => return Some(Compress::Gzip),
+        17 if trimmed == COMMON_AE_GZIP_DEFLATE_BR || trimmed == COMMON_AE_BR_GZIP_DEFLATE => {
+            return Some(Compress::Br);
+        }
+        23 if trimmed == COMMON_AE_GZIP_DEFLATE_BR_ZSTD => return Some(Compress::Br),
         _ => {}
     }
     if find_byte_simd(trimmed.as_bytes(), BYTE_SEMICOLON).is_some() {
@@ -436,7 +575,11 @@ pub(crate) fn matches_if_none_match_known_strong(
     etag: &str,
 ) -> bool {
     if values.len() == 1 {
-        let trimmed: &str = trim_http_ows(values[0].as_str());
+        let raw: &str = values[0].as_str();
+        if raw == etag {
+            return true;
+        }
+        let trimmed: &str = trim_http_ows(raw);
         if trimmed == VARY_WILDCARD || trimmed == etag {
             return true;
         }
@@ -464,11 +607,7 @@ pub(crate) fn matches_if_none_match_known_strong(
 /// - `bool` - `true` when `If-None-Match` matches `etag`.
 #[inline]
 pub(crate) fn matches_if_none_match_fast(request: &Request, etag: &str) -> bool {
-    let headers: &RequestHeaders = request.get_headers();
-    if headers.is_empty() {
-        return false;
-    }
-    let Some(values) = headers.get(IF_NONE_MATCH) else {
+    let Some(values) = request_header_get_fast(request.get_headers(), IF_NONE_MATCH) else {
         return false;
     };
     if is_valid_strong_etag(etag.as_bytes()) {
@@ -617,7 +756,7 @@ unsafe fn xxh3_neon_scramble_pair(
 #[cfg(target_arch = "aarch64")]
 #[cfg(target_feature = "neon")]
 #[cfg(target_endian = "little")]
-#[inline]
+#[inline(never)]
 fn xxh3_hash_long_neon(data: &[u8]) -> u64 {
     let len: usize = data.len();
     let mut acc: [u64; 8] = XXH3_INIT_ACC;
@@ -676,6 +815,126 @@ fn xxh3_hash_long_neon(data: &[u8]) -> u64 {
     xxh3_merge_accs(&acc, (len as u64).wrapping_mul(XXH3_PRIME64_1))
 }
 
+/// Accumulates one 128-bit lane pair of an XXH3 64-byte stripe using x86_64 SSE2 intrinsics.
+///
+/// # Arguments
+///
+/// - `__m128i` - Current two-lane 64-bit accumulator.
+/// - `*const u8` - Pointer to 16 input bytes.
+/// - `*const u8` - Pointer to 16 secret bytes.
+///
+/// # Returns
+///
+/// - `__m128i` - Updated two-lane 64-bit accumulator.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn xxh3_sse2_acc_pair(
+    acc: __m128i,
+    stripe_ptr: *const u8,
+    secret_ptr: *const u8,
+) -> __m128i {
+    unsafe {
+        let data_vec: __m128i = _mm_loadu_si128(stripe_ptr.cast::<__m128i>());
+        let key_vec: __m128i = _mm_loadu_si128(secret_ptr.cast::<__m128i>());
+        let data_key: __m128i = _mm_xor_si128(data_vec, key_vec);
+        let prod: __m128i = _mm_mul_epu32(data_key, _mm_srli_epi64(data_key, 32));
+        let data_swap: __m128i = _mm_shuffle_epi32(data_vec, 0x4E);
+        _mm_add_epi64(_mm_add_epi64(acc, data_swap), prod)
+    }
+}
+
+/// Scrambles one 128-bit lane pair of an XXH3 accumulator using x86_64 SSE2 intrinsics.
+///
+/// # Arguments
+///
+/// - `__m128i` - Two-lane 64-bit accumulator.
+/// - `*const u8` - Pointer to 16 secret tail bytes.
+/// - `__m128i` - Broadcast `XXH3_PRIME32_1` lane vector.
+///
+/// # Returns
+///
+/// - `__m128i` - Scrambled two-lane 64-bit accumulator.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn xxh3_sse2_scramble_pair(acc: __m128i, secret_ptr: *const u8, prime: __m128i) -> __m128i {
+    unsafe {
+        let key_vec: __m128i = _mm_loadu_si128(secret_ptr.cast::<__m128i>());
+        let mixed: __m128i = _mm_xor_si128(_mm_xor_si128(acc, _mm_srli_epi64(acc, 47)), key_vec);
+        let prod_lo: __m128i = _mm_mul_epu32(mixed, prime);
+        let prod_hi: __m128i = _mm_slli_epi64(_mm_mul_epu32(_mm_srli_epi64(mixed, 32), prime), 32);
+        _mm_add_epi64(prod_lo, prod_hi)
+    }
+}
+
+/// Computes the exact 64-bit XXH3 digest for inputs longer than 240 bytes using register-resident x86_64 SSE2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input payload slice with `data.len() > 240`.
+///
+/// # Returns
+///
+/// - `u64` - Bit-exact 64-bit XXH3 digest.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn xxh3_hash_long_sse2(data: &[u8]) -> u64 {
+    let len: usize = data.len();
+    let mut acc: [u64; 8] = XXH3_INIT_ACC;
+    unsafe {
+        let mut a0: __m128i = _mm_loadu_si128(acc.as_ptr().cast::<__m128i>());
+        let mut a1: __m128i = _mm_loadu_si128(acc.as_ptr().add(2).cast::<__m128i>());
+        let mut a2: __m128i = _mm_loadu_si128(acc.as_ptr().add(4).cast::<__m128i>());
+        let mut a3: __m128i = _mm_loadu_si128(acc.as_ptr().add(6).cast::<__m128i>());
+        let prime: __m128i = _mm_set1_epi64x(XXH3_PRIME32_1 as i64);
+        let secret_ptr: *const u8 = XXH3_DEFAULT_SECRET.as_ptr();
+        let data_ptr: *const u8 = data.as_ptr();
+        let nb_blocks: usize = (len - 1) / 1024;
+        let mut n: usize = 0;
+        while n < nb_blocks {
+            let block_ptr: *const u8 = data_ptr.add(n * 1024);
+            let mut s: usize = 0;
+            while s < 16 {
+                let sp: *const u8 = block_ptr.add(s * 64);
+                let kp: *const u8 = secret_ptr.add(s * 8);
+                a0 = xxh3_sse2_acc_pair(a0, sp, kp);
+                a1 = xxh3_sse2_acc_pair(a1, sp.add(16), kp.add(16));
+                a2 = xxh3_sse2_acc_pair(a2, sp.add(32), kp.add(32));
+                a3 = xxh3_sse2_acc_pair(a3, sp.add(48), kp.add(48));
+                s += 1;
+            }
+            let tail_kp: *const u8 = secret_ptr.add(128);
+            a0 = xxh3_sse2_scramble_pair(a0, tail_kp, prime);
+            a1 = xxh3_sse2_scramble_pair(a1, tail_kp.add(16), prime);
+            a2 = xxh3_sse2_scramble_pair(a2, tail_kp.add(32), prime);
+            a3 = xxh3_sse2_scramble_pair(a3, tail_kp.add(48), prime);
+            n += 1;
+        }
+        let last_block_start: usize = nb_blocks * 1024;
+        let nb_stripes: usize = ((len - 1) - last_block_start) / 64;
+        let mut s: usize = 0;
+        while s < nb_stripes {
+            let sp: *const u8 = data_ptr.add(last_block_start + s * 64);
+            let kp: *const u8 = secret_ptr.add(s * 8);
+            a0 = xxh3_sse2_acc_pair(a0, sp, kp);
+            a1 = xxh3_sse2_acc_pair(a1, sp.add(16), kp.add(16));
+            a2 = xxh3_sse2_acc_pair(a2, sp.add(32), kp.add(32));
+            a3 = xxh3_sse2_acc_pair(a3, sp.add(48), kp.add(48));
+            s += 1;
+        }
+        let last_sp: *const u8 = data_ptr.add(len - 64);
+        let last_kp: *const u8 = secret_ptr.add(121);
+        a0 = xxh3_sse2_acc_pair(a0, last_sp, last_kp);
+        a1 = xxh3_sse2_acc_pair(a1, last_sp.add(16), last_kp.add(16));
+        a2 = xxh3_sse2_acc_pair(a2, last_sp.add(32), last_kp.add(32));
+        a3 = xxh3_sse2_acc_pair(a3, last_sp.add(48), last_kp.add(48));
+        _mm_storeu_si128(acc.as_mut_ptr().cast::<__m128i>(), a0);
+        _mm_storeu_si128(acc.as_mut_ptr().add(2).cast::<__m128i>(), a1);
+        _mm_storeu_si128(acc.as_mut_ptr().add(4).cast::<__m128i>(), a2);
+        _mm_storeu_si128(acc.as_mut_ptr().add(6).cast::<__m128i>(), a3);
+    }
+    xxh3_merge_accs(&acc, (len as u64).wrapping_mul(XXH3_PRIME64_1))
+}
+
 /// Accumulates one 64-byte stripe into the 8-lane XXH3 accumulator vector using scalar arithmetic.
 ///
 /// # Arguments
@@ -684,6 +943,7 @@ fn xxh3_hash_long_neon(data: &[u8]) -> u64 {
 /// - `&[u8]` - 64-byte input stripe slice.
 /// - `&[u8]` - 64-byte secret window slice.
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 fn xxh3_accumulate_512_scalar(acc: &mut [u64; 8], stripe: &[u8], secret: &[u8]) {
     let (s_words, _): (&[[u8; 8]], &[u8]) = stripe[..64].as_chunks::<8>();
@@ -708,6 +968,7 @@ fn xxh3_accumulate_512_scalar(acc: &mut [u64; 8], stripe: &[u8], secret: &[u8]) 
 ///
 /// - `u64` - Bit-exact 64-bit XXH3 digest.
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(target_arch = "x86_64"))]
 #[inline]
 fn xxh3_hash_long_scalar(data: &[u8]) -> u64 {
     let len: usize = data.len();
@@ -745,7 +1006,7 @@ fn xxh3_hash_long_scalar(data: &[u8]) -> u64 {
     xxh3_merge_accs(&acc, (len as u64).wrapping_mul(XXH3_PRIME64_1))
 }
 
-/// Dispatches long-input XXH3 hashing to ARM64 NEON when available, falling back to scalar.
+/// Dispatches long-input XXH3 hashing to ARM64 NEON when available.
 ///
 /// # Arguments
 ///
@@ -762,7 +1023,22 @@ fn xxh3_hash_long(data: &[u8]) -> u64 {
     xxh3_hash_long_neon(data)
 }
 
-/// Dispatches long-input XXH3 hashing to scalar fallback when ARM64 NEON is unavailable.
+/// Dispatches long-input XXH3 hashing to x86_64 SSE2 when available.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input payload slice with `data.len() > 240`.
+///
+/// # Returns
+///
+/// - `u64` - Bit-exact 64-bit XXH3 digest.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn xxh3_hash_long(data: &[u8]) -> u64 {
+    xxh3_hash_long_sse2(data)
+}
+
+/// Dispatches long-input XXH3 hashing to scalar fallback when neither NEON nor x86_64 SSE2 is available.
 ///
 /// # Arguments
 ///
@@ -772,6 +1048,7 @@ fn xxh3_hash_long(data: &[u8]) -> u64 {
 ///
 /// - `u64` - Bit-exact 64-bit XXH3 digest.
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(target_arch = "x86_64"))]
 #[inline]
 fn xxh3_hash_long(data: &[u8]) -> u64 {
     xxh3_hash_long_scalar(data)

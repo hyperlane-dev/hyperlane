@@ -88,6 +88,24 @@ pub(crate) const XXH3_PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
 /// XXH3 avalanche mixing constant.
 pub(crate) const XXH3_PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
 
+/// XXH3 rrmxmx avalanche mixing constant.
+pub(crate) const XXH3_PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25;
+
+/// Maximum header map length eligible for single-pass linear scan fast paths.
+pub(crate) const SMALL_HEADER_LEN_LIMIT: usize = 16;
+
+/// Common browser `Accept-Encoding` value matching Brotli immediately.
+pub(crate) const COMMON_AE_GZIP_DEFLATE_BR: &str = "gzip, deflate, br";
+
+/// Common modern browser `Accept-Encoding` value matching Brotli immediately.
+pub(crate) const COMMON_AE_GZIP_DEFLATE_BR_ZSTD: &str = "gzip, deflate, br, zstd";
+
+/// Common Brotli-first `Accept-Encoding` value matching Brotli immediately.
+pub(crate) const COMMON_AE_BR_GZIP_DEFLATE: &str = "br, gzip, deflate";
+
+/// Common legacy browser `Accept-Encoding` value matching Gzip immediately.
+pub(crate) const COMMON_AE_GZIP_DEFLATE: &str = "gzip, deflate";
+
 /// Initial 8-lane XXH3 accumulator vector.
 pub(crate) const XXH3_INIT_ACC: [u64; 8] = [
     XXH3_PRIME32_3,

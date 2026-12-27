@@ -947,4 +947,109 @@ fn robots_wave14_large_maps_prefix_mask_and_host_policy_coverage() {
         multi_excl_eng.evaluate_request_internal(&mut ctx_hit),
         Ok(Status::Continue)
     ));
+    let mut sl_hdrs: RequestHeaders = RequestHeaders::default();
+    sl_hdrs.insert("zost".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(request_header_back(&sl_hdrs, HOST), None);
+    let mut sl_ctx: Context = make_ctx(Method::Get, "/", HttpVersion::Http2, &[]);
+    sl_ctx.set_attribute("s", 1u8);
+    let sl_attr: String = "z".repeat(ROBOTS_EVALUATION_MAP_KEY.len());
+    sl_ctx.get_mut_attributes().insert(sl_attr, Arc::new(1u8));
+    assert!(find_attr_ref(&sl_ctx, ROBOTS_EVALUATION_MAP_KEY).is_none());
+    let dummy_eval: RobotsEvaluation = RobotsEvaluation {
+        allowed: true,
+        matched_group_agent: Some("*".to_owned()),
+        matched_rule: None,
+    };
+    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    let sl_miss_key: String = "y".repeat(ROBOTS_EVALUATION_MAP_KEY.len());
+    set_context_attr_reusing_slot(&mut sl_ctx, &sl_miss_key, Arc::new(1u8));
+    set_context_attr_reusing_slot(&mut sl_ctx, ROBOTS_EVALUATION_MAP_KEY, Arc::new(1u8));
+    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    let shared_eval: ArcAnySendSync = Arc::clone(
+        sl_ctx
+            .get_attributes()
+            .get(ROBOTS_EVALUATION_MAP_KEY)
+            .unwrap(),
+    );
+    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    drop(shared_eval);
+    for i in 0..24usize {
+        sl_ctx.set_attribute(format!("rb-{i}"), i);
+    }
+    set_context_attr_reusing_slot(&mut sl_ctx, "missing_large_key", Arc::new(1u8));
+    set_context_attr_reusing_slot(&mut sl_ctx, ROBOTS_EVALUATION_MAP_KEY, Arc::new(1u8));
+    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval);
+    let mut large_host_cfg: RobotsConfig = RobotsConfig::default()
+        .with_enforce_crawlers(true)
+        .with_excluded_path("/ok")
+        .with_excluded_path("/skip1")
+        .with_tag_rule(RobotsTagRule::exact("/", [RobotsDirective::NoIndex]))
+        .with_tag_rule(RobotsTagRule::prefix("/short", [RobotsDirective::NoFollow]))
+        .with_tag_rule(RobotsTagRule::prefix(
+            "/longprefix",
+            [RobotsDirective::NoFollow],
+        ))
+        .with_tag_rule(RobotsTagRule::suffix(".pdf", [RobotsDirective::NoArchive]))
+        .with_tag_rule(RobotsTagRule::suffix(
+            ".markdown",
+            [RobotsDirective::NoArchive],
+        ));
+    for i in 0..20usize {
+        large_host_cfg = large_host_cfg.with_host_override(
+            RobotsHostPolicy::new(format!("h{i:02}.example.com"))
+                .with_group(RobotsGroup::new(["*"]).with_disallow("/private")),
+        );
+    }
+    let large_host_eng: RobotsEngine = RobotsEngine::compile(large_host_cfg).unwrap();
+    let long_upper_host: String = format!("{}.EXAMPLE.COM", "A".repeat(260));
+    for h in [
+        "h05.example.com",
+        "H05.EXAMPLE.COM",
+        long_upper_host.as_str(),
+    ] {
+        let mut ctx_h: Context = make_ctx(
+            Method::Get,
+            "/skip2",
+            HttpVersion::Http2,
+            &[(HOST, h), (USER_AGENT, "TestBot")],
+        );
+        let _: Result<Status, PendingWireAction> =
+            large_host_eng.evaluate_request_internal(&mut ctx_h);
+    }
+    let mut ctx_root_tag: Context = make_ctx(Method::Get, "/", HttpVersion::Http2, &[]);
+    assert_eq!(large_host_eng.apply_response_headers(&mut ctx_root_tag), 1);
+    let mut ctx_miss_tag: Context =
+        make_ctx(Method::Get, "/unmatched.txt", HttpVersion::Http2, &[]);
+    assert_eq!(large_host_eng.apply_response_headers(&mut ctx_miss_tag), 0);
+    let mut ctx_pdf_tag: Context = make_ctx(Method::Get, "/x/doc.pdf", HttpVersion::Http2, &[]);
+    assert_eq!(large_host_eng.apply_response_headers(&mut ctx_pdf_tag), 1);
+    let root_pref_tag_eng: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default()
+            .with_tag_rule(RobotsTagRule::prefix("/", [RobotsDirective::NoSnippet])),
+    )
+    .unwrap();
+    let mut ctx_rpt: Context = make_ctx(Method::Get, "/any", HttpVersion::Http2, &[]);
+    assert_eq!(root_pref_tag_eng.apply_response_headers(&mut ctx_rpt), 1);
+    let non_root_exact_tag_eng: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default()
+            .with_tag_rule(RobotsTagRule::exact("/admin", [RobotsDirective::NoIndex])),
+    )
+    .unwrap();
+    let mut ctx_nr1: Context = make_ctx(Method::Get, "/", HttpVersion::Http2, &[]);
+    assert_eq!(
+        non_root_exact_tag_eng.apply_response_headers(&mut ctx_nr1),
+        0
+    );
+    let mut ctx_nr2: Context = make_ctx(Method::Get, "/zzz", HttpVersion::Http2, &[]);
+    assert_eq!(
+        non_root_exact_tag_eng.apply_response_headers(&mut ctx_nr2),
+        0
+    );
+    let mut ctx_nr3: Context = make_ctx(Method::Get, "/zzzzz", HttpVersion::Http2, &[]);
+    assert_eq!(
+        non_root_exact_tag_eng.apply_response_headers(&mut ctx_nr3),
+        0
+    );
 }

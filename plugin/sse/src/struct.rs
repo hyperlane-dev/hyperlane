@@ -46,11 +46,20 @@ pub(crate) struct FxHasher {
     pub(crate) state: u64,
 }
 
+/// Hybrid per-shard topic store using hash-prechecked linear scan for `<= SSE_SMALL_SHARD_LIMIT` topics.
+#[derive(Default)]
+pub(crate) struct SseShardBucket {
+    /// Inline `(hash, topic_key, topic_state)` entries for compact shards avoiding secondary hashing.
+    pub(crate) small: Vec<(u64, Arc<str>, Arc<TopicState>)>,
+    /// Overflow `FxHasher` hash map promoted once a shard exceeds [`SSE_SMALL_SHARD_LIMIT`].
+    pub(crate) overflow: Option<SseShardMap>,
+}
+
 /// Cache-line-aligned SSE topic shard avoiding cross-thread false sharing.
 #[repr(align(128))]
 pub(crate) struct SseShard {
     /// Per-shard read-write lock guarding active topic states.
-    pub(crate) map: RwLock<SseShardMap>,
+    pub(crate) map: RwLock<SseShardBucket>,
 }
 
 /// Shared SSE event carrying lazily pre-encoded wire bytes reused zero-copy across subscribers.

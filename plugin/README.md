@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**119 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**120 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,12 +29,13 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (119)
+## Official Plugins (120)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-ip-reputation`](./ip_reputation/README.md)                   | `plugin/ip_reputation`          | `-164` / `-2`           | Zero-alloc DIR-16 IPv4 & `/8` radix CSR IPv6 CIDR threat-intelligence, Tor/VPN/proxy/datacenter/botnet scoring, allowlist bypass, SIMD proxy peeling, frozen `429`/`403` & stats   |
 | [`hyperlane-plugin-cost-attribution`](./cost_attribution/README.md)             | `plugin/cost_attribution`       | `-163` / `-3`           | Lock-free 64-shard per-tenant FinOps metering & chargeback, fixed-point `u64` credits, route/byte/compute/status weights, SIMD tenant check, soft/hard `402`/`429` wire & stats    |
+| [`hyperlane-plugin-adaptive-timeout`](./adaptive_timeout/README.md)             | `plugin/adaptive_timeout`       | `-162` / `-4`           | Lock-free fixed-point EWMA & log2-histogram p99 dynamic timeout controller, client/gRPC clamping, keep-alive slot reuse, frozen `504` wire, presets & 32-stripe telemetry          |
 | [`hyperlane-plugin-response-mask`](./response_mask/README.md)                   | `plugin/response_mask`          | `-161` / `-5`           | Zero-overhead SIMD PII/PCI-DSS/secret response body & header redaction, Luhn PAN/SSN/email/JWT/JSON masking, MIME/compression gates, audit mode, presets & 32-stripe telemetry     |
 | [`hyperlane-plugin-sticky-session`](./sticky_session/README.md)                 | `plugin/sticky_session`         | `-160` / `-6`           | Zero-alloc HMAC-SHA256 signed consistent-hash sticky upstream affinity cookies, precomputed midstates, `O(1)` key rotation, SIMD `Cookie` scan, health/drain failover & telemetry  |
 | [`hyperlane-plugin-canary-header`](./canary_header/README.md)                   | `plugin/canary_header`          | `-159` / `-7`           | Zero-alloc canary traffic tagging, `XxHash3_64` bps cohort bucketing, header/cookie overrides, SIMD token validation, `Vary` merge, sticky `Set-Cookie`, `X-Canary-Trace` & stats  |

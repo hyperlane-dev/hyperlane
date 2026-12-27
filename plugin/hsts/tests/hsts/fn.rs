@@ -637,12 +637,8 @@ fn large_map_paths_and_non_empty_response_hsts_coverage() {
         ctx.get_mut_response()
             .set_header(format!("x-resp-{i}"), "v");
     }
-    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
     set_req_header(&mut ctx, X_FORWARDED_PROTO_HEADER, "https");
-    assert_eq!(
-        request_header_back(ctx.get_request().get_headers(), X_FORWARDED_PROTO_HEADER),
-        Some("https")
-    );
+    assert!(is_request_https(&ctx, true));
     assert!(find_attr_ref(ctx.get_attributes(), HSTS_TLS_ATTR_MAP_KEY).is_none());
     set_attr_reuse(&mut ctx, HSTS_TLS_ATTR_MAP_KEY, Arc::new(true));
     set_attr_reuse(&mut ctx, HSTS_TLS_ATTR_MAP_KEY, Arc::new(false));
@@ -714,4 +710,130 @@ fn large_map_paths_and_non_empty_response_hsts_coverage() {
         HstsEngine::compile(HstsConfig::default().with_only_on_https(false)).unwrap();
     assert!(no_alt_engine.apply_response(&mut small_attr_ctx));
     assert!(small_attr_ctx.get_response().has_header(HSTS_HEADER));
+    assert!(extract_safe_host("[::1\r]").is_none());
+    assert!(extract_safe_host("[::1]]").is_none());
+    assert!(validate_port_str("").is_none());
+    assert!(validate_port_str("123456").is_none());
+    assert!(!path_matches_prefix("/a", "/api"));
+    assert!(!path_matches_prefix("/apx", "/api"));
+    assert_eq!(redirect_location_len("a.io", 8, "/"), 15);
+    assert_eq!(redirect_location_len("a.io", 80, "/"), 16);
+    assert_eq!(redirect_location_len("a.io", 844, "/"), 17);
+    assert_eq!(redirect_location_len("a.io", 8443, "/"), 18);
+    assert_eq!(redirect_location_len("a.io", 18443, "/"), 19);
+    assert_eq!(redirect_location_len("a.io", 443, "/"), 13);
+    let mut small_hdrs_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/");
+    let same_len_xfp: String = "z".repeat(X_FORWARDED_PROTO_HEADER.len());
+    let same_len_fwd: String = "z".repeat(FORWARDED_HEADER.len());
+    set_req_header(&mut small_hdrs_ctx, &same_len_xfp, "https");
+    set_req_header(&mut small_hdrs_ctx, &same_len_fwd, "proto=https");
+    assert!(!is_request_https(&small_hdrs_ctx, true));
+    set_req_header(&mut small_hdrs_ctx, X_FORWARDED_PROTO_HEADER, "https");
+    assert!(is_request_https(&small_hdrs_ctx, true));
+    let mut large_https_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/");
+    for i in 0..20usize {
+        set_req_header(&mut large_https_ctx, &format!("x-h-{i}"), "1");
+    }
+    assert!(!is_request_https(&large_https_ctx, true));
+    set_req_header(&mut large_https_ctx, FORWARDED_HEADER, "proto=https");
+    assert!(is_request_https(&large_https_ctx, true));
+    set_req_header(&mut large_https_ctx, X_FORWARDED_PROTO_HEADER, "https");
+    assert!(is_request_https(&large_https_ctx, true));
+    let redir_eng: HstsEngine = HstsEngine::compile(
+        HstsConfig::default()
+            .with_redirect_http_to_https(true)
+            .with_https_port(8443),
+    )
+    .unwrap();
+    let mut ka_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/v1");
+    ka_ctx.set_attribute("short", 1u8);
+    let same_len_attr: String = "z".repeat(HSTS_REDIRECT_TARGET_MAP_KEY.len());
+    ka_ctx
+        .get_mut_attributes()
+        .insert(same_len_attr, Arc::new(1u8));
+    assert!(find_attr_ref(ka_ctx.get_attributes(), HSTS_REDIRECT_TARGET_MAP_KEY).is_none());
+    assert_eq!(
+        redir_eng.evaluate_request(&mut ka_ctx),
+        HstsDecision::Redirected
+    );
+    assert_eq!(
+        redir_eng.evaluate_request(&mut ka_ctx),
+        HstsDecision::Redirected
+    );
+    let shared_slot: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(HSTS_REDIRECT_TARGET_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        redir_eng.evaluate_request(&mut ka_ctx),
+        HstsDecision::Redirected
+    );
+    drop(shared_slot);
+    ka_ctx
+        .get_mut_attributes()
+        .insert(HSTS_REDIRECT_TARGET_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert_eq!(
+        redir_eng.evaluate_request(&mut ka_ctx),
+        HstsDecision::Redirected
+    );
+    for i in 0..20usize {
+        ka_ctx.set_attribute(format!("ka-{i}"), i);
+    }
+    assert_eq!(
+        redir_eng.evaluate_request(&mut ka_ctx),
+        HstsDecision::Redirected
+    );
+    let long_path: String = format!("/{}", "a".repeat(STACK_WIRE_CAP + 32));
+    let mut long_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", &long_path);
+    assert_eq!(
+        redir_eng.evaluate_request(&mut long_ctx),
+        HstsDecision::Redirected
+    );
+    let host_gap_eng: HstsEngine = HstsEngine::compile(
+        HstsConfig::default()
+            .with_only_on_https(false)
+            .with_excluded_host("aa.io".to_owned())
+            .with_excluded_host("bbbbbbbb.io".to_owned())
+            .with_excluded_path("/".to_owned())
+            .with_excluded_path("/healthz".to_owned())
+            .with_excluded_prefix("/api".to_owned())
+            .with_excluded_prefix("/metrics".to_owned()),
+    )
+    .unwrap();
+    let mut h_gap: Context = make_ctx(HttpVersion::Http1_1, "cccc.io", "/other");
+    assert!(host_gap_eng.apply_response(&mut h_gap));
+    let mut h_same_len: Context = make_ctx(HttpVersion::Http1_1, "az.io", "/healthx");
+    assert!(host_gap_eng.apply_response(&mut h_same_len));
+    let mut h_miss_byte: Context = make_ctx(HttpVersion::Http1_1, "cccc.io", "/zzzzzzz");
+    assert!(host_gap_eng.apply_response(&mut h_miss_byte));
+    let mut h_root_p: Context = make_ctx(HttpVersion::Http1_1, "cccc.io", "/");
+    assert!(!host_gap_eng.apply_response(&mut h_root_p));
+    let allow_only_eng: HstsEngine = HstsEngine::compile(
+        HstsConfig::default()
+            .with_only_on_https(false)
+            .with_allowed_host("ok.io".to_owned()),
+    )
+    .unwrap();
+    let mut ao_ctx: Context = make_ctx(HttpVersion::Http1_1, "ok.io", "/");
+    assert_eq!(resolve_request_target(&ao_ctx), "/");
+    assert!(allow_only_eng.apply_response(&mut ao_ctx));
+    let mut big_excl_cfg: HstsConfig = HstsConfig::default().with_only_on_https(false);
+    for i in 0..18usize {
+        big_excl_cfg = big_excl_cfg.with_excluded_path(format!("/skip-{i:02}"));
+    }
+    let big_excl_eng: HstsEngine = HstsEngine::compile(big_excl_cfg).unwrap();
+    let mut be_root: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/");
+    assert!(big_excl_eng.apply_response(&mut be_root));
+    let mut be_miss: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/skip-99");
+    assert!(big_excl_eng.apply_response(&mut be_miss));
+    let root_pref_eng: HstsEngine = HstsEngine::compile(
+        HstsConfig::default()
+            .with_only_on_https(false)
+            .with_excluded_prefix("/".to_owned()),
+    )
+    .unwrap();
+    let mut rp_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/any");
+    assert!(!root_pref_eng.apply_response(&mut rp_ctx));
 }

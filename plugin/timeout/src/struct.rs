@@ -64,10 +64,14 @@ pub struct TimeoutPlugin {
     pub(crate) min_prefix_len: usize,
     /// Lowercased inbound timeout header name.
     pub(crate) client_header_lower: String,
+    /// Cached byte length of `client_header_lower`.
+    pub(crate) client_header_len: usize,
     /// Cached global default timeout budget in milliseconds.
     pub(crate) default_timeout_ms: u64,
     /// Cached flag indicating whether inbound client timeout headers may tighten the budget.
     pub(crate) honor_client_header: bool,
+    /// Cached flag indicating neither prefix rules nor client header clamping are active.
+    pub(crate) no_prefix_no_client: bool,
     /// Cached flag indicating whether `x-timeout-remaining-ms` is emitted on normal responses.
     pub(crate) expose_remaining_header: bool,
 }

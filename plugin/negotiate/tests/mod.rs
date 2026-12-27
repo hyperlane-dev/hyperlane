@@ -4,6 +4,7 @@ use super::*;
 
 use std::{
     collections::VecDeque,
+    hash::Hasher,
     io,
     net::{SocketAddr, TcpListener},
     num::ParseIntError,

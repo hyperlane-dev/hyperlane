@@ -104,10 +104,50 @@ pub(crate) fn has_control_bytes(bytes: &[u8]) -> bool {
         .any(|&b: &u8| b < ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Maps a byte length into its saturating 64-bit length bitmask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
+}
+
 /// Validates and extracts the bare host portion (without optional `:port`) from a `Host` header or config entry.
 ///
-/// Blocks CRLF/control/whitespace injection via [`has_control_or_whitespace_bytes`] and rejects
-/// open-redirect authority delimiters (`/`, `\`, `@`, `?`, `#`).
+/// Performs a single-pass LUT validation blocking CRLF/control/whitespace bytes and open-redirect
+/// authority delimiters (`/`, `\`, `@`, `?`, `#`) while locating `:` or `]` on the fly.
 ///
 /// # Arguments
 ///
@@ -119,14 +159,24 @@ pub(crate) fn has_control_bytes(bytes: &[u8]) -> bool {
 #[inline(always)]
 pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
     let bytes: &[u8] = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_HOST_LEN || has_control_or_whitespace_bytes(bytes) {
-        return None;
-    }
-    if bytes.iter().any(|b: &u8| FORBIDDEN_HOST_BYTES.contains(b)) {
+    let len: usize = bytes.len();
+    if len == 0 || len > MAX_HOST_LEN {
         return None;
     }
     if bytes[0] == b'[' {
-        let close: usize = raw.find(']')?;
+        let mut close_opt: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < len {
+            let b: u8 = bytes[i];
+            if UNSAFE_HOST_BYTE_LUT[b as usize] != 0 {
+                return None;
+            }
+            if b == b']' && close_opt.is_none() {
+                close_opt = Some(i);
+            }
+            i += 1;
+        }
+        let close: usize = close_opt?;
         if close <= 1 {
             return None;
         }
@@ -139,17 +189,32 @@ pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
         validate_port_str(port_str)?;
         return Some(host_part);
     }
-    if let Some((host_part, port_str)) = raw.split_once(':') {
-        if host_part.is_empty() || port_str.contains(':') {
+    let mut colon_opt: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < len {
+        let b: u8 = bytes[i];
+        if UNSAFE_HOST_BYTE_LUT[b as usize] != 0 {
             return None;
         }
-        validate_port_str(port_str)?;
-        return Some(host_part);
+        if b == b':' {
+            if colon_opt.is_some() {
+                return None;
+            }
+            colon_opt = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(colon) = colon_opt {
+        if colon == 0 {
+            return None;
+        }
+        validate_port_str(&raw[colon + 1..])?;
+        return Some(&raw[..colon]);
     }
     Some(raw)
 }
 
-/// Validates a non-zero decimal TCP/UDP port string (`1..=65535`).
+/// Validates a non-zero decimal TCP/UDP port string (`1..=65535`) without `str::parse` overhead.
 ///
 /// # Arguments
 ///
@@ -160,14 +225,22 @@ pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
 /// - `Option<u16>` - Parsed non-zero port number, or `None`.
 #[inline(always)]
 pub(crate) fn validate_port_str(port_str: &str) -> Option<u16> {
-    if port_str.is_empty() || !port_str.bytes().all(|b: u8| b.is_ascii_digit()) {
+    let bytes: &[u8] = port_str.as_bytes();
+    if bytes.is_empty() || bytes.len() > 5 {
         return None;
     }
-    let port: u16 = port_str.parse::<u16>().ok()?;
-    if port == 0 {
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u32::from(d);
+    }
+    if acc == 0 || acc > u32::from(u16::MAX) {
         return None;
     }
-    Some(port)
+    Some(acc as u16)
 }
 
 /// Normalizes a configured host entry into lowercase without optional `:port`.
@@ -252,13 +325,25 @@ pub(crate) fn is_safe_redirect_target(target: &str) -> bool {
 /// - `bool` - `true` when `path` equals `prefix` or continues at a `/` or `?` boundary.
 #[inline(always)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == SLASH_STR {
+    let p_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = p_bytes.len();
+    if plen == 1 {
         return true;
     }
-    let Some(rest) = path.strip_prefix(prefix) else {
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() < plen {
         return false;
-    };
-    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
+    }
+    if bytes.len() > plen {
+        let boundary: u8 = bytes[plen];
+        if boundary != b'/' && boundary != b'?' {
+            return false;
+        }
+    }
+    if bytes[plen - 1] != p_bytes[plen - 1] {
+        return false;
+    }
+    &bytes[..plen] == p_bytes
 }
 
 /// Validates a configured RFC 7838 `Alt-Svc` header value.
@@ -319,9 +404,22 @@ pub(crate) fn compile_host_matcher(
         return Ok(None);
     }
     let mut normalized: Vec<String> = Vec::with_capacity(raw_hosts.len());
+    let mut first_byte_mask: [u64; 4] = [0u64; 4];
+    let mut len_mask: u64 = 0;
+    let mut min_len: usize = usize::MAX;
+    let mut max_len: usize = 0;
     for raw in raw_hosts {
         let host: String = normalize_config_host(raw).ok_or(HstsConfigError::InvalidHost)?;
         if !normalized.contains(&host) {
+            let hb: &[u8] = host.as_bytes();
+            mask256_set(&mut first_byte_mask, hb[0]);
+            len_mask |= len_bit(hb.len());
+            if hb.len() < min_len {
+                min_len = hb.len();
+            }
+            if hb.len() > max_len {
+                max_len = hb.len();
+            }
             normalized.push(host);
         }
     }
@@ -329,6 +427,10 @@ pub(crate) fn compile_host_matcher(
         return Ok(Some(HostMatcher {
             small: normalized.into_boxed_slice(),
             set: None,
+            first_byte_mask,
+            len_mask,
+            min_len,
+            max_len,
         }));
     }
     let mut set: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
@@ -338,6 +440,10 @@ pub(crate) fn compile_host_matcher(
     Ok(Some(HostMatcher {
         small: Box::new([]),
         set: Some(set),
+        first_byte_mask,
+        len_mask,
+        min_len,
+        max_len,
     }))
 }
 
@@ -360,15 +466,45 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter() {
-            if k == map_key {
+            if k.len() == key_len && k == map_key {
                 return Some(v);
             }
         }
         return None;
     }
     attrs.get(map_key)
+}
+
+/// Computes the exact byte length of the HTTPS redirect `Location` URL without allocating.
+///
+/// # Arguments
+///
+/// - `&str` - Sanitized hostname without `:port`.
+/// - `u16` - Target HTTPS port (`443` is omitted).
+/// - `&str` - Sanitized request target starting with `/`.
+///
+/// # Returns
+///
+/// - `usize` - Byte length of the formatted `https://...` URL.
+#[inline(always)]
+pub(crate) fn redirect_location_len(host_no_port: &str, https_port: u16, target: &str) -> usize {
+    let port_len: usize = if https_port == DEFAULT_HTTPS_PORT {
+        0
+    } else if https_port < 10 {
+        2
+    } else if https_port < 100 {
+        3
+    } else if https_port < 1_000 {
+        4
+    } else if https_port < 10_000 {
+        5
+    } else {
+        6
+    };
+    HTTPS_URL_PREFIX.len() + host_no_port.len() + port_len + target.len()
 }
 
 /// Inserts or updates a [`Context`] attribute in place, reusing the existing key allocation on keep-alive connections.
@@ -378,11 +514,12 @@ pub(crate) fn find_attr_ref<'a>(
 /// - `&mut Context` - Active request context.
 /// - `&str` - Preformatted external attribute map key.
 /// - `ArcAnySendSync` - Attribute value to store.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter_mut() {
             if k == map_key {
                 *v = value;
@@ -396,37 +533,83 @@ pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySend
     let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
 }
 
-/// Borrows the last value of a lowercased HTTP request header without heap allocation or small-map SipHash.
+/// Inserts or updates a [`Context`] string attribute in place, reusing both the map key and unique `Arc<String>` buffer on keep-alive connections.
 ///
 /// # Arguments
 ///
-/// - `&'a RequestHeaders` - Incoming HTTP request header map.
-/// - `&str` - Lowercased header key name.
-///
-/// # Returns
-///
-/// - `Option<&'a str>` - Borrowed last header value, if present.
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `&str` - Sanitized hostname without `:port`.
+/// - `u16` - Target HTTPS port.
+/// - `&str` - Sanitized request target starting with `/`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn request_header_back<'a>(
-    headers: &'a RequestHeaders,
-    lower_key: &str,
-) -> Option<&'a str> {
-    if headers.is_empty() {
-        return None;
-    }
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        for (k, vals) in headers.iter() {
-            if k == lower_key {
-                return vals.back().map(String::as_str);
+pub(crate) fn stage_redirect_location_reuse(
+    ctx: &mut Context,
+    map_key: &str,
+    host_no_port: &str,
+    https_port: u16,
+    target: &str,
+) {
+    let mut port_stack: [u8; 6] = [0u8; 6];
+    let port_slice: &str = if https_port == DEFAULT_HTTPS_PORT {
+        ""
+    } else {
+        let mut p: u16 = https_port;
+        let mut idx: usize = port_stack.len();
+        while p > 0 {
+            idx -= 1;
+            port_stack[idx] = b'0' + ((p % 10) as u8);
+            p /= 10;
+        }
+        idx -= 1;
+        port_stack[idx] = b':';
+        unsafe { from_utf8_unchecked(&port_stack[idx..]) }
+    };
+    let total_len: usize =
+        HTTPS_URL_PREFIX.len() + host_no_port.len() + port_slice.len() + target.len();
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == key_len && k == map_key {
+                found = Some(v);
+                break;
             }
         }
-        return None;
+        found
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<String>()
+        {
+            existing.clear();
+            existing.reserve(total_len.saturating_sub(existing.capacity()));
+            existing.push_str(HTTPS_URL_PREFIX);
+            existing.push_str(host_no_port);
+            existing.push_str(port_slice);
+            existing.push_str(target);
+            return;
+        }
+        let mut url: String = String::with_capacity(total_len);
+        url.push_str(HTTPS_URL_PREFIX);
+        url.push_str(host_no_port);
+        url.push_str(port_slice);
+        url.push_str(target);
+        *slot = Arc::new(url);
+        return;
     }
-    headers
-        .get(lower_key)
-        .and_then(|vals: &VecDeque<String>| vals.back())
-        .map(String::as_str)
+    let mut url: String = String::with_capacity(total_len);
+    url.push_str(HTTPS_URL_PREFIX);
+    url.push_str(host_no_port);
+    url.push_str(port_slice);
+    url.push_str(target);
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(url));
 }
 
 /// Checks whether a request header value matches `"https"` via HTTP/3, TLS context attribute,
@@ -457,11 +640,43 @@ pub(crate) fn is_request_https(ctx: &Context, trust_proxy_headers: bool) -> bool
         return false;
     }
     let headers: &RequestHeaders = ctx.get_request().get_headers();
-    if let Some(proto) = request_header_back(headers, X_FORWARDED_PROTO_HEADER) {
+    if headers.is_empty() {
+        return false;
+    }
+    let (xfp_opt, fwd_opt): (Option<&str>, Option<&str>) = if headers.len() <= SMALL_MAP_CAP_LIMIT {
+        let mut xfp: Option<&str> = None;
+        let mut fwd: Option<&str> = None;
+        for (k, vals) in headers.iter() {
+            let klen: usize = k.len();
+            if klen == X_FORWARDED_PROTO_HEADER.len() && k == X_FORWARDED_PROTO_HEADER {
+                xfp = vals.back().map(String::as_str);
+                break;
+            }
+            if klen == FORWARDED_HEADER.len() && k == FORWARDED_HEADER {
+                fwd = vals.back().map(String::as_str);
+            }
+        }
+        (xfp, fwd)
+    } else {
+        let xfp: Option<&str> = headers
+            .get(X_FORWARDED_PROTO_HEADER)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .map(String::as_str);
+        let fwd: Option<&str> = if xfp.is_none() {
+            headers
+                .get(FORWARDED_HEADER)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+                .map(String::as_str)
+        } else {
+            None
+        };
+        (xfp, fwd)
+    };
+    if let Some(proto) = xfp_opt {
         let first: &str = proto.split(',').next().unwrap_or(proto).trim();
         return first.eq_ignore_ascii_case(SCHEME_HTTPS);
     }
-    if let Some(forwarded) = request_header_back(headers, FORWARDED_HEADER) {
+    if let Some(forwarded) = fwd_opt {
         for element in forwarded.split(',') {
             for param in element.split(';') {
                 let trimmed: &str = param.trim();
@@ -491,6 +706,7 @@ pub(crate) fn is_request_https(ctx: &Context, trust_proxy_headers: bool) -> bool
 /// # Returns
 ///
 /// - `Option<String>` - Formatted `https://...` redirect URL, or `None` if it exceeds [`MAX_REDIRECT_LOCATION_LEN`].
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn build_redirect_location(
@@ -540,7 +756,7 @@ pub(crate) fn build_redirect_location(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn response_has_header_ci(headers: &ResponseHeaders, name: &str) -> bool {
     let name_len: usize = name.len();
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if headers.len() <= SMALL_MAP_CAP_LIMIT {
         for existing in headers.keys() {
             if existing.len() == name_len && existing.eq_ignore_ascii_case(name) {
                 return true;
@@ -626,7 +842,7 @@ pub(crate) async fn send_redirect_response(
     let _: Result<(), ResponseError> = stream.try_send(wire).await;
 }
 
-/// Extracts the request target (`path` + optional `?query`) without allocating when no query is present.
+/// Extracts the request target (`path` + optional `?query`) for direct unit-test verification.
 ///
 /// # Arguments
 ///
@@ -635,15 +851,32 @@ pub(crate) async fn send_redirect_response(
 /// # Returns
 ///
 /// - `String` - Original request target if recorded, otherwise reconstructed path + query.
+#[cfg(test)]
 pub(crate) fn resolve_request_target(ctx: &Context) -> String {
+    resolve_owned_request_target(ctx).unwrap_or_else(|| ctx.get_request().get_path().clone())
+}
+
+/// Builds the serialized request target (`path?query`) only when an original target or query parameters exist.
+///
+/// Returns `None` when `ctx.get_request().get_path()` can be borrowed directly with zero allocation.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<String>` - Owned target string when original target or query parameters are present, otherwise `None`.
+#[inline(always)]
+pub(crate) fn resolve_owned_request_target(ctx: &Context) -> Option<String> {
     if let Some(original) = ctx.get_request_target() {
-        return original;
+        return Some(original);
     }
-    let path: &String = ctx.get_request().get_path();
     let querys: &RequestQuerys = ctx.get_request().get_querys();
     if querys.is_empty() {
-        return path.clone();
+        return None;
     }
+    let path: &String = ctx.get_request().get_path();
     let mut out: String = String::with_capacity(path.len() + 32);
     out.push_str(path);
     let mut first: bool = true;
@@ -659,5 +892,5 @@ pub(crate) fn resolve_request_target(ctx: &Context) -> String {
             }
         }
     }
-    out
+    Some(out)
 }

@@ -816,4 +816,168 @@ async fn test_negotiate_direct_hook_edge_cases() {
     assert!(is_valid_strong_etag(b"\"0123456789abcdef0123\""));
     assert!(!is_valid_strong_etag(b"\"0123456789abcde\x1f0123\""));
     assert!(!is_valid_strong_etag(b"\"0123456789abcdef\"bad\""));
+    for sample_len in [20usize, 40usize, 80usize, 110usize] {
+        let payload: Vec<u8> = vec![b'a'; sample_len];
+        let tag_a: EntityTag = EntityTag::strong(&payload);
+        let tag_b: EntityTag = EntityTag::strong(&payload);
+        assert_eq!(tag_a, tag_b);
+    }
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, deflate, br"),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        parse_accept_encoding_fast("br, gzip, deflate"),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, deflate, br, zstd"),
+        Some(Compress::Br)
+    );
+    assert_eq!(parse_accept_encoding_fast("12345678901234567"), None);
+    assert_eq!(parse_accept_encoding_fast("12345678901234567890123"), None);
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, abcdefg"),
+        Some(Compress::Gzip)
+    );
+    let mut same_len_req: Request = Request::default();
+    let same_len_inm: String = "z".repeat(IF_NONE_MATCH.len());
+    same_len_req
+        .get_mut_headers()
+        .insert(same_len_inm, VecDeque::from(["*".to_owned()]));
+    assert!(!matches_if_none_match_fast(&same_len_req, "\"abc\""));
+    let mut large_inm_req: Request = Request::default();
+    for i in 0..20usize {
+        large_inm_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    large_inm_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from(["\"abc\"".to_owned()]),
+    );
+    assert!(matches_if_none_match_fast(&large_inm_req, "\"abc\""));
+    let mut exact_inm_ctx: Context = Context::default();
+    exact_inm_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(
+            IF_NONE_MATCH.to_owned(),
+            VecDeque::from([EntityTag::strong(b"hello-world").as_str().to_owned()]),
+        );
+    exact_inm_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body("hello-world");
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut exact_inm_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        exact_inm_ctx.get_response().get_status_code(),
+        HttpStatus::NotModified.code()
+    );
+    let mut ows_inm_ctx: Context = Context::default();
+    let padded_tag: String = format!(" {} ", EntityTag::strong(b"hello-world").as_str());
+    ows_inm_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(IF_NONE_MATCH.to_owned(), VecDeque::from([padded_tag]));
+    ows_inm_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body("hello-world");
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut ows_inm_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        ows_inm_ctx.get_response().get_status_code(),
+        HttpStatus::NotModified.code()
+    );
+    let mut wild_inm_ctx: Context = Context::default();
+    wild_inm_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(IF_NONE_MATCH.to_owned(), VecDeque::from(["*".to_owned()]));
+    wild_inm_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body("hello-world");
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut wild_inm_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        wild_inm_ctx.get_response().get_status_code(),
+        HttpStatus::NotModified.code()
+    );
+    let mut large_resp_exact_ctx: Context = Context::default();
+    large_resp_exact_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(
+            IF_NONE_MATCH.to_owned(),
+            VecDeque::from(["\"l1\"".to_owned()]),
+        );
+    for i in 0..20usize {
+        large_resp_exact_ctx
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "v");
+    }
+    large_resp_exact_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_header(ETAG, "\"l1\"")
+        .set_body("body");
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut large_resp_exact_ctx),
+        Some(Status::Continue)
+    );
+    let mut large_resp_mixed_ctx: Context = Context::default();
+    large_resp_mixed_ctx
+        .get_mut_request()
+        .set_method(Method::Get);
+    for i in 0..20usize {
+        large_resp_mixed_ctx
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "v");
+    }
+    large_resp_mixed_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("xtag".to_owned(), VecDeque::from(["1".to_owned()]));
+    large_resp_mixed_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("ETag".to_owned(), VecDeque::from(["\"l2\"".to_owned()]));
+    large_resp_mixed_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body("body");
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut large_resp_mixed_ctx),
+        Some(Status::Continue)
+    );
+    let mut large_resp_none_ctx: Context = Context::default();
+    large_resp_none_ctx
+        .get_mut_request()
+        .set_method(Method::Get);
+    for i in 0..20usize {
+        large_resp_none_ctx
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "v");
+    }
+    large_resp_none_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body("body");
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut large_resp_none_ctx),
+        Some(Status::Continue)
+    );
 }

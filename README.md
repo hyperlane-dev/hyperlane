@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 119 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 120 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["119 Opt-In Plugins\nAccept-Patch · ACME · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bandwidth Limit · Bot Guard · Bulkhead · Cache · Cache Status · Canary Header · Chaos · Clear-Site-Data · Clickjacking Guard · Client Hints · Content Negotiation · Content-Type Guard · Cookie Prefix Guard · CORS · Cost Attribution · Cross-Origin Isolation · CSP · CSRF · Decompression · Dedup · Deprecation · DNS Prefetch Control · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · GeoIP · Graceful Drain · GraphQL · gRPC · Header Size Guard · Header Transform · HSTS · HTTP Digest · HTTP Signatures · i18n · IP Reputation · Link Canonical · Link Preload · Load Shed · Method Override · MIME Sniff Guard · OAuth2 · Open Redirect Guard · OpenAPI · Path Traversal Guard · Permissions Policy · Priority Hints · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Replay Guard · Reporting API · Request ID · Response Digest · Response Mask · Robots · Server-Timing · Shadow · Signed Cookies · Signing · Slowloris Guard · SSRF Guard · Stale-While-Revalidate · Sticky Session · Strict Origin Check · Surrogate Control · Trailing Slash · TUS · URL Normalize · Validation · Vary Normalize · WAF · X-Robots-Tag ..."]
+    App --> Plugins["120 Opt-In Plugins\nAccept-Patch · ACME · Adaptive Timeout · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bandwidth Limit · Bot Guard · Bulkhead · Cache · Cache Status · Canary Header · Chaos · Clear-Site-Data · Clickjacking Guard · Client Hints · Content Negotiation · Content-Type Guard · Cookie Prefix Guard · CORS · Cost Attribution · Cross-Origin Isolation · CSP · CSRF · Decompression · Dedup · Deprecation · DNS Prefetch Control · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · GeoIP · Graceful Drain · GraphQL · gRPC · Header Size Guard · Header Transform · HSTS · HTTP Digest · HTTP Signatures · i18n · IP Reputation · Link Canonical · Link Preload · Load Shed · Method Override · MIME Sniff Guard · OAuth2 · Open Redirect Guard · OpenAPI · Path Traversal Guard · Permissions Policy · Priority Hints · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Replay Guard · Reporting API · Request ID · Response Digest · Response Mask · Robots · Server-Timing · Shadow · Signed Cookies · Signing · Slowloris Guard · SSRF Guard · Stale-While-Revalidate · Sticky Session · Strict Origin Check · Surrogate Control · Trailing Slash · TUS · URL Normalize · Validation · Vary Normalize · WAF · X-Robots-Tag ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -155,7 +155,7 @@ All 127 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rus
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (119)
+### Opt-In Plugin Ecosystem (120)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -163,6 +163,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | :------------------------------------------------------------------------------------- | :------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-accept-patch`](./plugin/accept_patch/README.md)                     | `plugin/accept_patch/`           | Zero-alloc RFC 5789 `Accept-Patch` / `Accept-Post` / `Allow` enforcement & discovery, SIMD media-type parsing, frozen `415`/`204` wire & telemetry     |
 | [`hyperlane-plugin-acme`](./plugin/acme/README.md)                                     | `plugin/acme/`                   | Zero-alloc RFC 8555 ACME HTTP-01 challenge middleware, SIMD Base64URL token guard, 16-shard store, thumbprint mode & frozen wire                       |
+| [`hyperlane-plugin-adaptive-timeout`](./plugin/adaptive_timeout/README.md)             | `plugin/adaptive_timeout/`       | Lock-free EWMA/p99 rolling-histogram dynamic request timeout & deadline budget controller, client clamping, frozen `504` wire, presets & telemetry     |
 | [`hyperlane-plugin-alt-svc`](./plugin/alt_svc/README.md)                               | `plugin/alt_svc/`                | Zero-alloc RFC 7838 `Alt-Svc` HTTP/3 discovery & `Alt-Used` host allowlist guard, SIMD authority scan, frozen `421` & telemetry                        |
 | [`hyperlane-plugin-api-version`](./plugin/api_version/README.md)                       | `plugin/api_version/`            | Zero-alloc RFC 8594 `Deprecation`/`Sunset`/`Link`/`Vary` & multi-strategy API versioning (path/header/`Accept` SIMD/query)                             |
 | [`hyperlane-plugin-audit`](./plugin/audit/README.md)                                   | `plugin/audit/`                  | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                          |
@@ -292,7 +293,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 119 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 120 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

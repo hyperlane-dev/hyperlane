@@ -97,6 +97,14 @@ pub(crate) struct HostMatcher {
     pub(crate) small: Box<[String]>,
     /// Optional `XxHash3_64` set used when `len > EXACT_SET_THRESHOLD`.
     pub(crate) set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over the lowercased first byte of every configured hostname.
+    pub(crate) first_byte_mask: [u64; 4],
+    /// 64-bit length bitmask (`1 << len.min(63)`) for `O(1)` negative length rejection.
+    pub(crate) len_mask: u64,
+    /// Minimum configured hostname byte length.
+    pub(crate) min_len: usize,
+    /// Maximum configured hostname byte length.
+    pub(crate) max_len: usize,
 }
 
 /// Immutable compiled HSTS engine state shared across worker threads via [`Arc`].
@@ -123,12 +131,30 @@ pub(crate) struct HstsEngineInner {
     pub(crate) allowed_hosts: Option<HostMatcher>,
     /// Host denylist matcher.
     pub(crate) excluded_hosts: Option<HostMatcher>,
+    /// Cached flag indicating whether host allowlist or denylist filtering is active.
+    pub(crate) has_host_filters: bool,
+    /// Cached flag indicating whether exact-path or prefix exclusions are configured.
+    pub(crate) has_path_exclusions: bool,
     /// Linear table of excluded exact paths when count `<= EXACT_SET_THRESHOLD`.
     pub(crate) excluded_paths_small: Box<[String]>,
     /// Optional `XxHash3_64` set of excluded exact paths when count `> EXACT_SET_THRESHOLD`.
     pub(crate) excluded_paths_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of non-root exact excluded paths.
+    pub(crate) excluded_path_first_mask: [u64; 4],
+    /// 64-bit length bitmask over exact excluded paths.
+    pub(crate) excluded_path_len_mask: u64,
+    /// Minimum exact excluded path byte length.
+    pub(crate) min_excluded_path_len: usize,
+    /// Maximum exact excluded path byte length.
+    pub(crate) max_excluded_path_len: usize,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root excluded prefixes.
+    pub(crate) excluded_prefix_first_mask: [u64; 4],
+    /// Minimum non-root excluded prefix byte length.
+    pub(crate) min_excluded_prefix_len: usize,
+    /// Whether root `"/"` is in excluded prefixes.
+    pub(crate) has_root_excluded_prefix: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[HstsTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }

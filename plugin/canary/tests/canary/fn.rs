@@ -605,4 +605,78 @@ fn test_canary_single_and_multi_header_subject_resolution() {
     let mut ctx_small_miss: Context = Context::default();
     ctx_small_miss.set_attribute("unrelated", 1usize);
     scoped_canary.apply_response_headers(&mut ctx_small_miss);
+    for subj_len in [1usize, 30usize, 60usize, 80usize, 100usize] {
+        let subj: String = "u".repeat(subj_len);
+        let _: u16 = CanaryPlugin::bucket_basis_points("e", &subj);
+    }
+    assert_eq!(
+        find_cookie_slice("aaaaaaaaaaaaaaaaaaaa=1; xid=1; cid=hit", "cid"),
+        Some("hit")
+    );
+    let mut ctx_same_len: Context = Context::default();
+    ctx_same_len
+        .get_mut_request()
+        .set_path("/checkout".to_owned());
+    let same_len_attr: String = "z".repeat(ATTR_CANARY_DECISION_MAP_KEY.len());
+    ctx_same_len
+        .get_mut_attributes()
+        .insert(same_len_attr, Arc::new(1u8));
+    scoped_canary.apply_response_headers(&mut ctx_same_len);
+    scoped_canary.evaluate_into_context(&mut ctx_same_len);
+    let same_len_var_hdr: String = "z".repeat(DEFAULT_VARIANT_HEADER.len());
+    ctx_same_len
+        .get_mut_response()
+        .set_header(same_len_var_hdr, "1")
+        .set_header("zary", "1");
+    scoped_canary.apply_response_headers(&mut ctx_same_len);
+    let mut full_cfg: CanaryConfig = CanaryConfig::default()
+        .with_experiment(
+            ExperimentRule::new("exp", "/checkout", "control")
+                .with_variant("a", 5_000)
+                .with_variant("b", 5_000),
+        )
+        .with_sticky_header("x-sticky")
+        .with_sticky_cookie("cid");
+    full_cfg.set_override_header(Some("x-override".to_owned()));
+    let full_canary: CanaryPlugin = CanaryPlugin::new(full_cfg);
+    let mut req_large_ov: Request = Request::default();
+    req_large_ov.set_path("/checkout".to_owned());
+    for i in 0..20usize {
+        req_large_ov
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    req_large_ov
+        .get_mut_headers()
+        .insert("x-override".to_owned(), VecDeque::from(["a".to_owned()]));
+    assert!(full_canary.evaluate(&req_large_ov).is_some());
+    req_large_ov
+        .get_mut_headers()
+        .insert("x-override".to_owned(), VecDeque::from(["   ".to_owned()]));
+    req_large_ov
+        .get_mut_headers()
+        .insert("x-sticky".to_owned(), VecDeque::from(["user-1".to_owned()]));
+    assert!(full_canary.evaluate(&req_large_ov).is_some());
+    req_large_ov.get_mut_headers().remove("x-override");
+    req_large_ov.get_mut_headers().remove("x-sticky");
+    req_large_ov
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["cid=user-2".to_owned()]));
+    assert!(full_canary.evaluate(&req_large_ov).is_some());
+    req_large_ov
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["other=1".to_owned()]));
+    assert!(full_canary.evaluate(&req_large_ov).is_some());
+    req_large_ov.get_mut_headers().remove(COOKIE);
+    assert!(full_canary.evaluate(&req_large_ov).is_some());
+    let mut no_sticky_cfg: CanaryConfig = CanaryConfig::default()
+        .with_experiment(
+            ExperimentRule::new("exp", "/checkout", "control")
+                .with_variant("a", 5_000)
+                .with_variant("b", 5_000),
+        )
+        .with_sticky_header("");
+    no_sticky_cfg.set_override_header(None);
+    let no_sticky_canary: CanaryPlugin = CanaryPlugin::new(no_sticky_cfg);
+    assert!(no_sticky_canary.evaluate(&req_large_ov).is_some());
 }

@@ -173,7 +173,9 @@ pub(crate) struct RedirectEngineInner {
     pub(crate) mode: RedirectMode,
     /// Flat rule table indexed by exact maps and prefix trie.
     pub(crate) rules: Vec<CompiledRedirectRule>,
-    /// `O(1)` global exact-path lookup (`path -> rule_idx`).
+    /// Compact linear exact-path lookup used when global exact rules `<= SMALL_EXACT_RULE_LIMIT`.
+    pub(crate) exact_global_small: Box<[(Box<str>, usize)]>,
+    /// `O(1)` global exact-path lookup (`path -> rule_idx`) used when count `> SMALL_EXACT_RULE_LIMIT`.
     pub(crate) exact_global: HashMapXxHash3_64<String, usize>,
     /// `O(1)` host-scoped exact-path lookup (`lowercased_host -> (path -> rule_idx)`).
     pub(crate) exact_by_host: HashMapXxHash3_64<String, HashMapXxHash3_64<String, usize>>,
@@ -181,6 +183,12 @@ pub(crate) struct RedirectEngineInner {
     pub(crate) has_exact_rules: bool,
     /// 256-bit prefilter mask over byte 1 of exact rule paths.
     pub(crate) exact_first_mask: [u64; 4],
+    /// 64-bit length bitmask over exact rule paths.
+    pub(crate) exact_len_mask: u64,
+    /// Minimum exact rule path byte length.
+    pub(crate) min_exact_len: usize,
+    /// Maximum exact rule path byte length.
+    pub(crate) max_exact_len: usize,
     /// Whether a root `"/"` exact rule exists.
     pub(crate) has_root_exact: bool,
     /// Arena of segment-bounded prefix trie nodes (node `0` is root).
