@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**92 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**93 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (92)
+## Official Plugins (93)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                      |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-trailing-slash`](./trailing_slash/README.md)                 | `plugin/trailing_slash`         | `-138` / `-28`          | Zero-alloc SEO trailing-slash normalizer (`Strip`/`Append`), open-redirect/SIMD guard, stack H1.1 `301`/`302`/`307`/`308` wire, query preservation, canonical `Link` & telemetry  |
 | [`hyperlane-plugin-content-type-guard`](./content_type_guard/README.md)         | `plugin/content_type_guard`     | `-136` / `-30`          | Zero-alloc RFC 9110 `Content-Type` media-type/charset enforcement & `X-Content-Type-Options: nosniff`, SIMD parser, path overrides, frozen H1.1 `415` (`Accept-Post`) & telemetry |
 | [`hyperlane-plugin-alt-svc`](./alt_svc/README.md)                               | `plugin/alt_svc`                | `-135` / `-31`          | Zero-alloc RFC 7838 `Alt-Svc` HTTP/3 advertisement & `Alt-Used` allowlist guard, 16B SIMD authority validator, segment path rules, frozen `421` wire & 32-stripe telemetry        |
 | [`hyperlane-plugin-server-timing`](./server_timing/README.md)                   | `plugin/server_timing`          | `-134` / `-32`          | Zero-alloc W3C `Server-Timing` & `Timing-Allow-Origin`, fixed-point stack `MaybeUninit` ms formatter, SIMD token/desc scanner, path/opt-in gates, keep-alive reuse & telemetry    |

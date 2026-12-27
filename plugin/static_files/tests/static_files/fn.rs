@@ -1358,3 +1358,47 @@ async fn test_static_files_plugin_and_hook_lifecycle() {
         "\"1-2\""
     ));
 }
+
+#[test]
+fn static_files_simd_chunk_and_tail_branch_coverage() {
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "\"012345678901234\", \"t\"",
+        "\"t\""
+    ));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "\"012345678901234567\", \"target-etag\"",
+        "\"target-etag\""
+    ));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "\"a\", \"0123456789abcdef0123456789abcdef\", \"target-etag\"",
+        "\"target-etag\""
+    ));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "\"0123456789abcdef0123456789abcdef\", \"target-etag\"",
+        "\"target-etag\""
+    ));
+    assert!(!StaticFilesPlugin::if_none_match_matches(
+        "\"0123456789abcdef0123456789abcdef0123456789\"",
+        "\"target-etag\""
+    ));
+    assert_eq!(
+        percent_decode_path("a%200123456789abcdef0123456789abcdef").as_deref(),
+        Some("a 0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(
+        percent_decode_path("0123456789abcdef0123456789abcdef%20tail").as_deref(),
+        Some("0123456789abcdef0123456789abcdef tail")
+    );
+    assert_eq!(
+        percent_decode_path("0123456789abcdef0123456789abcdef_clean").as_deref(),
+        Some("0123456789abcdef0123456789abcdef_clean")
+    );
+    assert_eq!(
+        find_path_special_simd(b"0123456789abcdef0123/tail"),
+        Some(20)
+    );
+    assert_eq!(
+        find_path_special_simd(b"0123456789abcdef0123456789clean"),
+        None
+    );
+}

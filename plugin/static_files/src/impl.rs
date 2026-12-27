@@ -974,10 +974,10 @@ impl StaticFilesPlugin {
         let mut pos: usize = 0;
         let len: usize = trimmed.len();
         while pos < len {
-            let mut seg_end: usize = pos;
-            while seg_end < len && trimmed[seg_end] != BYTE_COMMA {
-                seg_end += 1;
-            }
+            let seg_end: usize = match find_byte_simd(&trimmed[pos..], BYTE_COMMA) {
+                Some(rel) => pos + rel,
+                None => len,
+            };
             let mut s: usize = pos;
             let mut e: usize = seg_end;
             while s < e && is_range_ows(trimmed[s]) {

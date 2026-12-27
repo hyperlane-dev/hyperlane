@@ -1008,7 +1008,7 @@ impl RobotsEngine {
                 stripe
                     .robots_txt_not_modified
                     .fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::ServedNotModified);
+                set_decision_attr_reusing_slot(ctx, RobotsDecision::ServedNotModified);
                 if is_http11 {
                     return Err(PendingWireAction::ServeNotModified(host_idx));
                 }
@@ -1021,7 +1021,7 @@ impl RobotsEngine {
                 return Ok(Status::Reject);
             }
             stripe.robots_txt_served.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::ServedRobotsTxt);
+            set_decision_attr_reusing_slot(ctx, RobotsDecision::ServedRobotsTxt);
             if is_http11 {
                 return Err(if is_head {
                     PendingWireAction::ServeHead(host_idx)
@@ -1034,34 +1034,34 @@ impl RobotsEngine {
         }
         if inner.is_excluded(method, path) {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::Skipped);
+            set_decision_attr_reusing_slot(ctx, RobotsDecision::Skipped);
             return Ok(Status::Continue);
         }
         if !inner.enforce_crawlers {
-            ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::Allowed);
+            set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
             return Ok(Status::Continue);
         }
         let policy: &CompiledPolicyDoc = inner.policy_by_idx(host_idx);
         if !policy.has_disallow_rules {
-            ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::Allowed);
+            set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
             return Ok(Status::Continue);
         }
         let user_agent: &str =
             request_header_back(ctx.get_request().get_headers(), USER_AGENT).unwrap_or_default();
         let eval: RobotsEvaluation = evaluate_policy_doc(policy, user_agent, path);
         let allowed: bool = eval.get_allowed();
-        ctx.set_attribute(ROBOTS_EVALUATION_ATTR_KEY, eval);
+        set_context_attr_reusing_slot(ctx, ROBOTS_EVALUATION_MAP_KEY, Arc::new(eval));
         if allowed {
-            ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::Allowed);
+            set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
             return Ok(Status::Continue);
         }
         if inner.mode == RobotsMode::Monitor {
             stripe.crawlers_monitored.fetch_add(1, Ordering::Relaxed);
-            ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::Monitored);
+            set_decision_attr_reusing_slot(ctx, RobotsDecision::Monitored);
             return Ok(Status::Continue);
         }
         stripe.crawlers_blocked.fetch_add(1, Ordering::Relaxed);
-        ctx.set_attribute(ROBOTS_DECISION_ATTR_KEY, RobotsDecision::Blocked);
+        set_decision_attr_reusing_slot(ctx, RobotsDecision::Blocked);
         if is_http11 && !is_head {
             return Err(PendingWireAction::BlockCrawler);
         }
@@ -1080,7 +1080,10 @@ impl RobotsEngine {
     /// - `RobotsDecision` - Classification outcome recorded on `ctx`.
     pub fn evaluate_request(&self, ctx: &mut Context) -> RobotsDecision {
         let _: Result<Status, PendingWireAction> = self.evaluate_request_internal(ctx);
-        ctx.try_get_attribute::<RobotsDecision, _>(ROBOTS_DECISION_ATTR_KEY)
+        ctx.get_attributes()
+            .get(ROBOTS_DECISION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RobotsDecision>())
+            .copied()
             .unwrap_or(RobotsDecision::Allowed)
     }
 

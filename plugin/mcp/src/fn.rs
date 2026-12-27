@@ -21,6 +21,94 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
+/// Decodes 16 lowercase ASCII hex digits at `ptr` into a big-endian `u64` using 16-byte SIMD.
+///
+/// # Safety
+///
+/// `ptr` must be valid for 16 readable bytes.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to 16 ASCII hex bytes.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Decoded 64-bit big-endian integer, or `None` on non-lowercase-hex bytes.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn decode_hex16_be_u64(ptr: *const u8) -> Option<u64> {
+    unsafe {
+        let v: uint8x16_t = vld1q_u8(ptr);
+        let v_0: uint8x16_t = vdupq_n_u8(b'0');
+        let v_9: uint8x16_t = vdupq_n_u8(b'9');
+        let v_a: uint8x16_t = vdupq_n_u8(b'a');
+        let v_f: uint8x16_t = vdupq_n_u8(b'f');
+        let is_dig: uint8x16_t = vandq_u8(vcgeq_u8(v, v_0), vcleq_u8(v, v_9));
+        let is_hex: uint8x16_t = vandq_u8(vcgeq_u8(v, v_a), vcleq_u8(v, v_f));
+        if vminvq_u8(vorrq_u8(is_dig, is_hex)) == 0 {
+            return None;
+        }
+        let v_a_m10: uint8x16_t = vdupq_n_u8(b'a' - 10);
+        let nibs: uint8x16_t = vbslq_u8(is_dig, vsubq_u8(v, v_0), vsubq_u8(v, v_a_m10));
+        let hi_nibs: uint8x16_t = vuzp1q_u8(nibs, nibs);
+        let lo_nibs: uint8x16_t = vuzp2q_u8(nibs, nibs);
+        let packed: uint8x16_t = vorrq_u8(vshlq_n_u8::<4>(hi_nibs), lo_nibs);
+        let raw_le: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(packed));
+        Some(raw_le.swap_bytes())
+    }
+}
+
+/// Decodes 16 lowercase ASCII hex digits at `ptr` into a big-endian `u64` using 16-byte SSE2.
+///
+/// # Safety
+///
+/// `ptr` must be valid for 16 readable bytes.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to 16 ASCII hex bytes.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Decoded 64-bit big-endian integer, or `None` on non-lowercase-hex bytes.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn decode_hex16_be_u64(ptr: *const u8) -> Option<u64> {
+    unsafe {
+        let v: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let is_dig: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(v, _mm_set1_epi8((b'0' - 1) as i8)),
+            _mm_cmplt_epi8(v, _mm_set1_epi8((b'9' + 1) as i8)),
+        );
+        let is_hex: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(v, _mm_set1_epi8((b'a' - 1) as i8)),
+            _mm_cmplt_epi8(v, _mm_set1_epi8((b'f' + 1) as i8)),
+        );
+        if _mm_movemask_epi8(_mm_or_si128(is_dig, is_hex)) != 0xFFFF {
+            return None;
+        }
+        let d_nibs: __m128i = _mm_and_si128(is_dig, _mm_sub_epi8(v, _mm_set1_epi8(b'0' as i8)));
+        let h_nibs: __m128i =
+            _mm_andnot_si128(is_dig, _mm_sub_epi8(v, _mm_set1_epi8((b'a' - 10) as i8)));
+        let nibs: __m128i = _mm_or_si128(d_nibs, h_nibs);
+        let mut raw: [u8; 16] = [0u8; 16];
+        copy_nonoverlapping((&nibs as *const __m128i).cast::<u8>(), raw.as_mut_ptr(), 16);
+        let bytes: [u8; 8] = [
+            (raw[0] << 4) | raw[1],
+            (raw[2] << 4) | raw[3],
+            (raw[4] << 4) | raw[5],
+            (raw[6] << 4) | raw[7],
+            (raw[8] << 4) | raw[9],
+            (raw[10] << 4) | raw[11],
+            (raw[12] << 4) | raw[13],
+            (raw[14] << 4) | raw[15],
+        ];
+        Some(u64::from_be_bytes(bytes))
+    }
+}
+
 /// Decodes a minted MCP session identifier (`"mcp-sess-"` + 32 lowercase hex digits) into its 128-bit key.
 ///
 /// # Arguments
@@ -37,38 +125,48 @@ pub(crate) fn parse_mcp_session_key(session_id: &str) -> Option<u128> {
         return None;
     }
     let hex: &[u8] = &bytes[MCP_SESSION_PREFIX.len()..];
-    let (chunks, _): (&[[u8; 4]], &[u8]) = hex.as_chunks::<4>();
-    let mut hi: u64 = 0;
-    let mut lo: u64 = 0;
-    let mut err: u8 = 0;
-    for chunk in &chunks[..4] {
-        let a: u8 = MCP_HEX_DECODE_LUT[chunk[0] as usize];
-        let b: u8 = MCP_HEX_DECODE_LUT[chunk[1] as usize];
-        let c: u8 = MCP_HEX_DECODE_LUT[chunk[2] as usize];
-        let d: u8 = MCP_HEX_DECODE_LUT[chunk[3] as usize];
-        err |= (a | b) | (c | d);
-        hi = (hi << 16)
-            | (u64::from(a & 0x0F) << 12)
-            | (u64::from(b & 0x0F) << 8)
-            | (u64::from(c & 0x0F) << 4)
-            | u64::from(d & 0x0F);
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        // SAFETY: `hex.len() == 32` is guaranteed by `MCP_SESSION_ID_LEN`.
+        let hi: u64 = unsafe { decode_hex16_be_u64(hex.as_ptr()) }?;
+        let lo: u64 = unsafe { decode_hex16_be_u64(hex.as_ptr().add(16)) }?;
+        Some((u128::from(hi) << 64) | u128::from(lo))
     }
-    for chunk in &chunks[4..8] {
-        let a: u8 = MCP_HEX_DECODE_LUT[chunk[0] as usize];
-        let b: u8 = MCP_HEX_DECODE_LUT[chunk[1] as usize];
-        let c: u8 = MCP_HEX_DECODE_LUT[chunk[2] as usize];
-        let d: u8 = MCP_HEX_DECODE_LUT[chunk[3] as usize];
-        err |= (a | b) | (c | d);
-        lo = (lo << 16)
-            | (u64::from(a & 0x0F) << 12)
-            | (u64::from(b & 0x0F) << 8)
-            | (u64::from(c & 0x0F) << 4)
-            | u64::from(d & 0x0F);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, _): (&[[u8; 4]], &[u8]) = hex.as_chunks::<4>();
+        let mut hi: u64 = 0;
+        let mut lo: u64 = 0;
+        let mut err: u8 = 0;
+        for chunk in &chunks[..4] {
+            let a: u8 = MCP_HEX_DECODE_LUT[chunk[0] as usize];
+            let b: u8 = MCP_HEX_DECODE_LUT[chunk[1] as usize];
+            let c: u8 = MCP_HEX_DECODE_LUT[chunk[2] as usize];
+            let d: u8 = MCP_HEX_DECODE_LUT[chunk[3] as usize];
+            err |= (a | b) | (c | d);
+            hi = (hi << 16)
+                | (u64::from(a & 0x0F) << 12)
+                | (u64::from(b & 0x0F) << 8)
+                | (u64::from(c & 0x0F) << 4)
+                | u64::from(d & 0x0F);
+        }
+        for chunk in &chunks[4..8] {
+            let a: u8 = MCP_HEX_DECODE_LUT[chunk[0] as usize];
+            let b: u8 = MCP_HEX_DECODE_LUT[chunk[1] as usize];
+            let c: u8 = MCP_HEX_DECODE_LUT[chunk[2] as usize];
+            let d: u8 = MCP_HEX_DECODE_LUT[chunk[3] as usize];
+            err |= (a | b) | (c | d);
+            lo = (lo << 16)
+                | (u64::from(a & 0x0F) << 12)
+                | (u64::from(b & 0x0F) << 8)
+                | (u64::from(c & 0x0F) << 4)
+                | u64::from(d & 0x0F);
+        }
+        if (err & 0xF0) != 0 {
+            return None;
+        }
+        Some((u128::from(hi) << 64) | u128::from(lo))
     }
-    if (err & 0xF0) != 0 {
-        return None;
-    }
-    Some((u128::from(hi) << 64) | u128::from(lo))
 }
 
 /// Computes the shard index for a decoded 128-bit MCP session key in O(1) time.
@@ -118,7 +216,7 @@ pub(crate) fn mcp_random_seed() -> u64 {
     mix_splitmix64(mixed.wrapping_add(SPLITMIX_GAMMA))
 }
 
-/// Mints an unpredictable 128-bit session key and formatted string identifier via stack hex encoding.
+/// Mints an unpredictable 128-bit session key and formatted string identifier via SIMD/LUT stack hex encoding.
 ///
 /// # Arguments
 ///
@@ -136,21 +234,38 @@ pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64, nanos: u64) -> (u128, Str
     let lo: u64 = mix_splitmix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(29));
     let key: u128 = (u128::from(hi) << 64) | u128::from(lo);
     let prefix: &[u8] = MCP_SESSION_PREFIX.as_bytes();
-    let mut stack: [u8; MCP_SESSION_ID_LEN] = [0u8; MCP_SESSION_ID_LEN];
-    stack[..prefix.len()].copy_from_slice(prefix);
-    let mut pos: usize = prefix.len();
-    for byte in hi.to_be_bytes() {
-        stack[pos] = MCP_HEX_DIGITS[(byte >> 4) as usize];
-        stack[pos + 1] = MCP_HEX_DIGITS[(byte & 0x0F) as usize];
-        pos += 2;
+    let mut stack: MaybeUninit<[u8; MCP_SESSION_ID_LEN]> = MaybeUninit::uninit();
+    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+    let raw: [u8; 16] = key.to_be_bytes();
+    // SAFETY: All `MCP_SESSION_ID_LEN` bytes are initialized with valid ASCII prefix and hex digits.
+    unsafe {
+        copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+        let hex_dst: *mut u8 = dst.add(prefix.len());
+        #[cfg(target_arch = "aarch64")]
+        {
+            let lut: uint8x16_t = vld1q_u8(MCP_HEX_DIGITS.as_ptr());
+            let v: uint8x16_t = vld1q_u8(raw.as_ptr());
+            let hi_nibs: uint8x16_t = vshrq_n_u8::<4>(v);
+            let lo_nibs: uint8x16_t = vandq_u8(v, vdupq_n_u8(0x0F));
+            let hi_ascii: uint8x16_t = vqtbl1q_u8(lut, hi_nibs);
+            let lo_ascii: uint8x16_t = vqtbl1q_u8(lut, lo_nibs);
+            let out_lo: uint8x16_t = vzip1q_u8(hi_ascii, lo_ascii);
+            let out_hi: uint8x16_t = vzip2q_u8(hi_ascii, lo_ascii);
+            vst1q_u8(hex_dst, out_lo);
+            vst1q_u8(hex_dst.add(16), out_hi);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let lut: *const u8 = MCP_HEX_PAIR_LUT.as_ptr();
+            let mut idx: usize = 0;
+            while idx < 16 {
+                copy_nonoverlapping(lut.add((raw[idx] as usize) * 2), hex_dst.add(idx * 2), 2);
+                idx += 1;
+            }
+        }
+        let slice: &[u8] = from_raw_parts(dst.cast_const(), MCP_SESSION_ID_LEN);
+        (key, from_utf8_unchecked(slice).to_owned())
     }
-    for byte in lo.to_be_bytes() {
-        stack[pos] = MCP_HEX_DIGITS[(byte >> 4) as usize];
-        stack[pos + 1] = MCP_HEX_DIGITS[(byte & 0x0F) as usize];
-        pos += 2;
-    }
-    let id: String = from_utf8(&stack).unwrap_or_default().to_owned();
-    (key, id)
 }
 
 /// Appends an unsigned 64-bit integer in ASCII decimal directly into `out`.

@@ -626,13 +626,18 @@ impl ApiVersionEngineInner {
             ctx.get_mut_request().set_path(new_path);
         }
         if let Some(req_hdr) = resolved_request_header.as_deref() {
-            let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
-            vals.push_back(policy.canonical_version.clone());
-            ctx.get_mut_request()
-                .get_mut_headers()
-                .insert(req_hdr.to_owned(), vals);
+            set_request_header_reusing_slot(
+                ctx.get_mut_request().get_mut_headers(),
+                req_hdr,
+                &policy.canonical_version,
+            );
         }
-        ctx.set_attribute(API_VERSION_CONTEXT_ATTR, resolved.clone());
+        let attr_val: ArcAnySendSync = if resolved.matched_token == policy.canonical_version {
+            Arc::clone(&policy.canonical_attrs[version_source_slot(source)])
+        } else {
+            Arc::new(resolved.clone())
+        };
+        set_context_attr_reusing_slot(ctx, ATTR_API_VERSION_MAP_KEY, attr_val);
         ApiVersionDecision::Allowed(resolved)
     }
 
@@ -654,12 +659,15 @@ impl ApiVersionEngineInner {
             vary_joined,
             ..
         } = self;
-        let Some(resolved) =
-            ctx.try_get_attribute::<ResolvedApiVersion, _>(API_VERSION_CONTEXT_ATTR)
+        let Some(policy_index) = ctx
+            .get_attributes()
+            .get(ATTR_API_VERSION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<ResolvedApiVersion>())
+            .map(|resolved: &ResolvedApiVersion| resolved.policy_index)
         else {
             return false;
         };
-        let policy: &CompiledPolicy = &policies[resolved.policy_index];
+        let policy: &CompiledPolicy = &policies[policy_index];
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         if let Some(ver_hdr) = response_version_header.as_deref() {
             set_response_header(headers, ver_hdr, &policy.canonical_version);
@@ -785,6 +793,8 @@ impl ApiVersionEngine {
             let compiled_policy: CompiledPolicy = match policy.get_lifecycle() {
                 VersionLifecycle::Active => {
                     supported_versions.push(ver.to_owned());
+                    let canonical_attrs: [ArcAnySendSync; VERSION_SOURCE_SLOTS] =
+                        build_canonical_attr_slots(ver, CompiledLifecycleKind::Active, idx);
                     CompiledPolicy {
                         canonical_version: ver.to_owned(),
                         kind: CompiledLifecycleKind::Active,
@@ -793,6 +803,7 @@ impl ApiVersionEngine {
                         link_header: None,
                         sunset_body: Arc::from(&[][..]),
                         sunset_wire: Arc::from(&[][..]),
+                        canonical_attrs,
                     }
                 }
                 VersionLifecycle::Deprecated {
@@ -831,6 +842,8 @@ impl ApiVersionEngine {
                         }
                         None => None,
                     };
+                    let canonical_attrs: [ArcAnySendSync; VERSION_SOURCE_SLOTS] =
+                        build_canonical_attr_slots(ver, CompiledLifecycleKind::Deprecated, idx);
                     CompiledPolicy {
                         canonical_version: ver.to_owned(),
                         kind: CompiledLifecycleKind::Deprecated,
@@ -839,6 +852,7 @@ impl ApiVersionEngine {
                         link_header: link_val,
                         sunset_body: Arc::from(&[][..]),
                         sunset_wire: Arc::from(&[][..]),
+                        canonical_attrs,
                     }
                 }
                 VersionLifecycle::Sunset {
@@ -880,6 +894,8 @@ impl ApiVersionEngine {
                         response_version_header.as_deref(),
                         &body,
                     );
+                    let canonical_attrs: [ArcAnySendSync; VERSION_SOURCE_SLOTS] =
+                        build_canonical_attr_slots(ver, CompiledLifecycleKind::Sunset, idx);
                     CompiledPolicy {
                         canonical_version: ver.to_owned(),
                         kind: CompiledLifecycleKind::Sunset,
@@ -888,6 +904,7 @@ impl ApiVersionEngine {
                         link_header: link_val,
                         sunset_body: body,
                         sunset_wire: wire,
+                        canonical_attrs,
                     }
                 }
             };

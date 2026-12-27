@@ -59,11 +59,21 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Exact excluded path count threshold above which a `HashSetXxHash3_64` index is built.
 pub(crate) const EXCLUDE_HASH_THRESHOLD: usize = 8;
 
-/// Internal context attribute key stashing a pending HTTP/1.1 frozen wire action across `try_handle_sync -> handle`.
-pub(crate) const PENDING_ACTION_ATTR_KEY: &str = "hyperlane.robots.pending_action";
-
-/// Preformatted external context attribute map key matching [`PENDING_ACTION_ATTR_KEY`].
+/// Preformatted external context attribute map key matching the pending HTTP/1.1 wire action slot.
 pub(crate) const PENDING_ACTION_MAP_KEY: &str = "External(\"hyperlane.robots.pending_action\")";
+
+/// Preformatted external context attribute map key matching [`ROBOTS_DECISION_ATTR_KEY`].
+pub(crate) const ROBOTS_DECISION_MAP_KEY: &str = "External(\"hyperlane.robots.decision\")";
+
+/// Preformatted external context attribute map key matching [`ROBOTS_EVALUATION_ATTR_KEY`].
+pub(crate) const ROBOTS_EVALUATION_MAP_KEY: &str = "External(\"hyperlane.robots.evaluation\")";
+
+/// Number of bitmask buckets in the 2-byte Teddy multi-pattern crawler prefilter (`8`).
+pub(crate) const TEDDY_BUCKETS: usize = 8;
+
+/// Low-nibble extraction mask (`0x0F`) for 16-entry NEON Teddy lookup tables.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NIBBLE_LOW_MASK: u8 = 0x0F;
 
 /// `Content-Type` header value for `/robots.txt` per RFC 9309 §2.1.
 pub(crate) const ROBOTS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";

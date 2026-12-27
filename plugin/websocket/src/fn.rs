@@ -178,6 +178,66 @@ pub(crate) fn write_bool_bytes(flag: bool, buf: &mut [u8]) -> Option<usize> {
     Some(src.len())
 }
 
+/// Reports whether every byte in `bytes` is pure 7-bit ASCII (`< 0x80`) using 32-byte NEON/SSE2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input payload bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all bytes are ASCII (`< 0x80`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let mut acc0: uint8x16_t = vdupq_n_u8(0);
+                let mut acc1: uint8x16_t = vdupq_n_u8(0);
+                let mut i: usize = 0;
+                while i + 32 <= len {
+                    acc0 = vorrq_u8(acc0, vld1q_u8(ptr.add(i)));
+                    acc1 = vorrq_u8(acc1, vld1q_u8(ptr.add(i + 16)));
+                    i += 32;
+                }
+                if i + 16 <= len {
+                    acc0 = vorrq_u8(acc0, vld1q_u8(ptr.add(i)));
+                }
+                acc1 = vorrq_u8(acc1, vld1q_u8(ptr.add(len - 16)));
+                return vmaxvq_u8(vorrq_u8(acc0, acc1)) < 0x80;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let mut acc0: __m128i = _mm_set1_epi8(0);
+                let mut acc1: __m128i = _mm_set1_epi8(0);
+                let mut i: usize = 0;
+                while i + 32 <= len {
+                    acc0 = _mm_or_si128(acc0, _mm_loadu_si128(ptr.add(i).cast::<__m128i>()));
+                    acc1 = _mm_or_si128(acc1, _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>()));
+                    i += 32;
+                }
+                if i + 16 <= len {
+                    acc0 = _mm_or_si128(acc0, _mm_loadu_si128(ptr.add(i).cast::<__m128i>()));
+                }
+                acc1 = _mm_or_si128(acc1, _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()));
+                return _mm_movemask_epi8(_mm_or_si128(acc0, acc1)) == 0;
+            }
+        }
+    }
+    bytes.is_ascii()
+}
+
 /// Appends RFC 6455 unmasked server WebSocket frames for `data` directly into reusable buffer `out`.
 ///
 /// Produces byte-for-byte identical output to [`WebSocketFrame::create_frame_list`] while avoiding
@@ -194,7 +254,7 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&WS_EMPTY_TEXT_FRAME);
         return;
     }
-    let is_valid_utf8: bool = from_utf8(data).is_ok();
+    let is_valid_utf8: bool = is_ascii_simd(data) || from_utf8(data).is_ok();
     let base_opcode: u8 = if is_valid_utf8 {
         WS_OPCODE_TEXT
     } else {
@@ -202,15 +262,24 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
     };
     if total_len <= MAX_FRAME_SIZE {
         let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
-        out.reserve(hdr_len + total_len);
-        out.push(WS_FIN_BIT | base_opcode);
-        if total_len < WS_LEN_SHORT_LIMIT {
-            out.push(total_len as u8);
-        } else {
-            out.push(WS_LEN_EXT16);
-            out.extend_from_slice(&(total_len as u16).to_be_bytes());
+        let frame_len: usize = hdr_len + total_len;
+        out.reserve(frame_len);
+        let start_len: usize = out.len();
+        // SAFETY: `out.reserve(frame_len)` ensures `start_len + frame_len <= out.capacity()`.
+        unsafe {
+            let dst: *mut u8 = out.as_mut_ptr().add(start_len);
+            dst.write(WS_FIN_BIT | base_opcode);
+            if total_len < WS_LEN_SHORT_LIMIT {
+                dst.add(1).write(total_len as u8);
+            } else {
+                let len_bytes: [u8; 2] = (total_len as u16).to_be_bytes();
+                dst.add(1).write(WS_LEN_EXT16);
+                dst.add(2).write(len_bytes[0]);
+                dst.add(3).write(len_bytes[1]);
+            }
+            ptr::copy_nonoverlapping(data.as_ptr(), dst.add(hdr_len), total_len);
+            out.set_len(start_len + frame_len);
         }
-        out.extend_from_slice(data);
         return;
     }
     let frames_est: usize = (total_len / MAX_FRAME_SIZE) + 1;
@@ -329,7 +398,7 @@ pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
     }
     let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
     if hdr_len + total_len <= WS_FRAME_STACK_CAP {
-        let opcode: u8 = if data.is_ascii() || from_utf8(data).is_ok() {
+        let opcode: u8 = if is_ascii_simd(data) || from_utf8(data).is_ok() {
             WS_OPCODE_TEXT
         } else {
             WS_OPCODE_BINARY

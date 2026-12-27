@@ -145,6 +145,57 @@ pub(crate) struct CompiledGroup {
     pub(crate) rules: Box<[CompiledRulePattern]>,
 }
 
+/// Mutable RFC 9309 longest-match accumulator updated during single-pass crawler prefilter verification.
+pub(crate) struct AgentMatchState<'a> {
+    /// Longest matched crawler token byte length so far.
+    pub(crate) best_len: usize,
+    /// Winning matched crawler token string.
+    pub(crate) best_name: Option<&'a str>,
+    /// Bitmask of groups matching `best_len` when `groups.len() <= 64`.
+    pub(crate) best_group_mask: u64,
+    /// Whether bitmask group tracking is active (`groups.len() <= 64`).
+    pub(crate) use_mask: bool,
+}
+
+/// Reference to one compiled non-wildcard crawler token inside [`CompiledPolicyDoc::groups`].
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledAgentEntry {
+    /// Owning group index inside [`CompiledPolicyDoc::groups`].
+    pub(crate) group_idx: usize,
+    /// Agent token index inside [`CompiledGroup::agents_lower`].
+    pub(crate) agent_idx: usize,
+    /// Byte length of the lowercased crawler token.
+    pub(crate) len: usize,
+}
+
+/// Multi-pattern 2-byte Teddy / LUT prefilter accelerating case-insensitive crawler `User-Agent` matching.
+pub(crate) struct CompiledAgentPrefilter {
+    /// Exact 256-entry first-byte bucket mask indexed by `(byte | 0x20)`.
+    pub(crate) first_mask: [u8; 256],
+    /// Exact 256-entry second-byte bucket mask indexed by `(byte | 0x20)`.
+    pub(crate) second_mask: [u8; 256],
+    /// NEON low-nibble lookup table for the first folded token byte.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) b0_lo: [u8; 16],
+    /// NEON high-nibble lookup table for the first folded token byte.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) b0_hi: [u8; 16],
+    /// NEON low-nibble lookup table for the second folded token byte.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) b1_lo: [u8; 16],
+    /// NEON high-nibble lookup table for the second folded token byte.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) b1_hi: [u8; 16],
+    /// Eight candidate buckets sorted descending by token length for longest-match pruning.
+    pub(crate) buckets: [Box<[CompiledAgentEntry]>; TEDDY_BUCKETS],
+    /// Any single-byte non-wildcard agent tokens evaluated directly.
+    pub(crate) short_entries: Box<[CompiledAgentEntry]>,
+    /// `true` when at least one non-wildcard crawler token exists in this policy.
+    pub(crate) has_named_agents: bool,
+    /// `true` when at least one `>= 2`-byte crawler token exists in `buckets`.
+    pub(crate) has_two_byte_agents: bool,
+}
+
 /// Compiled `/robots.txt` document, frozen HTTP/1.1 wire buffers, and compiled crawler rules for one host scope.
 pub(crate) struct CompiledPolicyDoc {
     /// Pre-serialized `/robots.txt` UTF-8 text bytes.
@@ -159,6 +210,8 @@ pub(crate) struct CompiledPolicyDoc {
     pub(crate) wire_304: Box<[u8]>,
     /// Compiled RFC 9309 user-agent rule groups.
     pub(crate) groups: Box<[CompiledGroup]>,
+    /// Precomputed multi-pattern 2-byte crawler token prefilter.
+    pub(crate) prefilter: CompiledAgentPrefilter,
     /// Precomputed flag indicating whether any rule in this policy can disallow a path.
     pub(crate) has_disallow_rules: bool,
 }

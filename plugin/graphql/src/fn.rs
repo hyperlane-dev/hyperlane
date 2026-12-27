@@ -312,7 +312,7 @@ pub(crate) fn skip_trivia(src: &[u8], pos: &mut usize) {
     *pos = i;
 }
 
-/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`) starting at the current cursor without skipping trivia.
+/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`) starting at the current cursor using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -330,6 +330,79 @@ pub(crate) fn parse_ident_bytes_at<'a>(src: &'a [u8], pos: &mut usize) -> Option
         return None;
     }
     let mut end: usize = start + 1;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if end + 16 <= len {
+            let ptr: *const u8 = src.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and `end + 16 <= len` is verified before every load.
+            unsafe {
+                let v_a: uint8x16_t = vdupq_n_u8(b'a');
+                let v_z: uint8x16_t = vdupq_n_u8(b'z');
+                let v_ca: uint8x16_t = vdupq_n_u8(b'A');
+                let v_cz: uint8x16_t = vdupq_n_u8(b'Z');
+                let v_0: uint8x16_t = vdupq_n_u8(b'0');
+                let v_9: uint8x16_t = vdupq_n_u8(b'9');
+                let v_under: uint8x16_t = vdupq_n_u8(b'_');
+                while end + 16 <= len {
+                    let c: uint8x16_t = vld1q_u8(ptr.add(end));
+                    let ok_lo: uint8x16_t = vandq_u8(vcgeq_u8(c, v_a), vcleq_u8(c, v_z));
+                    let ok_hi: uint8x16_t = vandq_u8(vcgeq_u8(c, v_ca), vcleq_u8(c, v_cz));
+                    let ok_dg: uint8x16_t = vandq_u8(vcgeq_u8(c, v_0), vcleq_u8(c, v_9));
+                    let ok: uint8x16_t = vorrq_u8(
+                        vorrq_u8(ok_lo, ok_hi),
+                        vorrq_u8(ok_dg, vceqq_u8(c, v_under)),
+                    );
+                    if vminvq_u8(ok) == 0 {
+                        let not_ok: uint8x16_t = vmvnq_u8(ok);
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_ok), 4)),
+                            0,
+                        );
+                        end += (nibbles.trailing_zeros() as usize) >> 2;
+                        *pos = end;
+                        return Some(&src[start..end]);
+                    }
+                    end += 16;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if end + 16 <= len {
+            let ptr: *const u8 = src.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and `end + 16 <= len` is verified before every load.
+            unsafe {
+                let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+                let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+                let v_ca_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+                let v_cz_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+                let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+                let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+                let v_under: __m128i = _mm_set1_epi8(b'_' as i8);
+                while end + 16 <= len {
+                    let c: __m128i = _mm_loadu_si128(ptr.add(end).cast::<__m128i>());
+                    let ok_lo: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(c, v_a_m1), _mm_cmplt_epi8(c, v_z_p1));
+                    let ok_hi: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(c, v_ca_m1), _mm_cmplt_epi8(c, v_cz_p1));
+                    let ok_dg: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(c, v_0_m1), _mm_cmplt_epi8(c, v_9_p1));
+                    let ok: __m128i = _mm_or_si128(
+                        _mm_or_si128(ok_lo, ok_hi),
+                        _mm_or_si128(ok_dg, _mm_cmpeq_epi8(c, v_under)),
+                    );
+                    let mask: i32 = _mm_movemask_epi8(ok);
+                    if mask != 0xFFFF {
+                        end += (!(mask as u16)).trailing_zeros() as usize;
+                        *pos = end;
+                        return Some(&src[start..end]);
+                    }
+                    end += 16;
+                }
+            }
+        }
+    }
     while end < len && GRAPHQL_IDENT_CONT_LUT[src[end] as usize] {
         end += 1;
     }
@@ -516,7 +589,7 @@ pub(crate) fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Parses an unescaped, control-free UTF-8 JSON string literal starting at `'"'` using 16-byte SIMD.
+/// Parses an unescaped, control-free UTF-8 JSON string literal starting at `'"'` using fused SIMD ASCII validation.
 ///
 /// Returns `None` on escapes, control bytes, unterminated literals, or invalid UTF-8 so callers
 /// fall back to `serde_json::from_slice`.
@@ -535,14 +608,124 @@ pub(crate) fn parse_fast_json_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
         return None;
     }
     let start: usize = *pos + 1;
-    let rel_end: usize = find_json_str_special(&bytes[start..]);
-    let end: usize = start + rel_end;
-    if end >= bytes.len() || bytes[end] != b'"' {
-        return None;
+    let slice: &'a [u8] = &bytes[start..];
+    let len: usize = slice.len();
+    let mut i: usize = 0;
+    let mut ascii_or: u8 = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = slice.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and `i + 16 <= len` is verified on every iteration.
+            unsafe {
+                let v_quote: uint8x16_t = vdupq_n_u8(b'"');
+                let v_bs: uint8x16_t = vdupq_n_u8(b'\\');
+                let v_sp: uint8x16_t = vdupq_n_u8(0x20);
+                let mut v_or: uint8x16_t = vdupq_n_u8(0);
+                while i + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)),
+                        vcltq_u8(chunk, v_sp),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        let rel: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                        let end: usize = i + rel;
+                        if slice[end] != b'"' {
+                            return None;
+                        }
+                        let mut k: usize = i;
+                        while k < end {
+                            ascii_or |= slice[k];
+                            k += 1;
+                        }
+                        ascii_or |= vmaxvq_u8(v_or);
+                        let text: &'a str = if ascii_or < 0x80 {
+                            from_utf8_unchecked(&slice[..end])
+                        } else {
+                            from_utf8(&slice[..end]).ok()?
+                        };
+                        *pos = start + end + 1;
+                        return Some(text);
+                    }
+                    v_or = vorrq_u8(v_or, chunk);
+                    i += 16;
+                }
+                ascii_or |= vmaxvq_u8(v_or);
+            }
+        }
     }
-    let text: &'a str = from_utf8(&bytes[start..end]).ok()?;
-    *pos = end + 1;
-    Some(text)
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = slice.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and `i + 16 <= len` is verified on every iteration.
+            unsafe {
+                let v_quote: __m128i = _mm_set1_epi8(b'"' as i8);
+                let v_bs: __m128i = _mm_set1_epi8(b'\\' as i8);
+                let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+                let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+                let mut v_or: __m128i = _mm_set1_epi8(0);
+                while i + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs)),
+                        _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                    );
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        let rel: usize = mask.trailing_zeros() as usize;
+                        let end: usize = i + rel;
+                        if slice[end] != b'"' {
+                            return None;
+                        }
+                        let mut k: usize = i;
+                        while k < end {
+                            ascii_or |= slice[k];
+                            k += 1;
+                        }
+                        if _mm_movemask_epi8(v_or) != 0 {
+                            ascii_or |= 0x80;
+                        }
+                        let text: &'a str = if ascii_or < 0x80 {
+                            from_utf8_unchecked(&slice[..end])
+                        } else {
+                            from_utf8(&slice[..end]).ok()?
+                        };
+                        *pos = start + end + 1;
+                        return Some(text);
+                    }
+                    v_or = _mm_or_si128(v_or, chunk);
+                    i += 16;
+                }
+                if _mm_movemask_epi8(v_or) != 0 {
+                    ascii_or |= 0x80;
+                }
+            }
+        }
+    }
+    while i < len {
+        let ch: u8 = slice[i];
+        if ch == b'"' {
+            let text: &'a str = if ascii_or < 0x80 {
+                unsafe { from_utf8_unchecked(&slice[..i]) }
+            } else {
+                from_utf8(&slice[..i]).ok()?
+            };
+            *pos = start + i + 1;
+            return Some(text);
+        }
+        if ch == b'\\' || ch < 0x20 {
+            return None;
+        }
+        ascii_or |= ch;
+        i += 1;
+    }
+    None
 }
 
 /// Parses a flat JSON scalar value (`string`, `number`, `true`, `false`, `null`) without `serde_json`.

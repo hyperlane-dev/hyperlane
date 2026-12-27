@@ -122,16 +122,34 @@ fn helpers_simd_swar_methods_paths_and_errors_full_coverage() {
     assert!(has_invalid_header_bytes(
         b"application/vnd.\x7facme.v2+json; version=2"
     ));
-    assert_eq!(find_accept_delim(b"text/html"), 9);
-    assert_eq!(find_accept_delim(b"a;b"), 1);
-    assert_eq!(find_accept_delim(b"a,b"), 1);
-    assert_eq!(find_accept_delim(b"application/json;version=2"), 16);
-    assert_eq!(find_accept_delim(b"text/plain,application/json"), 10);
+    assert_eq!(find_accept_delim_validated(b"text/html"), Some(9));
+    assert_eq!(find_accept_delim_validated(b"a;b"), Some(1));
+    assert_eq!(find_accept_delim_validated(b"a,b"), Some(1));
     assert_eq!(
-        find_accept_delim(b"application/vnd.acme.v2+json;version=2"),
-        28
+        find_accept_delim_validated(b"application/json;version=2"),
+        Some(16)
     );
-    assert_eq!(find_accept_delim(b"application/vnd.acme.v2+json"), 28);
+    assert_eq!(
+        find_accept_delim_validated(b"text/plain,application/json"),
+        Some(10)
+    );
+    assert_eq!(
+        find_accept_delim_validated(b"application/vnd.acme.v2+json;version=2"),
+        Some(28)
+    );
+    assert_eq!(
+        find_accept_delim_validated(b"application/vnd.acme.v2+json"),
+        Some(28)
+    );
+    assert_eq!(find_accept_delim_validated(b"text/\rhtml"), None);
+    assert_eq!(
+        find_accept_delim_validated(b"application/vnd.\x7facme.v2+json;version=2"),
+        None
+    );
+    assert_eq!(
+        find_accept_delim_validated(b"application/vnd.acme.v2+json\r\n"),
+        None
+    );
     assert_eq!(
         normalize_path("no-slash"),
         Err(ApiVersionConfigError::InvalidPath)
@@ -1128,4 +1146,94 @@ async fn global_plugin_lifecycle_and_hooks_full_coverage() {
         .get_mut_response()
         .set_header(VARY, "Accept, X-Custom");
     assert!(vary_eng.apply_response(&mut ctx_vary));
+}
+
+#[test]
+fn api_version_simd_and_slot_reuse_branch_coverage() {
+    assert_eq!(version_source_slot(VersionSource::PathPrefix), 0);
+    assert_eq!(version_source_slot(VersionSource::Header), 1);
+    assert_eq!(version_source_slot(VersionSource::AcceptMediaType), 2);
+    assert_eq!(version_source_slot(VersionSource::QueryParam), 3);
+    assert_eq!(version_source_slot(VersionSource::DefaultFallback), 4);
+    assert_eq!(
+        extract_accept_version("application/json; bad\rparam=1", None, "version"),
+        None
+    );
+    assert!(is_valid_token(b"x-custom+api!v123", 64));
+    assert!(!is_valid_token(b"x-custom@api!v123", 64));
+    assert_eq!(
+        find_accept_delim_validated(b"application/vnd.acme.v2+json;version=2"),
+        Some(28)
+    );
+    assert_eq!(
+        find_accept_delim_validated(b"application/vnd.acme.v2+json,text/html"),
+        Some(28)
+    );
+    assert_eq!(
+        find_accept_delim_validated(b"01234567890123456789,x"),
+        Some(20)
+    );
+    assert_eq!(find_accept_delim_validated(b"text/plain\t;q=0.8"), Some(11));
+    assert_eq!(find_accept_delim_validated(b"text/\tplain"), Some(11));
+    assert_eq!(find_accept_delim_validated(b"text/\x7fplain"), None);
+    assert_eq!(find_accept_delim_validated(b"text/\x01plain"), None);
+    assert_eq!(trim_ascii_ows(" \tfoo\t "), "foo");
+    assert_eq!(trim_ascii_ows(" \t "), "");
+    assert_eq!(
+        extract_accept_version(
+            "application/vnd.acme.v2+json, text/html",
+            Some("application/vnd.acme."),
+            "version"
+        ),
+        Some("v2")
+    );
+    assert_eq!(
+        extract_accept_version("application/json; version=v2, text/plain", None, "version"),
+        Some("v2")
+    );
+    assert_eq!(
+        extract_accept_version(
+            "application/vnd.acme.v2+json, text/\rhtml",
+            Some("application/vnd.acme."),
+            "version"
+        ),
+        None
+    );
+    assert_eq!(
+        extract_accept_version("application/json; version=v2, text/\rhtml", None, "version"),
+        None
+    );
+    let mut req_headers: RequestHeaders = RequestHeaders::default();
+    req_headers.insert("x-api-version".to_owned(), VecDeque::new());
+    set_request_header_reusing_slot(&mut req_headers, "x-api-version", "v1");
+    assert_eq!(
+        req_headers
+            .get("x-api-version")
+            .unwrap()
+            .front()
+            .map(String::as_str),
+        Some("v1")
+    );
+    set_request_header_reusing_slot(&mut req_headers, "x-api-version", "v2");
+    assert_eq!(
+        req_headers
+            .get("x-api-version")
+            .unwrap()
+            .front()
+            .map(String::as_str),
+        Some("v2")
+    );
+    let cfg: ApiVersionConfig = ApiVersionConfig::default()
+        .with_strategies(vec![VersionSource::PathPrefix])
+        .with_policy(ApiVersionPolicy::new("v1", VersionLifecycle::Active));
+    let eng: ApiVersionEngine = ApiVersionEngine::compile(cfg).unwrap();
+    let mut ctx: Context = make_ctx(Method::Get, "/v1/items", HttpVersion::Http1_1);
+    assert!(matches!(
+        eng.evaluate_request(&mut ctx),
+        ApiVersionDecision::Allowed(_)
+    ));
+    assert!(matches!(
+        eng.evaluate_request(&mut ctx),
+        ApiVersionDecision::Allowed(_)
+    ));
 }

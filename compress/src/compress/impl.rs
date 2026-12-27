@@ -25,11 +25,20 @@ impl FromStr for Compress {
     ///   or `Ok(Compress::Unknown)` for unknown strings. Never returns `Err`.
     #[inline(always)]
     fn from_str(data: &str) -> Result<Self, Self::Err> {
-        match data.len() {
-            2 if data.eq_ignore_ascii_case(CONTENT_ENCODING_BROTLI) => Ok(Self::Br),
-            4 if data.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP) => Ok(Self::Gzip),
-            6 if data.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP) => Ok(Self::Gzip),
-            7 if data.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) => Ok(Self::Deflate),
+        let bytes: &[u8] = data.as_bytes();
+        match bytes.len() {
+            2 if (bytes[0] | BYTE_CASE_BIT) == BYTE_B_LOWER
+                && (bytes[1] | BYTE_CASE_BIT) == BYTE_R_LOWER =>
+            {
+                Ok(Self::Br)
+            }
+            4 if (u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0x2020_2020)
+                == CODING_GZIP_U32 =>
+            {
+                Ok(Self::Gzip)
+            }
+            6 if bytes.eq_ignore_ascii_case(CODING_X_GZIP_BYTES) => Ok(Self::Gzip),
+            7 if bytes.eq_ignore_ascii_case(CODING_DEFLATE_BYTES) => Ok(Self::Deflate),
             _ => Ok(Self::Unknown),
         }
     }
@@ -126,32 +135,49 @@ impl Compress {
             EMPTY_STR => return None,
             _ => {}
         }
+        let raw_bytes: &[u8] = raw.as_bytes();
+        if Self::find_byte_simd(raw_bytes, BYTE_SEMICOLON).is_none() {
+            return Self::from_accept_encoding_unweighted(raw_bytes);
+        }
         let mut brotli: Option<u16> = None;
         let mut gzip: Option<u16> = None;
         let mut deflate: Option<u16> = None;
         let mut wildcard: Option<u16> = None;
-        for item in raw.split(ACCEPT_ENCODING_SEPARATOR) {
-            let Some((coding, quality)) = Self::split_accept_item(item) else {
-                continue;
+        let mut rest: &[u8] = raw_bytes;
+        loop {
+            let (item, next_rest): (&[u8], &[u8]) = match Self::find_byte_simd(rest, BYTE_COMMA) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
             };
-            match coding.len() {
-                1 if coding == ACCEPT_ENCODING_WILDCARD => {
-                    wildcard = Some(quality);
+            if let Some((coding, quality)) = Self::split_accept_item_bytes(item) {
+                match coding.len() {
+                    1 if coding[0] == BYTE_WILDCARD => {
+                        wildcard = Some(quality);
+                    }
+                    2 if (coding[0] | BYTE_CASE_BIT) == BYTE_B_LOWER
+                        && (coding[1] | BYTE_CASE_BIT) == BYTE_R_LOWER =>
+                    {
+                        brotli = Some(quality);
+                    }
+                    4 if (u32::from_ne_bytes([coding[0], coding[1], coding[2], coding[3]])
+                        | 0x2020_2020)
+                        == CODING_GZIP_U32 =>
+                    {
+                        gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
+                    }
+                    6 if coding.eq_ignore_ascii_case(CODING_X_GZIP_BYTES) => {
+                        gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
+                    }
+                    7 if coding.eq_ignore_ascii_case(CODING_DEFLATE_BYTES) => {
+                        deflate = Some(quality);
+                    }
+                    _ => {}
                 }
-                2 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_BROTLI) => {
-                    brotli = Some(quality);
-                }
-                4 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP) => {
-                    gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
-                }
-                6 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP) => {
-                    gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
-                }
-                7 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) => {
-                    deflate = Some(quality);
-                }
-                _ => {}
             }
+            if next_rest.is_empty() {
+                break;
+            }
+            rest = next_rest;
         }
         let candidates: [(Self, Option<u16>); 3] = [
             (Self::Br, brotli),
@@ -171,43 +197,192 @@ impl Compress {
         best
     }
 
-    /// Splits one entry of an `Accept-Encoding` field value into its coding and scaled quality (`0..=1000`).
+    /// Locates the first occurrence of `needle` inside `bytes` using overlapping-tail 16-byte SIMD.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    /// - `u8` - Target delimiter byte.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Byte offset of the first match, or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+        let len: usize = bytes.len();
+        #[cfg(target_arch = "aarch64")]
+        {
+            if len >= 16 {
+                let ptr: *const u8 = bytes.as_ptr();
+                // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+                unsafe {
+                    let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                    let mut idx: usize = 0;
+                    while idx + 16 < len {
+                        let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(idx)), vneedle);
+                        if vmaxvq_u8(eq) != 0 {
+                            let nibbles: u64 = vget_lane_u64(
+                                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                                0,
+                            );
+                            return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                        }
+                        idx += 16;
+                    }
+                    let tail_start: usize = len - 16;
+                    let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(tail_start)), vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    return None;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if len >= 16 {
+                let ptr: *const u8 = bytes.as_ptr();
+                // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+                unsafe {
+                    let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                    let mut idx: usize = 0;
+                    while idx + 16 < len {
+                        let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                            _mm_loadu_si128(ptr.add(idx).cast::<__m128i>()),
+                            vneedle,
+                        ));
+                        if mask != 0 {
+                            return Some(idx + (mask.trailing_zeros() as usize));
+                        }
+                        idx += 16;
+                    }
+                    let tail_start: usize = len - 16;
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                        _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>()),
+                        vneedle,
+                    ));
+                    if mask != 0 {
+                        return Some(tail_start + (mask.trailing_zeros() as usize));
+                    }
+                    return None;
+                }
+            }
+        }
+        let mut i: usize = 0;
+        while i < len {
+            if bytes[i] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Fast zero-parameter negotiation path when `Accept-Encoding` contains no `;` quality weights.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `Accept-Encoding` header bytes without any `;`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Best supported coding (`br > gzip > deflate`), or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn from_accept_encoding_unweighted(raw_bytes: &[u8]) -> Option<Self> {
+        let mut has_gzip: bool = false;
+        let mut has_deflate: bool = false;
+        let mut rest: &[u8] = raw_bytes;
+        loop {
+            let (item, next_rest): (&[u8], &[u8]) = match Self::find_byte_simd(rest, BYTE_COMMA) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let coding: &[u8] = item.trim_ascii();
+            match coding.len() {
+                1 if coding[0] == BYTE_WILDCARD => return Some(Self::Br),
+                2 if (coding[0] | BYTE_CASE_BIT) == BYTE_B_LOWER
+                    && (coding[1] | BYTE_CASE_BIT) == BYTE_R_LOWER =>
+                {
+                    return Some(Self::Br);
+                }
+                4 if (u32::from_ne_bytes([coding[0], coding[1], coding[2], coding[3]])
+                    | 0x2020_2020)
+                    == CODING_GZIP_U32 =>
+                {
+                    has_gzip = true;
+                }
+                6 if coding.eq_ignore_ascii_case(CODING_X_GZIP_BYTES) => {
+                    has_gzip = true;
+                }
+                7 if coding.eq_ignore_ascii_case(CODING_DEFLATE_BYTES) => {
+                    has_deflate = true;
+                }
+                _ => {}
+            }
+            if next_rest.is_empty() {
+                break;
+            }
+            rest = next_rest;
+        }
+        if has_gzip {
+            return Some(Self::Gzip);
+        }
+        if has_deflate {
+            return Some(Self::Deflate);
+        }
+        None
+    }
+
+    /// Splits one entry of an `Accept-Encoding` byte slice into its coding and scaled quality (`0..=1000`).
     ///
     /// A quality that is absent counts as `1000` (`1.0`), and a quality that is present but
     /// does not match RFC 9110 Section 12.4.2 grammar refuses the entry.
     ///
     /// # Arguments
     ///
-    /// - `&str` - The entry, with or without its parameters.
+    /// - `&[u8]` - The entry bytes, with or without parameters.
     ///
     /// # Returns
     ///
-    /// - `Option<(&str, u16)>` - The coding and its scaled quality (`0..=1000`), or `None` when invalid.
-    #[inline]
-    fn split_accept_item(item: &str) -> Option<(&str, u16)> {
-        let (coding, parameters): (&str, &str) = match item.split_once(PARAMETER_SEPARATOR) {
-            Some((coding, parameters)) => (coding, parameters),
-            None => (item, EMPTY_STR),
-        };
-        let coding: &str = coding.trim_ascii();
+    /// - `Option<(&[u8], u16)>` - The trimmed coding bytes and scaled quality (`0..=1000`), or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn split_accept_item_bytes(item: &[u8]) -> Option<(&[u8], u16)> {
+        let (coding_raw, mut params): (&[u8], &[u8]) =
+            match Self::find_byte_simd(item, BYTE_SEMICOLON) {
+                Some(pos) => (&item[..pos], &item[pos + 1..]),
+                None => (item, &[]),
+            };
+        let coding: &[u8] = coding_raw.trim_ascii();
         if coding.is_empty() {
             return None;
         }
-        if parameters.is_empty() {
+        if params.is_empty() {
             return Some((coding, DEFAULT_QUALITY_MILLI));
         }
-        for parameter in parameters.split(PARAMETER_SEPARATOR) {
-            let Some((name, value)) = parameter.split_once(PARAMETER_ASSIGN) else {
-                continue;
-            };
-            if !name
-                .trim_ascii()
-                .eq_ignore_ascii_case(ACCEPT_ENCODING_QUALITY)
-            {
-                continue;
+        loop {
+            let (param, next_params): (&[u8], &[u8]) =
+                match Self::find_byte_simd(params, BYTE_SEMICOLON) {
+                    Some(pos) => (&params[..pos], &params[pos + 1..]),
+                    None => (params, &[]),
+                };
+            if let Some(eq_pos) = Self::find_byte_simd(param, BYTE_EQUALS) {
+                let name: &[u8] = param[..eq_pos].trim_ascii();
+                if name.len() == 1 && (name[0] | BYTE_CASE_BIT) == BYTE_Q_LOWER {
+                    let quality: u16 = Self::parse_qvalue(param[eq_pos + 1..].trim_ascii())?;
+                    return Some((coding, quality));
+                }
             }
-            let quality: u16 = Self::parse_qvalue(value.trim_ascii())?;
-            return Some((coding, quality));
+            if next_params.is_empty() {
+                break;
+            }
+            params = next_params;
         }
         Some((coding, DEFAULT_QUALITY_MILLI))
     }
@@ -216,14 +391,14 @@ impl Compress {
     ///
     /// # Arguments
     ///
-    /// - `&str` - The trimmed quality parameter value.
+    /// - `&[u8]` - The trimmed quality parameter value bytes.
     ///
     /// # Returns
     ///
     /// - `Option<u16>` - Scaled quality in `0..=1000`, or `None` when syntactically invalid.
-    #[inline(always)]
-    fn parse_qvalue(value: &str) -> Option<u16> {
-        let bytes: &[u8] = value.as_bytes();
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn parse_qvalue(bytes: &[u8]) -> Option<u16> {
         match bytes {
             [QVALUE_DIGIT_ZERO] => Some(0),
             [QVALUE_DIGIT_ONE] => Some(1000),

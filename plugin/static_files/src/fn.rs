@@ -113,7 +113,195 @@ pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
     if val < 16 { Some(val) } else { None }
 }
 
-/// Percent-decodes a URL path segment while rejecting NUL bytes (`%00`) and backslashes.
+/// Finds the first occurrence of `needle` inside `bytes` using overlapping-tail 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte index of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(idx)), vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(tail_start)), vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                        _mm_loadu_si128(ptr.add(idx).cast::<__m128i>()),
+                        vneedle,
+                    ));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>()),
+                    vneedle,
+                ));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans `bytes` for the first occurrence of `0x00`, `'\\'`, or `'%'` using overlapping-tail 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw URL path bytes.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte index of the first escape or forbidden byte, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn find_percent_bs_nul_simd(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_nul: uint8x16_t = vdupq_n_u8(0);
+                let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+                let v_pct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
+                        vceqq_u8(chunk, v_pct),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let hit: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
+                    vceqq_u8(chunk, v_pct),
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_nul: __m128i = _mm_set1_epi8(0);
+                let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+                let v_pct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
+                        _mm_cmpeq_epi8(chunk, v_pct),
+                    );
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
+                    _mm_cmpeq_epi8(chunk, v_pct),
+                );
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let b: u8 = bytes[i];
+        if b == 0 || b == BYTE_BACKSLASH || b == BYTE_PERCENT {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Percent-decodes a URL path segment using SIMD clean-span copies while rejecting NUL bytes (`%00`) and backslashes.
 ///
 /// # Arguments
 ///
@@ -124,29 +312,30 @@ pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
 /// - `Option<String>` - Decoded UTF-8 relative path, or `None` if malformed or contains NUL/backslash.
 pub(crate) fn percent_decode_path(raw: &str) -> Option<String> {
     let bytes: &[u8] = raw.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let len: usize = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(len);
     let mut i: usize = 0;
-    while i < bytes.len() {
-        let b: u8 = bytes[i];
-        if b == 0 || b == BYTE_BACKSLASH {
+    while i < len {
+        let Some(rel) = find_percent_bs_nul_simd(&bytes[i..]) else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
+        };
+        let pos: usize = i + rel;
+        if rel > 0 {
+            out.extend_from_slice(&bytes[i..pos]);
+        }
+        let b: u8 = bytes[pos];
+        if b != BYTE_PERCENT || pos + 2 >= len {
             return None;
         }
-        if b == BYTE_PERCENT {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi: u8 = hex_nibble(bytes[i + 1])?;
-            let lo: u8 = hex_nibble(bytes[i + 2])?;
-            let decoded: u8 = (hi << 4) | lo;
-            if decoded == 0 || decoded == BYTE_BACKSLASH {
-                return None;
-            }
-            out.push(decoded);
-            i += 3;
-        } else {
-            out.push(b);
-            i += 1;
+        let hi: u8 = hex_nibble(bytes[pos + 1])?;
+        let lo: u8 = hex_nibble(bytes[pos + 2])?;
+        let decoded: u8 = (hi << 4) | lo;
+        if decoded == 0 || decoded == BYTE_BACKSLASH {
+            return None;
         }
+        out.push(decoded);
+        i = pos + 3;
     }
     String::from_utf8(out).ok()
 }
@@ -163,19 +352,20 @@ pub(crate) fn percent_decode_path(raw: &str) -> Option<String> {
 /// - `Option<bool>` - `Some(has_special)` when safe, or `None` on traversal/disallowed dotfile.
 #[inline]
 pub(crate) fn scan_decoded_segments(bytes: &[u8], allow_dotfiles: bool) -> Option<bool> {
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return Some(false);
     }
     let mut has_special: bool = false;
     let mut seg_start: usize = 0;
-    let len: usize = bytes.len();
-    for i in 0..=len {
-        if i < len && bytes[i] != BYTE_SLASH {
-            continue;
-        }
-        let seg: &[u8] = &bytes[seg_start..i];
+    loop {
+        let seg_end: usize = match find_byte_simd(&bytes[seg_start..], BYTE_SLASH) {
+            Some(rel) => seg_start + rel,
+            None => len,
+        };
+        let seg: &[u8] = &bytes[seg_start..seg_end];
         if seg.is_empty() {
-            if i < len {
+            if seg_end < len {
                 has_special = true;
             }
         } else if seg.len() == 1 && seg[0] == BYTE_DOT {
@@ -185,12 +375,15 @@ pub(crate) fn scan_decoded_segments(bytes: &[u8], allow_dotfiles: bool) -> Optio
         {
             return None;
         }
-        seg_start = i + 1;
+        if seg_end == len {
+            break;
+        }
+        seg_start = seg_end + 1;
     }
     Some(has_special)
 }
 
-/// Scans `bytes` starting at `0` for the first occurrence of `0x00`, `'\\'`, `'%'`, or `'/'` using 16-byte SIMD.
+/// Scans `bytes` starting at `0` for the first occurrence of `0x00`, `'\\'`, `'%'`, or `'/'` using overlapping-tail 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -201,51 +394,88 @@ pub(crate) fn scan_decoded_segments(bytes: &[u8], allow_dotfiles: bool) -> Optio
 /// - `Option<usize>` - Byte index of the first special path delimiter or forbidden byte, or `None`.
 #[inline(always)]
 pub(crate) fn find_path_special_simd(bytes: &[u8]) -> Option<usize> {
-    let mut idx: usize = 0;
     let len: usize = bytes.len();
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_nul: uint8x16_t = vdupq_n_u8(0);
-        let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
-        let v_pct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
-        let v_slash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let hit: uint8x16_t = vorrq_u8(
-                vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
-                vorrq_u8(vceqq_u8(chunk, v_pct), vceqq_u8(chunk, v_slash)),
-            );
-            if vmaxvq_u8(hit) != 0 {
-                let nibbles: u64 = vget_lane_u64(
-                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
-                    0,
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_nul: uint8x16_t = vdupq_n_u8(0);
+                let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+                let v_pct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+                let v_slash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
+                        vorrq_u8(vceqq_u8(chunk, v_pct), vceqq_u8(chunk, v_slash)),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let hit: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
+                    vorrq_u8(vceqq_u8(chunk, v_pct), vceqq_u8(chunk, v_slash)),
                 );
-                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
             }
-            idx += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_nul: __m128i = _mm_set1_epi8(0);
-        let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
-        let v_pct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
-        let v_slash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let hit: __m128i = _mm_or_si128(
-                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
-                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_pct), _mm_cmpeq_epi8(chunk, v_slash)),
-            );
-            let mask: i32 = _mm_movemask_epi8(hit);
-            if mask != 0 {
-                return Some(idx + (mask.trailing_zeros() as usize));
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_nul: __m128i = _mm_set1_epi8(0);
+                let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+                let v_pct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+                let v_slash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_pct), _mm_cmpeq_epi8(chunk, v_slash)),
+                    );
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_pct), _mm_cmpeq_epi8(chunk, v_slash)),
+                );
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
-            idx += 16;
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
         if b == 0 || b == BYTE_BACKSLASH || b == BYTE_PERCENT || b == BYTE_SLASH {

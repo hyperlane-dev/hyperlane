@@ -327,13 +327,21 @@ impl SseEvent {
                 let data_bytes: &[u8] = data.as_bytes();
                 let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
                 if let Some(first_lb) = find_line_break(data_bytes) {
-                    out.set_len(dst.offset_from_unsigned(base));
+                    let mut cur_len: usize = dst.offset_from_unsigned(base);
+                    out.set_len(cur_len);
                     let mut rest: &[u8] = data_bytes;
                     let mut lb: usize = first_lb;
                     loop {
-                        out.extend_from_slice(data_prefix);
-                        out.extend_from_slice(&rest[..lb]);
-                        out.push(BYTE_LF);
+                        let need: usize = data_prefix.len() + lb + 1;
+                        if out.capacity() - cur_len < need {
+                            out.reserve(need + rest.len());
+                        }
+                        let w: *mut u8 = out.as_mut_ptr().add(cur_len);
+                        ptr::copy_nonoverlapping(data_prefix.as_ptr(), w, data_prefix.len());
+                        ptr::copy_nonoverlapping(rest.as_ptr(), w.add(data_prefix.len()), lb);
+                        *w.add(data_prefix.len() + lb) = BYTE_LF;
+                        cur_len += need;
+                        out.set_len(cur_len);
                         let advance: usize = if rest[lb] == BYTE_CR
                             && lb + 1 < rest.len()
                             && rest[lb + 1] == BYTE_LF
@@ -346,9 +354,28 @@ impl SseEvent {
                         match find_line_break(rest) {
                             Some(next_lb) => lb = next_lb,
                             None => {
-                                out.extend_from_slice(data_prefix);
-                                out.extend_from_slice(rest);
-                                out.extend_from_slice(SSE_DOUBLE_LF);
+                                let tail_need: usize =
+                                    data_prefix.len() + rest.len() + SSE_DOUBLE_LF.len();
+                                if out.capacity() - cur_len < tail_need {
+                                    out.reserve(tail_need);
+                                }
+                                let w: *mut u8 = out.as_mut_ptr().add(cur_len);
+                                ptr::copy_nonoverlapping(
+                                    data_prefix.as_ptr(),
+                                    w,
+                                    data_prefix.len(),
+                                );
+                                ptr::copy_nonoverlapping(
+                                    rest.as_ptr(),
+                                    w.add(data_prefix.len()),
+                                    rest.len(),
+                                );
+                                ptr::copy_nonoverlapping(
+                                    SSE_DOUBLE_LF.as_ptr(),
+                                    w.add(data_prefix.len() + rest.len()),
+                                    SSE_DOUBLE_LF.len(),
+                                );
+                                out.set_len(cur_len + tail_need);
                                 return;
                             }
                         }

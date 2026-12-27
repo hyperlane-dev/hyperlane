@@ -118,5 +118,17 @@ pub(crate) const ZERO_STR: &str = "0";
 /// Double line-feed terminator appended at the end of a single-line SSE frame.
 pub(crate) const SSE_DOUBLE_LF: &[u8] = b"\n\n";
 
+/// SWAR broadcast constant with the lowest bit set in every byte lane.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant with the highest bit set in every byte lane.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `b'\n'` (`0x0A`) for 8-byte parallel line-feed detection.
+pub(crate) const SWAR_LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+
+/// SWAR broadcast of `b'\r'` (`0x0D`) for 8-byte parallel carriage-return detection.
+pub(crate) const SWAR_CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+
 /// Maximum drained `VecDeque` slot capacity retained inside an active [`SseTopicRing`] to avoid per-message reallocations.
 pub(crate) const SSE_RING_MAX_RETAIN_CAP: usize = 64;

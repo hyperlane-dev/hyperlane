@@ -1079,3 +1079,22 @@ async fn test_sse_stream_actions_heartbeats_errors_and_plugin() {
     assert_eq!(plugin.get_config().get_retry_ms(), DEFAULT_SSE_RETRY_MS);
     assert_eq!(plugin.get_hub().topic_count(), 0usize);
 }
+
+#[test]
+fn sse_short_forbidden_and_multiline_growth_coverage() {
+    assert!(has_forbidden_sse_byte(b"a\nb"));
+    assert!(has_forbidden_sse_byte(b"a\rb"));
+    assert!(has_forbidden_sse_byte(b"a\0b"));
+    assert!(!has_forbidden_sse_byte(b"abc"));
+    assert!(has_forbidden_sse_byte(b"01234567\n9ab"));
+    assert!(!has_forbidden_sse_byte(b"0123456789ab"));
+    let multi: String = (0..40)
+        .map(|i: usize| format!("line-{i}"))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let ev: SseEvent = SseEvent::new(multi);
+    let mut out: Vec<u8> = Vec::new();
+    ev.encode_into(&mut out);
+    assert!(out.starts_with(b"data: line-0\n"));
+    assert!(out.ends_with(b"data: line-39\n\n"));
+}
