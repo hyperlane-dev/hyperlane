@@ -560,6 +560,7 @@ jobs:
             "hyperlane-plugin-oauth2"
             "hyperlane-plugin-open-redirect-guard"
             "hyperlane-plugin-openapi"
+            "hyperlane-plugin-origin-shield"
             "hyperlane-plugin-path-traversal-guard"
             "hyperlane-plugin-permissions-policy"
             "hyperlane-plugin-priority-hints"

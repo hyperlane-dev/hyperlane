@@ -480,9 +480,32 @@ pub(crate) fn scan_header_name_lower(
     Ok((colon_pos, has_upper))
 }
 
+/// Outlined slow path validating header value bytes that contain tabs, obs-text, or forbidden controls.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining header value bytes starting at the first non-printable-ASCII byte.
+///
+/// # Returns
+///
+/// - `Option<bool>` - `Some(true)` if valid ASCII (with tabs), `Some(false)` if valid with obs-text, or `None` if invalid.
+#[cold]
+#[inline(never)]
+fn validate_header_value_slow(bytes: &[u8]) -> Option<bool> {
+    let mut non_ascii: u8 = 0;
+    for &byte in bytes {
+        if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+            return None;
+        }
+        non_ascii |= byte & 0x80;
+    }
+    Some(non_ascii == 0)
+}
+
 /// Validates an HTTP header field value slice and reports whether it is pure ASCII.
 ///
-/// Uses a 16-byte SIMD (NEON/SSE2) printable-ASCII fast path (`0x20..=0x7E`) and falls back to
+/// Uses a 16-byte SIMD (NEON/SSE2) printable-ASCII fast path (`0x20..=0x7E`) for long values
+/// and a branchless printable-ASCII register range check for short values, falling back to
 /// `HTTP_HEADER_VALUE_VALID_TABLE` for tabs or obs-text (`>= 0x80`).
 ///
 /// # Arguments
@@ -494,6 +517,14 @@ pub(crate) fn scan_header_name_lower(
 /// - `Option<bool>` - `Some(true)` if valid pure ASCII, `Some(false)` if valid with non-ASCII bytes, or `None` if forbidden control bytes exist.
 #[inline(always)]
 pub(crate) fn validate_header_value_swar(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 16 {
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if byte.wrapping_sub(0x20) > 0x5E {
+                return validate_header_value_slow(&bytes[idx..]);
+            }
+        }
+        return Some(true);
+    }
     let mut non_ascii: u8 = 0;
     #[cfg(target_arch = "aarch64")]
     {

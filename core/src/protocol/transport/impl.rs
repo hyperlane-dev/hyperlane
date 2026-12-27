@@ -345,6 +345,39 @@ impl Tls13Direct {
         }
     }
 
+    /// Outlined cold path validating non-`ApplicationData` outer TLS 1.3 records such as legacy `ChangeCipherSpec`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Incoming ciphertext buffer.
+    /// - `&mut usize` - Consumed byte cursor, advanced past valid `ChangeCipherSpec` records.
+    /// - `u8` - Outer TLS record content type.
+    /// - `usize` - Outer TLS record payload length.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<bool>` - `Ok(true)` to continue loop, `Ok(false)` to wait for more bytes, or error.
+    #[cold]
+    #[inline(never)]
+    fn handle_non_app_outer_record(
+        incoming: &[u8],
+        consumed: &mut usize,
+        outer_type: u8,
+        rec_len: usize,
+    ) -> io::Result<bool> {
+        if outer_type != TLS_CONTENT_CHANGE_CIPHER_SPEC {
+            return Err(io::Error::other(TLS_INVALID_RECORD));
+        }
+        if incoming.len() - *consumed < TLS_RECORD_HEADER_LEN + rec_len {
+            return Ok(false);
+        }
+        if rec_len != 1 || incoming[*consumed + TLS_RECORD_HEADER_LEN] != 1 {
+            return Err(io::Error::other(TLS_INVALID_RECORD));
+        }
+        *consumed += TLS_RECORD_HEADER_LEN + 1;
+        Ok(true)
+    }
+
     /// Outlined cold path spilling overflow decrypted plaintext into a pooled buffer.
     ///
     /// # Arguments
@@ -391,19 +424,19 @@ impl Tls13Direct {
             let outer_type: u8 = incoming[consumed];
             let rec_len: usize =
                 u16::from_be_bytes([incoming[consumed + 3], incoming[consumed + 4]]) as usize;
-            if outer_type == TLS_CONTENT_CHANGE_CIPHER_SPEC {
-                if total_in - consumed < TLS_RECORD_HEADER_LEN + rec_len {
-                    break;
+            if outer_type != TLS_CONTENT_APPLICATION_DATA {
+                match Self::handle_non_app_outer_record(
+                    incoming,
+                    &mut consumed,
+                    outer_type,
+                    rec_len,
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(err) => return (consumed, Err(err)),
                 }
-                if rec_len != 1 || incoming[consumed + TLS_RECORD_HEADER_LEN] != 1 {
-                    return (consumed, Err(io::Error::other(TLS_INVALID_RECORD)));
-                }
-                consumed += TLS_RECORD_HEADER_LEN + 1;
-                continue;
             }
-            if outer_type != TLS_CONTENT_APPLICATION_DATA
-                || !(TLS13_TAG_LEN + 1..=TLS13_MAX_CIPHERTEXT_LEN).contains(&rec_len)
-            {
+            if !(TLS13_TAG_LEN + 1..=TLS13_MAX_CIPHERTEXT_LEN).contains(&rec_len) {
                 return (consumed, Err(io::Error::other(TLS_INVALID_RECORD)));
             }
             let frame_len: usize = TLS_RECORD_HEADER_LEN + rec_len;
@@ -555,15 +588,33 @@ where
     #[inline(always)]
     fn poll_flush_out(&mut self, context: &mut task::Context<'_>) -> Poll<io::Result<()>> {
         let Self {
+            out_pos, out_len, ..
+        } = self;
+        if *out_pos >= *out_len {
+            return Poll::Ready(Ok(()));
+        }
+        self.poll_flush_out_slow(context)
+    }
+
+    /// Outlined flush loop writing pending ciphertext from `out_buf` to `tcp` and recycling it.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The current task context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` once `out_buf` is fully written.
+    #[cold]
+    #[inline(never)]
+    fn poll_flush_out_slow(&mut self, context: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        let Self {
             tcp,
             out_buf,
             out_pos,
             out_len,
             ..
         } = self;
-        if *out_pos >= *out_len {
-            return Poll::Ready(Ok(()));
-        }
         while *out_pos < *out_len {
             match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
                 Poll::Ready(Ok(0)) => {

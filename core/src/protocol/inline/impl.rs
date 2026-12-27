@@ -577,6 +577,25 @@ impl<'a> InlineRequestFuture<'a> {
         None
     }
 
+    /// Outlined resume path for a suspended boxed hook future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut FutureBox<Status>` - Pinned boxed hook future to resume.
+    /// - `&mut task::Context<'_>` - Current task waker context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<bool>` - `Poll::Pending` when still suspended, or `Poll::Ready(is_reject)`.
+    #[cold]
+    #[inline(never)]
+    fn poll_boxed_future(future: &mut FutureBox<Status>, cx: &mut task::Context<'_>) -> Poll<bool> {
+        match future.as_mut().poll(cx) {
+            Poll::Ready(status) => Poll::Ready(status.is_reject()),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     /// Outlined dispatch path for dynamic boxed [`ServerHookHandler`] hooks.
     ///
     /// # Arguments
@@ -709,10 +728,10 @@ impl Future for InlineRequestFuture<'_> {
                 match state {
                     InlinePollState::Uninit => None,
                     InlinePollState::Inline { poll_fn, drop_fn } => Some((*poll_fn, *drop_fn)),
-                    InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
-                        Poll::Ready(status) => {
+                    InlinePollState::Boxed(future) => match Self::poll_boxed_future(future, cx) {
+                        Poll::Ready(rejected) => {
                             *state = InlinePollState::Uninit;
-                            if status.is_reject() {
+                            if rejected {
                                 return Poll::Ready(this.reject_and_finish_keep_alive());
                             }
                             None

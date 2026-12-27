@@ -614,6 +614,25 @@ impl Stream {
         !self.get_closed() && keep_alive
     }
 
+    /// Copies `src` into a pooled read buffer at byte offset `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Minimum requested buffer capacity.
+    /// - `usize` - Destination offset inside the pooled buffer.
+    /// - `&[u8]` - Source bytes to copy.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u8>` - Pooled read buffer containing `src` at `offset..offset + src.len()`.
+    #[cold]
+    #[inline(never)]
+    fn copy_to_pooled_read_buf(buffer_size: usize, offset: usize, src: &[u8]) -> Vec<u8> {
+        let mut pooled: Vec<u8> = take_read_buffer(buffer_size.max(offset + src.len()));
+        pooled[offset..offset + src.len()].copy_from_slice(src);
+        pooled
+    }
+
     /// Parses the HTTP request content from the stream into the given request.
     ///
     /// The request is reset first, then filled in place so its existing
@@ -713,10 +732,11 @@ impl Stream {
                                         }
                                         let after_body: usize = consumed + content_size;
                                         if after_body < filled_len {
-                                            let mut pooled: Vec<u8> =
-                                                take_read_buffer(buffer_size.max(filled_len));
-                                            pooled[after_body..filled_len]
-                                                .copy_from_slice(&filled[after_body..filled_len]);
+                                            let pooled: Vec<u8> = Self::copy_to_pooled_read_buf(
+                                                buffer_size,
+                                                after_body,
+                                                &filled[after_body..filled_len],
+                                            );
                                             Poll::Ready(Ok(FastHttpRead::CompleteWithLeftover(
                                                 pooled, after_body, filled_len,
                                             )))
@@ -725,11 +745,11 @@ impl Stream {
                                         }
                                     } else {
                                         let pooled: Vec<u8> = if avail > 0 {
-                                            let mut buf: Vec<u8> =
-                                                take_read_buffer(buffer_size.max(avail));
-                                            buf[..avail]
-                                                .copy_from_slice(&filled[consumed..filled_len]);
-                                            buf
+                                            Self::copy_to_pooled_read_buf(
+                                                buffer_size,
+                                                0,
+                                                &filled[consumed..filled_len],
+                                            )
                                         } else {
                                             Vec::new()
                                         };
@@ -752,10 +772,11 @@ impl Stream {
                                     *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = filled_len - consumed;
                                     let pooled: Vec<u8> = if avail > 0 {
-                                        let mut buf: Vec<u8> =
-                                            take_read_buffer(buffer_size.max(avail));
-                                        buf[..avail].copy_from_slice(&filled[consumed..filled_len]);
-                                        buf
+                                        Self::copy_to_pooled_read_buf(
+                                            buffer_size,
+                                            0,
+                                            &filled[consumed..filled_len],
+                                        )
                                     } else {
                                         Vec::new()
                                     };
@@ -766,9 +787,8 @@ impl Stream {
                                     )))
                                 }
                                 Ok(None) => {
-                                    let mut pooled: Vec<u8> =
-                                        take_read_buffer(buffer_size.max(filled_len));
-                                    pooled[..filled_len].copy_from_slice(filled);
+                                    let pooled: Vec<u8> =
+                                        Self::copy_to_pooled_read_buf(buffer_size, 0, filled);
                                     Poll::Ready(Ok(FastHttpRead::IncompleteHead(
                                         pooled, filled_len,
                                     )))
@@ -1520,7 +1540,7 @@ impl Stream {
         }
         if !self.get_write_buffer().is_empty() {
             self.get_mut_write_buffer().extend_from_slice(bytes);
-            return self.try_flush_write_buffer().await;
+            return Box::pin(self.try_flush_write_buffer()).await;
         }
         Ok(self.get_mut_stream().write_all(bytes).await?)
     }

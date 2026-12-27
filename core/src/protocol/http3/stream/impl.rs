@@ -501,6 +501,17 @@ impl H3DirectState {
         }
     }
 
+    /// Outlined cold path reserving rolling wire-slab capacity on first use or rollover.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut BytesMut` - Rolling HTTP/3 wire slab to grow.
+    #[cold]
+    #[inline(never)]
+    fn reserve_h3_wire_slab(slab: &mut BytesMut) {
+        slab.reserve(H3_WIRE_SLAB_CAPACITY);
+    }
+
     /// Attempts to encode and transmit a canonical `200 OK` HTTP/1.1/3 wire buffer straight into
     /// `wire_slab` in a single copy, bypassing `pending_wire` when the body fits under the vectored threshold.
     ///
@@ -573,7 +584,7 @@ impl H3DirectState {
             let slab: &mut BytesMut = self.get_mut_wire_slab();
             slab.clear();
             if slab.capacity() < total_wire {
-                slab.reserve(H3_WIRE_SLAB_CAPACITY);
+                Self::reserve_h3_wire_slab(slab);
             }
             let prefix: [u8; 7] = [
                 H3_FRAME_HEADERS as u8,
@@ -654,6 +665,112 @@ impl H3DirectState {
             Err(error) => return Poll::Ready(Err(self.fail(&error.to_string()))),
         };
         self.poll_emit_encoded_head(context, meta, body_bytes, caller_len)
+    }
+
+    /// Outlined slow path for [`H3DirectTransport::poll_write`] handling pending drains,
+    /// non-fast heads, partial headers, and post-head body chunks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `&[u8]` - The bytes written by the handler or middleware.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - The number of bytes accepted.
+    #[inline(never)]
+    pub(super) fn poll_write_slow(
+        &mut self,
+        context: &mut task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.get_failed() {
+            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
+        }
+        if self.get_pending_wire_offset() < self.get_pending_wire().len()
+            || self.get_pending_chunks_start() < H3_PENDING_CHUNKS_EMPTY
+        {
+            match self.poll_drain_pending_wire(context) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if !self.get_head_sent() {
+            if self.get_pending_head().is_empty() {
+                let is_head: bool = self.get_is_head();
+                let wire: &mut Vec<u8> = self.get_mut_pending_wire();
+                wire.clear();
+                if let Some((meta, body_start)) = try_encode_fast_h3_200_wire(bytes, is_head, wire)
+                {
+                    return self.poll_emit_encoded_head(
+                        context,
+                        meta,
+                        &bytes[body_start..],
+                        bytes.len(),
+                    );
+                }
+                if let Some(body_start) = find_head_end(bytes) {
+                    if body_start > RESPONSE_HEAD_MAX {
+                        return Poll::Ready(Err(self.fail(RESPONSE_HEAD_TOO_LONG)));
+                    }
+                    return self.poll_emit_head(
+                        context,
+                        &bytes[..body_start],
+                        &bytes[body_start..],
+                        bytes.len(),
+                    );
+                }
+                if bytes.len() > RESPONSE_HEAD_MAX {
+                    return Poll::Ready(Err(self.fail(RESPONSE_HEAD_TOO_LONG)));
+                }
+                self.get_mut_pending_head().extend_from_slice(bytes);
+                return Poll::Ready(Ok(bytes.len()));
+            }
+            let accepted: usize = bytes
+                .len()
+                .min(RESPONSE_HEAD_MAX - self.get_pending_head().len());
+            if accepted == 0 {
+                return Poll::Ready(Err(self.fail(RESPONSE_HEAD_TOO_LONG)));
+            }
+            self.get_mut_pending_head()
+                .extend_from_slice(&bytes[..accepted]);
+            let Some(body_start) = find_head_end(self.get_pending_head()) else {
+                return Poll::Ready(Ok(accepted));
+            };
+            let pending_head: Vec<u8> = mem::take(self.get_mut_pending_head());
+            return self.poll_emit_head(
+                context,
+                &pending_head[..body_start],
+                &pending_head[body_start..],
+                accepted,
+            );
+        }
+        if self.get_suppress_body() {
+            return Poll::Ready(Ok(bytes.len()));
+        }
+        let accepted: usize = bytes.len().min(MAX_POOLED_BUFFER_CAPACITY);
+        if check_body_budget(self.try_get_announced_len(), self.get_body_len(), accepted) {
+            return Poll::Ready(Err(self.fail(OVERFLOWING_RESPONSE_BODY)));
+        }
+        let next_body_len: usize = self.get_body_len() + accepted;
+        self.set_body_len(next_body_len);
+        self.get_mut_pending_wire().clear();
+        self.queue_data_body(&bytes[..accepted]);
+        let is_complete: bool = self.try_get_announced_len() == Some(next_body_len);
+        match self.poll_drain_pending_wire(context) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                if is_complete {
+                    self.mark_finished();
+                }
+                Poll::Ready(Ok(accepted))
+            }
+            Poll::Pending => Poll::Ready(Ok(accepted)),
+        }
     }
 }
 
@@ -1365,94 +1482,15 @@ impl AsyncWrite for H3DirectTransport {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let state: &mut H3DirectState = &mut self.get_mut().state;
-        if state.failed {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        }
-        if state.pending_wire_offset < state.pending_wire.len()
-            || state.pending_chunks_start < H3_PENDING_CHUNKS_EMPTY
+        if !state.failed
+            && !state.head_sent
+            && state.pending_head.is_empty()
+            && !bytes.is_empty()
+            && let Some(fast_res) = state.try_poll_emit_fast_200_wire_slab(context, bytes)
         {
-            match state.poll_drain_pending_wire(context) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
+            return fast_res;
         }
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if !state.head_sent {
-            if state.pending_head.is_empty() {
-                if let Some(fast_res) = state.try_poll_emit_fast_200_wire_slab(context, bytes) {
-                    return fast_res;
-                }
-                let is_head: bool = state.get_is_head();
-                let wire: &mut Vec<u8> = state.get_mut_pending_wire();
-                wire.clear();
-                if let Some((meta, body_start)) = try_encode_fast_h3_200_wire(bytes, is_head, wire)
-                {
-                    return state.poll_emit_encoded_head(
-                        context,
-                        meta,
-                        &bytes[body_start..],
-                        bytes.len(),
-                    );
-                }
-                if let Some(body_start) = find_head_end(bytes) {
-                    if body_start > RESPONSE_HEAD_MAX {
-                        return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-                    }
-                    return state.poll_emit_head(
-                        context,
-                        &bytes[..body_start],
-                        &bytes[body_start..],
-                        bytes.len(),
-                    );
-                }
-                if bytes.len() > RESPONSE_HEAD_MAX {
-                    return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-                }
-                state.pending_head.extend_from_slice(bytes);
-                return Poll::Ready(Ok(bytes.len()));
-            }
-            let accepted: usize = bytes
-                .len()
-                .min(RESPONSE_HEAD_MAX - state.pending_head.len());
-            if accepted == 0 {
-                return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-            }
-            state.pending_head.extend_from_slice(&bytes[..accepted]);
-            let Some(body_start) = find_head_end(&state.pending_head) else {
-                return Poll::Ready(Ok(accepted));
-            };
-            let pending_head: Vec<u8> = mem::take(&mut state.pending_head);
-            return state.poll_emit_head(
-                context,
-                &pending_head[..body_start],
-                &pending_head[body_start..],
-                accepted,
-            );
-        }
-        if state.suppress_body {
-            return Poll::Ready(Ok(bytes.len()));
-        }
-        let accepted: usize = bytes.len().min(MAX_POOLED_BUFFER_CAPACITY);
-        if check_body_budget(state.announced_len, state.body_len, accepted) {
-            return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
-        }
-        state.body_len += accepted;
-        state.get_mut_pending_wire().clear();
-        state.queue_data_body(&bytes[..accepted]);
-        let is_complete: bool = state.announced_len == Some(state.body_len);
-        match state.poll_drain_pending_wire(context) {
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                if is_complete {
-                    state.mark_finished();
-                }
-                Poll::Ready(Ok(accepted))
-            }
-            Poll::Pending => Poll::Ready(Ok(accepted)),
-        }
+        state.poll_write_slow(context, bytes)
     }
 
     /// Flushes any backpressured HTTP/3 frame bytes onto the QUIC send stream.

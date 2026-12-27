@@ -1,0 +1,23 @@
+[package]
+name = "hyperlane-plugin-origin-shield"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead CDN origin shielding and direct-to-origin bypass protection middleware plugin for Hyperlane combining an O(1) DIR-16 IPv4 prefix table and sorted binary-search IPv6 CIDR matcher with loopback exemption, constant-time dual-key shared-secret rotation, optional HMAC-SHA256 timestamped anti-replay signature verification with configurable clock skew, flexible verification modes (CidrOnly, SecretOnly, CidrAndSecret, CidrOrSecret, Exempt), segment-bounded per-route policy overrides with 256-bit first-byte prefix masks, frozen HTTP/1.1 full and HEAD rejection wire frames (403, stealth 404/444) plus HTTP/2 and HTTP/3 fallback, secret header stripping, internal origin server header scrubbing, X-Origin-Shield diagnostic headers, keep-alive summary slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "cdn", "origin-shield", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

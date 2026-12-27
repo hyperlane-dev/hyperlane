@@ -1161,6 +1161,120 @@ impl H2DirectState {
         self.set_hpack_scratch(scratch);
         res
     }
+
+    /// Outlined slow path for [`H2DirectTransport::poll_write`] handling non-fast heads,
+    /// partial headers, flow-controlled bodies, and post-head body chunks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - Task context for flow-control backpressure.
+    /// - `&[u8]` - Bytes written by the handler or middleware.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Number of caller bytes consumed.
+    #[inline(never)]
+    pub(crate) fn poll_write_slow(
+        &mut self,
+        context: &mut task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.get_failed() {
+            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
+        }
+        if !self.get_head_sent() {
+            if bytes.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            if self.get_pending_head().is_empty() {
+                let is_head: bool = self.get_is_head();
+                let mut stack_hpack: [MaybeUninit<u8>; 80] = [MaybeUninit::uninit(); 80];
+                if let Some((meta, hpack_len, body_start)) =
+                    try_encode_fast_h2_200_wire_stack(bytes, is_head, &mut stack_hpack)
+                {
+                    // SAFETY: `try_encode_fast_h2_200_wire_stack` initialized `0..hpack_len` bytes.
+                    let hpack_slice: &[u8] =
+                        unsafe { RawCast::uninit_slice_assume_init(&stack_hpack, hpack_len) };
+                    let res: io::Result<usize> = self.emit_encoded_head_and_inline_body(
+                        context,
+                        meta,
+                        hpack_slice,
+                        &bytes[body_start..],
+                    );
+                    return match res {
+                        Ok(consumed_body) => Poll::Ready(Ok(body_start + consumed_body)),
+                        Err(error) => Poll::Ready(Err(error)),
+                    };
+                }
+                if let Some(body_start) = find_head_end(bytes) {
+                    if body_start > RESPONSE_HEAD_MAX {
+                        return Poll::Ready(Err(self.fail(RESPONSE_HEAD_TOO_LONG)));
+                    }
+                    let consumed_body: usize = match self.emit_head_and_inline_body(
+                        context,
+                        &bytes[..body_start],
+                        &bytes[body_start..],
+                    ) {
+                        Ok(consumed) => consumed,
+                        Err(error) => return Poll::Ready(Err(error)),
+                    };
+                    return Poll::Ready(Ok(body_start + consumed_body));
+                }
+                if bytes.len() > RESPONSE_HEAD_MAX {
+                    return Poll::Ready(Err(self.fail(RESPONSE_HEAD_TOO_LONG)));
+                }
+                self.get_mut_pending_head().extend_from_slice(bytes);
+                return Poll::Ready(Ok(bytes.len()));
+            }
+            let accepted: usize = bytes
+                .len()
+                .min(RESPONSE_HEAD_MAX - self.get_pending_head().len());
+            if accepted == 0 {
+                return Poll::Ready(Err(self.fail(RESPONSE_HEAD_TOO_LONG)));
+            }
+            self.get_mut_pending_head()
+                .extend_from_slice(&bytes[..accepted]);
+            let Some(body_start) = find_head_end(self.get_pending_head()) else {
+                return Poll::Ready(Ok(accepted));
+            };
+            let pending_head: Vec<u8> = mem::take(self.get_mut_pending_head());
+            let consumed_body: usize = match self.emit_head_and_inline_body(
+                context,
+                &pending_head[..body_start],
+                &pending_head[body_start..],
+            ) {
+                Ok(consumed) => consumed,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            let trailing_start: usize = body_start + consumed_body;
+            if !self.get_suppress_body() && trailing_start < pending_head.len() {
+                self.get_mut_pending_body()
+                    .extend_from_slice(&pending_head[trailing_start..]);
+            }
+            return Poll::Ready(Ok(accepted));
+        }
+        if self.get_pending_body_offset() < self.get_pending_body().len() {
+            match self.poll_drain_pending_body(context) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.get_suppress_body() {
+            return Poll::Ready(Ok(bytes.len()));
+        }
+        if check_body_budget(
+            self.try_get_announced_len(),
+            self.get_body_len(),
+            bytes.len(),
+        ) {
+            return Poll::Ready(Err(self.fail(OVERFLOWING_RESPONSE_BODY)));
+        }
+        self.poll_send_body_chunk(context, bytes)
+    }
 }
 
 /// Inherent implementation of [`H2DirectTransport`].
@@ -1641,120 +1755,33 @@ impl AsyncWrite for H2DirectTransport {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let state: &mut H2DirectState = &mut self.get_mut().state;
-        if state.failed {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        }
-        if !state.head_sent {
-            if bytes.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            if state.pending_head.is_empty() {
-                if let Some((length, digits, body_start, is_grpc)) =
-                    try_parse_fast_h2_200_wire(bytes)
-                {
-                    let tail_fields: &[u8] = if is_grpc {
-                        HPACK_FIELDS_GRPC_OK
-                    } else {
-                        HPACK_FIELD_CT_HTML_UTF8
-                    };
-                    let zero_opt: Option<&[u8]> = if !is_grpc && length == 0 {
-                        Some(H2_STATIC_200_ZERO_HTML)
-                    } else {
-                        None
-                    };
-                    if let Some(consumed_body) = state.try_emit_fast_200_frames(
-                        length,
-                        digits,
-                        tail_fields,
-                        zero_opt,
-                        &bytes[body_start..],
-                    ) {
-                        return Poll::Ready(Ok(body_start + consumed_body));
-                    }
-                }
-                let is_head: bool = state.is_head;
-                let mut stack_hpack: [MaybeUninit<u8>; 80] = [MaybeUninit::uninit(); 80];
-                if let Some((meta, hpack_len, body_start)) =
-                    try_encode_fast_h2_200_wire_stack(bytes, is_head, &mut stack_hpack)
-                {
-                    // SAFETY: `try_encode_fast_h2_200_wire_stack` initialized `0..hpack_len` bytes.
-                    let hpack_slice: &[u8] =
-                        unsafe { RawCast::uninit_slice_assume_init(&stack_hpack, hpack_len) };
-                    let res: io::Result<usize> = state.emit_encoded_head_and_inline_body(
-                        context,
-                        meta,
-                        hpack_slice,
-                        &bytes[body_start..],
-                    );
-                    return match res {
-                        Ok(consumed_body) => Poll::Ready(Ok(body_start + consumed_body)),
-                        Err(error) => Poll::Ready(Err(error)),
-                    };
-                }
-                if let Some(body_start) = find_head_end(bytes) {
-                    if body_start > RESPONSE_HEAD_MAX {
-                        return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-                    }
-                    let consumed_body: usize = match state.emit_head_and_inline_body(
-                        context,
-                        &bytes[..body_start],
-                        &bytes[body_start..],
-                    ) {
-                        Ok(consumed) => consumed,
-                        Err(error) => return Poll::Ready(Err(error)),
-                    };
-                    return Poll::Ready(Ok(body_start + consumed_body));
-                }
-                if bytes.len() > RESPONSE_HEAD_MAX {
-                    return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-                }
-                state.pending_head.extend_from_slice(bytes);
-                return Poll::Ready(Ok(bytes.len()));
-            }
-            let accepted: usize = bytes
-                .len()
-                .min(RESPONSE_HEAD_MAX - state.pending_head.len());
-            if accepted == 0 {
-                return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-            }
-            state.pending_head.extend_from_slice(&bytes[..accepted]);
-            let Some(body_start) = find_head_end(&state.pending_head) else {
-                return Poll::Ready(Ok(accepted));
+        if !state.failed
+            && !state.head_sent
+            && state.pending_head.is_empty()
+            && !bytes.is_empty()
+            && let Some((length, digits, body_start, is_grpc)) = try_parse_fast_h2_200_wire(bytes)
+        {
+            let tail_fields: &[u8] = if is_grpc {
+                HPACK_FIELDS_GRPC_OK
+            } else {
+                HPACK_FIELD_CT_HTML_UTF8
             };
-            let pending_head: Vec<u8> = mem::take(&mut state.pending_head);
-            let consumed_body: usize = match state.emit_head_and_inline_body(
-                context,
-                &pending_head[..body_start],
-                &pending_head[body_start..],
+            let zero_opt: Option<&[u8]> = if !is_grpc && length == 0 {
+                Some(H2_STATIC_200_ZERO_HTML)
+            } else {
+                None
+            };
+            if let Some(consumed_body) = state.try_emit_fast_200_frames(
+                length,
+                digits,
+                tail_fields,
+                zero_opt,
+                &bytes[body_start..],
             ) {
-                Ok(consumed) => consumed,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            let trailing_start: usize = body_start + consumed_body;
-            if !state.suppress_body && trailing_start < pending_head.len() {
-                state
-                    .pending_body
-                    .extend_from_slice(&pending_head[trailing_start..]);
-            }
-            return Poll::Ready(Ok(accepted));
-        }
-        if state.pending_body_offset < state.pending_body.len() {
-            match state.poll_drain_pending_body(context) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
+                return Poll::Ready(Ok(body_start + consumed_body));
             }
         }
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if state.suppress_body {
-            return Poll::Ready(Ok(bytes.len()));
-        }
-        if check_body_budget(state.announced_len, state.body_len, bytes.len()) {
-            return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
-        }
-        state.poll_send_body_chunk(context, bytes)
+        state.poll_write_slow(context, bytes)
     }
 
     /// Flushes any buffered trailing body bytes onto the HTTP/2 stream.
