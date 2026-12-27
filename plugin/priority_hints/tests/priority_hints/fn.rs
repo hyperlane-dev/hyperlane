@@ -861,4 +861,156 @@ fn test_priority_hints_remaining_branch_coverage() {
         PriorityHintsPlugin::get_priority(&ctx_def),
         Some(HttpPriority::new(0, true).unwrap())
     );
+    for raw in [
+        "u!1", "u=/", "u=a", "u=9", "u!1, i", "u=/, i", "u=a, i", "u=9, i", "u=1; i", "u=1,xi",
+        "u=1, x",
+    ] {
+        let _: Option<HttpPriority> = parse_priority_header(raw);
+    }
+    for ext in ["xx", "xxx", "xxxx", "xxxxx", "x"] {
+        assert_eq!(classify_builtin_extension(ext), None);
+    }
+    for ct in [
+        "text/xyz",
+        "text/htm",
+        "text/cs",
+        "text/jav",
+        "text/xxxxx",
+        "text/xxxxxxxxxx",
+        "text/plain",
+        "aaaaa",
+        "application/xyz",
+        "application/js",
+        "application/xml",
+        "application/was",
+        "image/bmp",
+        "image",
+        "image/svg+xml",
+        "imagx",
+        "imagxx",
+        "fontx",
+        "font/xyz",
+        "video",
+        "videox",
+        "video/xyz",
+        "audio/xyz",
+        "model/gltf",
+    ] {
+        let _: Option<HttpPriority> = classify_builtin_content_type(ct);
+    }
+    let mut big_req_h: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            big_req_h.insert(format!("x-bh-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> =
+        big_req_h.insert("x-same-8".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(find_request_header_back(&big_req_h, PRIORITY_HEADER_NAME).is_none());
+    let _: Option<VecDeque<String>> =
+        big_req_h.insert("Priority".to_owned(), VecDeque::from(["u=1".to_owned()]));
+    assert_eq!(
+        find_request_header_back(&big_req_h, PRIORITY_HEADER_NAME),
+        Some("u=1")
+    );
+    let _: Option<VecDeque<String>> = big_req_h.insert(
+        PRIORITY_HEADER_NAME.to_owned(),
+        VecDeque::from(["u=2".to_owned()]),
+    );
+    assert_eq!(
+        find_request_header_back(&big_req_h, PRIORITY_HEADER_NAME),
+        Some("u=2")
+    );
+    let mut small_req_h: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> =
+        small_req_h.insert("x-same-8".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(find_request_header_back(&small_req_h, PRIORITY_HEADER_NAME).is_none());
+    let mut big_resp_ph: Response = Response::default();
+    for i in 0..20usize {
+        big_resp_ph.set_header(format!("x-br-{i}"), "v");
+    }
+    big_resp_ph.set_header("x-twelve-len", "v");
+    assert_eq!(
+        extract_response_content_type(big_resp_ph.get_headers()),
+        None
+    );
+    assert!(!has_response_header_ci(
+        big_resp_ph.get_headers(),
+        PRIORITY_HEADER_NAME
+    ));
+    big_resp_ph.set_header("Content-Type", "text/html; charset=utf-8");
+    assert_eq!(
+        extract_response_content_type(big_resp_ph.get_headers()),
+        Some("text/html")
+    );
+    big_resp_ph.set_header(CONTENT_TYPE, "application/json");
+    assert_eq!(
+        extract_response_content_type(big_resp_ph.get_headers()),
+        Some("application/json")
+    );
+    big_resp_ph.set_header("Priority", "u=1");
+    assert!(has_response_header_ci(
+        big_resp_ph.get_headers(),
+        PRIORITY_HEADER_NAME
+    ));
+    big_resp_ph.set_header(PRIORITY_HEADER_NAME, "u=2");
+    assert!(has_response_header_ci(
+        big_resp_ph.get_headers(),
+        PRIORITY_HEADER_NAME
+    ));
+    set_response_header_in_place(&mut big_resp_ph, PRIORITY_HEADER_NAME, "u=3");
+    assert!(merge_vary_priority(&mut big_resp_ph));
+    assert!(!merge_vary_priority(&mut big_resp_ph));
+    let mut small_resp_ph: Response = Response::default();
+    small_resp_ph.set_header("x-twelve-len", "v");
+    small_resp_ph.set_header("x-same-8", "v");
+    small_resp_ph.set_header("x-ab", "v");
+    assert_eq!(
+        extract_response_content_type(small_resp_ph.get_headers()),
+        None
+    );
+    assert!(!has_response_header_ci(
+        small_resp_ph.get_headers(),
+        PRIORITY_HEADER_NAME
+    ));
+    set_response_header_in_place(&mut small_resp_ph, PRIORITY_HEADER_NAME, "u=1");
+    assert!(merge_vary_priority(&mut small_resp_ph));
+    let mut big_ctx_ph: Context = Context::default();
+    for i in 0..20usize {
+        big_ctx_ph.set_attribute(format!("a-{i}"), i);
+    }
+    assert!(find_attr_ref(big_ctx_ph.get_attributes(), ATTR_HTTP_PRIORITY_MAP_KEY).is_none());
+    assert!(
+        find_attr_slot_mut(big_ctx_ph.get_mut_attributes(), ATTR_HTTP_PRIORITY_MAP_KEY).is_none()
+    );
+    PriorityHintsPlugin::set_priority(&mut big_ctx_ph, HttpPriority::new(1, false).unwrap());
+    assert!(find_attr_ref(big_ctx_ph.get_attributes(), ATTR_HTTP_PRIORITY_MAP_KEY).is_some());
+    assert!(
+        find_attr_slot_mut(big_ctx_ph.get_mut_attributes(), ATTR_HTTP_PRIORITY_MAP_KEY).is_some()
+    );
+    let bypass_eng: PriorityHintsEngine = PriorityHintsEngine::compile(
+        PriorityHintsConfig::default()
+            .with_path_rule(PriorityPathRule::new(
+                "/aa",
+                HttpPriority::new(1, false).unwrap(),
+            ))
+            .with_path_rule(PriorityPathRule::new(
+                "/bb",
+                HttpPriority::new(1, false).unwrap(),
+            ))
+            .with_path_rule(PriorityPathRule::new(
+                "/longer-rule",
+                HttpPriority::new(2, false).unwrap(),
+            ))
+            .with_path_rule(PriorityPathRule::bypass("/health")),
+    )
+    .unwrap();
+    let mut ctx_short_p: Context = make_ctx("/", &[]);
+    let _: PriorityDecision = bypass_eng.apply_request(&mut ctx_short_p);
+    assert!(bypass_eng.apply_response(&mut ctx_short_p));
+    let mut ctx_miss_p: Context = make_ctx("/zzz/item", &[]);
+    let _: PriorityDecision = bypass_eng.apply_request(&mut ctx_miss_p);
+    assert!(bypass_eng.apply_response(&mut ctx_miss_p));
+    let mut ctx_nonbyp_p: Context = make_ctx("/aa/item", &[]);
+    let _: PriorityDecision = bypass_eng.apply_request(&mut ctx_nonbyp_p);
+    assert!(bypass_eng.apply_response(&mut ctx_nonbyp_p));
 }

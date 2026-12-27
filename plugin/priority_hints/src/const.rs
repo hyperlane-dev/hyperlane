@@ -38,6 +38,9 @@ pub(crate) const URGENCY_BUCKET_COUNT: usize = 8;
 /// Stack buffer capacity in bytes for zero-allocation deduplicated `Vary` header assembly.
 pub(crate) const VARY_STACK_CAP: usize = 512;
 
+/// Small-map linear scan capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Root path string `"/"`.
 pub(crate) const ROOT_PATH: &str = "/";
 

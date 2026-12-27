@@ -943,5 +943,152 @@ fn test_global_plugin_hooks_and_async_stream_flushing() {
             PathTraversalGuardPlugin::metrics().get_requests_evaluated(),
             0
         );
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/bbbbbbbbbbbbbbb").is_some());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaaaaaaaaaa/").is_some());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaaaaaaaaa//bbbbbbb").is_none());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/b\x01").is_none());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/b\x7f").is_none());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/b.").is_none());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/b%").is_none());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/b\\").is_none());
+        assert!(prefilter_clean_path_simd(b"/aaaaaaa/b;").is_none());
+        assert!(matches_segment_prefix("/any", "/"));
+        let mut ctx_pt_small: Context = make_ctx(Method::Get, "/a", HttpVersion::Http1_1);
+        ctx_pt_small.set_attribute("unrelated", 1u8);
+        assert!(find_attr_ref(ctx_pt_small.get_attributes(), ATTR_MAP_KEY_DECISION).is_none());
+        let arc_a: ArcAnySendSync = Arc::new(1u8);
+        let arc_b: ArcAnySendSync = Arc::new(2u8);
+        set_context_attr_shared(&mut ctx_pt_small, ATTR_MAP_KEY_DECISION, &arc_a);
+        set_context_attr_shared(&mut ctx_pt_small, ATTR_MAP_KEY_DECISION, &arc_a);
+        set_context_attr_shared(&mut ctx_pt_small, ATTR_MAP_KEY_DECISION, &arc_b);
+        set_context_attr_reusing_slot(
+            &mut ctx_pt_small,
+            ATTR_MAP_KEY_PENDING_WIRE,
+            Arc::clone(&arc_a),
+        );
+        set_context_attr_reusing_slot(
+            &mut ctx_pt_small,
+            ATTR_MAP_KEY_PENDING_WIRE,
+            Arc::clone(&arc_b),
+        );
+        let mut ctx_pt_big: Context = make_ctx(Method::Get, "/a", HttpVersion::Http1_1);
+        for i in 0..20usize {
+            ctx_pt_big.set_attribute(format!("k-{i}"), i);
+            ctx_pt_big
+                .get_mut_response()
+                .set_header(format!("x-r-{i}"), "v");
+        }
+        assert!(find_attr_ref(ctx_pt_big.get_attributes(), ATTR_MAP_KEY_DECISION).is_none());
+        set_context_attr_shared(&mut ctx_pt_big, ATTR_MAP_KEY_DECISION, &arc_a);
+        set_context_attr_shared(&mut ctx_pt_big, ATTR_MAP_KEY_DECISION, &arc_a);
+        set_context_attr_shared(&mut ctx_pt_big, ATTR_MAP_KEY_DECISION, &arc_b);
+        assert!(find_attr_ref(ctx_pt_big.get_attributes(), ATTR_MAP_KEY_DECISION).is_some());
+        set_context_attr_reusing_slot(
+            &mut ctx_pt_big,
+            ATTR_MAP_KEY_PENDING_WIRE,
+            Arc::clone(&arc_a),
+        );
+        set_context_attr_reusing_slot(
+            &mut ctx_pt_big,
+            ATTR_MAP_KEY_PENDING_WIRE,
+            Arc::clone(&arc_b),
+        );
+        assert!(write_response_header(
+            ctx_pt_big.get_mut_response().get_mut_headers(),
+            HEADER_X_PATH_GUARD,
+            VALUE_PATH_GUARD_ALLOW,
+            false
+        ));
+        assert!(!write_response_header(
+            ctx_pt_big.get_mut_response().get_mut_headers(),
+            HEADER_X_PATH_GUARD,
+            VALUE_PATH_GUARD_ALLOW,
+            true
+        ));
+        let mut small_hdrs_pt: ResponseHeaders = ResponseHeaders::default();
+        let _: Option<VecDeque<String>> =
+            small_hdrs_pt.insert("a".to_owned(), VecDeque::from(["v".to_owned()]));
+        let _: Option<VecDeque<String>> =
+            small_hdrs_pt.insert("x-same-len!!".to_owned(), VecDeque::from(["v".to_owned()]));
+        assert!(write_response_header(
+            &mut small_hdrs_pt,
+            HEADER_X_PATH_GUARD,
+            VALUE_PATH_GUARD_ALLOW,
+            false
+        ));
+        assert!(write_response_header(
+            &mut small_hdrs_pt,
+            HEADER_X_PATH_GUARD,
+            VALUE_PATH_GUARD_ALLOW,
+            false
+        ));
+        assert!(write_response_header(
+            &mut small_hdrs_pt,
+            HEADER_X_PATH_GUARD,
+            VALUE_PATH_GUARD_BLOCK,
+            false
+        ));
+        let _: Option<VecDeque<String>> =
+            small_hdrs_pt.insert(HEADER_X_PATH_GUARD.to_owned(), VecDeque::new());
+        assert!(write_response_header(
+            &mut small_hdrs_pt,
+            HEADER_X_PATH_GUARD,
+            VALUE_PATH_GUARD_ALLOW,
+            true
+        ));
+        let pol_emit: PathTraversalGuardPolicy =
+            PathTraversalGuardPolicy::default().with_emit_guard_header(true);
+        let pol_no_emit: PathTraversalGuardPolicy =
+            PathTraversalGuardPolicy::default().with_emit_guard_header(false);
+        let mut cfg_many_pt: PathTraversalGuardConfig = PathTraversalGuardConfig::default()
+            .with_default_policy(pol_no_emit.clone())
+            .with_rule(PathTraversalPathRule::exact("/", pol_emit.clone()))
+            .with_rule(PathTraversalPathRule::prefix("/", pol_no_emit.clone()))
+            .with_rule(PathTraversalPathRule::prefix("/aa", pol_no_emit.clone()))
+            .with_rule(PathTraversalPathRule::prefix("/bb", pol_no_emit.clone()))
+            .with_rule(PathTraversalPathRule::prefix(
+                "/longer-pfx",
+                pol_no_emit.clone(),
+            ));
+        for i in 0..9usize {
+            cfg_many_pt = cfg_many_pt.with_rule(PathTraversalPathRule::exact(
+                format!("/ex-{i}"),
+                pol_emit.clone(),
+            ));
+        }
+        let eng_many_pt: PathTraversalGuardEngine =
+            PathTraversalGuardEngine::compile(cfg_many_pt).unwrap();
+        let mut ctx_m_hit: Context = make_ctx(Method::Get, "/ex-0", HttpVersion::Http1_1);
+        assert!(eng_many_pt.evaluate_request(&mut ctx_m_hit).is_ok());
+        assert_eq!(eng_many_pt.apply_response_headers(&mut ctx_m_hit), 1);
+        let mut ctx_m_miss: Context = make_ctx(Method::Get, "/ex-z", HttpVersion::Http1_1);
+        assert!(eng_many_pt.evaluate_request(&mut ctx_m_miss).is_ok());
+        assert_eq!(eng_many_pt.apply_response_headers(&mut ctx_m_miss), 0);
+        let mut ctx_root_pt: Context = make_ctx(Method::Get, "/", HttpVersion::Http1_1);
+        assert!(eng_many_pt.evaluate_request(&mut ctx_root_pt).is_ok());
+        assert_eq!(eng_many_pt.apply_response_headers(&mut ctx_root_pt), 1);
+        let eng_small_exact_pt: PathTraversalGuardEngine = PathTraversalGuardEngine::compile(
+            PathTraversalGuardConfig::default()
+                .with_rule(PathTraversalPathRule::exact("/hello", pol_emit)),
+        )
+        .unwrap();
+        let mut ctx_se_miss: Context = make_ctx(Method::Get, "/hxxxx", HttpVersion::Http1_1);
+        assert!(
+            eng_small_exact_pt
+                .evaluate_request(&mut ctx_se_miss)
+                .is_ok()
+        );
+        let mut ctx_se_first_miss: Context = make_ctx(Method::Get, "/zxxxx", HttpVersion::Http1_1);
+        assert!(
+            eng_small_exact_pt
+                .evaluate_request(&mut ctx_se_first_miss)
+                .is_ok()
+        );
+        let mut ctx_se_root: Context = make_ctx(Method::Get, "/", HttpVersion::Http1_1);
+        assert!(
+            eng_small_exact_pt
+                .evaluate_request(&mut ctx_se_root)
+                .is_ok()
+        );
     });
 }

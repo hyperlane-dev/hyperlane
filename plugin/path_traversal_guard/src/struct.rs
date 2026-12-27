@@ -245,14 +245,28 @@ pub(crate) struct CompiledPrefixRule {
 pub(crate) struct PathTraversalGuardEngineInner {
     /// Compiled policies (`policies[0]` is default; `policies[1..]` are path overrides).
     pub(crate) policies: Box<[CompiledPolicy]>,
-    /// `O(1)` exact-path lookup mapping normalized path -> policy index.
+    /// Flat linear exact-path table for small rule counts (`<= EXACT_SMALL_THRESHOLD`).
+    pub(crate) exact_small: Box<[(Box<str>, usize)]>,
+    /// `O(1)` exact-path lookup mapping normalized path -> policy index when count exceeds [`EXACT_SMALL_THRESHOLD`].
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, usize>,
+    /// 64-bit length bitmask prefiltering exact-path lookups in O(1).
+    pub(crate) exact_len_mask: u64,
+    /// 256-bit second-byte prefilter mask for exact-path overrides.
+    pub(crate) exact_first_mask: [u64; 4],
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
+    /// 256-bit second-byte prefilter mask for `prefix_rules`.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root `prefix_rules`.
+    pub(crate) prefix_min_len: usize,
+    /// Whether `prefix_rules` contains root `"/"`.
+    pub(crate) prefix_has_root: bool,
     /// Fast flag skipping exact-map lookup when no exact rules exist.
     pub(crate) has_exact: bool,
     /// Fast flag skipping prefix scan when no prefix rules exist.
     pub(crate) has_prefixes: bool,
+    /// Fast flag skipping response-hook attribute lookup when no policy emits `X-Path-Guard`.
+    pub(crate) any_emit_guard_header: bool,
     /// Whether existing `X-Path-Guard` response headers skip overwriting.
     pub(crate) skip_if_present: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

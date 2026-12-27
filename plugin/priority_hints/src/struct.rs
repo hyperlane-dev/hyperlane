@@ -186,6 +186,14 @@ pub(crate) struct PriorityHintsEngineInner {
     pub(crate) auto_classify_extension: bool,
     /// Compiled path rules sorted longest-prefix first.
     pub(crate) path_rules: Box<[CompiledPathRule]>,
+    /// 256-bit second-byte prefilter mask over `path_rules`.
+    pub(crate) path_rule_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root `path_rules`.
+    pub(crate) path_rule_min_len: usize,
+    /// Whether `path_rules` contains a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
+    /// Fast flag skipping response-phase bypass rule scan when no path rule has `bypass == true`.
+    pub(crate) has_bypass_rule: bool,
     /// Compiled custom `Content-Type` prefix rules sorted longest-prefix first.
     pub(crate) content_type_rules: Box<[(String, HttpPriority)]>,
     /// Compiled custom lowercased file-extension rules.

@@ -267,9 +267,10 @@ pub(crate) fn request_header_back<'a>(
     if headers.is_empty() {
         return None;
     }
+    let target_len: usize = lower_key.len();
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter() {
-            if k == lower_key {
+            if k.len() == target_len && k.as_str() == lower_key {
                 return vals.back().map(String::as_str);
             }
         }
@@ -281,33 +282,102 @@ pub(crate) fn request_header_back<'a>(
         .map(String::as_str)
 }
 
-/// Reports whether an outgoing response already contains a non-empty header matching `lower_key`.
+/// Extracts `sec-fetch-mode` and `sec-fetch-dest` in a single early-exiting pass for cross-site GET checks.
 ///
 /// # Arguments
 ///
-/// - `&ResponseHeaders` - Outgoing HTTP response header map.
-/// - `&str` - Lowercased header name.
+/// - `&'a RequestHeaders` - Incoming HTTP request header map.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `lower_key` is already set on the response.
+/// - `(Option<&'a str>, Option<&'a str>)` - Borrowed `(mode, dest)` header values.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn response_has_header(headers: &ResponseHeaders, lower_key: &str) -> bool {
+pub(crate) fn extract_cross_site_nav_headers<'a>(
+    headers: &'a RequestHeaders,
+) -> (Option<&'a str>, Option<&'a str>) {
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut mode: Option<&'a str> = None;
+        let mut dest: Option<&'a str> = None;
         for (k, vals) in headers.iter() {
-            if k == lower_key {
-                return !vals.is_empty();
+            let ks: &str = k.as_str();
+            if ks.len() == HEADER_SEC_FETCH_MODE.len() {
+                if ks == HEADER_SEC_FETCH_MODE {
+                    mode = vals.back().map(String::as_str);
+                } else if ks == HEADER_SEC_FETCH_DEST {
+                    dest = vals.back().map(String::as_str);
+                }
+                if mode.is_some() && dest.is_some() {
+                    break;
+                }
             }
         }
-        return false;
+        return (mode, dest);
     }
-    headers
-        .get(lower_key)
-        .is_some_and(|vals: &VecDeque<String>| !vals.is_empty())
+    let mode: Option<&'a str> = headers
+        .get(HEADER_SEC_FETCH_MODE)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    let dest: Option<&'a str> = headers
+        .get(HEADER_SEC_FETCH_DEST)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    (mode, dest)
 }
 
-/// Returns a pre-allocated shared [`ArcAnySendSync`] carrying `decision`.
+/// Inserts or updates a single response header in place on compact maps without SipHash or key reallocation.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Outgoing HTTP response header map.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Frozen response header value.
+/// - `bool` - When `true`, preserves any already present non-empty header.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header was written or already satisfied as an update.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_response_header_in_place(
+    headers: &mut ResponseHeaders,
+    lower_key: &str,
+    value: &str,
+    skip_if_already_set: bool,
+) -> bool {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_key.len();
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == target_len && k.as_str() == lower_key
+            })
+            .map(|(_, vals): (&String, &mut VecDeque<String>)| vals)
+    } else {
+        headers.get_mut(lower_key)
+    };
+    if let Some(vals) = existing_opt {
+        if skip_if_already_set && !vals.is_empty() {
+            return false;
+        }
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            vals.truncate(1);
+        } else {
+            vals.push_back(value.to_owned());
+        }
+        return true;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_key.to_owned(), deque);
+    true
+}
+
+/// Returns a reference to the pre-allocated static [`ArcAnySendSync`] carrying `decision`.
 ///
 /// # Arguments
 ///
@@ -315,57 +385,59 @@ pub(crate) fn response_has_header(headers: &ResponseHeaders, lower_key: &str) ->
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Cloned static `Arc` with zero heap allocation.
+/// - `&'static ArcAnySendSync` - Borrowed static `Arc` reference avoiding unnecessary refcount bumps.
 #[inline(always)]
-pub(crate) fn shared_decision_arc(decision: PermissionsPolicyDecision) -> ArcAnySendSync {
+pub(crate) fn shared_decision_arc_ref(
+    decision: PermissionsPolicyDecision,
+) -> &'static ArcAnySendSync {
     match decision {
         PermissionsPolicyDecision::FetchMetadataAllowed => {
-            Arc::clone(DECISION_FETCH_ALLOWED.get_or_init(|| Arc::new(decision)))
+            DECISION_FETCH_ALLOWED.get_or_init(|| Arc::new(decision))
         }
         PermissionsPolicyDecision::FetchMetadataBlocked => {
-            Arc::clone(DECISION_FETCH_BLOCKED.get_or_init(|| Arc::new(decision)))
+            DECISION_FETCH_BLOCKED.get_or_init(|| Arc::new(decision))
         }
         PermissionsPolicyDecision::FetchMetadataMonitored => {
-            Arc::clone(DECISION_FETCH_MONITORED.get_or_init(|| Arc::new(decision)))
+            DECISION_FETCH_MONITORED.get_or_init(|| Arc::new(decision))
         }
-        PermissionsPolicyDecision::Applied => {
-            Arc::clone(DECISION_APPLIED.get_or_init(|| Arc::new(decision)))
-        }
+        PermissionsPolicyDecision::Applied => DECISION_APPLIED.get_or_init(|| Arc::new(decision)),
         PermissionsPolicyDecision::Overridden => {
-            Arc::clone(DECISION_OVERRIDDEN.get_or_init(|| Arc::new(decision)))
+            DECISION_OVERRIDDEN.get_or_init(|| Arc::new(decision))
         }
-        PermissionsPolicyDecision::Skipped => {
-            Arc::clone(DECISION_SKIPPED.get_or_init(|| Arc::new(decision)))
-        }
+        PermissionsPolicyDecision::Skipped => DECISION_SKIPPED.get_or_init(|| Arc::new(decision)),
     }
 }
 
-/// Inserts or updates a [`Context`] attribute slot in place, avoiding small-map SipHash and key reallocation.
+/// Inserts or updates a shared [`Context`] attribute slot in place, skipping atomic refcount churn on pointer hits.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `&str` - Preformatted attribute map key.
-/// - `ArcAnySendSync` - Attribute value to store.
+/// - `&ArcAnySendSync` - Shared attribute value to store.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+pub(crate) fn set_attr_reuse_ref(ctx: &mut Context, map_key: &str, value: &ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, slot) in attrs.iter_mut() {
             if k == map_key {
-                *slot = value;
+                if !Arc::ptr_eq(slot, value) {
+                    *slot = Arc::clone(value);
+                }
                 return;
             }
         }
     } else if let Some(slot) = attrs.get_mut(map_key) {
-        *slot = value;
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
 }
 
-/// Records `decision` in `ctx` under [`ATTR_DECISION_MAP_KEY`] with keep-alive slot reuse.
+/// Records `decision` in `ctx` under [`ATTR_DECISION_MAP_KEY`] with zero-atomic keep-alive slot reuse.
 ///
 /// # Arguments
 ///
@@ -374,7 +446,11 @@ pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySend
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_decision(ctx: &mut Context, decision: PermissionsPolicyDecision) {
-    set_attr_reuse(ctx, ATTR_DECISION_MAP_KEY, shared_decision_arc(decision));
+    set_attr_reuse_ref(
+        ctx,
+        ATTR_DECISION_MAP_KEY,
+        shared_decision_arc_ref(decision),
+    );
 }
 
 /// Reads the stored [`PermissionsPolicyDecision`] from `ctx` avoiding small-map SipHash.
@@ -412,8 +488,8 @@ pub(crate) fn read_decision(ctx: &Context) -> Option<PermissionsPolicyDecision> 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_pending_reject(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true)));
-    set_attr_reuse(ctx, ATTR_PENDING_REJECT_MAP_KEY, marker);
+    let marker: &ArcAnySendSync = PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true));
+    set_attr_reuse_ref(ctx, ATTR_PENDING_REJECT_MAP_KEY, marker);
 }
 
 /// Removes and returns whether a deferred `403 Forbidden` rejection marker was stashed in `ctx`.
@@ -457,8 +533,11 @@ pub(crate) fn compile_exclusions(
         methods_mask |= method_to_bit(method);
     }
     let mut paths: Vec<String> = Vec::with_capacity(raw_paths.len());
+    let mut paths_len_mask: u64 = 0;
     for path in raw_paths {
-        paths.push(normalize_path(path)?);
+        let norm: String = normalize_path(path)?;
+        paths_len_mask |= 1u64 << (norm.len().min(63) as u32);
+        paths.push(norm);
     }
     let (paths_small, paths_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
         if paths.len() > EXCLUDE_HASH_THRESHOLD {
@@ -472,8 +551,22 @@ pub(crate) fn compile_exclusions(
             (paths.into_boxed_slice(), None)
         };
     let mut prefixes: Vec<String> = Vec::with_capacity(raw_prefixes.len());
+    let mut prefix_mask: [u64; 4] = [0u64; 4];
+    let mut prefix_min_len: usize = usize::MAX;
+    let mut prefix_has_root: bool = false;
     for prefix in raw_prefixes {
-        prefixes.push(normalize_path(prefix)?);
+        let norm: String = normalize_path(prefix)?;
+        let pb: &[u8] = norm.as_bytes();
+        if pb.len() <= 1 {
+            prefix_has_root = true;
+        } else {
+            let b: usize = usize::from(pb[1]);
+            prefix_mask[b >> 6] |= 1u64 << (b & 63);
+            if pb.len() < prefix_min_len {
+                prefix_min_len = pb.len();
+            }
+        }
+        prefixes.push(norm);
     }
     let has_exclusions: bool =
         methods_mask != 0 || !paths_small.is_empty() || paths_set.is_some() || !prefixes.is_empty();
@@ -481,8 +574,12 @@ pub(crate) fn compile_exclusions(
         has_exclusions,
         methods_mask,
         paths_small,
+        paths_len_mask,
         paths_set,
         prefixes: prefixes.into_boxed_slice(),
+        prefix_mask,
+        prefix_min_len,
+        prefix_has_root,
     })
 }
 

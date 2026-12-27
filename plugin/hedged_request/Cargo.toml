@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-hedged-request"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise zero-overhead tail-latency cutting Hedged Request Coordinator and token-budgeted retry policy middleware plugin for Hyperlane implementing Google's 'The Tail at Scale' hedged requests with lock-free 32-bucket logarithmic latency histograms, live adaptive p95/p99 and fixed hedge delays, sliding-window atomic hedge token budgets, max-inflight hedge circuit breaker, recursive upstream probe suppression, Cache-Control/X-No-Hedge opt-out, idempotent method and Idempotency-Key gating, keep-alive Context slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "hedged", "tail-latency", "retry", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

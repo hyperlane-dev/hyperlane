@@ -795,8 +795,12 @@ impl CompiledExclusions {
             has_exclusions,
             methods_mask,
             paths_small,
+            paths_len_mask,
             paths_set,
             prefixes,
+            prefix_mask,
+            prefix_min_len,
+            prefix_has_root,
         } = self;
         if !*has_exclusions {
             return false;
@@ -805,16 +809,28 @@ impl CompiledExclusions {
             return true;
         }
         let path: &str = req.get_path();
-        if let Some(set) = paths_set {
-            if set.contains(path) {
+        let pb: &[u8] = path.as_bytes();
+        if (*paths_len_mask & (1u64 << (pb.len().min(63) as u32))) != 0 {
+            if let Some(set) = paths_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if paths_small.iter().any(|excluded: &String| excluded == path) {
                 return true;
             }
-        } else if paths_small.iter().any(|excluded: &String| excluded == path) {
-            return true;
         }
-        prefixes
-            .iter()
-            .any(|prefix: &String| prefix_matches_segment(path, prefix))
+        if !prefixes.is_empty()
+            && (*prefix_has_root
+                || (pb.len() >= *prefix_min_len
+                    && (prefix_mask[usize::from(pb[1]) >> 6]
+                        & (1u64 << (usize::from(pb[1]) & 63)))
+                        != 0))
+        {
+            return prefixes
+                .iter()
+                .any(|prefix: &String| prefix_matches_segment(path, prefix));
+        }
+        false
     }
 }
 
@@ -879,15 +895,16 @@ impl CompiledFetchMetadata {
             return *allow_none;
         }
         if *allow_top_level_navigation_get && req.get_method().is_get() {
-            let is_nav: bool = request_header_back(headers, HEADER_SEC_FETCH_MODE)
-                .is_some_and(|mode: &str| mode.trim().eq_ignore_ascii_case(FETCH_MODE_NAVIGATE));
-            if is_nav {
-                let dest_unsafe: bool = request_header_back(headers, HEADER_SEC_FETCH_DEST)
-                    .is_some_and(|dest: &str| {
-                        let trimmed: &str = dest.trim();
-                        trimmed.eq_ignore_ascii_case(FETCH_DEST_OBJECT)
-                            || trimmed.eq_ignore_ascii_case(FETCH_DEST_EMBED)
-                    });
+            let (mode_opt, dest_opt): (Option<&str>, Option<&str>) =
+                extract_cross_site_nav_headers(headers);
+            if mode_opt
+                .is_some_and(|mode: &str| mode.trim().eq_ignore_ascii_case(FETCH_MODE_NAVIGATE))
+            {
+                let dest_unsafe: bool = dest_opt.is_some_and(|dest: &str| {
+                    let trimmed: &str = dest.trim();
+                    trimmed.eq_ignore_ascii_case(FETCH_DEST_OBJECT)
+                        || trimmed.eq_ignore_ascii_case(FETCH_DEST_EMBED)
+                });
                 if !dest_unsafe {
                     return true;
                 }
@@ -918,11 +935,24 @@ impl PermissionsPolicyEngineInner {
         let Self {
             default_policy,
             path_overrides,
+            override_prefix_mask,
+            override_prefix_min_len,
+            override_prefix_has_root,
             ..
         } = self;
-        for entry in path_overrides.iter() {
-            if prefix_matches_segment(path, &entry.prefix) {
-                return (&entry.policy, true);
+        if !path_overrides.is_empty() {
+            let pb: &[u8] = path.as_bytes();
+            if *override_prefix_has_root
+                || (pb.len() >= *override_prefix_min_len
+                    && (override_prefix_mask[usize::from(pb[1]) >> 6]
+                        & (1u64 << (usize::from(pb[1]) & 63)))
+                        != 0)
+            {
+                for entry in path_overrides.iter() {
+                    if prefix_matches_segment(path, &entry.prefix) {
+                        return (&entry.policy, true);
+                    }
+                }
             }
         }
         (default_policy, false)
@@ -1014,13 +1044,17 @@ impl PermissionsPolicyEngineInner {
             response.set_headers_batch(&batch[..count]);
             count
         } else {
+            let headers: &mut ResponseHeaders = response.get_mut_headers();
             let mut count: usize = 0;
             for (name, val) in bundle.headers.iter() {
-                if *skip_if_already_set && response_has_header(response.get_headers(), name) {
-                    continue;
+                if upsert_response_header_in_place(
+                    headers,
+                    name,
+                    val.as_ref(),
+                    *skip_if_already_set,
+                ) {
+                    count += 1;
                 }
-                response.set_header(*name, val.as_ref());
-                count += 1;
             }
             count
         };
@@ -1087,6 +1121,21 @@ impl PermissionsPolicyEngine {
         path_overrides.sort_by(|a: &CompiledPathOverride, b: &CompiledPathOverride| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let mut override_prefix_mask: [u64; 4] = [0u64; 4];
+        let mut override_prefix_min_len: usize = usize::MAX;
+        let mut override_prefix_has_root: bool = false;
+        for entry in &path_overrides {
+            let pb: &[u8] = entry.prefix.as_bytes();
+            if pb.len() <= 1 {
+                override_prefix_has_root = true;
+            } else {
+                let b: usize = usize::from(pb[1]);
+                override_prefix_mask[b >> 6] |= 1u64 << (b & 63);
+                if pb.len() < override_prefix_min_len {
+                    override_prefix_min_len = pb.len();
+                }
+            }
+        }
         let fm: &FetchMetadataConfig = config.get_fetch_metadata();
         let mut trusted_origins: Vec<String> = Vec::with_capacity(fm.get_trusted_origins().len());
         for origin in fm.get_trusted_origins() {
@@ -1130,6 +1179,9 @@ impl PermissionsPolicyEngine {
                 mode: config.get_mode(),
                 default_policy,
                 path_overrides: path_overrides.into_boxed_slice(),
+                override_prefix_mask,
+                override_prefix_min_len,
+                override_prefix_has_root,
                 fetch_metadata: CompiledFetchMetadata {
                     enabled: fm.get_enabled(),
                     allow_same_origin: fm.get_allow_same_origin(),

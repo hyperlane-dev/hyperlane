@@ -8,3 +8,6 @@ pub(crate) type ExtractedCandidate<'a> = (&'a str, MethodOverrideSource);
 
 /// Compiled exact-exclusion storage pair `(linear_small, hash_set_opt)`.
 pub(crate) type CompiledExclusions = (Box<[Box<str>]>, Option<HashSetXxHash3_64<String>>);
+
+/// Compiled 256-bit second-byte prefix prefilter `(mask, min_len, has_root)`.
+pub(crate) type SecondBytePrefixFilter = ([u64; 4], usize, bool);

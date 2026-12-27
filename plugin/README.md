@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**125 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**126 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,12 +29,13 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (125)
+## Official Plugins (126)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                        |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-mtls-guard`](./mtls_guard/README.md)                         | `plugin/mtls_guard`             | `-170` / `-77`          | Zero-alloc zero-trust mTLS client cert enforcement (`XFCC` & `X-SSL-Client-*`), DIR-16 proxy anti-spoofing, SIMD hex/delim scan, SPIFFE/pinning/CRL/CN/SAN, frozen `401`/`403` wire |
 | [`hyperlane-plugin-origin-shield`](./origin_shield/README.md)                   | `plugin/origin_shield`          | `-169` / `-76`          | Zero-overhead CDN origin shielding & direct-bypass guard, DIR-16 IPv4 & IPv6 CIDR gate, constant-time dual-secret/HMAC-SHA256 rotation, route overrides, frozen `403`/`404` & stats |
+| [`hyperlane-plugin-hedged-request`](./hedged_request/README.md)                 | `plugin/hedged_request`         | `-168` / `-73`          | Lock-free Google Tail-at-Scale hedged request coordinator, 32-bucket log2 latency histogram, bps token-budget & in-flight circuit breaker, route tiers, async racer & telemetry     |
 | [`hyperlane-plugin-graphql-depth`](./graphql_depth/README.md)                   | `plugin/graphql_depth`          | `-167` / `-72`          | Zero-AST streaming SIMD GraphQL depth, complexity, alias, directive, batch & introspection DoS guard, fragment cycle detection, frozen `400`/`413`/`429` wire & 32-stripe stats     |
 | [`hyperlane-plugin-geo-fence`](./geo_fence/README.md)                           | `plugin/geo_fence`              | `-166` / `-71`          | Zero-alloc geographic perimeter, embargo & GDPR residency guard, 676-bit country bitmap, DIR-16 trusted-proxy gate, route overrides, frozen `451`/`403`/`3xx` wire & telemetry      |
 | [`hyperlane-plugin-request-coalesce`](./request_coalesce/README.md)             | `plugin/request_coalesce`       | `-165` / `-1`           | Zero-overhead 64-shard singleflight request coalescing & thundering-herd shield, `XxHash3_64` Vary/tenant keys, SIMD `Cache-Control`, micro-TTL share, frozen `503`/`429` & stats   |

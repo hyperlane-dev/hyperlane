@@ -184,6 +184,8 @@ pub(crate) struct LinkPreloadEngineInner {
     pub(crate) global_set: Option<CompiledLinkSet>,
     /// Linear small-set exact-path overrides (`<= EXACT_LINEAR_THRESHOLD`) avoiding SipHash.
     pub(crate) exact_small: Box<[(Box<str>, CompiledLinkSet)]>,
+    /// 64-bit length bitmask prefiltering `exact_small` lookups in O(1).
+    pub(crate) exact_small_len_mask: u64,
     /// `O(1)` exact-path override map used when exact rules exceed [`EXACT_LINEAR_THRESHOLD`].
     pub(crate) exact_rules: HashMap<Box<str>, CompiledLinkSet>,
     /// Segment-bounded prefix rules sorted longest-prefix first.
@@ -206,6 +208,8 @@ pub(crate) struct LinkPreloadEngineInner {
     pub(crate) max_links_per_response: usize,
     /// Exact excluded paths.
     pub(crate) exclude_paths: Box<[Box<str>]>,
+    /// 64-bit length bitmask prefiltering `exclude_paths` lookups in O(1).
+    pub(crate) exclude_path_len_mask: u64,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[Box<str>]>,
     /// 256-bit second-byte prefilter mask for `exclude_prefixes` (`prefix[1]` after leading `'/'`).
@@ -216,6 +220,8 @@ pub(crate) struct LinkPreloadEngineInner {
     pub(crate) exclude_prefix_has_root: bool,
     /// Fast flag skipping exclusion checks when no exclusions are configured.
     pub(crate) has_exclusions: bool,
+    /// Fast flag skipping path normalization when neither exclusions nor path rules are configured.
+    pub(crate) has_path_dispatch: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[LinkPreloadTelemetryStripe; TELEMETRY_STRIPES]>,
 }

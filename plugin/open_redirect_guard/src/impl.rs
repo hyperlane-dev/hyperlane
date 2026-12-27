@@ -667,6 +667,10 @@ impl OpenRedirectGuardEngine {
         }
         let has_query_params: bool = !params_vec.is_empty();
         let query_param_first_mask: [u64; 4] = build_ci_first_byte_mask(&params_vec);
+        let mut query_param_len_mask: u64 = 0;
+        for name in &params_vec {
+            query_param_len_mask |= 1u64 << (name.len().min(63) as u32);
+        }
         let (query_params_small, query_params_set): CompiledStringSet =
             compile_string_set(params_vec, LINEAR_SET_THRESHOLD);
         let mut headers_vec: Vec<String> =
@@ -772,6 +776,7 @@ impl OpenRedirectGuardEngine {
                 query_params_small,
                 query_params_set,
                 query_param_first_mask,
+                query_param_len_mask,
                 has_query_params,
                 inspect_headers,
                 allowed_hosts_small,
@@ -871,6 +876,9 @@ impl OpenRedirectGuardEngine {
         if bytes.is_empty() {
             return false;
         }
+        if (inner.query_param_len_mask & (1u64 << (bytes.len().min(63) as u32))) == 0 {
+            return false;
+        }
         let first: u8 = bytes[0];
         if (inner.query_param_first_mask[(first >> 6) as usize] & (1u64 << (first & 63))) == 0 {
             return false;
@@ -959,71 +967,24 @@ impl OpenRedirectGuardEngine {
         false
     }
 
-    /// Validates a single redirect target slice against `rule` and optional same-origin `request_host`.
+    /// Validates a structural URL prefix slice against `rule` and optional `request_host`.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Raw redirect target value.
-    /// - `&CompiledRedirectRule` - Effective compiled rule.
+    /// - `&[u8]` - Structural URL prefix slice (before `?`/`#`).
+    /// - `&CompiledRedirectRule` - Active compiled policy rule.
     /// - `Option<&str>` - Incoming `Host` header value, if present.
     ///
     /// # Returns
     ///
-    /// - `TargetValidationResult` - `Ok(())` when safe, or the first detected [`OpenRedirectViolation`].
+    /// - `TargetValidationResult` - `Ok(())` when safe, or the detected [`OpenRedirectViolation`].
     #[inline]
-    fn validate_target_with_rule(
+    fn validate_structural_prefix(
         &self,
-        raw_target: &str,
+        prefix: &[u8],
         rule: &CompiledRedirectRule,
         request_host: Option<&str>,
     ) -> TargetValidationResult {
-        let raw_bytes: &[u8] = raw_target.as_bytes();
-        if raw_bytes.is_empty() {
-            return if rule.allow_relative_paths {
-                Ok(())
-            } else {
-                Err(OpenRedirectViolation::RelativePathDisallowed)
-            };
-        }
-        let flags: u8 = scan_target_flags_simd(raw_bytes);
-        if (flags & FLAG_CTL_OR_SPACE) != 0 {
-            return Err(OpenRedirectViolation::ControlCharOrCrlf);
-        }
-        if raw_bytes[0] == BYTE_SLASH
-            && (raw_bytes.len() == 1
-                || (raw_bytes[1] != BYTE_SLASH && raw_bytes[1] != BYTE_BACKSLASH))
-            && (flags & ((FLAG_PERCENT | FLAG_BACKSLASH) | FLAG_COLON)) == 0
-        {
-            return if rule.allow_relative_paths {
-                Ok(())
-            } else {
-                Err(OpenRedirectViolation::RelativePathDisallowed)
-            };
-        }
-        if (flags & FLAG_PERCENT) != 0 && has_percent_encoded_ctl(raw_bytes) {
-            return Err(OpenRedirectViolation::ControlCharOrCrlf);
-        }
-        let raw_prefix: &[u8] = target_structural_prefix(raw_bytes);
-        let mut buf_a: [u8; DECODE_STACK_CAP] = [0u8; DECODE_STACK_CAP];
-        let mut buf_b: [u8; DECODE_STACK_CAP] = [0u8; DECODE_STACK_CAP];
-        let prefix: &[u8] = if (flags & FLAG_PERCENT) != 0 {
-            if raw_prefix.len() > DECODE_STACK_CAP {
-                return Err(OpenRedirectViolation::ControlCharOrCrlf);
-            }
-            let (len1, changed1): (usize, bool) = percent_decode_pass(raw_prefix, &mut buf_a);
-            let decoded: &[u8] = if changed1 {
-                let (len2, _): (usize, bool) = percent_decode_pass(&buf_a[..len1], &mut buf_b);
-                &buf_b[..len2]
-            } else {
-                &buf_a[..len1]
-            };
-            if (scan_target_flags_simd(decoded) & FLAG_CTL_OR_SPACE) != 0 {
-                return Err(OpenRedirectViolation::ControlCharOrCrlf);
-            }
-            target_structural_prefix(decoded)
-        } else {
-            raw_prefix
-        };
         if prefix.is_empty() {
             return if rule.allow_relative_paths {
                 Ok(())
@@ -1095,6 +1056,96 @@ impl OpenRedirectGuardEngine {
         }
     }
 
+    /// Cold-outlined two-pass percent-decoding validator keeping 2KB stack buffers off the hot path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw redirect target bytes containing at least one `'%'`.
+    /// - `&CompiledRedirectRule` - Active compiled policy rule.
+    /// - `Option<&str>` - Incoming `Host` header value, if present.
+    ///
+    /// # Returns
+    ///
+    /// - `TargetValidationResult` - `Ok(())` when safe, or the detected [`OpenRedirectViolation`].
+    #[cold]
+    #[inline(never)]
+    fn validate_percent_target_cold(
+        &self,
+        raw_bytes: &[u8],
+        rule: &CompiledRedirectRule,
+        request_host: Option<&str>,
+    ) -> TargetValidationResult {
+        if has_percent_encoded_ctl(raw_bytes) {
+            return Err(OpenRedirectViolation::ControlCharOrCrlf);
+        }
+        let raw_prefix: &[u8] = target_structural_prefix(raw_bytes);
+        if raw_prefix.len() > DECODE_STACK_CAP {
+            return Err(OpenRedirectViolation::ControlCharOrCrlf);
+        }
+        let mut buf_a: [u8; DECODE_STACK_CAP] = [0u8; DECODE_STACK_CAP];
+        let (len1, changed1): (usize, bool) = percent_decode_pass(raw_prefix, &mut buf_a);
+        let mut buf_b: [u8; DECODE_STACK_CAP] = [0u8; DECODE_STACK_CAP];
+        let decoded: &[u8] = if changed1 {
+            let (len2, _): (usize, bool) = percent_decode_pass(&buf_a[..len1], &mut buf_b);
+            &buf_b[..len2]
+        } else {
+            &buf_a[..len1]
+        };
+        if (scan_target_flags_simd(decoded) & FLAG_CTL_OR_SPACE) != 0 {
+            return Err(OpenRedirectViolation::ControlCharOrCrlf);
+        }
+        let prefix: &[u8] = target_structural_prefix(decoded);
+        self.validate_structural_prefix(prefix, rule, request_host)
+    }
+
+    /// Validates a single redirect target slice against `rule` and optional same-origin `request_host`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw redirect target value.
+    /// - `&CompiledRedirectRule` - Effective compiled rule.
+    /// - `Option<&str>` - Incoming `Host` header value, if present.
+    ///
+    /// # Returns
+    ///
+    /// - `TargetValidationResult` - `Ok(())` when safe, or the first detected [`OpenRedirectViolation`].
+    #[inline]
+    fn validate_target_with_rule(
+        &self,
+        raw_target: &str,
+        rule: &CompiledRedirectRule,
+        request_host: Option<&str>,
+    ) -> TargetValidationResult {
+        let raw_bytes: &[u8] = raw_target.as_bytes();
+        if raw_bytes.is_empty() {
+            return if rule.allow_relative_paths {
+                Ok(())
+            } else {
+                Err(OpenRedirectViolation::RelativePathDisallowed)
+            };
+        }
+        let flags: u8 = scan_target_flags_simd(raw_bytes);
+        if (flags & FLAG_CTL_OR_SPACE) != 0 {
+            return Err(OpenRedirectViolation::ControlCharOrCrlf);
+        }
+        if raw_bytes[0] == BYTE_SLASH
+            && (raw_bytes.len() == 1
+                || (raw_bytes[1] != BYTE_SLASH && raw_bytes[1] != BYTE_BACKSLASH))
+            && (flags & ((FLAG_PERCENT | FLAG_BACKSLASH) | FLAG_COLON)) == 0
+        {
+            return if rule.allow_relative_paths {
+                Ok(())
+            } else {
+                Err(OpenRedirectViolation::RelativePathDisallowed)
+            };
+        }
+        if (flags & FLAG_PERCENT) != 0 {
+            return self.validate_percent_target_cold(raw_bytes, rule, request_host);
+        }
+        let prefix: &[u8] = target_structural_prefix(raw_bytes);
+        self.validate_structural_prefix(prefix, rule, request_host)
+    }
+
     /// Validates a redirect target URL or path against the engine's default policy and optional `request_host`.
     ///
     /// # Arguments
@@ -1142,7 +1193,7 @@ impl OpenRedirectGuardEngine {
             };
         }
         let headers: &RequestHeaders = request.get_headers();
-        let request_host: Option<&str> = find_request_header_back(headers, HOST);
+        let mut request_host_cached: Option<Option<&str>> = None;
         let mut checked_targets: usize = 0;
         let mut violation: Option<OpenRedirectViolation> = None;
         if rule.inspect_request_queries && inner.has_query_params {
@@ -1154,11 +1205,21 @@ impl OpenRedirectGuardEngine {
                     }
                     for val in vals {
                         checked_targets += 1;
-                        if violation.is_none()
-                            && let Err(v) =
-                                self.validate_target_with_rule(val.as_str(), rule, request_host)
-                        {
-                            violation = Some(v);
+                        if violation.is_none() {
+                            let req_host: Option<&str> = match request_host_cached {
+                                Some(cached) => cached,
+                                None => {
+                                    let resolved: Option<&str> =
+                                        find_request_header_back(headers, HOST);
+                                    request_host_cached = Some(resolved);
+                                    resolved
+                                }
+                            };
+                            if let Err(v) =
+                                self.validate_target_with_rule(val.as_str(), rule, req_host)
+                            {
+                                violation = Some(v);
+                            }
                         }
                     }
                 }
@@ -1168,10 +1229,19 @@ impl OpenRedirectGuardEngine {
             for hdr_name in inner.inspect_headers.iter() {
                 if let Some(val) = find_request_header_back(headers, hdr_name.as_ref()) {
                     checked_targets += 1;
-                    if violation.is_none()
-                        && let Err(v) = self.validate_target_with_rule(val, rule, request_host)
-                    {
-                        violation = Some(v);
+                    if violation.is_none() {
+                        let req_host: Option<&str> = match request_host_cached {
+                            Some(cached) => cached,
+                            None => {
+                                let resolved: Option<&str> =
+                                    find_request_header_back(headers, HOST);
+                                request_host_cached = Some(resolved);
+                                resolved
+                            }
+                        };
+                        if let Err(v) = self.validate_target_with_rule(val, rule, req_host) {
+                            violation = Some(v);
+                        }
                     }
                 }
             }
@@ -1235,13 +1305,20 @@ impl OpenRedirectGuardEngine {
     #[inline]
     pub fn process_response_sync(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
+        let status: usize = ctx.get_response().get_status_code();
+        let is_redir: bool = is_redirect_status(status);
+        if !is_redir && !inner.emit_diagnostic_header {
+            return false;
+        }
         let path: &str = ctx.get_request().get_path().as_str();
         let mut summary: OpenRedirectGuardSummary = read_guard_summary(ctx).unwrap_or_default();
         let mut mutated: bool = false;
-        if summary.outcome != OpenRedirectOutcome::Bypassed && !self.is_path_excluded(path) {
+        if is_redir
+            && summary.outcome != OpenRedirectOutcome::Bypassed
+            && !self.is_path_excluded(path)
+        {
             let rule: &CompiledRedirectRule = self.resolve_rule(path);
-            let status: usize = ctx.get_response().get_status_code();
-            if rule.enabled && rule.inspect_response_location && is_redirect_status(status) {
+            if rule.enabled && rule.inspect_response_location {
                 let stripe: &OpenRedirectTelemetryStripe =
                     &inner.telemetry[current_telemetry_stripe()];
                 stripe.responses_checked.fetch_add(1, Ordering::Relaxed);

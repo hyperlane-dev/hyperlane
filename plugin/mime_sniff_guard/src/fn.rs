@@ -641,28 +641,58 @@ pub(crate) fn is_declared_svg_or_xml(media_type: &str) -> bool {
 /// - `Option<DetectedMimeKind>` - Expected concrete magic format, or `None` for generic/textual types.
 #[inline]
 pub(crate) fn expected_kind_for_declared_mime(media_type: &str) -> Option<DetectedMimeKind> {
-    if media_type.eq_ignore_ascii_case(MIME_IMAGE_PNG) {
-        Some(DetectedMimeKind::Png)
-    } else if media_type.eq_ignore_ascii_case(MIME_IMAGE_JPEG)
-        || media_type.eq_ignore_ascii_case(MIME_IMAGE_JPG_ALIAS)
-    {
-        Some(DetectedMimeKind::Jpeg)
-    } else if media_type.eq_ignore_ascii_case(MIME_IMAGE_GIF) {
-        Some(DetectedMimeKind::Gif)
-    } else if media_type.eq_ignore_ascii_case(MIME_IMAGE_WEBP) {
-        Some(DetectedMimeKind::Webp)
-    } else if media_type.eq_ignore_ascii_case(MIME_APPLICATION_PDF) {
-        Some(DetectedMimeKind::Pdf)
-    } else if media_type.eq_ignore_ascii_case(MIME_APPLICATION_ZIP)
-        || media_type.eq_ignore_ascii_case(MIME_APPLICATION_X_ZIP)
-    {
-        Some(DetectedMimeKind::Zip)
-    } else if media_type.eq_ignore_ascii_case(MIME_APPLICATION_GZIP)
-        || media_type.eq_ignore_ascii_case(MIME_APPLICATION_X_GZIP)
-    {
-        Some(DetectedMimeKind::Gzip)
-    } else {
-        None
+    match media_type.len() {
+        9 => {
+            if media_type.eq_ignore_ascii_case(MIME_IMAGE_PNG) {
+                Some(DetectedMimeKind::Png)
+            } else if media_type.eq_ignore_ascii_case(MIME_IMAGE_GIF) {
+                Some(DetectedMimeKind::Gif)
+            } else if media_type.eq_ignore_ascii_case(MIME_IMAGE_JPG_ALIAS) {
+                Some(DetectedMimeKind::Jpeg)
+            } else {
+                None
+            }
+        }
+        10 => {
+            if media_type.eq_ignore_ascii_case(MIME_IMAGE_JPEG) {
+                Some(DetectedMimeKind::Jpeg)
+            } else if media_type.eq_ignore_ascii_case(MIME_IMAGE_WEBP) {
+                Some(DetectedMimeKind::Webp)
+            } else {
+                None
+            }
+        }
+        15 => {
+            if media_type.eq_ignore_ascii_case(MIME_APPLICATION_PDF) {
+                Some(DetectedMimeKind::Pdf)
+            } else if media_type.eq_ignore_ascii_case(MIME_APPLICATION_ZIP) {
+                Some(DetectedMimeKind::Zip)
+            } else {
+                None
+            }
+        }
+        16 => {
+            if media_type.eq_ignore_ascii_case(MIME_APPLICATION_GZIP) {
+                Some(DetectedMimeKind::Gzip)
+            } else {
+                None
+            }
+        }
+        18 => {
+            if media_type.eq_ignore_ascii_case(MIME_APPLICATION_X_GZIP) {
+                Some(DetectedMimeKind::Gzip)
+            } else {
+                None
+            }
+        }
+        28 => {
+            if media_type.eq_ignore_ascii_case(MIME_APPLICATION_X_ZIP) {
+                Some(DetectedMimeKind::Zip)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -677,18 +707,32 @@ pub(crate) fn expected_kind_for_declared_mime(media_type: &str) -> Option<Detect
 /// - `bool` - `true` for non-SVG `image/*`, `audio/*`, `video/*`, `font/*`, `application/pdf`, `application/json`, `text/plain`, or `application/octet-stream`.
 #[inline]
 pub(crate) fn is_declared_passive_media(media_type: &str) -> bool {
-    if media_type.eq_ignore_ascii_case(MIME_IMAGE_SVG) {
+    let bytes: &[u8] = media_type.as_bytes();
+    if bytes.len() < 5 {
         return false;
     }
-    let bytes: &[u8] = media_type.as_bytes();
-    starts_with_ascii_ci(bytes, PREFIX_IMAGE.as_bytes())
-        || starts_with_ascii_ci(bytes, PREFIX_AUDIO.as_bytes())
-        || starts_with_ascii_ci(bytes, PREFIX_VIDEO.as_bytes())
-        || starts_with_ascii_ci(bytes, PREFIX_FONT.as_bytes())
-        || media_type.eq_ignore_ascii_case(MIME_APPLICATION_PDF)
-        || media_type.eq_ignore_ascii_case(MIME_APPLICATION_JSON)
-        || media_type.eq_ignore_ascii_case(MIME_TEXT_PLAIN)
-        || media_type.eq_ignore_ascii_case(MIME_OCTET_STREAM)
+    match bytes[0] | 0x20 {
+        b'a' => {
+            starts_with_ascii_ci(bytes, PREFIX_AUDIO.as_bytes())
+                || (bytes.len() == MIME_APPLICATION_JSON.len()
+                    && media_type.eq_ignore_ascii_case(MIME_APPLICATION_JSON))
+                || (bytes.len() == MIME_APPLICATION_PDF.len()
+                    && media_type.eq_ignore_ascii_case(MIME_APPLICATION_PDF))
+                || (bytes.len() == MIME_OCTET_STREAM.len()
+                    && media_type.eq_ignore_ascii_case(MIME_OCTET_STREAM))
+        }
+        b'i' => {
+            starts_with_ascii_ci(bytes, PREFIX_IMAGE.as_bytes())
+                && !(bytes.len() == MIME_IMAGE_SVG.len()
+                    && media_type.eq_ignore_ascii_case(MIME_IMAGE_SVG))
+        }
+        b't' => {
+            bytes.len() == MIME_TEXT_PLAIN.len() && media_type.eq_ignore_ascii_case(MIME_TEXT_PLAIN)
+        }
+        b'v' => starts_with_ascii_ci(bytes, PREFIX_VIDEO.as_bytes()),
+        b'f' => starts_with_ascii_ci(bytes, PREFIX_FONT.as_bytes()),
+        _ => false,
+    }
 }
 
 /// Looks up the last `Content-Type` header value on a request using small-map linear scanning.
@@ -777,6 +821,55 @@ pub(crate) fn write_response_header(
     overwrite_existing: bool,
     skip_if_present: bool,
 ) -> bool {
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+        return true;
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let target_len: usize = name.len();
+        let mut matched_ci_key: Option<String> = None;
+        for (key, vals) in headers.iter_mut() {
+            if key.len() != target_len {
+                continue;
+            }
+            if key.as_str() == name {
+                if !vals.is_empty() {
+                    if !overwrite_existing && skip_if_present {
+                        return false;
+                    }
+                    if vals.len() == 1 {
+                        if vals[0].as_str() == value {
+                            return false;
+                        }
+                        vals[0].clear();
+                        vals[0].push_str(value);
+                        return true;
+                    }
+                    vals.clear();
+                    vals.push_back(value.to_owned());
+                    return true;
+                }
+                vals.push_back(value.to_owned());
+                return true;
+            }
+            if key.eq_ignore_ascii_case(name) && !vals.is_empty() {
+                if !overwrite_existing && skip_if_present {
+                    return false;
+                }
+                matched_ci_key = Some(key.clone());
+                break;
+            }
+        }
+        if let Some(existing_key) = matched_ci_key {
+            let _: Option<VecDeque<String>> = headers.remove(&existing_key);
+        }
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+        return true;
+    }
     if let Some(existing) = headers.get_mut(name)
         && !existing.is_empty()
     {
@@ -814,13 +907,26 @@ pub(crate) fn write_response_header(
     true
 }
 
-/// Writes [`MimeSniffGuardSummary`] into `ctx` attributes, reusing any unique keep-alive slot in place.
+/// Writes [`MimeSniffGuardSummary`] fields into `ctx`, reusing any unique keep-alive slot and `rule_name` buffer in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane context.
-/// - `MimeSniffGuardSummary` - Evaluation summary to record.
-pub(crate) fn store_summary_reusing_slot(ctx: &mut Context, summary: MimeSniffGuardSummary) {
+/// - `MimeSniffGuardOutcome` - Evaluated outcome.
+/// - `DetectedMimeKind` - Detected content kind.
+/// - `&str` - Matched rule name slice.
+/// - `bool` - Whether a polyglot signature was detected.
+/// - `bool` - Whether `nosniff` was stamped.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_summary_fields_reusing_slot(
+    ctx: &mut Context,
+    outcome: MimeSniffGuardOutcome,
+    detected_kind: DetectedMimeKind,
+    rule_name: &str,
+    polyglot_detected: bool,
+    nosniff_stamped: bool,
+) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
@@ -836,14 +942,167 @@ pub(crate) fn store_summary_reusing_slot(ctx: &mut Context, summary: MimeSniffGu
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<MimeSniffGuardSummary>()
         {
-            *existing = summary;
+            existing.outcome = outcome;
+            existing.detected_kind = detected_kind;
+            if existing.rule_name.as_str() != rule_name {
+                existing.rule_name.clear();
+                existing.rule_name.push_str(rule_name);
+            }
+            existing.polyglot_detected = polyglot_detected;
+            existing.nosniff_stamped = nosniff_stamped;
             return;
         }
-        *slot = Arc::new(summary);
+        *slot = Arc::new(MimeSniffGuardSummary {
+            outcome,
+            detected_kind,
+            rule_name: rule_name.to_owned(),
+            polyglot_detected,
+            nosniff_stamped,
+        });
         return;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(summary));
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_SUMMARY_MAP_KEY.to_owned(),
+        Arc::new(MimeSniffGuardSummary {
+            outcome,
+            detected_kind,
+            rule_name: rule_name.to_owned(),
+            polyglot_detected,
+            nosniff_stamped,
+        }),
+    );
+}
+
+/// Fuses reading any prior request-phase summary and writing the final response summary in a single attribute scan with zero `String` clone.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `bool` - Whether a response MIME mismatch was detected.
+/// - `DetectedMimeKind` - Response-phase detected MIME kind (`Unknown` when not scanned).
+/// - `bool` - Whether a response-phase polyglot signature was detected.
+/// - `bool` - Whether `nosniff` was stamped.
+/// - `bool` - Whether `monitor_only` is active.
+/// - `&str` - Matched rule name slice.
+///
+/// # Returns
+///
+/// - `MimeSniffGuardOutcome` - Final resolved outcome for optional diagnostic header emission.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn finalize_response_summary_in_place(
+    ctx: &mut Context,
+    response_mismatch: bool,
+    resp_detected: DetectedMimeKind,
+    resp_polyglot: bool,
+    nosniff_written: bool,
+    monitor_only: bool,
+    rule_name: &str,
+) -> MimeSniffGuardOutcome {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_SUMMARY_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_SUMMARY_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        let prior_fields: Option<(MimeSniffGuardOutcome, DetectedMimeKind, bool)> = slot
+            .downcast_ref::<MimeSniffGuardSummary>()
+            .map(|p: &MimeSniffGuardSummary| (p.outcome, p.detected_kind, p.polyglot_detected));
+        let (final_outcome, final_detected, final_polyglot): (
+            MimeSniffGuardOutcome,
+            DetectedMimeKind,
+            bool,
+        ) = match prior_fields {
+            Some((p_out, p_kind, p_poly)) => {
+                let outcome: MimeSniffGuardOutcome = if response_mismatch {
+                    if monitor_only {
+                        MimeSniffGuardOutcome::Monitored
+                    } else {
+                        MimeSniffGuardOutcome::ResponseMimeMismatch
+                    }
+                } else if p_out.is_rejected() || p_out == MimeSniffGuardOutcome::Monitored {
+                    p_out
+                } else if nosniff_written {
+                    MimeSniffGuardOutcome::NosniffStamped
+                } else {
+                    p_out
+                };
+                let detected: DetectedMimeKind = if resp_detected != DetectedMimeKind::Unknown {
+                    resp_detected
+                } else {
+                    p_kind
+                };
+                (outcome, detected, resp_polyglot || p_poly)
+            }
+            None => {
+                let outcome: MimeSniffGuardOutcome = if response_mismatch {
+                    if monitor_only {
+                        MimeSniffGuardOutcome::Monitored
+                    } else {
+                        MimeSniffGuardOutcome::ResponseMimeMismatch
+                    }
+                } else if nosniff_written {
+                    MimeSniffGuardOutcome::NosniffStamped
+                } else if monitor_only {
+                    MimeSniffGuardOutcome::Monitored
+                } else {
+                    MimeSniffGuardOutcome::Allowed
+                };
+                (outcome, resp_detected, resp_polyglot)
+            }
+        };
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<MimeSniffGuardSummary>()
+        {
+            existing.outcome = final_outcome;
+            existing.detected_kind = final_detected;
+            if existing.rule_name.as_str() != rule_name {
+                existing.rule_name.clear();
+                existing.rule_name.push_str(rule_name);
+            }
+            existing.polyglot_detected = final_polyglot;
+            existing.nosniff_stamped = nosniff_written;
+            return final_outcome;
+        }
+        *slot = Arc::new(MimeSniffGuardSummary {
+            outcome: final_outcome,
+            detected_kind: final_detected,
+            rule_name: rule_name.to_owned(),
+            polyglot_detected: final_polyglot,
+            nosniff_stamped: nosniff_written,
+        });
+        return final_outcome;
+    }
+    let final_outcome: MimeSniffGuardOutcome = if response_mismatch {
+        if monitor_only {
+            MimeSniffGuardOutcome::Monitored
+        } else {
+            MimeSniffGuardOutcome::ResponseMimeMismatch
+        }
+    } else if nosniff_written {
+        MimeSniffGuardOutcome::NosniffStamped
+    } else if monitor_only {
+        MimeSniffGuardOutcome::Monitored
+    } else {
+        MimeSniffGuardOutcome::Allowed
+    };
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_SUMMARY_MAP_KEY.to_owned(),
+        Arc::new(MimeSniffGuardSummary {
+            outcome: final_outcome,
+            detected_kind: resp_detected,
+            rule_name: rule_name.to_owned(),
+            polyglot_detected: resp_polyglot,
+            nosniff_stamped: nosniff_written,
+        }),
+    );
+    final_outcome
 }
 
 /// Stages a deferred HTTP/1.1 `415` wire buffer into `ctx`, reusing any unique keep-alive slot in place.

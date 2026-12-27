@@ -178,6 +178,15 @@ pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPES - 1;
 /// Stack buffer capacity used for zero-allocation merging of `Link` header values.
 pub(crate) const MERGE_STACK_BUF_CAP: usize = 512;
 
+/// Inline stack slice capacity for zero-allocation deduplication of merged `Link` fragments.
+pub(crate) const MERGE_INLINE_CAP: usize = 16;
+
+/// SWAR little-endian 8-byte ASCII lowercase prefix for `"text/htm"`.
+pub(crate) const SWAR_TEXT_HTML_8B: u64 = u64::from_le_bytes(*b"text/htm");
+
+/// SWAR ASCII lowercase bitmask setting bit 5 in all 8 lanes.
+pub(crate) const SWAR_ASCII_LOWER_MASK: u64 = 0x2020_2020_2020_2020;
+
 /// Maximum incoming `Link` entries parsed per request to bound parsing cost.
 pub(crate) const MAX_INCOMING_LINKS: usize = 32;
 

@@ -301,46 +301,57 @@ pub(crate) fn is_valid_ascii_token_simd(bytes: &[u8], max_len: usize) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_canonical_override_method(raw: &str) -> Option<(Method, u16)> {
-    let trimmed: &str = raw.trim_ascii();
-    let bytes: &[u8] = trimmed.as_bytes();
-    if !is_valid_ascii_token_simd(bytes, MAX_METHOD_TOKEN_LEN) {
-        return None;
-    }
+    let bytes: &[u8] = raw.as_bytes().trim_ascii();
     match bytes.len() {
         3 => {
-            if trimmed.eq_ignore_ascii_case(METHOD_STR_PUT) {
+            let b0: u8 = bytes[0] | 0x20;
+            let b1: u8 = bytes[1] | 0x20;
+            let b2: u8 = bytes[2] | 0x20;
+            if b0 == b'p' && b1 == b'u' && b2 == b't' {
                 Some((Method::Put, METHOD_BIT_PUT))
-            } else if trimmed.eq_ignore_ascii_case(METHOD_STR_GET) {
+            } else if b0 == b'g' && b1 == b'e' && b2 == b't' {
                 Some((Method::Get, METHOD_BIT_GET))
             } else {
                 None
             }
         }
         4 => {
-            if trimmed.eq_ignore_ascii_case(METHOD_STR_POST) {
+            let word: u32 =
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | SWAR_LOWER_4B;
+            if word == METHOD_U32_POST {
                 Some((Method::Post, METHOD_BIT_POST))
-            } else if trimmed.eq_ignore_ascii_case(METHOD_STR_HEAD) {
+            } else if word == METHOD_U32_HEAD {
                 Some((Method::Head, METHOD_BIT_HEAD))
             } else {
                 None
             }
         }
         5 => {
-            if trimmed.eq_ignore_ascii_case(METHOD_STR_PATCH) {
+            let word: u32 =
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | SWAR_LOWER_4B;
+            if word == METHOD_U32_PATC && (bytes[4] | 0x20) == b'h' {
                 Some((Method::Patch, METHOD_BIT_PATCH))
             } else {
                 None
             }
         }
         6 => {
-            if trimmed.eq_ignore_ascii_case(METHOD_STR_DELETE) {
+            let word: u32 =
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | SWAR_LOWER_4B;
+            if word == METHOD_U32_DELE && (bytes[4] | 0x20) == b't' && (bytes[5] | 0x20) == b'e' {
                 Some((Method::Delete, METHOD_BIT_DELETE))
             } else {
                 None
             }
         }
         7 => {
-            if trimmed.eq_ignore_ascii_case(METHOD_STR_OPTIONS) {
+            let word: u32 =
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | SWAR_LOWER_4B;
+            if word == METHOD_U32_OPTI
+                && (bytes[4] | 0x20) == b'o'
+                && (bytes[5] | 0x20) == b'n'
+                && (bytes[6] | 0x20) == b's'
+            {
                 Some((Method::Options, METHOD_BIT_OPTIONS))
             } else {
                 None
@@ -348,6 +359,92 @@ pub(crate) fn parse_canonical_override_method(raw: &str) -> Option<(Method, u16)
         }
         _ => None,
     }
+}
+
+/// Normalizes a runtime request path by trimming trailing slashes in O(1) on clean paths.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw incoming request path.
+///
+/// # Returns
+///
+/// - `&'a str` - Borrowed path stripped of trailing `/` (preserving `"/"`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn normalize_runtime_path<'a>(path: &'a str) -> &'a str {
+    let bytes: &'a [u8] = path.as_bytes();
+    if bytes.len() <= 1 || bytes[bytes.len() - 1] != BYTE_SLASH {
+        return path;
+    }
+    let trimmed: &'a str = path.trim_end_matches(BYTE_SLASH as char);
+    if trimmed.is_empty() {
+        ROOT_PATH
+    } else {
+        trimmed
+    }
+}
+
+/// Builds a 256-bit second-byte prefilter mask, minimum length, and root flag over normalized prefixes.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized prefix slices.
+///
+/// # Returns
+///
+/// - `SecondBytePrefixFilter` - `(mask, min_non_root_len, has_root)`.
+pub(crate) fn build_second_byte_prefix_filter<'a, I>(prefixes: I) -> SecondBytePrefixFilter
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut min_len: usize = usize::MAX;
+    let mut has_root: bool = false;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        let b: usize = usize::from(bytes[1]);
+        mask[b >> 6] |= 1u64 << (b & 63);
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+    }
+    (mask, min_len, has_root)
+}
+
+/// Checks in O(1) whether `lookup` passes a 256-bit second-byte prefix prefilter.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit second-byte mask.
+/// - `usize` - Minimum non-root prefix length.
+/// - `bool` - Whether a root `"/"` prefix is present.
+/// - `&str` - Normalized request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when scanning the guarded prefix list is needed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_second_byte_prefix_filter(
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+    lookup: &str,
+) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = lookup.as_bytes();
+    if bytes.len() < min_len {
+        return false;
+    }
+    let b: usize = usize::from(bytes[1]);
+    (mask[b >> 6] & (1u64 << (b & 63))) != 0
 }
 
 /// Validates and normalizes a path pattern (requiring leading `'/'`, printable non-whitespace ASCII, and trimming trailing slashes except `"/"`).
@@ -488,6 +585,8 @@ pub(crate) fn build_reject_wire_response(
 ///
 /// - `&'a Request` - Incoming HTTP request.
 /// - `&[Box<str>]` - Priority-ordered lowercase header names.
+/// - `u64` - 64-bit length bitmask over `header_names_lower`.
+/// - `&[u64; 4]` - 256-bit case-folded first-byte mask over `header_names_lower`.
 /// - `bool` - Whether query parameter extraction is enabled for this request.
 /// - `&str` - Configured query parameter name.
 ///
@@ -499,18 +598,30 @@ pub(crate) fn build_reject_wire_response(
 pub(crate) fn extract_override_candidate<'a>(
     request: &'a Request,
     header_names_lower: &[Box<str>],
+    header_len_mask: u64,
+    header_first_mask: &[u64; 4],
     allow_query_param: bool,
     query_param_name: &str,
 ) -> Option<ExtractedCandidate<'a>> {
     let headers: &'a RequestHeaders = request.get_headers();
     if !headers.is_empty() && !header_names_lower.is_empty() {
-        if headers.len() <= REQUEST_HEADER_SCAN_LIMIT {
+        if headers.capacity() <= REQUEST_HEADER_SCAN_LIMIT {
             let mut best_rank: usize = header_names_lower.len();
             let mut best_val: Option<&'a str> = None;
             for (key, vals) in headers.iter() {
                 let ks: &str = key.as_str();
+                let kb: &[u8] = ks.as_bytes();
+                let klen: usize = kb.len();
+                if klen == 0
+                    || (header_len_mask & (1u64 << (klen.min(63) as u32))) == 0
+                    || (header_first_mask[usize::from(kb[0]) >> 6]
+                        & (1u64 << (usize::from(kb[0]) & 63)))
+                        == 0
+                {
+                    continue;
+                }
                 for (rank, target) in header_names_lower[..best_rank].iter().enumerate() {
-                    if ks.len() == target.len() && ks.eq_ignore_ascii_case(target.as_ref()) {
+                    if klen == target.len() && ks.eq_ignore_ascii_case(target.as_ref()) {
                         if let Some(val) = vals.front().map(String::as_str) {
                             best_rank = rank;
                             best_val = Some(val);
@@ -540,9 +651,11 @@ pub(crate) fn extract_override_candidate<'a>(
     if allow_query_param {
         let querys: &'a RequestQuerys = request.get_querys();
         if !querys.is_empty() {
-            if querys.len() <= SMALL_MAP_SCAN_LIMIT {
+            if querys.capacity() <= SMALL_MAP_SCAN_LIMIT {
+                let qlen: usize = query_param_name.len();
                 for (key, vals) in querys.iter() {
-                    if key.as_str() == query_param_name
+                    if key.len() == qlen
+                        && key.as_str() == query_param_name
                         && let Some(val) = vals.front().map(String::as_str)
                     {
                         return Some((val, MethodOverrideSource::QueryParam));
@@ -577,7 +690,7 @@ pub(crate) fn find_state_ref(
     if attrs.is_empty() {
         return None;
     }
-    let slot: &ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter()
             .find(|(k, _): &(&String, &ArcAnySendSync)| {
@@ -602,7 +715,7 @@ pub(crate) fn store_state_in_place(ctx: &mut Context, state: MethodOverrideState
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
@@ -640,7 +753,7 @@ pub(crate) fn stage_reject_pending(ctx: &mut Context, pending: MethodOverrideRej
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
@@ -682,7 +795,7 @@ pub(crate) fn take_reject_pending(ctx: &mut Context) -> Option<MethodOverrideRej
     if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
@@ -758,7 +871,18 @@ pub(crate) fn merge_vary_headers(
         let _: Option<VecDeque<String>> = headers.insert(VARY.to_owned(), deque);
         return true;
     }
-    let Some(values) = headers.get_mut(VARY) else {
+    let existing_vary: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT
+    {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == VARY.len() && k.as_str() == VARY
+            })
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    let Some(values) = existing_vary else {
         let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
         deque.push_back(frozen_vary.to_owned());
         let _: Option<VecDeque<String>> = headers.insert(VARY.to_owned(), deque);
@@ -846,7 +970,18 @@ pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, 
         let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
         return;
     }
-    if let Some(vals) = headers.get_mut(name)
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let target_len: usize = name.len();
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == target_len && k.as_str() == name
+            })
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(vals) = existing
         && let Some(first) = vals.front_mut()
     {
         if first.as_str() != value {

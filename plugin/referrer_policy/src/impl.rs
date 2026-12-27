@@ -364,9 +364,14 @@ impl Debug for ReferrerPolicyEngine {
             .field(DEBUG_FIELD_GUARD_MODE, &inner.guard_mode)
             .field(
                 DEBUG_FIELD_PATH_RULES,
-                &(inner.exact_policy_rules.len() + inner.prefix_policy_rules.len()),
+                &(inner.exact_policy_small.len()
+                    + inner.exact_policy_rules.len()
+                    + inner.prefix_policy_rules.len()),
             )
-            .field(DEBUG_FIELD_ALLOWED_ORIGINS, &inner.allowed_origins.len())
+            .field(
+                DEBUG_FIELD_ALLOWED_ORIGINS,
+                &(inner.allowed_origins_small.len() + inner.allowed_origins.len()),
+            )
             .finish()
     }
 }
@@ -428,8 +433,42 @@ impl ReferrerPolicyEngine {
                 b.prefix.len().cmp(&a.prefix.len())
             },
         );
-        let has_policy_rules: bool =
-            !exact_policy_rules.is_empty() || !prefix_policy_vec.is_empty();
+        let mut exact_policy_len_mask: u64 = 0;
+        let mut exact_policy_has_long: bool = false;
+        for key in exact_policy_rules.keys() {
+            if key.len() <= MAX_LEN_BITMASK {
+                exact_policy_len_mask |= 1u64 << key.len();
+            } else {
+                exact_policy_has_long = true;
+            }
+        }
+        let exact_policy_small: Box<[CompiledExactPolicyRule]> =
+            if exact_policy_rules.len() <= SMALL_TABLE_LIMIT {
+                exact_policy_rules
+                    .drain()
+                    .map(
+                        |(path, header): (Box<str>, Option<Arc<str>>)| CompiledExactPolicyRule {
+                            path,
+                            header,
+                        },
+                    )
+                    .collect::<Vec<CompiledExactPolicyRule>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
+        let mut prefix_policy_second_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_policy_has_root: bool = false;
+        for rule in &prefix_policy_vec {
+            if rule.prefix.as_ref() == ROOT_PATH {
+                prefix_policy_has_root = true;
+            } else {
+                set_byte_mask_bit(&mut prefix_policy_second_mask, rule.prefix.as_bytes()[1]);
+            }
+        }
+        let has_policy_rules: bool = !exact_policy_small.is_empty()
+            || !exact_policy_rules.is_empty()
+            || !prefix_policy_vec.is_empty();
         let mut allowed_origins: HashSet<Box<str>> =
             HashSet::with_capacity(config.get_allowed_origins().len());
         for origin in config.get_allowed_origins() {
@@ -438,6 +477,14 @@ impl ReferrerPolicyEngine {
             };
             let _: bool = allowed_origins.insert(normalized.into_boxed_str());
         }
+        let allowed_origins_small: Box<[Box<str>]> = if allowed_origins.len() <= SMALL_TABLE_LIMIT {
+            allowed_origins
+                .drain()
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
         let mut exact_guard_paths: HashMap<Box<str>, u16> = HashMap::new();
         let mut prefix_guard_vec: Vec<CompiledGuardPrefixRule> = Vec::new();
         for rule in config.get_guard_paths() {
@@ -468,8 +515,36 @@ impl ReferrerPolicyEngine {
         prefix_guard_vec.sort_by(|a: &CompiledGuardPrefixRule, b: &CompiledGuardPrefixRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
-        let has_guard_path_scope: bool =
-            !exact_guard_paths.is_empty() || !prefix_guard_vec.is_empty();
+        let mut exact_guard_len_mask: u64 = 0;
+        let mut exact_guard_has_long: bool = false;
+        for key in exact_guard_paths.keys() {
+            if key.len() <= MAX_LEN_BITMASK {
+                exact_guard_len_mask |= 1u64 << key.len();
+            } else {
+                exact_guard_has_long = true;
+            }
+        }
+        let exact_guard_small: Box<[(Box<str>, u16)]> =
+            if exact_guard_paths.len() <= SMALL_TABLE_LIMIT {
+                exact_guard_paths
+                    .drain()
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
+        let mut prefix_guard_second_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_guard_has_root: bool = false;
+        for rule in &prefix_guard_vec {
+            if rule.prefix.as_ref() == ROOT_PATH {
+                prefix_guard_has_root = true;
+            } else {
+                set_byte_mask_bit(&mut prefix_guard_second_mask, rule.prefix.as_bytes()[1]);
+            }
+        }
+        let has_guard_path_scope: bool = !exact_guard_small.is_empty()
+            || !exact_guard_paths.is_empty()
+            || !prefix_guard_vec.is_empty();
         let reject_body: Box<[u8]> = config
             .get_reject_body()
             .as_bytes()
@@ -482,17 +557,28 @@ impl ReferrerPolicyEngine {
         Ok(Self {
             inner: Arc::new(ReferrerPolicyEngineInner {
                 default_header,
+                exact_policy_small,
                 exact_policy_rules,
+                exact_policy_len_mask,
+                exact_policy_has_long,
                 prefix_policy_rules: prefix_policy_vec.into_boxed_slice(),
+                prefix_policy_second_mask,
+                prefix_policy_has_root,
                 has_policy_rules,
                 skip_if_present: config.get_skip_if_present(),
                 only_on_html_or_redirect: config.get_only_on_html_or_redirect(),
                 guard_mode: config.get_guard_mode(),
+                allowed_origins_small,
                 allowed_origins,
                 allow_missing_referer: config.get_allow_missing_referer(),
                 allow_same_host: config.get_allow_same_host(),
+                exact_guard_small,
                 exact_guard_paths,
+                exact_guard_len_mask,
+                exact_guard_has_long,
                 prefix_guard_paths: prefix_guard_vec.into_boxed_slice(),
+                prefix_guard_second_mask,
+                prefix_guard_has_root,
                 has_guard_path_scope,
                 reject_status,
                 reject_content_type: reject_ct.into(),
@@ -577,18 +663,34 @@ impl ReferrerPolicyEngine {
         if !inner.has_policy_rules {
             return Some(&inner.default_header);
         }
-        let normalized: &str = path.trim_end_matches('/');
-        let lookup: &str = if normalized.is_empty() {
-            ROOT_PATH
+        let lookup: &str = normalize_lookup_path(path);
+        let len: usize = lookup.len();
+        let exact_may_match: bool = if len <= MAX_LEN_BITMASK {
+            (inner.exact_policy_len_mask & (1u64 << len)) != 0
         } else {
-            normalized
+            inner.exact_policy_has_long
         };
-        if let Some(exact) = inner.exact_policy_rules.get(lookup) {
-            return exact.as_deref();
+        if exact_may_match {
+            if !inner.exact_policy_small.is_empty() {
+                for rule in inner.exact_policy_small.iter() {
+                    if rule.path.len() == len && rule.path.as_ref() == lookup {
+                        return rule.header.as_deref();
+                    }
+                }
+            } else if let Some(exact) = inner.exact_policy_rules.get(lookup) {
+                return exact.as_deref();
+            }
         }
-        for rule in inner.prefix_policy_rules.iter() {
-            if matches_segment_prefix(lookup, &rule.prefix) {
-                return rule.header.as_deref();
+        if !inner.prefix_policy_rules.is_empty() {
+            let prefix_may_match: bool = inner.prefix_policy_has_root
+                || (len >= 2
+                    && test_byte_mask_bit(&inner.prefix_policy_second_mask, lookup.as_bytes()[1]));
+            if prefix_may_match {
+                for rule in inner.prefix_policy_rules.iter() {
+                    if matches_segment_prefix(lookup, &rule.prefix) {
+                        return rule.header.as_deref();
+                    }
+                }
             }
         }
         Some(&inner.default_header)
@@ -612,21 +714,62 @@ impl ReferrerPolicyEngine {
             return true;
         }
         let bit: u16 = method_to_bit(method);
-        let normalized: &str = path.trim_end_matches('/');
-        let lookup: &str = if normalized.is_empty() {
-            ROOT_PATH
+        let lookup: &str = normalize_lookup_path(path);
+        let len: usize = lookup.len();
+        let exact_may_match: bool = if len <= MAX_LEN_BITMASK {
+            (inner.exact_guard_len_mask & (1u64 << len)) != 0
         } else {
-            normalized
+            inner.exact_guard_has_long
         };
-        if let Some(&mask) = inner.exact_guard_paths.get(lookup) {
-            return (mask & bit) != 0;
+        if exact_may_match {
+            if !inner.exact_guard_small.is_empty() {
+                for (key, mask) in inner.exact_guard_small.iter() {
+                    if key.len() == len && key.as_ref() == lookup {
+                        return (*mask & bit) != 0;
+                    }
+                }
+            } else if let Some(&mask) = inner.exact_guard_paths.get(lookup) {
+                return (mask & bit) != 0;
+            }
         }
-        for rule in inner.prefix_guard_paths.iter() {
-            if matches_segment_prefix(lookup, &rule.prefix) {
-                return (rule.methods & bit) != 0;
+        if !inner.prefix_guard_paths.is_empty() {
+            let prefix_may_match: bool = inner.prefix_guard_has_root
+                || (len >= 2
+                    && test_byte_mask_bit(&inner.prefix_guard_second_mask, lookup.as_bytes()[1]));
+            if prefix_may_match {
+                for rule in inner.prefix_guard_paths.iter() {
+                    if matches_segment_prefix(lookup, &rule.prefix) {
+                        return (rule.methods & bit) != 0;
+                    }
+                }
             }
         }
         false
+    }
+
+    /// Reports whether `origin` is present in the compiled allowed-origins set.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized lowercase origin (`scheme://host[:port]`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `origin` is explicitly allowlisted.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn is_allowed_origin(&self, origin: &str) -> bool {
+        let Self { inner } = self;
+        if !inner.allowed_origins_small.is_empty() {
+            let len: usize = origin.len();
+            for item in inner.allowed_origins_small.iter() {
+                if item.len() == len && item.as_ref() == origin {
+                    return true;
+                }
+            }
+            return false;
+        }
+        !inner.allowed_origins.is_empty() && inner.allowed_origins.contains(origin)
     }
 
     /// Evaluates the request phase synchronously: parses inbound `Referer`, resets stale keep-alive
@@ -643,13 +786,47 @@ impl ReferrerPolicyEngine {
         let Self { inner } = self;
         let stripe: &ReferrerPolicyTelemetryStripe = &inner.telemetry[current_stripe_index()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        let raw_referer: Option<String> = ctx
-            .get_request()
-            .try_get_header(REFERER_REQUEST_HEADER_NAME)
-            .and_then(|vals: VecDeque<String>| vals.into_iter().next());
-        let (parsed_origin, referer_present): (Option<String>, bool) = match raw_referer {
+        if inner.guard_mode == ReferrerGuardMode::Disabled
+            && find_request_header_front(
+                ctx.get_request().get_headers(),
+                REFERER_REQUEST_HEADER_NAME,
+            )
+            .is_none()
+        {
+            stripe.referer_missing.fetch_add(1, Ordering::Relaxed);
+            stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
+            if find_attr_ref::<ReferrerPolicyContext>(ctx, ATTR_REFERRER_POLICY_MAP_KEY).is_some() {
+                store_request_context_str(ctx, None, ReferrerGuardDecision::GuardDisabled);
+            }
+            return true;
+        }
+        self.evaluate_request_slow(ctx, stripe)
+    }
+
+    /// Evaluates requests that carry a `Referer` header or have the inbound `Referer` guard enabled.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `&ReferrerPolicyTelemetryStripe` - Active thread telemetry stripe.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` to continue request handling, or `false` when [`ReferrerGuardMode::Enforce`] rejected the request.
+    #[inline(never)]
+    pub(crate) fn evaluate_request_slow(
+        &self,
+        ctx: &mut Context,
+        stripe: &ReferrerPolicyTelemetryStripe,
+    ) -> bool {
+        let Self { inner } = self;
+        let mut stack_buf: [MaybeUninit<u8>; ORIGIN_STACK_CAP] =
+            [MaybeUninit::uninit(); ORIGIN_STACK_CAP];
+        let raw_referer: Option<&str> =
+            find_request_header_front(ctx.get_request().get_headers(), REFERER_REQUEST_HEADER_NAME);
+        let (parsed_origin, referer_present): (Option<Cow<'_, str>>, bool) = match raw_referer {
             Some(ref_val) if !ref_val.trim().is_empty() => {
-                match extract_normalized_origin(&ref_val, false) {
+                match extract_normalized_origin_into(ref_val, false, &mut stack_buf) {
                     Some(origin) => {
                         stripe.referer_parsed.fetch_add(1, Ordering::Relaxed);
                         (Some(origin), true)
@@ -668,11 +845,14 @@ impl ReferrerPolicyEngine {
         if inner.guard_mode == ReferrerGuardMode::Disabled {
             stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
             if parsed_origin.is_some()
-                || ctx
-                    .try_get_attribute_ref::<ReferrerPolicyContext, _>(REFERRER_POLICY_ATTR)
+                || find_attr_ref::<ReferrerPolicyContext>(ctx, ATTR_REFERRER_POLICY_MAP_KEY)
                     .is_some()
             {
-                store_request_context(ctx, parsed_origin, ReferrerGuardDecision::GuardDisabled);
+                store_request_context_str(
+                    ctx,
+                    parsed_origin.as_deref(),
+                    ReferrerGuardDecision::GuardDisabled,
+                );
             }
             return true;
         }
@@ -680,7 +860,11 @@ impl ReferrerPolicyEngine {
         let method: &Method = ctx.get_request().get_method();
         if !self.is_guard_scoped(path, method) {
             stripe.guard_allowed.fetch_add(1, Ordering::Relaxed);
-            store_request_context(ctx, parsed_origin, ReferrerGuardDecision::AllowedExempt);
+            store_request_context_str(
+                ctx,
+                parsed_origin.as_deref(),
+                ReferrerGuardDecision::AllowedExempt,
+            );
             return true;
         }
         let decision: ReferrerGuardDecision = if !referer_present {
@@ -695,7 +879,7 @@ impl ReferrerPolicyEngine {
             let req_host: &str = ctx.get_request().get_host().as_str();
             if inner.allow_same_host && origin_matches_request_host(origin, req_host) {
                 ReferrerGuardDecision::AllowedSameHost
-            } else if inner.allowed_origins.contains(origin) {
+            } else if self.is_allowed_origin(origin) {
                 ReferrerGuardDecision::AllowedOrigin
             } else if inner.guard_mode == ReferrerGuardMode::Enforce {
                 ReferrerGuardDecision::BlockedEnforced
@@ -707,7 +891,7 @@ impl ReferrerPolicyEngine {
         } else {
             ReferrerGuardDecision::BlockedReportOnly
         };
-        store_request_context(ctx, parsed_origin, decision);
+        store_request_context_str(ctx, parsed_origin.as_deref(), decision);
         match decision {
             ReferrerGuardDecision::BlockedEnforced => {
                 stripe
@@ -748,9 +932,9 @@ impl ReferrerPolicyEngine {
             stripe.skipped_content_type.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let override_val: Option<Arc<str>> = ctx
-            .try_get_attribute_ref::<ReferrerPolicyContext, _>(REFERRER_POLICY_ATTR)
-            .and_then(|state: &ReferrerPolicyContext| state.try_get_override_header().clone());
+        let override_val: Option<Arc<str>> =
+            find_attr_ref::<ReferrerPolicyContext>(ctx, ATTR_REFERRER_POLICY_MAP_KEY)
+                .and_then(|state: &ReferrerPolicyContext| state.try_get_override_header().clone());
         if let Some(custom_header) = override_val {
             write_referrer_policy_header(ctx.get_mut_response(), &custom_header);
             stripe.override_applied.fetch_add(1, Ordering::Relaxed);
@@ -845,11 +1029,21 @@ impl ReferrerPolicyPlugin {
         directives: &[ReferrerPolicyDirective],
     ) -> Result<(), ReferrerPolicyError> {
         let compiled: Arc<str> = compile_directives(directives)?;
-        let mut state: ReferrerPolicyContext = ctx
-            .try_get_attribute::<ReferrerPolicyContext, _>(REFERRER_POLICY_ATTR)
-            .unwrap_or_default();
+        if let Some(slot) = find_attr_slot_mut(ctx, ATTR_REFERRER_POLICY_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ReferrerPolicyContext>()
+        {
+            existing.set_override_header(Some(compiled));
+            return Ok(());
+        }
+        let mut state: ReferrerPolicyContext =
+            find_attr_ref::<ReferrerPolicyContext>(ctx, ATTR_REFERRER_POLICY_MAP_KEY)
+                .cloned()
+                .unwrap_or_default();
         state.set_override_header(Some(compiled));
-        ctx.set_attribute(REFERRER_POLICY_ATTR, state);
+        let _: Option<ArcAnySendSync> = ctx
+            .get_mut_attributes()
+            .insert(ATTR_REFERRER_POLICY_MAP_KEY.to_owned(), Arc::new(state));
         Ok(())
     }
 
@@ -864,10 +1058,9 @@ impl ReferrerPolicyPlugin {
     /// - `Option<String>` - Normalized inbound `Referer` origin, if present and valid.
     #[must_use]
     pub fn get_inbound_referer_origin(ctx: &Context) -> Option<String> {
-        ctx.try_get_attribute_ref::<ReferrerPolicyContext, _>(REFERRER_POLICY_ATTR)
-            .and_then(|state: &ReferrerPolicyContext| {
-                state.try_get_inbound_referer_origin().clone()
-            })
+        find_attr_ref::<ReferrerPolicyContext>(ctx, ATTR_REFERRER_POLICY_MAP_KEY).and_then(
+            |state: &ReferrerPolicyContext| state.try_get_inbound_referer_origin().clone(),
+        )
     }
 
     /// Returns the inbound `Referer` guard evaluation decision recorded for `ctx`.
@@ -881,7 +1074,7 @@ impl ReferrerPolicyPlugin {
     /// - `Option<ReferrerGuardDecision>` - Recorded guard decision, if evaluated.
     #[must_use]
     pub fn get_guard_decision(ctx: &Context) -> Option<ReferrerGuardDecision> {
-        ctx.try_get_attribute_ref::<ReferrerPolicyContext, _>(REFERRER_POLICY_ATTR)
+        find_attr_ref::<ReferrerPolicyContext>(ctx, ATTR_REFERRER_POLICY_MAP_KEY)
             .map(|state: &ReferrerPolicyContext| state.get_guard_decision())
     }
 }
@@ -922,7 +1115,10 @@ impl ServerHook for ReferrerPolicyRequestHook {
         if engine.evaluate_request(ctx) {
             Some(Status::Continue)
         } else {
-            ctx.set_attribute(REFERRER_REJECT_MARKER_ATTR, ReferrerGuardRejectMarker);
+            let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+                ATTR_REFERRER_REJECT_MAP_KEY.to_owned(),
+                Arc::new(ReferrerGuardRejectMarker),
+            );
             None
         }
     }
@@ -942,11 +1138,10 @@ impl ServerHook for ReferrerPolicyRequestHook {
         let Some(engine) = GLOBAL_ENGINE.get() else {
             return Status::Continue;
         };
-        let staged: bool = ctx
-            .try_get_attribute_ref::<ReferrerGuardRejectMarker, _>(REFERRER_REJECT_MARKER_ATTR)
-            .is_some();
+        let staged: bool =
+            find_attr_ref::<ReferrerGuardRejectMarker>(ctx, ATTR_REFERRER_REJECT_MAP_KEY).is_some();
         if staged {
-            ctx.remove_attribute(REFERRER_REJECT_MARKER_ATTR);
+            remove_attr_by_map_key(ctx, ATTR_REFERRER_REJECT_MAP_KEY);
             send_guard_rejection(&engine.inner, stream, ctx).await;
             return Status::Reject;
         }
