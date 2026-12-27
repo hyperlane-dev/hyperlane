@@ -134,6 +134,10 @@ pub(crate) struct DedupEngineInner {
     pub(crate) bypass_paths_small: Box<[String]>,
     /// Normalized segment-bounded bypass path prefixes.
     pub(crate) bypass_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of every non-root bypass prefix.
+    pub(crate) bypass_prefix_mask: [u64; 4],
+    /// Whether a root `"/"` bypass prefix is configured.
+    pub(crate) has_root_bypass_prefix: bool,
     /// Fast boolean skipping all path bypass checks when none are configured.
     pub(crate) has_path_bypasses: bool,
     /// 64-way cache-line-aligned in-flight shard array.

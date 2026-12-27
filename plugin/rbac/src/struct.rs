@@ -154,14 +154,26 @@ pub(crate) struct RbacMetrics {
 pub(crate) struct CompiledRbac {
     /// `O(1)` role-name to transitive effective allow/deny bitset table.
     pub(crate) role_map: HashMapXxHash3_64<String, CompiledRoleBits>,
+    /// Compact flat role table scanned linearly when `role_map.len() <= SMALL_ROLE_LINEAR_LIMIT`.
+    pub(crate) role_small: Box<[(Box<str>, CompiledRoleBits)]>,
     /// `O(1)` permission-name to dense bit index table (`0..256`).
     pub(crate) perm_ids: HashMapXxHash3_64<String, u16>,
     /// `O(1)` exact-path route policy table.
     pub(crate) exact_routes: HashMapXxHash3_64<String, Box<[CompiledRoutePolicy]>>,
+    /// Cached flag skipping exact-route hashing when no exact policies exist.
+    pub(crate) has_exact_routes: bool,
     /// Longest-first sorted segment-bounded prefix route policies.
     pub(crate) prefix_routes: Box<[CompiledRoutePolicy]>,
+    /// 256-bit prefilter mask over byte 1 of every non-root prefix route.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Whether a root `"/"` prefix route policy is present.
+    pub(crate) has_root_prefix_route: bool,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of every non-root exempt prefix.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` exempt prefix is present.
+    pub(crate) has_root_exempt: bool,
     /// Enforcement mode (`Block` or `Monitor`).
     pub(crate) mode: RbacMode,
     /// Fallback policy for unmatched routes.

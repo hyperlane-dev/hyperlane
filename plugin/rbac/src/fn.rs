@@ -80,7 +80,52 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     p_bytes.len() == pre_bytes.len() || p_bytes[pre_bytes.len()] == SLASH_BYTE
 }
 
-/// Extracts the zero-based non-empty path segment at `target_index` without allocating.
+/// Builds a 256-bit first-segment byte prefilter mask and root-slash flag over normalized prefixes.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Normalized path prefixes starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_prefix)`.
+pub(crate) fn build_prefix_mask(prefixes: &[&str]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for &prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit first-segment byte prefilter.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over prefix byte 1.
+/// - `bool` - Whether a root `"/"` prefix is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match one of the guarded prefixes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn prefix_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Extracts the zero-based non-empty path segment at `target_index` without iterator or allocation overhead.
 ///
 /// # Arguments
 ///
@@ -92,12 +137,28 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// - `Option<&str>` - Borrowed path segment slice, if present.
 #[inline]
 pub(crate) fn nth_path_segment(path: &str, target_index: usize) -> Option<&str> {
-    path.split('/')
-        .filter(|seg: &&str| !seg.is_empty())
-        .nth(target_index)
+    let bytes: &[u8] = path.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    let mut seg_idx: usize = 0;
+    while pos < len {
+        while pos < len && bytes[pos] == SLASH_BYTE {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let end: usize = pos + find_byte_simd(&bytes[pos..], SLASH_BYTE);
+        if seg_idx == target_index {
+            return Some(unsafe { from_utf8_unchecked(&bytes[pos..end]) });
+        }
+        seg_idx += 1;
+        pos = end + 1;
+    }
+    None
 }
 
-/// Borrows the last value of a lowercased request header without allocating.
+/// Borrows the last value of a lowercased request header without allocating, avoiding SipHash on small header maps.
 ///
 /// # Arguments
 ///
@@ -109,16 +170,25 @@ pub(crate) fn nth_path_segment(path: &str, target_index: usize) -> Option<&str> 
 /// - `Option<&'a str>` - Trimmed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_trimmed<'a>(req: &'a Request, lower_name: &str) -> Option<&'a str> {
-    if req.get_headers().is_empty() {
+    let headers: &'a RequestHeaders = req.get_headers();
+    if headers.is_empty() {
         return None;
     }
-    req.get_headers()
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (key, vals) in headers {
+            if key.as_str() == lower_name {
+                return vals.back().map(|val: &String| val.trim_ascii());
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_name)
         .and_then(|vals: &VecDeque<String>| vals.back())
         .map(|val: &String| val.trim_ascii())
 }
 
-/// Borrows the last value of a query parameter without allocating.
+/// Borrows the last value of a query parameter without allocating, avoiding SipHash on small query maps.
 ///
 /// # Arguments
 ///
@@ -130,10 +200,19 @@ pub(crate) fn request_header_trimmed<'a>(req: &'a Request, lower_name: &str) -> 
 /// - `Option<&'a str>` - Borrowed query value, if present.
 #[inline(always)]
 pub(crate) fn request_query_back<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
-    if req.get_querys().is_empty() {
+    let querys: &'a RequestQuerys = req.get_querys();
+    if querys.is_empty() {
         return None;
     }
-    req.get_querys()
+    if querys.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in querys {
+            if k.as_str() == key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    querys
         .get(key)
         .and_then(|vals: &VecDeque<String>| vals.back())
         .map(String::as_str)
@@ -231,26 +310,28 @@ pub(crate) fn evaluate_abac_conditions(
     true
 }
 
-/// Finds the first occurrence of [`COMMA_BYTE`] inside `bytes` using 16-byte NEON/SSE2 scanning.
+/// Finds the first occurrence of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - CSV role header byte slice.
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target ASCII delimiter byte.
 ///
 /// # Returns
 ///
-/// - `usize` - Offset of the first `,`, or `bytes.len()` when absent.
-#[inline(always)]
-pub(crate) fn find_comma_simd(bytes: &[u8]) -> usize {
+/// - `usize` - Offset of the first `needle`, or `bytes.len()` when absent.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> usize {
     let len: usize = bytes.len();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let ptr: *const u8 = bytes.as_ptr();
-        let vcomma: uint8x16_t = vdupq_n_u8(COMMA_BYTE);
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
         while idx + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vcomma);
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
             if vmaxvq_u8(eq) != 0 {
                 let nibbles: u64 = vget_lane_u64(
                     vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
@@ -264,20 +345,94 @@ pub(crate) fn find_comma_simd(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let ptr: *const u8 = bytes.as_ptr();
-        let vcomma: __m128i = _mm_set1_epi8(COMMA_BYTE as i8);
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
         while idx + 16 <= len {
             let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcomma));
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
             if mask != 0 {
                 return idx + (mask.trailing_zeros() as usize);
             }
             idx += 16;
         }
     }
-    while idx < len && bytes[idx] != COMMA_BYTE {
+    while idx < len && bytes[idx] != needle {
         idx += 1;
     }
     idx
+}
+
+/// Finds the first occurrence of [`COMMA_BYTE`] inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - CSV role header byte slice.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first `,`, or `bytes.len()` when absent.
+#[inline(always)]
+pub(crate) fn find_comma_simd(bytes: &[u8]) -> usize {
+    find_byte_simd(bytes, COMMA_BYTE)
+}
+
+/// Borrows a mutable attribute entry from `attrs`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Preformatted internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
+/// Borrows an immutable attribute entry from `attrs`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Request context attributes.
+/// - `&str` - Preformatted internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute slot reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(key)
 }
 
 /// Stores `decision` under [`ATTR_RBAC_DECISION`], reusing any existing unique slot in place on keep-alive.
@@ -288,7 +443,7 @@ pub(crate) fn find_comma_simd(bytes: &[u8]) -> usize {
 /// - `RbacDecision` - Authorization decision.
 #[inline(always)]
 pub(crate) fn store_rbac_decision(ctx: &mut Context, decision: RbacDecision) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_RBAC_DECISION_MAP_KEY)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_RBAC_DECISION_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RbacDecision>()
     {
@@ -306,7 +461,7 @@ pub(crate) fn store_rbac_decision(ctx: &mut Context, decision: RbacDecision) {
 /// - `u8` - Compact rejection code (`1`, `2`, or `3`).
 #[inline(always)]
 pub(crate) fn store_rbac_reject(ctx: &mut Context, code: u8) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_RBAC_REJECT_MAP_KEY)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_RBAC_REJECT_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RbacRejectSlot>()
     {
@@ -334,10 +489,8 @@ pub(crate) fn store_rbac_reject(ctx: &mut Context, code: u8) {
 /// - `Option<u8>` - Pending rejection code when staged, or `None`.
 #[inline(always)]
 pub(crate) fn take_rbac_reject(ctx: &mut Context) -> Option<u8> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_RBAC_REJECT_MAP_KEY)?;
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), ATTR_RBAC_REJECT_MAP_KEY)?;
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RbacRejectSlot>()
         && existing.pending

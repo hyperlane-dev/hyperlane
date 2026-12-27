@@ -464,6 +464,22 @@ async fn test_waf_hook_lifecycle_and_end_to_end_server() {
         .get_mut_attributes()
         .insert(ATTR_WAF_MATCH.to_owned(), Arc::new(1u8));
     WafEngine::put_match(&mut ka_ctx, m1);
+    let root_eng: WafEngine = WafEngine::new(WafConfig::default().with_exempt_prefix("/"));
+    assert!(root_eng.is_path_exempt("/any"));
+    let non_root_eng: WafEngine =
+        WafEngine::new(WafConfig::default().with_exempt_prefix("/static"));
+    assert!(!non_root_eng.is_path_exempt("/"));
+    assert!(!non_root_eng.is_path_exempt("/api"));
+    let mut large_ctx: Context = Context::default();
+    for i in 0..20usize {
+        large_ctx.set_attribute(format!("a-{i}"), i);
+    }
+    assert!(WafEngine::get_match(&large_ctx).is_none());
+    mark_waf_rejected(&mut large_ctx);
+    assert!(take_waf_rejected(&mut large_ctx));
+    let mut small_other: Context = Context::default();
+    small_other.set_attribute("other", 1u8);
+    assert!(WafEngine::get_match(&small_other).is_none());
 }
 
 #[cfg(target_arch = "x86_64")]

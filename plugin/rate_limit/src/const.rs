@@ -46,8 +46,27 @@ pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
 /// Separator character joining request path and client IP in composite rate-limit keys.
 pub(crate) const KEY_PATH_IP_SEPARATOR: char = '|';
 
-/// Comma delimiter separating addresses in `X-Forwarded-For` headers.
-pub(crate) const XFF_COMMA_DELIMITER: char = ',';
+/// Comma delimiter byte separating addresses in `X-Forwarded-For` headers.
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// ASCII uppercase `'A'` byte for NEON case detection.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ASCII_UPPER_A: u8 = b'A';
+
+/// ASCII uppercase `'Z'` byte for NEON case detection.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ASCII_UPPER_Z: u8 = b'Z';
+
+/// Signed byte just below `'A'` for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_BEFORE_UPPER_A: i8 = (b'A' - 1) as i8;
+
+/// Signed byte just above `'Z'` for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_AFTER_UPPER_Z: i8 = (b'Z' + 1) as i8;
 
 /// Multiplicative 64-bit mixing constant for zero-allocation [`FxHasher`].
 pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;

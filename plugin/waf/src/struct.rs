@@ -176,8 +176,26 @@ pub struct WafEngine {
     pub(crate) exempt_paths_small: Vec<String>,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Vec<String>,
+    /// 256-bit prefilter mask over byte 1 of all exact exempt paths and exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether any exempt path or prefix has length `<= 1` (such as `"/"`).
+    pub(crate) has_root_exempt: bool,
     /// Fast boolean skipping all exemption checks when no exemptions are configured.
     pub(crate) has_exemptions: bool,
+    /// Cached enforcement mode avoiding repeated config getter lookups.
+    pub(crate) mode: WafMode,
+    /// Cached path-inspection enablement flag.
+    pub(crate) inspect_path: bool,
+    /// Cached query-inspection enablement flag.
+    pub(crate) inspect_query: bool,
+    /// Cached header-inspection enablement flag.
+    pub(crate) inspect_headers: bool,
+    /// Cached body-inspection enablement flag.
+    pub(crate) inspect_body: bool,
+    /// Cached `User-Agent` DFA non-empty flag.
+    pub(crate) has_ua_dfa: bool,
+    /// Cached maximum body bytes scanned per request.
+    pub(crate) max_body_inspect_bytes: usize,
     /// Prebuilt frozen HTTP/1.1 rejection wire bytes for zero-allocation blocking.
     pub(crate) prebuilt_reject_wire: Arc<[u8]>,
     /// Lock-free atomic telemetry counters.

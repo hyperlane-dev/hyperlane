@@ -800,3 +800,44 @@ async fn test_dedup_wave7_direct_h11_wire_and_head_fallback() {
     );
     assert_eq!(follower_status, Status::Reject);
 }
+
+#[test]
+fn test_wave14_branch_coverage() {
+    assert!(!is_valid_wire_header_value("01234567\r89abcdef0123456789"));
+    assert!(!is_valid_wire_header_value(
+        "0123456789abcdef\x7f0123456789"
+    ));
+    let engine: DedupEngine = DedupEngine::new(
+        DedupConfig::default()
+            .with_bypass_authenticated(true)
+            .with_vary_headers(["accept-encoding"])
+            .with_bypass_prefixes(["/admin"]),
+    );
+    let mut req_large: Request = Request::default();
+    req_large.set_method(Method::Get).set_path("/".to_owned());
+    for i in 0..20usize {
+        req_large
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert!(engine.derive_key(&req_large).is_some());
+    req_large.set_path("/other".to_owned());
+    assert!(engine.derive_key(&req_large).is_some());
+    req_large
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["a=1".to_owned()]));
+    assert!(engine.derive_key(&req_large).is_none());
+    req_large.get_mut_headers().remove(COOKIE);
+    req_large.get_mut_headers().insert(
+        AUTHORIZATION.to_owned(),
+        VecDeque::from(["Bearer x".to_owned()]),
+    );
+    assert!(engine.derive_key(&req_large).is_none());
+    let mut large_ctx: Context = Context::default();
+    for i in 0..20usize {
+        large_ctx.set_attribute(format!("a-{i}"), i);
+    }
+    mark_bypassed(&mut large_ctx);
+    assert!(take_bypassed(&mut large_ctx));
+    assert!(!take_bypassed(&mut large_ctx));
+}

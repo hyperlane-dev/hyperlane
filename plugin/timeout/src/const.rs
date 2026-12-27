@@ -27,6 +27,27 @@ pub(crate) const ROOT_SLASH: &str = "/";
 pub(crate) const ATTR_REQUEST_DEADLINE_MAP_KEY: &str =
     "External(\"hyperlane_plugin_timeout.deadline\")";
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum decimal digits guaranteed never to overflow `u64` (`10^18 - 1 < u64::MAX`).
+pub(crate) const FAST_U64_DIGITS_MAX: usize = 18;
+
+/// Stack buffer capacity for formatting `u64` decimal values.
+pub(crate) const U64_STACK_BUF_LEN: usize = 20;
+
+/// ASCII lowercase `'m'` byte for millisecond unit suffix matching.
+pub(crate) const BYTE_LOWER_M: u8 = b'm';
+
+/// ASCII lowercase `'s'` byte for second/millisecond unit suffix matching.
+pub(crate) const BYTE_LOWER_S: u8 = b's';
+
+/// ASCII `'+'` byte prefix accepted by unsigned integer parsers.
+pub(crate) const BYTE_PLUS: u8 = b'+';
+
+/// ASCII `'0'` digit zero byte.
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
 /// Two-digit ASCII decimal lookup pairs for `00..=99` remaining-budget header formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

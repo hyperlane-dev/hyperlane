@@ -1,58 +1,211 @@
 use super::*;
 
-/// Returns a cloned preallocated rejection token for `status` without heap allocation.
+/// Stashes a synchronous `413`/`415` rejection in `ctx`, reusing any existing unique slot in place on keep-alive.
 ///
 /// # Arguments
 ///
+/// - `&mut Context` - Active request context.
 /// - `HttpStatus` - Rejection HTTP status (`415` or `413`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_compression_reject(ctx: &mut Context, status: HttpStatus) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_COMPRESSION_REJECT_MAP_KEY
+            })
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_COMPRESSION_REJECT_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<CompressionRejectSlot>()
+        {
+            existing.pending = true;
+            existing.status = status;
+            return;
+        }
+        *slot = Arc::new(CompressionRejectSlot {
+            pending: true,
+            status,
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_COMPRESSION_REJECT_MAP_KEY.to_owned(),
+        Arc::new(CompressionRejectSlot {
+            pending: true,
+            status,
+        }),
+    );
+}
+
+/// Consumes any staged synchronous `413`/`415` rejection from `ctx`, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Shared static marker token.
-#[inline(always)]
-pub(crate) fn compression_reject_token(status: HttpStatus) -> ArcAnySendSync {
-    match status {
-        HttpStatus::UnsupportedMediaType => Arc::clone(
-            COMPRESSION_REJECT_415_TOKEN
-                .get_or_init(|| Arc::new(HttpStatus::UnsupportedMediaType) as ArcAnySendSync),
-        ),
-        _ => Arc::clone(
-            COMPRESSION_REJECT_413_TOKEN
-                .get_or_init(|| Arc::new(HttpStatus::PayloadTooLarge) as ArcAnySendSync),
-        ),
+/// - `Option<HttpStatus>` - Staged rejection status, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_compression_reject(ctx: &mut Context) -> Option<HttpStatus> {
+    if ctx.get_attributes().is_empty() {
+        return None;
     }
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_COMPRESSION_REJECT_MAP_KEY
+            })
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)?
+    } else {
+        attrs.get_mut(ATTR_COMPRESSION_REJECT_MAP_KEY)?
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<CompressionRejectSlot>()
+        && existing.pending
+    {
+        existing.pending = false;
+        return Some(existing.status);
+    }
+    None
 }
 
-/// Formats `value` as ASCII base-10 digits into a stack buffer with zero heap allocation.
+/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target ASCII byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Borrows the last value of lowercased request header `lower_key` avoiding SipHash on small header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request header map.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_back<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (key, vals) in headers {
+            if key.as_str() == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_key)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
+/// Formats `value` as ASCII base-10 digits into an uninitialized stack buffer with zero heap allocation.
 ///
 /// # Arguments
 ///
 /// - `usize` - Unsigned integer to format.
-/// - `&mut [u8; USIZE_STACK_BUF_LEN]` - Stack byte buffer.
+/// - `&mut MaybeUninit<[u8; USIZE_STACK_BUF_LEN]>` - Uninitialized stack byte buffer.
 ///
 /// # Returns
 ///
 /// - `&str` - Borrowed decimal slice inside `buf`.
-#[inline(always)]
-pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; USIZE_STACK_BUF_LEN]) -> &str {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn format_usize_stack(
+    mut value: usize,
+    buf: &mut MaybeUninit<[u8; USIZE_STACK_BUF_LEN]>,
+) -> &str {
+    let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = USIZE_STACK_BUF_LEN;
-    while value >= 100 {
-        let pair: usize = (value % 100) * 2;
-        value /= 100;
-        pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    unsafe {
+        while value >= 100 {
+            let pair: usize = (value % 100) * 2;
+            value /= 100;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        if value < 10 {
+            pos -= 1;
+            base.add(pos).write(ASCII_ZERO + (value as u8));
+        } else {
+            let pair: usize = value * 2;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        from_utf8_unchecked(from_raw_parts(
+            base.add(pos).cast_const(),
+            USIZE_STACK_BUF_LEN - pos,
+        ))
     }
-    if value < 10 {
-        pos -= 1;
-        buf[pos] = ASCII_ZERO + (value as u8);
-    } else {
-        let pair: usize = value * 2;
-        pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
-    }
-    from_utf8(&buf[pos..]).unwrap_or_default()
 }
 
 /// Checks whether a valid RFC 1952 gzip frame's trailer `ISIZE` already exceeds `max_bytes`.
@@ -135,11 +288,12 @@ pub(crate) fn is_mime_excluded(
     excluded_prefixes: &[String],
     first_mask: &[u64; 4],
 ) -> bool {
-    let media: &str = match content_type.split_once(';') {
-        Some((head, _)) => head.trim_ascii(),
-        None => content_type.trim_ascii(),
+    let raw: &[u8] = content_type.as_bytes();
+    let head: &[u8] = match find_byte_simd(raw, BYTE_SEMICOLON) {
+        Some(pos) => &raw[..pos],
+        None => raw,
     };
-    let media_bytes: &[u8] = media.as_bytes();
+    let media_bytes: &[u8] = head.trim_ascii();
     let media_len: usize = media_bytes.len();
     if media_len == 0 {
         return false;
@@ -172,13 +326,29 @@ pub(crate) fn is_mime_excluded(
 /// - `bool` - `true` when `no-transform` is present.
 #[inline]
 pub(crate) fn has_no_transform(cache_control: &str) -> bool {
-    cache_control.split(',').any(|dir: &str| {
-        dir.trim_ascii()
-            .eq_ignore_ascii_case(CACHE_CONTROL_NO_TRANSFORM)
-    })
+    let raw: &[u8] = cache_control.as_bytes();
+    if raw.len() < NO_TRANSFORM_LEN {
+        return false;
+    }
+    let target: &[u8] = CACHE_CONTROL_NO_TRANSFORM.as_bytes();
+    let mut rest: &[u8] = raw;
+    loop {
+        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &[u8] = part.trim_ascii();
+        if trimmed.len() == NO_TRANSFORM_LEN && trimmed.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        if next_rest.is_empty() {
+            return false;
+        }
+        rest = next_rest;
+    }
 }
 
-/// Reports whether `haystack` contains lowercase ASCII `needle` ignoring ASCII case.
+/// Reports whether `haystack` contains lowercase ASCII `needle` ignoring ASCII case using 16-byte SIMD first-byte scanning.
 ///
 /// # Arguments
 ///
@@ -197,8 +367,53 @@ pub(crate) fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
     let first: u8 = needle[0];
     let limit: usize = haystack.len() - n_len;
     let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let vcase: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+        let vfirst: uint8x16_t = vdupq_n_u8(first);
+        while idx + 16 <= limit + 1 {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(vorrq_u8(chunk, vcase), vfirst);
+            if vmaxvq_u8(eq) != 0 {
+                let mut nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                while nibbles != 0 {
+                    let offset: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                    let pos: usize = idx + offset;
+                    if haystack[pos..pos + n_len].eq_ignore_ascii_case(needle) {
+                        return true;
+                    }
+                    nibbles &= !(0xFu64 << (offset << 2));
+                }
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let vcase: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+        let vfirst: __m128i = _mm_set1_epi8(first as i8);
+        while idx + 16 <= limit + 1 {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mut mask: i32 =
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(chunk, vcase), vfirst));
+            while mask != 0 {
+                let offset: usize = mask.trailing_zeros() as usize;
+                let pos: usize = idx + offset;
+                if haystack[pos..pos + n_len].eq_ignore_ascii_case(needle) {
+                    return true;
+                }
+                mask &= mask - 1;
+            }
+            idx += 16;
+        }
+    }
     while idx <= limit {
-        if haystack[idx].to_ascii_lowercase() == first
+        if (haystack[idx] | ASCII_CASE_BIT) == first
             && haystack[idx..idx + n_len].eq_ignore_ascii_case(needle)
         {
             return true;
@@ -230,23 +445,7 @@ pub(crate) fn negotiate_response_coding(
     enable_gzip: bool,
     enable_deflate: bool,
 ) -> Option<Compress> {
-    let req_headers: &RequestHeaders = request.get_headers();
-    let req_len: usize = req_headers.len();
-    if req_len == 0 {
-        return None;
-    }
-    let mut values_opt: Option<&VecDeque<String>> = None;
-    if req_len == 1 {
-        for (key, vals) in req_headers {
-            if key == ACCEPT_ENCODING {
-                values_opt = Some(vals);
-            }
-        }
-    } else {
-        values_opt = req_headers.get(ACCEPT_ENCODING);
-    }
-    let values: &VecDeque<String> = values_opt?;
-    let raw: &str = values.back()?.trim_ascii();
+    let raw: &str = find_request_header_back(request.get_headers(), ACCEPT_ENCODING)?.trim_ascii();
     match raw {
         AE_GZIP => return enable_gzip.then_some(Compress::Gzip),
         AE_BR => return enable_br.then_some(Compress::Br),
@@ -308,15 +507,37 @@ pub(crate) fn negotiate_response_coding(
 /// - `&mut Response` - Mutable HTTP response.
 #[inline]
 pub(crate) fn ensure_vary_accept_encoding(response: &mut Response) {
-    if let Some(slot) = response.get_headers().get(VARY) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let slot_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    if let Some(slot) = slot_opt {
         let already: bool = slot.iter().any(|v: &String| {
-            v.split(',').any(|tok: &str| {
-                let t: &str = tok.trim_ascii();
-                t == VARY_WILDCARD || t.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING)
-            })
+            let mut rest: &[u8] = v.as_bytes();
+            loop {
+                let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+                    Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                    None => (rest, &[]),
+                };
+                let t: &[u8] = part.trim_ascii();
+                if t == VARY_WILDCARD.as_bytes()
+                    || t.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING.as_bytes())
+                {
+                    return true;
+                }
+                if next_rest.is_empty() {
+                    return false;
+                }
+                rest = next_rest;
+            }
         });
         if !already {
-            response.add_header(VARY, VARY_ACCEPT_ENCODING);
+            slot.push_back(VARY_ACCEPT_ENCODING.to_owned());
         }
     } else {
         response.set_header(VARY, VARY_ACCEPT_ENCODING);

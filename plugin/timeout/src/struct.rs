@@ -56,6 +56,12 @@ pub struct TimeoutPlugin {
     pub(crate) config: TimeoutConfig,
     /// Normalized prefix timeout rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[(String, u64)]>,
+    /// 256-bit prefilter mask over byte 1 of every non-root prefix rule.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Whether a root `"/"` prefix rule is present.
+    pub(crate) has_root_prefix: bool,
+    /// Minimum byte length across all configured prefix rules (`usize::MAX` when empty).
+    pub(crate) min_prefix_len: usize,
     /// Lowercased inbound timeout header name.
     pub(crate) client_header_lower: String,
     /// Cached global default timeout budget in milliseconds.

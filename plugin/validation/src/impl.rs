@@ -820,27 +820,23 @@ impl<'a> JsonScanner<'a> {
         }
         *pos += 1;
         let start: usize = *pos;
-        let mut has_escape: bool = false;
-        while *pos < bytes.len() {
-            let b: u8 = bytes[*pos];
-            if b == b'"' {
-                let raw: &'a [u8] = &bytes[start..*pos];
-                *pos += 1;
-                let s: &'a str = from_utf8(raw).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
-                return Ok((s, false));
-            }
-            if b < 0x20 {
-                return Err(Self::syntax_err(MSG_INVALID_JSON));
-            }
-            if b == b'\\' {
-                has_escape = true;
-                break;
-            }
-            *pos += 1;
-        }
-        if !has_escape {
+        let stop: usize = scan_json_string_plain_simd(bytes, start);
+        if stop >= bytes.len() {
+            *pos = bytes.len();
             return Err(Self::syntax_err(MSG_INVALID_JSON));
         }
+        let b: u8 = bytes[stop];
+        if b == BYTE_QUOTE {
+            let raw: &'a [u8] = &bytes[start..stop];
+            *pos = stop + 1;
+            let s: &'a str = from_utf8(raw).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
+            return Ok((s, false));
+        }
+        if b < BYTE_SPACE {
+            *pos = stop;
+            return Err(Self::syntax_err(MSG_INVALID_JSON));
+        }
+        *pos = stop;
         scratch.clear();
         let prefix: &str =
             from_utf8(&bytes[start..*pos]).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
@@ -1364,12 +1360,55 @@ impl CompiledJsonBodySchema {
                 }
             }
         }
+        let prop_small: Box<[(Box<str>, usize)]> =
+            if schema.get_properties().len() <= SMALL_JSON_PROP_LIMIT {
+                schema
+                    .get_properties()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, prop): (usize, &JsonPropertyRule)| {
+                        (prop.get_name().as_str().into(), idx)
+                    })
+                    .collect::<Vec<(Box<str>, usize)>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         Self {
             schema,
             prop_index,
+            prop_small,
             required_mask,
             required_overflow,
         }
+    }
+
+    /// Resolves property index for `key_str` using linear scan on small schemas before hashing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Parsed JSON object property name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Index inside `schema.properties`, if declared.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn lookup_property(&self, key_str: &str) -> Option<usize> {
+        let Self {
+            prop_index,
+            prop_small,
+            ..
+        } = self;
+        if !prop_small.is_empty() {
+            for (name, idx) in prop_small.iter() {
+                if name.as_ref() == key_str {
+                    return Some(*idx);
+                }
+            }
+            return None;
+        }
+        prop_index.get(key_str).copied()
     }
 
     /// Validates raw HTTP request body bytes in a single zero-DOM pass.
@@ -1389,9 +1428,9 @@ impl CompiledJsonBodySchema {
     ) -> Result<(), ValidationFailure> {
         let Self {
             schema,
-            prop_index,
             required_mask,
             required_overflow,
+            ..
         } = self;
         if body.is_empty() {
             if schema.get_required_body() {
@@ -1452,7 +1491,7 @@ impl CompiledJsonBodySchema {
                             return Err(JsonScanner::syntax_err(MSG_INVALID_JSON));
                         }
                         scanner.pos += 1;
-                        if let Some(&prop_idx) = prop_index.get(key_str) {
+                        if let Some(prop_idx) = self.lookup_property(key_str) {
                             if prop_idx < 64 {
                                 seen_mask |= 1u64 << prop_idx;
                             } else if let Some(ov_pos) = required_overflow
@@ -1663,11 +1702,9 @@ impl CompiledRouteSchema {
             ..
         } = self;
         let bad_req: usize = HttpStatus::BadRequest.code();
+        let req_headers: &RequestHeaders = request.get_headers();
         for compiled in headers {
-            let value_opt: Option<&String> = request
-                .get_headers()
-                .get(&compiled.lookup_key)
-                .and_then(|vals: &VecDeque<String>| vals.front());
+            let value_opt: Option<&str> = find_req_header_front(req_headers, &compiled.lookup_key);
             match value_opt {
                 Some(val) => {
                     validate_param_value(&compiled.rule, ValidationErrorKind::Header, val)?;
@@ -1683,11 +1720,9 @@ impl CompiledRouteSchema {
                 None => {}
             }
         }
+        let req_querys: &RequestQuerys = request.get_querys();
         for compiled in query_params {
-            let value_opt: Option<&String> = request
-                .get_querys()
-                .get(&compiled.lookup_key)
-                .and_then(|vals: &VecDeque<String>| vals.front());
+            let value_opt: Option<&str> = find_req_query_front(req_querys, &compiled.lookup_key);
             match value_opt {
                 Some(val) => {
                     validate_param_value(&compiled.rule, ValidationErrorKind::Query, val)?;
@@ -1726,10 +1761,22 @@ impl ValidationPluginInner {
     pub(crate) fn match_route(&self, path: &str, method: &Method) -> Option<&CompiledRouteSchema> {
         let Self {
             exact_routes,
+            exact_small,
             prefix_routes,
             ..
         } = self;
-        if let Some(candidates) = exact_routes.get(path) {
+        if !exact_small.is_empty() {
+            for (route_path, candidates) in exact_small.iter() {
+                if route_path.as_ref() == path {
+                    for schema in candidates {
+                        if schema.matches_method(method) {
+                            return Some(schema);
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if let Some(candidates) = exact_routes.get(path) {
             for schema in candidates {
                 if schema.matches_method(method) {
                     return Some(schema);
@@ -1807,10 +1854,19 @@ impl ValidationPlugin {
         for path in config.get_bypass_paths() {
             let _: bool = bypass_paths.insert(normalize_route_path(path));
         }
+        let mut exact_small: Box<[(Box<str>, Vec<CompiledRouteSchema>)]> = Box::new([]);
+        if exact_routes.len() <= SMALL_ROUTE_LINEAR_LIMIT {
+            exact_small = exact_routes
+                .drain()
+                .map(|(k, v): (String, Vec<CompiledRouteSchema>)| (k.into_boxed_str(), v))
+                .collect::<Vec<(Box<str>, Vec<CompiledRouteSchema>)>>()
+                .into_boxed_slice();
+        }
         Self {
             inner: Arc::new(ValidationPluginInner {
                 config,
                 exact_routes,
+                exact_small,
                 prefix_routes,
                 bypass_paths,
                 metrics: ValidationMetrics::new(),

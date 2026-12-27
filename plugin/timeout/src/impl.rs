@@ -209,31 +209,22 @@ impl TimeoutPlugin {
     /// - `Option<u64>` - Parsed positive duration in milliseconds.
     #[inline]
     pub fn parse_timeout_header_ms(raw: &str) -> Option<u64> {
-        let raw_bytes: &[u8] = raw.as_bytes();
-        if !raw_bytes.is_empty()
-            && raw_bytes[0].is_ascii_digit()
-            && raw_bytes[raw_bytes.len() - 1].is_ascii_digit()
-        {
-            let mut acc: u64 = 0;
-            for &b in raw_bytes {
-                let digit: u8 = b.wrapping_sub(b'0');
-                if digit > 9 {
-                    return None;
-                }
-                acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
-            }
-            return if acc == 0 { None } else { Some(acc) };
-        }
-        let trimmed: &str = raw.trim();
-        if trimmed.is_empty() {
+        let bytes: &[u8] = raw.as_bytes().trim_ascii();
+        let len: usize = bytes.len();
+        if len == 0 {
             return None;
         }
-        let ms: u64 = if let Some(s) = trimmed.strip_suffix("ms") {
-            parse_ascii_u64(s.trim().as_bytes())?
-        } else if let Some(s) = trimmed.strip_suffix('s') {
-            parse_ascii_u64(s.trim().as_bytes())?.saturating_mul(1000)
+        let last: u8 = bytes[len - 1];
+        let ms: u64 = if last.is_ascii_digit() {
+            parse_ascii_u64(bytes)?
+        } else if last == BYTE_LOWER_S {
+            if len >= 2 && bytes[len - 2] == BYTE_LOWER_M {
+                parse_ascii_u64(bytes[..len - 2].trim_ascii())?
+            } else {
+                parse_ascii_u64(bytes[..len - 1].trim_ascii())?.saturating_mul(1000)
+            }
         } else {
-            parse_ascii_u64(trimmed.as_bytes())?
+            return None;
         };
         if ms == 0 { None } else { Some(ms) }
     }
@@ -282,6 +273,8 @@ impl TimeoutPlugin {
             .map(|r: &PrefixTimeout| (normalize_prefix(r.get_prefix()), r.get_timeout_ms()))
             .collect();
         prefix_rules.sort_by_key(|a: &(String, u64)| Reverse(a.0.len()));
+        let (prefix_first_mask, has_root_prefix, min_prefix_len): ([u64; 4], bool, usize) =
+            build_prefix_filter(&prefix_rules);
         let client_header_lower: String =
             config.get_client_header_name().trim().to_ascii_lowercase();
         let default_timeout_ms: u64 = config.get_default_timeout_ms();
@@ -291,6 +284,9 @@ impl TimeoutPlugin {
         Self {
             config,
             prefix_rules: prefix_rules.into_boxed_slice(),
+            prefix_first_mask,
+            has_root_prefix,
+            min_prefix_len,
             client_header_lower,
             default_timeout_ms,
             honor_client_header,
@@ -344,6 +340,9 @@ impl TimeoutPlugin {
     pub fn resolve_budget_ms(&self, request: &Request) -> u64 {
         let Self {
             prefix_rules,
+            prefix_first_mask,
+            has_root_prefix,
+            min_prefix_len,
             client_header_lower,
             default_timeout_ms,
             honor_client_header,
@@ -352,10 +351,18 @@ impl TimeoutPlugin {
         let mut base_ms: u64 = *default_timeout_ms;
         if !prefix_rules.is_empty() {
             let path: &str = request.get_path();
-            for (prefix, ms) in prefix_rules.iter() {
-                if path_matches_prefix(path, prefix) {
-                    base_ms = *ms;
-                    break;
+            let path_bytes: &[u8] = path.as_bytes();
+            let may_match: bool = *has_root_prefix
+                || (path_bytes.len() >= *min_prefix_len
+                    && (prefix_first_mask[(path_bytes[1] >> 6) as usize]
+                        & (1u64 << (path_bytes[1] & 63)))
+                        != 0);
+            if may_match {
+                for (prefix, ms) in prefix_rules.iter() {
+                    if path_matches_prefix(path, prefix) {
+                        base_ms = *ms;
+                        break;
+                    }
                 }
             }
         }
@@ -365,11 +372,10 @@ impl TimeoutPlugin {
         if *honor_client_header {
             let headers: &RequestHeaders = request.get_headers();
             if !headers.is_empty() {
-                let raw_opt: Option<&String> = if headers.len() == 1 && headers.capacity() <= 16 {
+                let raw_opt: Option<&String> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
                     headers
                         .iter()
-                        .next()
-                        .filter(|(k, _): &(&String, &VecDeque<String>)| {
+                        .find(|(k, _): &(&String, &VecDeque<String>)| {
                             k.as_str() == client_header_lower.as_str()
                         })
                         .and_then(|(_, vals): (&String, &VecDeque<String>)| vals.back())
@@ -394,13 +400,14 @@ impl TimeoutPlugin {
     ///
     /// - `&mut Context` - Incoming request context.
     /// - `RequestDeadline` - Computed request deadline.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn put_deadline(ctx: &mut Context, deadline: RequestDeadline) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if !attrs.is_empty() {
-            if attrs.len() <= 2 && attrs.capacity() <= 16 {
+            if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
                 for (k, slot) in attrs.iter_mut() {
-                    if k == ATTR_REQUEST_DEADLINE_MAP_KEY {
+                    if k.as_str() == ATTR_REQUEST_DEADLINE_MAP_KEY {
                         if let Some(any_mut) = Arc::get_mut(slot)
                             && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
                         {
@@ -462,10 +469,21 @@ impl TimeoutPlugin {
                     .as_secs()
                     .saturating_mul(1_000)
                     .saturating_add(u64::from(rem_dur.subsec_millis()));
-                let mut buf: [u8; 20] = [0u8; 20];
+                let mut buf: MaybeUninit<[u8; U64_STACK_BUF_LEN]> = MaybeUninit::uninit();
                 let rem_str: &str = format_u64_decimal_stack(rem_ms, &mut buf);
                 let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-                if let Some(vals) = headers.get_mut(HEADER_TIMEOUT_REMAINING_MS)
+                let vals_opt: Option<&mut VecDeque<String>> =
+                    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                        headers
+                            .iter_mut()
+                            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                                k.as_str() == HEADER_TIMEOUT_REMAINING_MS
+                            })
+                            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+                    } else {
+                        headers.get_mut(HEADER_TIMEOUT_REMAINING_MS)
+                    };
+                if let Some(vals) = vals_opt
                     && let Some(existing) = vals.back_mut()
                 {
                     existing.clear();

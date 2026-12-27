@@ -701,3 +701,101 @@ fn test_rate_limit_indexed_exempt_paths() {
     ctx.get_mut_request().set_path("/api".to_owned());
     assert!(!plugin.is_path_exempt(&ctx));
 }
+
+#[test]
+fn test_wave14_branch_coverage() {
+    assert_eq!(find_comma_simd(b"0123456789abcdef0123456789abcdef"), None);
+    assert_eq!(
+        find_comma_simd(b"0123456789abcdef,0123456789abcdef"),
+        Some(16)
+    );
+    assert_eq!(find_comma_simd(b"short-no-comma"), None);
+    assert!(!has_ascii_uppercase_simd(
+        b"0123456789abcdef0123456789abcdef"
+    ));
+    assert!(has_ascii_uppercase_simd(
+        b"0123456789abcdefZ0123456789abcdef"
+    ));
+    let empty_req: Request = Request::default();
+    assert_eq!(get_request_header_back_ref(&empty_req, "x-api-key"), None);
+    let mut large_req: Request = Request::default();
+    for i in 0..20usize {
+        large_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(get_request_header_back_ref(&large_req, "x-api-key"), None);
+    large_req
+        .get_mut_headers()
+        .insert("x-api-key".to_owned(), VecDeque::from(["k1".to_owned()]));
+    assert_eq!(
+        get_request_header_back_ref(&large_req, "X-Api-Key"),
+        Some("k1")
+    );
+    assert_eq!(find_forwarded_ip_ref(large_req.get_headers()), None);
+    large_req.get_mut_headers().insert(
+        X_REAL_IP.to_owned(),
+        VecDeque::from(["198.51.100.7".to_owned()]),
+    );
+    assert_eq!(
+        find_forwarded_ip_ref(large_req.get_headers()),
+        Some("198.51.100.7")
+    );
+    large_req.get_mut_headers().insert(
+        X_FORWARDED_FOR.to_owned(),
+        VecDeque::from(["203.0.113.9, 10.0.0.1".to_owned()]),
+    );
+    assert_eq!(
+        find_forwarded_ip_ref(large_req.get_headers()),
+        Some("203.0.113.9")
+    );
+    large_req.get_mut_headers().insert(
+        X_FORWARDED_FOR.to_owned(),
+        VecDeque::from(["203.0.113.10".to_owned()]),
+    );
+    assert_eq!(
+        find_forwarded_ip_ref(large_req.get_headers()),
+        Some("203.0.113.10")
+    );
+    let mut small_req: Request = Request::default();
+    small_req
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(find_forwarded_ip_ref(small_req.get_headers()), None);
+    let policy: RateLimitPolicy = RateLimitPolicy::new(10, 60_000).with_include_headers(true);
+    let dec: RateLimitDecision = RateLimitDecision {
+        allowed: true,
+        limit: 10,
+        remaining: 9,
+        reset_after_secs: 60,
+        retry_after_secs: 0,
+    };
+    let mut resp_other: Response = Response::default();
+    resp_other
+        .set_header("x-a", "1")
+        .set_header("x-b", "2")
+        .set_header("x-c", "3");
+    apply_rate_limit_response(&policy, 10, "10", &dec, &mut resp_other);
+    let mut resp_empty_dq: Response = Response::default();
+    resp_empty_dq
+        .get_mut_headers()
+        .insert(HEADER_RATE_LIMIT_LIMIT.to_owned(), VecDeque::new());
+    resp_empty_dq
+        .get_mut_headers()
+        .insert(HEADER_RATE_LIMIT_REMAINING.to_owned(), VecDeque::new());
+    resp_empty_dq
+        .get_mut_headers()
+        .insert(HEADER_RATE_LIMIT_RESET.to_owned(), VecDeque::new());
+    apply_rate_limit_response(&policy, 10, "10", &dec, &mut resp_empty_dq);
+    let mut resp_large: Response = Response::default();
+    for i in 0..20usize {
+        resp_large.set_header(format!("x-r-{i}"), "1");
+    }
+    apply_rate_limit_response(&policy, 10, "10", &dec, &mut resp_large);
+    let mut large_ctx: Context = Context::default();
+    for i in 0..20usize {
+        large_ctx.set_attribute(format!("a-{i}"), i);
+    }
+    stash_rate_limit_rejected(&mut large_ctx);
+    assert!(take_rate_limit_staged(&mut large_ctx).is_some());
+}

@@ -16,14 +16,29 @@ pub(crate) const HEADER_VALUE_TRUE: &str = "true";
 /// Separator used when joining multiple CORS header tokens.
 pub(crate) const COMMA_SPACE: &str = ", ";
 
-/// URL scheme separator used when extracting an origin host.
-pub(crate) const ORIGIN_SCHEME_SEP: &str = "://";
-
 /// Stack buffer capacity for zero-allocation ASCII lowercasing of incoming origins.
 pub(crate) const ORIGIN_LOWER_STACK_CAP: usize = 128;
 
 /// Maximum exact-origin allowlist size scanned linearly without hashing on [`CompiledCors`].
 pub(crate) const CORS_SMALL_EXACT_LIMIT: usize = 8;
+
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack buffer capacity for zero-allocation mirrored `Access-Control-Request-Headers` values.
+pub(crate) const MIRROR_HEADERS_STACK_CAP: usize = 256;
+
+/// ASCII colon byte `':'`.
+pub(crate) const BYTE_COLON: u8 = b':';
+
+/// ASCII forward-slash byte `'/'`.
+pub(crate) const BYTE_SLASH: u8 = b'/';
+
+/// ASCII left bracket byte `'['` for IPv6 origin hosts.
+pub(crate) const BYTE_LBRACKET: u8 = b'[';
+
+/// ASCII right bracket byte `']'` for IPv6 origin hosts.
+pub(crate) const BYTE_RBRACKET: u8 = b']';
 
 /// Static HTTP/1.1 preflight `204 No Content` status line and `Access-Control-Allow-Origin: ` prefix.
 pub(crate) const PREFLIGHT_WIRE_STATUS_ORIGIN: &[u8] =

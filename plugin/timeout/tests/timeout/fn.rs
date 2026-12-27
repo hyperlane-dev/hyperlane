@@ -101,7 +101,7 @@ fn test_timeout_helpers_formatting_deadline_and_attrs() {
         TimeoutPlugin::parse_timeout_header_ms("18446744073709551616"),
         None
     );
-    let mut buf: [u8; 20] = [0u8; 20];
+    let mut buf: MaybeUninit<[u8; U64_STACK_BUF_LEN]> = MaybeUninit::uninit();
     assert_eq!(format_u64_decimal_stack(0, &mut buf), "0");
     assert_eq!(format_u64_decimal_stack(7, &mut buf), "7");
     assert_eq!(format_u64_decimal_stack(42, &mut buf), "42");
@@ -347,4 +347,85 @@ async fn test_timeout_hooks_uninitialized_and_initialized() {
     );
     drop(stream);
     drop(client);
+}
+
+#[test]
+fn test_wave14_branch_coverage() {
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("s"), None);
+    assert_eq!(
+        TimeoutPlugin::parse_timeout_header_ms("123456789012345678a0"),
+        None
+    );
+    assert_eq!(
+        TimeoutPlugin::parse_timeout_header_ms("18446744073709551615"),
+        Some(u64::MAX)
+    );
+    let root_plugin: TimeoutPlugin = TimeoutPlugin::new(
+        TimeoutConfig::default()
+            .with_default_timeout_ms(5_000)
+            .with_prefix_timeout("/long-prefix", 2_000)
+            .with_prefix_timeout("/", 3_000)
+            .with_expose_remaining_header(true),
+    );
+    let mut req_root: Request = Request::default();
+    req_root.set_path("/x".to_owned());
+    assert_eq!(root_plugin.resolve_budget_ms(&req_root), 3_000);
+    let short_plugin: TimeoutPlugin = TimeoutPlugin::new(
+        TimeoutConfig::default()
+            .with_default_timeout_ms(5_000)
+            .with_prefix_timeout("/api", 1_000)
+            .with_expose_remaining_header(true),
+    );
+    let mut req_short: Request = Request::default();
+    req_short.set_path("/".to_owned());
+    assert_eq!(short_plugin.resolve_budget_ms(&req_short), 5_000);
+    let mut req_large_hdrs: Request = Request::default();
+    req_large_hdrs.set_path("/other".to_owned());
+    for i in 0..20usize {
+        req_large_hdrs
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    req_large_hdrs.get_mut_headers().insert(
+        DEFAULT_TIMEOUT_HEADER.to_owned(),
+        VecDeque::from(["500ms".to_owned()]),
+    );
+    assert_eq!(short_plugin.resolve_budget_ms(&req_large_hdrs), 500);
+    let mut large_ctx: Context = Context::default();
+    for i in 0..20usize {
+        large_ctx.set_attribute(format!("k_{i}"), i);
+    }
+    let d1: RequestDeadline = RequestDeadline::from_instant(Instant::now(), 5_000);
+    let d2: RequestDeadline = RequestDeadline::from_instant(Instant::now(), 8_000);
+    TimeoutPlugin::put_deadline(&mut large_ctx, d1);
+    TimeoutPlugin::put_deadline(&mut large_ctx, d2);
+    assert_eq!(find_deadline_ref(&large_ctx), Some(d2));
+    let shared_large: ArcAnySendSync = Arc::clone(
+        large_ctx
+            .get_attributes()
+            .get(ATTR_REQUEST_DEADLINE_MAP_KEY)
+            .unwrap(),
+    );
+    TimeoutPlugin::put_deadline(&mut large_ctx, d1);
+    drop(shared_large);
+    large_ctx
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_DEADLINE_MAP_KEY.to_owned(), Arc::new(1u8));
+    TimeoutPlugin::put_deadline(&mut large_ctx, d2);
+    assert_eq!(find_deadline_ref(&large_ctx), Some(d2));
+    for i in 0..20usize {
+        large_ctx
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "1");
+    }
+    large_ctx
+        .get_mut_response()
+        .set_header(HEADER_TIMEOUT_REMAINING_MS, "999");
+    short_plugin.apply_response_hook(&mut large_ctx);
+    assert!(
+        large_ctx
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_some()
+    );
 }

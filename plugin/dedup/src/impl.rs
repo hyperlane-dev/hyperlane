@@ -481,6 +481,8 @@ impl DedupEngine {
             .map(|prefix: &String| normalize_prefix(prefix))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let (bypass_prefix_mask, has_root_bypass_prefix): ([u64; 4], bool) =
+            build_bypass_prefix_mask(&bypass_prefixes);
         let has_path_bypasses: bool = bypass_path_set.is_some()
             || !bypass_paths_small.is_empty()
             || !bypass_prefixes.is_empty();
@@ -495,6 +497,8 @@ impl DedupEngine {
                 bypass_path_set,
                 bypass_paths_small,
                 bypass_prefixes,
+                bypass_prefix_mask,
+                has_root_bypass_prefix,
                 has_path_bypasses,
                 shards,
                 metrics: DedupMetrics::default(),
@@ -550,10 +554,21 @@ impl DedupEngine {
         {
             return true;
         }
-        inner
-            .bypass_prefixes
-            .iter()
-            .any(|prefix: &String| path_matches_prefix(path, prefix))
+        if !inner.bypass_prefixes.is_empty() {
+            let p_bytes: &[u8] = path.as_bytes();
+            let may_match: bool = inner.has_root_bypass_prefix
+                || (p_bytes.len() >= 2
+                    && (inner.bypass_prefix_mask[(p_bytes[1] >> 6) as usize]
+                        & (1u64 << (p_bytes[1] & 63)))
+                        != 0);
+            if may_match {
+                return inner
+                    .bypass_prefixes
+                    .iter()
+                    .any(|prefix: &String| path_matches_prefix(path, prefix));
+            }
+        }
+        false
     }
 
     /// Reports whether `request` is eligible for singleflight coalescing without allocating a key.
@@ -573,10 +588,7 @@ impl DedupEngine {
         }
         let Self { inner } = self;
         let config: &DedupConfig = &inner.config;
-        if config.get_bypass_authenticated()
-            && !request.get_headers().is_empty()
-            && (request.has_header(AUTHORIZATION) || request.has_header(COOKIE))
-        {
+        if config.get_bypass_authenticated() && has_auth_or_cookie_header(request.get_headers()) {
             return true;
         }
         self.is_path_bypassed(request.get_path().as_str())
@@ -688,11 +700,12 @@ impl DedupEngine {
                 }
             }
         }
+        let req_headers: &RequestHeaders = request.get_headers();
         for header_name in inner.vary_headers_lower.iter() {
             key.push(KEY_DELIM);
             key.push_str(header_name);
             key.push(KEY_KV_SEP);
-            if let Some(values) = request.get_headers().get(header_name.as_str()) {
+            if let Some(values) = find_request_header_values(req_headers, header_name.as_str()) {
                 for (v_idx, val) in values.iter().enumerate() {
                     if v_idx > 0 {
                         key.push(VALUE_JOIN_SEP);

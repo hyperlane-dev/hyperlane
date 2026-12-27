@@ -742,6 +742,26 @@ impl CompiledRbac {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let role_small: Box<[(Box<str>, CompiledRoleBits)]> =
+            if role_map.len() <= SMALL_ROLE_LINEAR_LIMIT {
+                role_map
+                    .iter()
+                    .map(|(name, bits): (&String, &CompiledRoleBits)| (name.as_str().into(), *bits))
+                    .collect::<Vec<(Box<str>, CompiledRoleBits)>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
+        let has_exact_routes: bool = !exact_routes.is_empty();
+        let prefix_strs: Vec<&str> = prefix_list
+            .iter()
+            .map(|p: &CompiledRoutePolicy| p.prefix.as_str())
+            .collect();
+        let (prefix_first_mask, has_root_prefix_route): ([u64; 4], bool) =
+            build_prefix_mask(&prefix_strs);
+        let exempt_strs: Vec<&str> = exempt_prefixes.iter().map(String::as_str).collect();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_prefix_mask(&exempt_strs);
         let roles_header_lower: String = config.get_roles_header().trim().to_ascii_lowercase();
         let tenant_header_lower: String = config.get_tenant_header().trim().to_ascii_lowercase();
         let wire_401: Box<[u8]> = build_error_wire(HttpStatus::Unauthorized, RBAC_401_BODY);
@@ -750,10 +770,16 @@ impl CompiledRbac {
             build_error_wire(HttpStatus::Forbidden, RBAC_403_EXPLICIT_BODY);
         Ok(Self {
             role_map,
+            role_small,
             perm_ids,
             exact_routes,
+            has_exact_routes,
             prefix_routes: prefix_list.into_boxed_slice(),
+            prefix_first_mask,
+            has_root_prefix_route,
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             mode: config.get_mode(),
             default_policy: config.get_default_policy(),
             roles_header_lower,
@@ -763,6 +789,34 @@ impl CompiledRbac {
             wire_403_explicit,
             metrics: RbacMetrics::new(),
         })
+    }
+
+    /// Looks up compiled role bits using the flat linear table when small, falling back to `role_map`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Trimmed caller role name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<CompiledRoleBits>` - Effective transitive allow/deny bitsets when registered.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn lookup_role(&self, role: &str) -> Option<CompiledRoleBits> {
+        let Self {
+            role_map,
+            role_small,
+            ..
+        } = self;
+        if !role_small.is_empty() {
+            for (name, bits) in role_small.iter() {
+                if name.as_ref() == role {
+                    return Some(*bits);
+                }
+            }
+            return None;
+        }
+        role_map.get(role).copied()
     }
 
     /// Finds the highest-specificity [`CompiledRoutePolicy`] matching `path` and `method_bit`.
@@ -779,19 +833,27 @@ impl CompiledRbac {
     fn match_policy(&self, path: &str, method_bit: u16) -> Option<&CompiledRoutePolicy> {
         let Self {
             exact_routes,
+            has_exact_routes,
             prefix_routes,
+            prefix_first_mask,
+            has_root_prefix_route,
             ..
         } = self;
-        if let Some(bucket) = exact_routes.get(path) {
+        if *has_exact_routes && let Some(bucket) = exact_routes.get(path) {
             for policy in bucket.iter() {
                 if (policy.method_mask & method_bit) != 0 {
                     return Some(policy);
                 }
             }
         }
-        prefix_routes.iter().find(|policy: &&CompiledRoutePolicy| {
-            (policy.method_mask & method_bit) != 0 && path_matches_prefix(path, &policy.prefix)
-        })
+        if !prefix_routes.is_empty()
+            && prefix_mask_may_match(path, prefix_first_mask, *has_root_prefix_route)
+        {
+            return prefix_routes.iter().find(|policy: &&CompiledRoutePolicy| {
+                (policy.method_mask & method_bit) != 0 && path_matches_prefix(path, &policy.prefix)
+            });
+        }
+        None
     }
 
     /// Extracts effective `(allow, deny, role_count)` from context subject or CSV header with zero allocations.
@@ -806,14 +868,12 @@ impl CompiledRbac {
     #[inline]
     fn extract_caller_bits(&self, ctx: &Context) -> (PermissionSet, PermissionSet, usize) {
         let Self {
-            role_map,
-            roles_header_lower,
-            ..
+            roles_header_lower, ..
         } = self;
         let mut allow: PermissionSet = PermissionSet::empty();
         let mut deny: PermissionSet = PermissionSet::empty();
         let mut role_count: usize = 0;
-        if let Some(subject_arc) = ctx.get_attributes().get(ATTR_RBAC_SUBJECT_MAP_KEY)
+        if let Some(subject_arc) = find_attr_ref(ctx.get_attributes(), ATTR_RBAC_SUBJECT_MAP_KEY)
             && let Some(subject) = subject_arc.downcast_ref::<RbacSubject>()
         {
             for raw_role in subject.get_roles() {
@@ -822,7 +882,7 @@ impl CompiledRbac {
                     continue;
                 }
                 role_count += 1;
-                if let Some(bits) = role_map.get(role) {
+                if let Some(bits) = self.lookup_role(role) {
                     let _: bool = allow.union_in_place(bits.allow);
                     let _: bool = deny.union_in_place(bits.deny);
                 }
@@ -832,18 +892,32 @@ impl CompiledRbac {
         if let Some(raw_csv) = request_header_trimmed(ctx.get_request(), roles_header_lower) {
             let bytes: &[u8] = raw_csv.as_bytes();
             let len: usize = bytes.len();
+            if len == 0 {
+                return (allow, deny, 0);
+            }
+            let first_comma: usize = find_comma_simd(bytes);
+            if first_comma == len {
+                if let Some(bits) = self.lookup_role(raw_csv) {
+                    return (bits.allow, bits.deny, 1);
+                }
+                return (allow, deny, 1);
+            }
             let mut pos: usize = 0;
-            while pos < len {
-                let end: usize = pos + find_comma_simd(&bytes[pos..]);
+            let mut end: usize = first_comma;
+            loop {
                 let role: &str = raw_csv[pos..end].trim_ascii();
                 if !role.is_empty() {
                     role_count += 1;
-                    if let Some(bits) = role_map.get(role) {
+                    if let Some(bits) = self.lookup_role(role) {
                         let _: bool = allow.union_in_place(bits.allow);
                         let _: bool = deny.union_in_place(bits.deny);
                     }
                 }
-                pos = if end < len { end + 1 } else { len };
+                if end >= len {
+                    break;
+                }
+                pos = end + 1;
+                end = pos + find_comma_simd(&bytes[pos..]);
             }
         }
         (allow, deny, role_count)
@@ -862,6 +936,8 @@ impl CompiledRbac {
     pub(crate) fn evaluate(&self, ctx: &mut Context) -> RbacDecision {
         let Self {
             exempt_prefixes,
+            exempt_first_mask,
+            has_root_exempt,
             default_policy,
             tenant_header_lower,
             metrics,
@@ -870,9 +946,11 @@ impl CompiledRbac {
         let decision: RbacDecision = {
             let req: &Request = ctx.get_request();
             let path: &str = req.get_path();
-            if exempt_prefixes
-                .iter()
-                .any(|prefix: &String| path_matches_prefix(path, prefix))
+            if !exempt_prefixes.is_empty()
+                && prefix_mask_may_match(path, exempt_first_mask, *has_root_exempt)
+                && exempt_prefixes
+                    .iter()
+                    .any(|prefix: &String| path_matches_prefix(path, prefix))
             {
                 RbacDecision::Bypassed
             } else {

@@ -89,7 +89,7 @@ fn test_compression_request_decompress_and_response_negotiation() {
 
 #[test]
 fn test_compression_helpers_negotiation_matrix_and_edge_cases() {
-    let mut num_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
+    let mut num_buf: MaybeUninit<[u8; USIZE_STACK_BUF_LEN]> = MaybeUninit::uninit();
     assert_eq!(format_usize_stack(0, &mut num_buf), "0");
     assert_eq!(format_usize_stack(9, &mut num_buf), "9");
     assert_eq!(format_usize_stack(42, &mut num_buf), "42");
@@ -112,14 +112,31 @@ fn test_compression_helpers_negotiation_matrix_and_edge_cases() {
     let skip_list: Vec<String> = vec!["image/".to_owned()];
     let skip_mask: [u64; 4] = build_mime_first_byte_mask(&skip_list);
     assert!(is_mime_excluded("image/jpeg; q=1", &skip_list, &skip_mask));
+    assert!(is_mime_excluded(
+        "image/vnd.long-type-name; charset=binary",
+        &skip_list,
+        &skip_mask
+    ));
     assert!(!is_mime_excluded("img", &skip_list, &skip_mask));
     assert!(!is_mime_excluded("text/plain", &skip_list, &skip_mask));
     assert!(!is_mime_excluded("", &skip_list, &skip_mask));
     assert!(has_no_transform("public, NO-TRANSFORM"));
+    assert!(has_no_transform(
+        "public, max-age=3600, no-transform, private"
+    ));
+    assert!(!has_no_transform("public"));
     assert!(!has_no_transform("public, max-age=60"));
     assert!(!contains_ascii_icase(b"abc", b""));
     assert!(!contains_ascii_icase(b"ab", b"abcd"));
     assert!(contains_ascii_icase(b"x-GZip-y", b"gzip"));
+    assert!(contains_ascii_icase(
+        b"br, deflate, zstd, GZip, identity",
+        b"gzip"
+    ));
+    assert!(!contains_ascii_icase(
+        b"br, deflate, zstd, get-something, identity",
+        b"gzip"
+    ));
     assert!(!contains_ascii_icase(b"get-br", b"gzip"));
     assert!(!contains_ascii_icase(b"deflate", b"gzip"));
     let empty_req: Request = Request::default();
@@ -518,4 +535,112 @@ fn test_compression_single_and_multi_header_fast_paths() {
     put_req_header(ctx_no_skip.get_mut_request(), ACCEPT_ENCODING, "gzip");
     ctx_no_skip.get_mut_response().set_header("x-other", "1");
     assert!(no_skip_plugin.apply_response_compression(&mut ctx_no_skip));
+}
+
+#[test]
+fn test_wave14_branch_coverage() {
+    let mut small_other: Context = Context::default();
+    small_other.set_attribute("other_key", 1u8);
+    assert!(take_compression_reject(&mut small_other).is_none());
+    let mut ctx_slot: Context = Context::default();
+    stash_compression_reject(&mut ctx_slot, HttpStatus::UnsupportedMediaType);
+    stash_compression_reject(&mut ctx_slot, HttpStatus::PayloadTooLarge);
+    assert_eq!(
+        take_compression_reject(&mut ctx_slot),
+        Some(HttpStatus::PayloadTooLarge)
+    );
+    assert!(take_compression_reject(&mut ctx_slot).is_none());
+    let shared_slot: ArcAnySendSync = Arc::clone(
+        ctx_slot
+            .get_attributes()
+            .get(ATTR_COMPRESSION_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_compression_reject(&mut ctx_slot).is_none());
+    stash_compression_reject(&mut ctx_slot, HttpStatus::UnsupportedMediaType);
+    drop(shared_slot);
+    assert_eq!(
+        take_compression_reject(&mut ctx_slot),
+        Some(HttpStatus::UnsupportedMediaType)
+    );
+    ctx_slot
+        .get_mut_attributes()
+        .insert(ATTR_COMPRESSION_REJECT_MAP_KEY.to_owned(), Arc::new(1u8));
+    stash_compression_reject(&mut ctx_slot, HttpStatus::PayloadTooLarge);
+    assert_eq!(
+        take_compression_reject(&mut ctx_slot),
+        Some(HttpStatus::PayloadTooLarge)
+    );
+    let mut large_ctx: Context = Context::default();
+    for i in 0..20usize {
+        large_ctx.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(take_compression_reject(&mut large_ctx).is_none());
+    stash_compression_reject(&mut large_ctx, HttpStatus::PayloadTooLarge);
+    assert_eq!(
+        take_compression_reject(&mut large_ctx),
+        Some(HttpStatus::PayloadTooLarge)
+    );
+    let mut large_req: Request = Request::default();
+    for i in 0..20usize {
+        put_req_header(&mut large_req, &format!("x-h-{i}"), "1");
+    }
+    assert!(find_request_header_back(large_req.get_headers(), ACCEPT_ENCODING).is_none());
+    put_req_header(&mut large_req, ACCEPT_ENCODING, "gzip");
+    assert_eq!(
+        find_request_header_back(large_req.get_headers(), ACCEPT_ENCODING),
+        Some("gzip")
+    );
+    let mut large_vary_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_vary_resp.set_header(format!("x-r-{i}"), "1");
+    }
+    large_vary_resp.set_header(VARY, "Origin, User-Agent");
+    ensure_vary_accept_encoding(&mut large_vary_resp);
+    assert_eq!(
+        large_vary_resp.get_headers().get(VARY).map(VecDeque::len),
+        Some(2)
+    );
+    let plugin: CompressionPlugin =
+        CompressionPlugin::new(CompressionConfig::default().with_min_body_bytes(4));
+    let make_large_resp_ctx: fn() -> Context = || -> Context {
+        let mut c: Context = Context::default();
+        put_req_header(c.get_mut_request(), ACCEPT_ENCODING, "gzip");
+        let r: &mut Response = c.get_mut_response();
+        r.set_status_code(200).set_body(b"hello world");
+        for i in 0..20usize {
+            r.set_header(format!("x-lr-{i}"), "1");
+        }
+        c
+    };
+    let mut c_ce: Context = make_large_resp_ctx();
+    c_ce.get_mut_response().set_header(CONTENT_ENCODING, "br");
+    assert!(!plugin.apply_response_compression(&mut c_ce));
+    let mut c_cc: Context = make_large_resp_ctx();
+    c_cc.get_mut_response()
+        .set_header(CACHE_CONTROL, "no-transform");
+    assert!(!plugin.apply_response_compression(&mut c_cc));
+    let mut c_cc_ok: Context = make_large_resp_ctx();
+    c_cc_ok
+        .get_mut_response()
+        .set_header(CACHE_CONTROL, "public");
+    assert!(plugin.apply_response_compression(&mut c_cc_ok));
+    let mut c_ct_skip: Context = make_large_resp_ctx();
+    c_ct_skip
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "image/png");
+    assert!(!plugin.apply_response_compression(&mut c_ct_skip));
+    let mut c_ct_ok: Context = make_large_resp_ctx();
+    c_ct_ok
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "text/plain");
+    assert!(plugin.apply_response_compression(&mut c_ct_ok));
+    let mut no_skip_cfg: CompressionConfig = CompressionConfig::default().with_min_body_bytes(4);
+    no_skip_cfg.set_skip_mime_prefixes(Vec::new());
+    let no_skip_plugin: CompressionPlugin = CompressionPlugin::new(no_skip_cfg);
+    let mut c_no_skip: Context = make_large_resp_ctx();
+    c_no_skip
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "image/png");
+    assert!(no_skip_plugin.apply_response_compression(&mut c_no_skip));
 }

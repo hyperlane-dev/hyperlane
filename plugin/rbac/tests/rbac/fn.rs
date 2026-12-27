@@ -692,3 +692,56 @@ async fn end_to_end_wire_hook_uninitialized_and_enforced() {
     control.shutdown().await;
     control.wait().await;
 }
+
+#[test]
+fn test_wave14_branch_coverage() {
+    assert_eq!(nth_path_segment("/", 0), None);
+    let mut cfg: RbacConfig = RbacConfig::default()
+        .with_route(RoutePolicy::prefix("/api").require_permission("p0"))
+        .with_exempt_prefix("/health");
+    for i in 0..10usize {
+        cfg = cfg.with_role(RoleDefinition::new(format!("role_{i}")).allow(format!("p{i}")));
+    }
+    let plugin: RbacPlugin = RbacPlugin::compile(cfg).unwrap();
+    let mut ctx_short: Context = make_ctx(Method::Get, "/", &[], &[]);
+    assert_eq!(plugin.evaluate(&mut ctx_short), RbacDecision::Bypassed);
+    let mut ctx_miss_exempt: Context = make_ctx(Method::Get, "/home", &[], &[]);
+    assert_eq!(
+        plugin.evaluate(&mut ctx_miss_exempt),
+        RbacDecision::Bypassed
+    );
+    let mut ctx_empty_roles: Context = make_ctx(Method::Get, "/api/x", &[("x-roles", "   ")], &[]);
+    assert_eq!(
+        plugin.evaluate(&mut ctx_empty_roles),
+        RbacDecision::DeniedUnauthenticated
+    );
+    let mut ctx_large: Context = make_ctx(Method::Get, "/api/x", &[("x-roles", "role_0")], &[]);
+    for i in 0..20usize {
+        ctx_large
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+        ctx_large
+            .get_mut_request()
+            .get_mut_querys()
+            .insert(format!("q-{i}"), VecDeque::from(["1".to_owned()]));
+        ctx_large.set_attribute(format!("a-{i}"), i);
+    }
+    assert_eq!(plugin.evaluate(&mut ctx_large), RbacDecision::Allowed);
+    assert_eq!(
+        request_query_back(ctx_large.get_request(), "q-5"),
+        Some("1")
+    );
+    assert_eq!(request_query_back(ctx_large.get_request(), "missing"), None);
+    let ctx_small_q: Context = make_ctx(Method::Get, "/api/x", &[], &[("other", "1")]);
+    assert_eq!(request_query_back(ctx_small_q.get_request(), "k"), None);
+    store_rbac_reject(&mut ctx_large, REJECT_CODE_FORBIDDEN);
+    assert_eq!(
+        take_rbac_reject(&mut ctx_large),
+        Some(REJECT_CODE_FORBIDDEN)
+    );
+    assert!(find_attr_ref(ctx_large.get_attributes(), ATTR_RBAC_SUBJECT_MAP_KEY).is_none());
+    let mut ctx_subj: Context = make_ctx(Method::Get, "/api/x", &[], &[]);
+    RbacPlugin::attach_subject(&mut ctx_subj, RbacSubject::new(["role_0"]));
+    assert_eq!(plugin.evaluate(&mut ctx_subj), RbacDecision::Allowed);
+}

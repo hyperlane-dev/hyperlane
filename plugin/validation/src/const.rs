@@ -252,3 +252,24 @@ pub(crate) const KIND_BODY: &str = "body";
 
 /// Canonical label for [`crate::ValidationErrorKind::JsonSyntax`].
 pub(crate) const KIND_JSON_SYNTAX: &str = "json_syntax";
+
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum JSON object property count stored in a flat cache-friendly linear slice.
+pub(crate) const SMALL_JSON_PROP_LIMIT: usize = 8;
+
+/// Maximum exact route count stored in a flat linear slice avoiding hashing.
+pub(crate) const SMALL_ROUTE_LINEAR_LIMIT: usize = 8;
+
+/// ASCII `@` byte separating email local and domain parts.
+pub(crate) const BYTE_AT: u8 = b'@';
+
+/// ASCII double-quote byte `"` delimiting JSON strings.
+pub(crate) const BYTE_QUOTE: u8 = b'"';
+
+/// ASCII backslash byte `\` introducing JSON escape sequences.
+pub(crate) const BYTE_BACKSLASH: u8 = b'\\';
+
+/// ASCII space threshold (`0x20`) below which bytes are illegal unescaped JSON control chars.
+pub(crate) const BYTE_SPACE: u8 = 0x20;

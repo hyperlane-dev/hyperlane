@@ -43,6 +43,9 @@ pub(crate) const BYPASS_HASH_THRESHOLD: usize = 4;
 /// Maximum query parameter count sorted on the stack before falling back to heap `Vec`.
 pub(crate) const DEDUP_QUERY_STACK_SORT_CAP: usize = 8;
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Internal [`hyperlane::Context`] attribute key storing the active [`crate::DedupLeaderGuard`].
 pub(crate) const ATTR_DEDUP_LEADER_GUARD: &str = "hyperlane.dedup.leader_guard";
 

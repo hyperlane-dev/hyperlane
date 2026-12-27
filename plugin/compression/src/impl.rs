@@ -191,10 +191,7 @@ impl CompressionPlugin {
             return Ok(false);
         }
         let codec: Compress = {
-            let Some(raw) = request
-                .get_headers()
-                .get(CONTENT_ENCODING)
-                .and_then(|vals: &VecDeque<String>| vals.back())
+            let Some(raw) = find_request_header_back(request.get_headers(), CONTENT_ENCODING)
             else {
                 return Ok(false);
             };
@@ -227,7 +224,7 @@ impl CompressionPlugin {
         let new_len: usize = owned.len();
         request.set_body(owned);
         let _: Option<VecDeque<String>> = request.get_mut_headers().remove(CONTENT_ENCODING);
-        let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
+        let mut len_buf: MaybeUninit<[u8; USIZE_STACK_BUF_LEN]> = MaybeUninit::uninit();
         let len_str: &str = format_usize_stack(new_len, &mut len_buf);
         if let Some(existing) = request.get_mut_headers().get_mut(CONTENT_LENGTH) {
             if let Some(slot) = existing.front_mut() {
@@ -279,43 +276,51 @@ impl CompressionPlugin {
             return false;
         }
         let resp_headers: &ResponseHeaders = response.get_headers();
-        let resp_header_count: usize = resp_headers.len();
         let mut has_vary: bool = false;
-        if resp_header_count == 1 {
-            for (key, vals) in resp_headers {
-                if key == CONTENT_ENCODING
-                    || (key == CACHE_CONTROL
-                        && vals.back().is_some_and(|cc: &String| has_no_transform(cc)))
-                    || (key == CONTENT_TYPE
+        if !resp_headers.is_empty() {
+            if resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                for (key, vals) in resp_headers {
+                    if key.as_str() == CONTENT_ENCODING {
+                        return false;
+                    }
+                    if key.as_str() == CACHE_CONTROL
+                        && vals.back().is_some_and(|cc: &String| has_no_transform(cc))
+                    {
+                        return false;
+                    }
+                    if key.as_str() == CONTENT_TYPE
                         && !skip_mime_lower.is_empty()
                         && vals.back().is_some_and(|ct: &String| {
                             is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
-                        }))
+                        })
+                    {
+                        return false;
+                    }
+                    if key.as_str() == VARY {
+                        has_vary = true;
+                    }
+                }
+            } else {
+                if resp_headers.contains_key(CONTENT_ENCODING) {
+                    return false;
+                }
+                if let Some(cc) = resp_headers
+                    .get(CACHE_CONTROL)
+                    .and_then(|vals: &VecDeque<String>| vals.back())
+                    && has_no_transform(cc)
                 {
                     return false;
                 }
-                has_vary = key == VARY;
+                if !skip_mime_lower.is_empty()
+                    && let Some(ct) = resp_headers
+                        .get(CONTENT_TYPE)
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
+                {
+                    return false;
+                }
+                has_vary = resp_headers.contains_key(VARY);
             }
-        } else if resp_header_count > 1 {
-            if resp_headers.contains_key(CONTENT_ENCODING) {
-                return false;
-            }
-            if let Some(cc) = resp_headers
-                .get(CACHE_CONTROL)
-                .and_then(|vals: &VecDeque<String>| vals.back())
-                && has_no_transform(cc)
-            {
-                return false;
-            }
-            if !skip_mime_lower.is_empty()
-                && let Some(ct) = resp_headers
-                    .get(CONTENT_TYPE)
-                    .and_then(|vals: &VecDeque<String>| vals.back())
-                && is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
-            {
-                return false;
-            }
-            has_vary = resp_headers.contains_key(VARY);
         }
         let Some(coding) = negotiate_response_coding(
             ctx.get_request(),
@@ -377,10 +382,7 @@ impl ServerHook for CompressionRequestHook {
         match plugin.decompress_request(ctx.get_mut_request()) {
             Ok(_) => Some(Status::Continue),
             Err(status) => {
-                ctx.get_mut_attributes().insert(
-                    ATTR_COMPRESSION_REJECT_MAP_KEY.to_owned(),
-                    compression_reject_token(status),
-                );
+                stash_compression_reject(ctx, status);
                 None
             }
         }
@@ -402,12 +404,7 @@ impl ServerHook for CompressionRequestHook {
         let Some(plugin) = CompressionPlugin::get() else {
             return Status::Continue;
         };
-        if !ctx.get_attributes().is_empty()
-            && let Some(raw) = ctx
-                .get_mut_attributes()
-                .remove(ATTR_COMPRESSION_REJECT_MAP_KEY)
-            && let Some(status) = raw.downcast_ref::<HttpStatus>().copied()
-        {
+        if let Some(status) = take_compression_reject(ctx) {
             let CompressionPlugin {
                 unsupported_wire,
                 limit_wire,

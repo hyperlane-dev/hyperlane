@@ -66,6 +66,9 @@ pub(crate) const WAF_METRIC_STRIPES: usize = 32;
 /// Maximum number of inline exempt paths scanned linearly before hash lookup.
 pub(crate) const EXEMPT_HASH_THRESHOLD: usize = 4;
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Built-in SQL injection signatures `(rule_id, pattern)`.
 pub(crate) const BUILTIN_SQLI_RULES: [(&str, &str); 11] = [
     ("sqli-union-select", "union select"),

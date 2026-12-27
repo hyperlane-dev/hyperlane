@@ -62,6 +62,14 @@ pub struct CompressionPlugin {
     pub(crate) limit_wire: Vec<u8>,
 }
 
+/// Keep-alive reusable attribute slot staging a synchronous `413`/`415` rejection across `try_handle_sync -> handle`.
+pub(crate) struct CompressionRejectSlot {
+    /// Whether a synchronous rejection is pending async wire flush.
+    pub(crate) pending: bool,
+    /// Staged rejection status (`413` or `415`).
+    pub(crate) status: HttpStatus,
+}
+
 /// Opt-in request middleware performing bounded decompression of compressed request bodies.
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-104)]

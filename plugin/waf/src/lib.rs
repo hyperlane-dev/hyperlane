@@ -38,7 +38,7 @@ use std::arch::{
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
     sync::{
         Arc, OnceLock,

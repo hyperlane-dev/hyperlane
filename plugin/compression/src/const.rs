@@ -95,5 +95,20 @@ pub(crate) const USIZE_STACK_BUF_LEN: usize = 20;
 /// ASCII digit zero byte (`0`).
 pub(crate) const ASCII_ZERO: u8 = b'0';
 
+/// ASCII semicolon byte (`;`) separating media type from MIME parameters.
+pub(crate) const BYTE_SEMICOLON: u8 = b';';
+
+/// ASCII comma byte (`,`) separating header directive tokens.
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// ASCII lowercase bit (`0x20`) folding uppercase letters into lowercase.
+pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
+
+/// Byte length of the `"no-transform"` `Cache-Control` directive.
+pub(crate) const NO_TRANSFORM_LEN: usize = CACHE_CONTROL_NO_TRANSFORM.len();
+
+/// Maximum hash map bucket capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Two-digit ASCII decimal lookup table for branch-light integer formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
