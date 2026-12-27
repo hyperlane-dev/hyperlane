@@ -636,47 +636,78 @@ impl AuditPlugin {
         let timestamp_ms: u64 = epoch_unix_ms
             .wrapping_add(since_epoch.as_secs().wrapping_mul(MILLIS_PER_SECOND))
             .wrapping_add(u64::from(since_epoch.subsec_millis()));
-        let attrs_len: usize = ctx.get_attributes().len();
+        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+        let attrs_len: usize = attrs.len();
         let mut latency_us: u64 = 0;
         let mut actor_ref: &str = ANONYMOUS_ACTOR;
         let mut action_ref: &str = EMPTY_STR;
         if attrs_len > 0 {
-            let mut found_start: bool = false;
-            if let Some(started) = ctx
-                .get_attributes()
-                .get(ATTR_AUDIT_START_MAP_KEY)
-                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
-            {
-                found_start = true;
-                let elapsed: Duration = now.saturating_duration_since(*started);
-                latency_us = elapsed
-                    .as_secs()
-                    .wrapping_mul(MICROS_PER_SECOND)
-                    .wrapping_add(u64::from(elapsed.subsec_micros()));
-            }
-            if !(attrs_len == 1 && found_start) {
-                if let Some(actor) = ctx
-                    .get_attributes()
-                    .get(ATTR_AUDIT_ACTOR_MAP_KEY)
-                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
-                {
-                    actor_ref = actor.as_str();
+            if attrs.capacity() <= 7 {
+                for (k, v) in attrs.iter() {
+                    if k == ATTR_AUDIT_START_MAP_KEY {
+                        if let Some(started) = v.downcast_ref::<Instant>() {
+                            let elapsed: Duration = now.saturating_duration_since(*started);
+                            latency_us = elapsed
+                                .as_secs()
+                                .wrapping_mul(MICROS_PER_SECOND)
+                                .wrapping_add(u64::from(elapsed.subsec_micros()));
+                        }
+                    } else if k == ATTR_AUDIT_ACTOR_MAP_KEY {
+                        if let Some(actor) = v.downcast_ref::<String>() {
+                            actor_ref = actor.as_str();
+                        }
+                    } else if k == ATTR_AUDIT_ACTION_MAP_KEY
+                        && let Some(action) = v.downcast_ref::<String>()
+                    {
+                        action_ref = action.as_str();
+                    }
                 }
-                if let Some(action) = ctx
-                    .get_attributes()
-                    .get(ATTR_AUDIT_ACTION_MAP_KEY)
-                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+            } else {
+                let mut found_start: bool = false;
+                if let Some(started) = attrs
+                    .get(ATTR_AUDIT_START_MAP_KEY)
+                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
                 {
-                    action_ref = action.as_str();
+                    found_start = true;
+                    let elapsed: Duration = now.saturating_duration_since(*started);
+                    latency_us = elapsed
+                        .as_secs()
+                        .wrapping_mul(MICROS_PER_SECOND)
+                        .wrapping_add(u64::from(elapsed.subsec_micros()));
+                }
+                if !(attrs_len == 1 && found_start) {
+                    if let Some(actor) = attrs
+                        .get(ATTR_AUDIT_ACTOR_MAP_KEY)
+                        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+                    {
+                        actor_ref = actor.as_str();
+                    }
+                    if let Some(action) = attrs
+                        .get(ATTR_AUDIT_ACTION_MAP_KEY)
+                        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+                    {
+                        action_ref = action.as_str();
+                    }
                 }
             }
         }
-        let req_headers_empty: bool = request.get_headers().is_empty();
+        let req_headers: &RequestHeaders = request.get_headers();
+        let req_headers_empty: bool = req_headers.is_empty();
         let request_id_ref: &str = if req_headers_empty || request_id_header_lower.is_empty() {
             EMPTY_STR
+        } else if req_headers.capacity() <= 7 {
+            let mut found: &str = EMPTY_STR;
+            for (k, vals) in req_headers.iter() {
+                if k.as_str() == request_id_header_lower.as_str() {
+                    if let Some(v) = vals.back() {
+                        found = v.as_str();
+                    }
+                    break;
+                }
+            }
+            found
         } else {
-            request
-                .get_headers()
+            req_headers
                 .get(request_id_header_lower.as_str())
                 .and_then(|vals: &VecDeque<String>| vals.back())
                 .map(String::as_str)
@@ -818,26 +849,42 @@ impl AuditPlugin {
         record
     }
 
-    /// Stores the audit start timestamp in `ctx`, reusing any unique existing `Arc` slot in place.
+    /// Stores the audit start timestamp in `ctx`, reusing any unique existing `Arc` slot and bypassing SipHash on small maps.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Incoming request context.
     /// - `Instant` - Request start timestamp.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn put_audit_start(ctx: &mut Context, started: Instant) {
-        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_AUDIT_START_MAP_KEY) {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<Instant>()
-            {
-                *existing = started;
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if !attrs.is_empty() {
+            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+                let mut found: Option<&mut ArcAnySendSync> = None;
+                for (k, v) in attrs.iter_mut() {
+                    if k == ATTR_AUDIT_START_MAP_KEY {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                found
+            } else {
+                attrs.get_mut(ATTR_AUDIT_START_MAP_KEY)
+            };
+            if let Some(slot) = slot_opt {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<Instant>()
+                {
+                    *existing = started;
+                    return;
+                }
+                *slot = Arc::new(started);
                 return;
             }
-            *slot = Arc::new(started);
-            return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTR_AUDIT_START_MAP_KEY.to_owned(), Arc::new(started));
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_AUDIT_START_MAP_KEY.to_owned(), Arc::new(started));
     }
 
     /// Builds, hash-chains, and moves an [`AuditRecord`] directly to the sink without cloning.

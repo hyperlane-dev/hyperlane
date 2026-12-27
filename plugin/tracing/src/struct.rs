@@ -95,8 +95,12 @@ pub(crate) struct PreparedTraceStart {
     pub(crate) parent_bytes: Option<[u8; 16]>,
     /// W3C sampled flag.
     pub(crate) sampled: bool,
-    /// Optional incoming `X-Request-Id` header value.
-    pub(crate) incoming_req_id: Option<String>,
+    /// Stack scratch buffer holding short incoming `X-Request-Id` values (`<= 128` bytes) without heap allocation.
+    pub(crate) req_id_stack: [MaybeUninit<u8>; REQ_ID_STACK_CAP],
+    /// Active length inside `req_id_stack` (`0` when absent or stored in `req_id_overflow`).
+    pub(crate) req_id_stack_len: usize,
+    /// Heap fallback for unusually long incoming `X-Request-Id` values (`> 128` bytes).
+    pub(crate) req_id_overflow: Option<String>,
     /// Optional incoming `tracestate` header value.
     pub(crate) tracestate: Option<String>,
 }

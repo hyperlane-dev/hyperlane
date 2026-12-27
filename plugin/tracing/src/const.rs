@@ -105,3 +105,6 @@ pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 
 /// SplitMix64 second mixing multiplier.
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
+
+/// Stack buffer capacity in bytes for zero-allocation incoming `X-Request-Id` capture.
+pub(crate) const REQ_ID_STACK_CAP: usize = 128;

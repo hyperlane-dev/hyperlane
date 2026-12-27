@@ -233,4 +233,34 @@ fn test_env_parser_errors_escaping_interpolation_and_config_branches() {
     let global_ref: &EnvPlugin = EnvPlugin::init(file_loader);
     assert_eq!(global_ref.get_str("FILE_KEY"), Some("file_val"));
     assert!(EnvPlugin::get().is_some());
+
+    assert!(is_valid_key("A0123456789abcdef"));
+    assert!(is_valid_key("A0123456789abcdef01234"));
+    assert!(is_valid_key("A0123456789abcdef0123456789abcdef"));
+    assert!(!is_valid_key("A0123456789abcdef0123-"));
+    assert_eq!(find_byte_simd(b"0123456789abcdef", b'z'), None);
+    assert_eq!(find_byte_simd(b"0123456789abcdef0123", b'z'), None);
+    assert_eq!(find_byte_simd(b"0123456789abcdef0123z", b'z'), Some(20));
+    assert_eq!(
+        find_byte_simd(b"0123456789abcdef0123456789abcdef", b'z'),
+        None
+    );
+    assert_eq!(find_two_bytes_simd(b"0123456789abcdef", b'"', b'\\'), None);
+    assert_eq!(
+        find_two_bytes_simd(b"0123456789abcdef0123", b'"', b'\\'),
+        None
+    );
+    assert_eq!(
+        find_two_bytes_simd(b"0123456789abcdef0123\"", b'"', b'\\'),
+        Some(20)
+    );
+    assert_eq!(
+        find_two_bytes_simd(b"0123456789abcdef0123456789abcdef", b'"', b'\\'),
+        None
+    );
+    let long_doc: String = format!(
+        "LONG_KEY_0123456789ABC=\"{}\"\nUNTERM_LONG=\"0123456789abcdef0123456789\n",
+        "v".repeat(40)
+    );
+    assert!(EnvPlugin::from_dotenv_str(&long_doc).is_err());
 }

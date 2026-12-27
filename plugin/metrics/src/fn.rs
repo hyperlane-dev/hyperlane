@@ -10,9 +10,22 @@ use super::*;
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    req.get_headers()
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= 7 {
+        for (k, v) in headers.iter() {
+            if k == lower_key {
+                return v.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
@@ -234,7 +247,7 @@ pub(crate) fn push_f64_nl(value: f64, out: &mut String) {
     let _: fmt::Result = writeln!(out, "{value}");
 }
 
-/// Compares two byte slices in constant time for optional bearer token authentication.
+/// Compares two byte slices in constant time using 16-byte overlapping-tail SIMD XOR accumulation.
 ///
 /// # Arguments
 ///
@@ -244,16 +257,59 @@ pub(crate) fn push_f64_nl(value: f64, out: &mut String) {
 /// # Returns
 ///
 /// - `bool` - `true` iff both slices match identically.
-#[inline]
+#[inline(never)]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    let len: usize = a.len();
+    if len != b.len() {
         return false;
     }
     let mut diff: u8 = 0;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let mut acc: uint8x16_t = unsafe { veorq_u8(vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr())) };
+        i = 16;
+        while i + 16 <= len {
+            let x: uint8x16_t =
+                unsafe { veorq_u8(vld1q_u8(a.as_ptr().add(i)), vld1q_u8(b.as_ptr().add(i))) };
+            acc = unsafe { vorrq_u8(acc, x) };
+            i += 16;
+        }
+        if i < len {
+            let tail: usize = len - 16;
+            let x: uint8x16_t = unsafe {
+                veorq_u8(
+                    vld1q_u8(a.as_ptr().add(tail)),
+                    vld1q_u8(b.as_ptr().add(tail)),
+                )
+            };
+            acc = unsafe { vorrq_u8(acc, x) };
+        }
+        return black_box(unsafe { vmaxvq_u8(acc) }) == 0;
     }
-    diff == 0
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let mut acc: __m128i = unsafe { _mm_setzero_si128() };
+        while i + 16 <= len {
+            let va: __m128i = unsafe { _mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>()) };
+            let vb: __m128i = unsafe { _mm_loadu_si128(b.as_ptr().add(i).cast::<__m128i>()) };
+            acc = unsafe { _mm_or_si128(acc, _mm_xor_si128(va, vb)) };
+            i += 16;
+        }
+        if i < len {
+            let tail: usize = len - 16;
+            let va: __m128i = unsafe { _mm_loadu_si128(a.as_ptr().add(tail).cast::<__m128i>()) };
+            let vb: __m128i = unsafe { _mm_loadu_si128(b.as_ptr().add(tail).cast::<__m128i>()) };
+            acc = unsafe { _mm_or_si128(acc, _mm_xor_si128(va, vb)) };
+        }
+        let eq_mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) };
+        return black_box(eq_mask) == 0xFFFF;
+    }
+    while i < len {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    black_box(diff) == 0
 }
 
 /// Checks optional `Authorization: Bearer <token>` header against `expected_token`.
@@ -316,34 +372,47 @@ pub(crate) fn worker_metrics_shard_index() -> usize {
     })
 }
 
-/// Stores the request entry `Instant` in `ctx`, reusing any unique existing `Arc` slot in place.
+/// Stores the request entry `Instant` in `ctx`, reusing any unique existing `Arc` slot and bypassing SipHash on small maps.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Incoming request context.
 /// - `Instant` - Request start timestamp.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_METRICS_STARTED_AT_MAP_KEY)
-    {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<Instant>()
-        {
-            *existing = started;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if !attrs.is_empty() {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+            let mut found: Option<&mut ArcAnySendSync> = None;
+            for (k, v) in attrs.iter_mut() {
+                if k == ATTR_METRICS_STARTED_AT_MAP_KEY {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            attrs.get_mut(ATTR_METRICS_STARTED_AT_MAP_KEY)
+        };
+        if let Some(slot) = slot_opt {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<Instant>()
+            {
+                *existing = started;
+                return;
+            }
+            *slot = Arc::new(started);
             return;
         }
-        *slot = Arc::new(started);
-        return;
     }
-    ctx.get_mut_attributes().insert(
+    let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_METRICS_STARTED_AT_MAP_KEY.to_owned(),
         Arc::new(started),
     );
 }
 
-/// Reads the request entry `Instant` from `ctx` without key formatting or allocation.
+/// Reads the request entry `Instant` from `ctx` without key formatting, bypassing SipHash on small maps.
 ///
 /// # Arguments
 ///
@@ -352,9 +421,22 @@ pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
 /// # Returns
 ///
 /// - `Option<Instant>` - Stored request start timestamp, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn get_metrics_started_at(ctx: &Context) -> Option<Instant> {
-    ctx.get_attributes()
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= 7 {
+        for (k, v) in attrs.iter() {
+            if k == ATTR_METRICS_STARTED_AT_MAP_KEY {
+                return v.downcast_ref::<Instant>().copied();
+            }
+        }
+        return None;
+    }
+    attrs
         .get(ATTR_METRICS_STARTED_AT_MAP_KEY)
         .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
         .copied()

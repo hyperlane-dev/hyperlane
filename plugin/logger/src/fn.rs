@@ -168,12 +168,12 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
         let v_tab: uint8x16_t = unsafe { vdupq_n_u8(b'\t') };
         let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
-        while i + 16 <= len {
+        loop {
             let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
             let ctrl: uint8x16_t =
                 unsafe { vbicq_u8(vcltq_u8(chunk, v_sp), vceqq_u8(chunk, v_tab)) };
@@ -187,17 +187,23 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
                 };
                 return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
             }
+            if i + 16 >= len {
+                return None;
+            }
             i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
         let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
         let v_tab: __m128i = unsafe { _mm_set1_epi8(b'\t' as i8) };
         let v_del: __m128i = unsafe { _mm_set1_epi8(0x7F) };
-        while i + 16 <= len {
+        loop {
             let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
             let ctrl: __m128i = unsafe {
                 _mm_andnot_si128(
@@ -210,7 +216,13 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
             if mask != 0 {
                 return Some(i + (mask.trailing_zeros() as usize));
             }
+            if i + 16 >= len {
+                return None;
+            }
             i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
         }
     }
     while i < len {
@@ -237,13 +249,13 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
         let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
         let v_q: uint8x16_t = unsafe { vdupq_n_u8(ASCII_QUOTE) };
         let v_bs: uint8x16_t = unsafe { vdupq_n_u8(ASCII_BACKSLASH) };
-        while i + 16 <= len {
+        loop {
             let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
             let hit: uint8x16_t = unsafe {
                 vorrq_u8(
@@ -260,18 +272,24 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
                 };
                 return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
             }
+            if i + 16 >= len {
+                return None;
+            }
             i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
         let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
         let v_del: __m128i = unsafe { _mm_set1_epi8(0x7F) };
         let v_q: __m128i = unsafe { _mm_set1_epi8(ASCII_QUOTE as i8) };
         let v_bs: __m128i = unsafe { _mm_set1_epi8(ASCII_BACKSLASH as i8) };
-        while i + 16 <= len {
+        loop {
             let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
             let hit: __m128i = unsafe {
                 _mm_or_si128(
@@ -286,7 +304,13 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
             if mask != 0 {
                 return Some(i + (mask.trailing_zeros() as usize));
             }
+            if i + 16 >= len {
+                return None;
+            }
             i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
         }
     }
     while i < len {
@@ -297,6 +321,36 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Reads the request arrival `Instant` from `ctx`, bypassing SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<Instant>` - Arrival timestamp, if recorded.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_logger_started_at(ctx: &Context) -> Option<Instant> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= 7 {
+        for (k, v) in attrs.iter() {
+            if k == ATTRIBUTE_STARTED_AT_MAP_KEY {
+                return v.downcast_ref::<Instant>().copied();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTRIBUTE_STARTED_AT_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+        .copied()
 }
 
 /// Appends sanitized plain-text characters from `input` starting at known unsafe byte index `start`.

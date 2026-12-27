@@ -343,3 +343,97 @@ async fn test_audit_hooks_uninitialized_and_initialized_lifecycle() {
     drop(client);
     drop(listener);
 }
+
+#[test]
+fn test_audit_large_attr_and_header_maps_and_edge_branches() {
+    let audit: AuditPlugin = AuditPlugin::new(AuditConfig::default().with_mutations_only(false));
+    let mut ctx_large: Context = Context::default();
+    ctx_large
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/large".to_owned());
+    for i in 0..8usize {
+        ctx_large.set_attribute(format!("extra_{i}"), i);
+        ctx_large
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-extra-{i}"), VecDeque::from([format!("val-{i}")]));
+    }
+    ctx_large.get_mut_request().get_mut_headers().insert(
+        "x-request-id".to_owned(),
+        VecDeque::from(["req-large-1".to_owned()]),
+    );
+    AuditPlugin::put_audit_start(&mut ctx_large, Instant::now());
+    AuditPlugin::put_audit_start(&mut ctx_large, Instant::now());
+    AuditPlugin::set_audit_actor(&mut ctx_large, "actor-large");
+    AuditPlugin::set_audit_action(&mut ctx_large, "action-large");
+    let rec_large: AuditRecord = audit.record_context(&ctx_large);
+    assert_eq!(rec_large.get_actor(), "actor-large");
+    assert_eq!(rec_large.get_action(), "action-large");
+    assert_eq!(rec_large.get_request_id(), "req-large-1");
+
+    let mut ctx_large_only_start: Context = Context::default();
+    ctx_large_only_start
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/only-start".to_owned());
+    ctx_large_only_start.get_mut_attributes().reserve(32);
+    AuditPlugin::put_audit_start(&mut ctx_large_only_start, Instant::now());
+    let rec_only: AuditRecord = audit.record_context(&ctx_large_only_start);
+    assert_eq!(rec_only.get_actor(), "anonymous");
+    assert_eq!(rec_only.get_action(), "");
+
+    let mut ctx_large_no_actor: Context = Context::default();
+    ctx_large_no_actor
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/no-actor".to_owned());
+    for i in 0..9usize {
+        ctx_large_no_actor.set_attribute(format!("k_{i}"), i);
+    }
+    let rec_no: AuditRecord = audit.record_context(&ctx_large_no_actor);
+    assert_eq!(rec_no.get_actor(), "anonymous");
+
+    let mut ctx_large_one_other: Context = Context::default();
+    ctx_large_one_other
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/one-other".to_owned());
+    ctx_large_one_other.get_mut_attributes().reserve(32);
+    ctx_large_one_other.set_attribute("only_unrelated", 1usize);
+    let rec_one_other: AuditRecord = audit.record_context(&ctx_large_one_other);
+    assert_eq!(rec_one_other.get_actor(), "anonymous");
+
+    let mut ctx_small_bad_types: Context = Context::default();
+    ctx_small_bad_types
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/bad-types".to_owned());
+    ctx_small_bad_types
+        .get_mut_attributes()
+        .insert(ATTR_AUDIT_START_MAP_KEY.to_owned(), Arc::new(1usize));
+    ctx_small_bad_types
+        .get_mut_attributes()
+        .insert(ATTR_AUDIT_ACTOR_MAP_KEY.to_owned(), Arc::new(2usize));
+    ctx_small_bad_types
+        .get_mut_attributes()
+        .insert(ATTR_AUDIT_ACTION_MAP_KEY.to_owned(), Arc::new(3usize));
+    ctx_small_bad_types
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-request-id".to_owned(), VecDeque::new());
+    let rec_bad: AuditRecord = audit.record_context(&ctx_small_bad_types);
+    assert_eq!(rec_bad.get_actor(), "anonymous");
+    assert_eq!(rec_bad.get_request_id(), "");
+    AuditPlugin::put_audit_start(&mut ctx_small_bad_types, Instant::now());
+
+    let mut ctx_small_miss: Context = Context::default();
+    ctx_small_miss.set_attribute("unrelated", 1usize);
+    ctx_small_miss
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
+    AuditPlugin::put_audit_start(&mut ctx_small_miss, Instant::now());
+    let rec_miss: AuditRecord = audit.record_context(&ctx_small_miss);
+    assert_eq!(rec_miss.get_request_id(), "");
+}

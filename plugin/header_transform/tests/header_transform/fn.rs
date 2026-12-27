@@ -874,3 +874,153 @@ fn test_plugin_lifecycle_and_hooks() {
         assert!(long_resp_out.get_transformed());
     });
 }
+
+#[test]
+fn test_simd_tail_and_large_header_map_actions() {
+    assert!(is_valid_header_name_simd("X-Exactly-16-Chr"));
+    assert!(is_valid_header_name_simd("X-Twenty-Byte-Header"));
+    assert!(is_valid_header_name_simd(
+        "X-ThirtyTwo-Byte-Header-Name-012"
+    ));
+    assert!(!is_valid_header_name_simd("X-Twenty-Byte-Heade "));
+    assert!(is_valid_header_value_simd(b"0123456789abcdef"));
+    assert!(is_valid_header_value_simd(b"0123456789abcdef0123"));
+    assert!(is_valid_header_value_simd(
+        b"0123456789abcdef0123456789abcdef"
+    ));
+    assert!(!is_valid_header_value_simd(b"0123456789abcdef012\r"));
+
+    let cfg: HeaderTransformConfig = HeaderTransformConfig::default()
+        .with_rule(HeaderTransformRule::request(HeaderAction::Set {
+            name: "X-Target".to_owned(),
+            value: "v2".to_owned(),
+        }))
+        .with_rule(HeaderTransformRule::request(HeaderAction::Add {
+            name: "X-Add-Req".to_owned(),
+            value: "a2".to_owned(),
+        }))
+        .with_rule(HeaderTransformRule::request(HeaderAction::SetIfMissing {
+            name: "X-Miss-Req".to_owned(),
+            value: "m1".to_owned(),
+        }))
+        .with_rule(HeaderTransformRule::response(HeaderAction::Set {
+            name: "X-Resp-Set".to_owned(),
+            value: "rs2".to_owned(),
+        }))
+        .with_rule(HeaderTransformRule::response(HeaderAction::Add {
+            name: "X-Resp-Add".to_owned(),
+            value: "ra2".to_owned(),
+        }))
+        .with_rule(HeaderTransformRule::response(HeaderAction::SetIfMissing {
+            name: "X-Resp-Miss".to_owned(),
+            value: "rm1".to_owned(),
+        }));
+    let engine: HeaderTransformEngine = HeaderTransformEngine::compile(cfg).unwrap();
+
+    let mut ctx_large: Context = make_ctx(Method::Get, "/large", 200);
+    for i in 0..8usize {
+        put_req_header(&mut ctx_large, &format!("x-extra-{i}"), &["v"]);
+        ctx_large
+            .get_mut_response()
+            .set_header(format!("X-Extra-{i}"), "v");
+    }
+    ctx_large
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-target".to_owned(), VecDeque::new());
+    put_req_header(&mut ctx_large, "x-add-req", &["a1"]);
+    put_req_header(&mut ctx_large, "x-miss-req", &["existing"]);
+    ctx_large.get_mut_response().set_header("x-resp-add", "ra1");
+    ctx_large
+        .get_mut_response()
+        .set_header("X-Resp-Miss", "existing");
+    assert!(engine.apply_request(&mut ctx_large).get_transformed());
+    assert!(engine.apply_response(&mut ctx_large).get_transformed());
+
+    let mut ctx_large_miss: Context = make_ctx(Method::Get, "/large-miss", 200);
+    for i in 0..8usize {
+        put_req_header(&mut ctx_large_miss, &format!("x-other-{i}"), &["v"]);
+        ctx_large_miss
+            .get_mut_response()
+            .set_header(format!("X-Other-{i}"), "v");
+    }
+    ctx_large_miss
+        .get_mut_response()
+        .set_header("x-RESP-add", "ra-ci");
+    ctx_large_miss
+        .get_mut_response()
+        .set_header("x-RESP-miss", "rm-ci");
+    assert!(engine.apply_request(&mut ctx_large_miss).get_transformed());
+    assert!(engine.apply_response(&mut ctx_large_miss).get_transformed());
+
+    let mut ctx_large_wire: Context = make_ctx(Method::Get, "/large-wire", 200);
+    for i in 0..8usize {
+        ctx_large_wire
+            .get_mut_response()
+            .set_header(format!("X-Other-{i}"), "v");
+    }
+    ctx_large_wire
+        .get_mut_response()
+        .set_header("X-Resp-Add", "ra-wire");
+    ctx_large_wire
+        .get_mut_response()
+        .set_header("x-resp-miss", "rm-lower");
+    assert!(engine.apply_response(&mut ctx_large_wire).get_transformed());
+
+    let mut ctx_large_none: Context = make_ctx(Method::Get, "/large-none", 200);
+    for i in 0..8usize {
+        ctx_large_none
+            .get_mut_response()
+            .set_header(format!("X-Other-{i}"), "v");
+    }
+    assert!(engine.apply_response(&mut ctx_large_none).get_transformed());
+
+    let mut ctx_small_empty_deq: Context = make_ctx(Method::Get, "/small-empty", 200);
+    ctx_small_empty_deq
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-target".to_owned(), VecDeque::from(["v1".to_owned()]));
+    assert!(
+        engine
+            .apply_request(&mut ctx_small_empty_deq)
+            .get_transformed()
+    );
+
+    let mut ctx_empty_both: Context = make_ctx(Method::Get, "/empty-both", 200);
+    assert!(engine.apply_request(&mut ctx_empty_both).get_transformed());
+    assert!(engine.apply_response(&mut ctx_empty_both).get_transformed());
+
+    let mut ctx_small_hits: Context = make_ctx(Method::Get, "/small-hits", 200);
+    put_req_header(&mut ctx_small_hits, "x-add-req", &["a0"]);
+    put_req_header(&mut ctx_small_hits, "x-miss-req", &["m0"]);
+    ctx_small_hits
+        .get_mut_response()
+        .set_header("X-Resp-Add", "ra0");
+    ctx_small_hits
+        .get_mut_response()
+        .set_header("X-Resp-Miss", "rm0");
+    assert!(engine.apply_request(&mut ctx_small_hits).get_transformed());
+    assert!(engine.apply_response(&mut ctx_small_hits).get_transformed());
+
+    let mut ctx_small_resp_miss: Context = make_ctx(Method::Get, "/small-resp-miss", 200);
+    put_req_header(&mut ctx_small_resp_miss, "x-unrelated", &["u"]);
+    ctx_small_resp_miss
+        .get_mut_response()
+        .set_header("X-Unrelated", "u");
+    assert!(
+        engine
+            .apply_request(&mut ctx_small_resp_miss)
+            .get_transformed()
+    );
+    assert!(
+        engine
+            .apply_response(&mut ctx_small_resp_miss)
+            .get_transformed()
+    );
+
+    let mut empty_map: RequestHeaders = RequestHeaders::default();
+    assert!(!has_matching_header_key(
+        &empty_map, "x-miss", "X-Miss", true
+    ));
+    assert!(find_matching_header_mut(&mut empty_map, "x-add", "X-Add", true).is_none());
+}

@@ -79,7 +79,17 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
             acc = unsafe { vorrq_u8(acc, x) };
             i += 16;
         }
-        diff |= unsafe { vmaxvq_u8(acc) };
+        if i < len {
+            let tail: usize = len - 16;
+            let x: uint8x16_t = unsafe {
+                veorq_u8(
+                    vld1q_u8(a.as_ptr().add(tail)),
+                    vld1q_u8(b.as_ptr().add(tail)),
+                )
+            };
+            acc = unsafe { vorrq_u8(acc, x) };
+        }
+        return black_box(unsafe { vmaxvq_u8(acc) }) == 0;
     }
     #[cfg(target_arch = "x86_64")]
     if len >= 16 {
@@ -90,8 +100,14 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
             acc = unsafe { _mm_or_si128(acc, _mm_xor_si128(va, vb)) };
             i += 16;
         }
+        if i < len {
+            let tail: usize = len - 16;
+            let va: __m128i = unsafe { _mm_loadu_si128(a.as_ptr().add(tail).cast::<__m128i>()) };
+            let vb: __m128i = unsafe { _mm_loadu_si128(b.as_ptr().add(tail).cast::<__m128i>()) };
+            acc = unsafe { _mm_or_si128(acc, _mm_xor_si128(va, vb)) };
+        }
         let eq_mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) };
-        diff |= u8::from(eq_mask != 0xFFFF);
+        return black_box(eq_mask) == 0xFFFF;
     }
     while i < len {
         diff |= a[i] ^ b[i];
@@ -100,34 +116,47 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
-/// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing any existing unique attribute slot in place.
+/// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing any existing unique attribute slot and bypassing SipHash on small maps.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `MaintenanceDecision` - Rejection decision.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDecision) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)
-    {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
-        {
-            *existing = Some(decision);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if !attrs.is_empty() {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+            let mut found: Option<&mut ArcAnySendSync> = None;
+            for (k, v) in attrs.iter_mut() {
+                if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            attrs.get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)
+        };
+        if let Some(slot) = slot_opt {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
+            {
+                *existing = Some(decision);
+                return;
+            }
+            *slot = Arc::new(Some(decision));
             return;
         }
-        *slot = Arc::new(Some(decision));
-        return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+    let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(),
         Arc::new(Some(decision)),
     );
 }
 
-/// Takes a stashed [`MaintenanceDecision`] from `ctx`, retaining the attribute slot for keep-alive reuse.
+/// Takes a stashed [`MaintenanceDecision`] from `ctx`, retaining the attribute slot and bypassing SipHash on small maps.
 ///
 /// # Arguments
 ///
@@ -136,14 +165,25 @@ pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDeci
 /// # Returns
 ///
 /// - `Option<MaintenanceDecision>` - Stashed rejection decision, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_decision(ctx: &mut Context) -> Option<MaintenanceDecision> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)?;
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= 7 {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
+                found = Some(v);
+                break;
+            }
+        }
+        found?
+    } else {
+        attrs.get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)?
+    };
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
     {

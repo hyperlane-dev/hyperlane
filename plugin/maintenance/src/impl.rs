@@ -334,14 +334,27 @@ impl MaintenancePlugin {
             bypass_tokens,
             ..
         } = self;
-        if bypass_tokens.is_empty()
-            || bypass_header_lower.is_empty()
-            || request.get_headers().is_empty()
-        {
+        let headers: &RequestHeaders = request.get_headers();
+        if bypass_tokens.is_empty() || bypass_header_lower.is_empty() || headers.is_empty() {
             return false;
         }
-        let Some(values) = request.get_headers().get(bypass_header_lower.as_str()) else {
-            return false;
+        let values: &VecDeque<String> = if headers.capacity() <= 7 {
+            let mut found: Option<&VecDeque<String>> = None;
+            for (k, v) in headers.iter() {
+                if k.as_str() == bypass_header_lower.as_str() {
+                    found = Some(v);
+                    break;
+                }
+            }
+            let Some(vals) = found else {
+                return false;
+            };
+            vals
+        } else {
+            let Some(vals) = headers.get(bypass_header_lower.as_str()) else {
+                return false;
+            };
+            vals
         };
         let Some(candidate) = values.back() else {
             return false;
