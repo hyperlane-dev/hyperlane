@@ -1171,13 +1171,9 @@ impl CompiledPipeline {
         ctx: &mut Context,
     ) -> InlinePipelinePhase {
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
-        let req_version: &HttpVersion = ctx.get_request().get_version();
-        let version_differs: bool = ctx.get_response().get_version() != req_version;
-        let next_version: Option<HttpVersion> = if version_differs {
-            Some(req_version.clone())
-        } else {
-            None
-        };
+        if ctx.get_response().get_version() != ctx.get_request().get_version() {
+            ctx.sync_response_version_from_request();
+        }
         let resp: &mut Response = ctx.get_mut_response();
         resp.set_status_code(HttpStatus::Ok.code());
         let stored_reason: &mut String = resp.get_mut_reason_phrase();
@@ -1189,9 +1185,6 @@ impl CompiledPipeline {
             resp.clear_headers();
         }
         resp.get_mut_body().clear();
-        if let Some(version) = next_version {
-            resp.set_version(version);
-        }
         let Self {
             request_middleware, ..
         } = self;

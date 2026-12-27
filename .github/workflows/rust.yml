@@ -511,6 +511,7 @@ jobs:
             "hyperlane-plugin-content-type-guard"
             "hyperlane-plugin-cookie-prefix-guard"
             "hyperlane-plugin-cors"
+            "hyperlane-plugin-cost-attribution"
             "hyperlane-plugin-cross-origin-isolation"
             "hyperlane-plugin-csp"
             "hyperlane-plugin-csrf"

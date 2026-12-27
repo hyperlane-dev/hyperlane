@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-cost-attribution"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead per-tenant and per-route FinOps compute, byte, and API-unit cost metering and chargeback middleware plugin for Hyperlane combining a lock-free 64-shard cache-line-aligned atomic tenant ledger, exact fixed-point u64 micro-credit arithmetic, segment-bounded route-prefix cost overrides with 256-bit prefilter masks, HTTP status-class weighting, SIMD/SWAR tenant-ID validation, soft budget warning and hard 402/429 frozen HTTP/1.1 wire-frame budget enforcement with HTTP/2 and HTTP/3 fallback, chargeback response headers, snapshot and drain export APIs, monitor_only audit mode, keep-alive summary slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "finops", "cost", "metering", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

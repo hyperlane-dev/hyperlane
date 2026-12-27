@@ -886,9 +886,22 @@ fn qpack_decoder_and_encoder_full_coverage() {
         ]),
         literal_block(&[(":method", "CONNECT")]),
         literal_block(&[(":method", "GET"), (":scheme", "ws"), (":authority", "a")]),
+        literal_block(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "a"),
+        ]),
+        literal_block(&[(":method", "GET"), (":path", "/"), (":authority", "a")]),
     ] {
         assert!(decode_test_request(&bad_case).is_err());
     }
+    let valid_custom_scheme_blk: Vec<u8> = literal_block_any(&[
+        (b":method", b"GET"),
+        (b":scheme", b"coap+tcp"),
+        (b":path", b"/"),
+        (b":authority", b"localhost"),
+    ]);
+    assert!(decode_test_request(&valid_custom_scheme_blk).is_ok());
     let long_scheme: String = "a".repeat(65);
     let long_scheme_blk: Vec<u8> = literal_block_any(&[
         (b":method", b"GET"),
@@ -897,6 +910,18 @@ fn qpack_decoder_and_encoder_full_coverage() {
         (b":authority", b"localhost"),
     ]);
     assert!(decode_test_request(&long_scheme_blk).is_err());
+    let long_name: String = format!("x-{}", "k".repeat(140));
+    let long_name_blk: Vec<u8> = literal_block_any(&[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":path", b"/"),
+        (b":authority", b"localhost"),
+        (long_name.as_bytes(), b"ok"),
+    ]);
+    assert!(decode_test_request(&long_name_blk).is_ok());
+    let mut trunc_name_blk: Vec<u8> = vec![0, 0, 0xD1, 0xD7, 0xC1, 0x27];
+    assert!(decode_test_request(&trunc_name_blk).is_err());
+    trunc_name_blk.clear();
     let long_host: String = "a".repeat(140);
     let long_auth_blk: Vec<u8> = literal_block_any(&[
         (b":method", b"GET"),

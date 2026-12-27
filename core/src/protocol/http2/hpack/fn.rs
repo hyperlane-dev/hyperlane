@@ -250,6 +250,56 @@ where
     Ok(())
 }
 
+/// Outlined validation for HPACK `CONNECT` or custom non-HTTP/HTTPS request schemes.
+///
+/// # Arguments
+///
+/// - `&Method` - Parsed HTTP method.
+/// - `Option<&str>` - Resolved scheme string, if present.
+/// - `bool` - Whether `:path` was provided.
+/// - `bool` - Whether `:authority` was provided.
+/// - `&mut String` - Request target string (normalized to `/` for `CONNECT`).
+///
+/// # Returns
+///
+/// - `Result<(), HpackDecodeError>` - `Ok(())` when valid, or `400 Bad Request`.
+#[cold]
+#[inline(never)]
+fn validate_hpack_connect_or_custom_scheme(
+    method: &Method,
+    scheme_str: Option<&str>,
+    has_path: bool,
+    has_authority: bool,
+    target: &mut String,
+) -> Result<(), HpackDecodeError> {
+    if *method == Method::Connect {
+        if has_path || scheme_str.is_some() || !has_authority {
+            return Err(HpackDecodeError::Request(RequestError::HttpRead(
+                HttpStatus::BadRequest,
+            )));
+        }
+        target.clear();
+        target.push_str(DEFAULT_HTTP_PATH);
+        return Ok(());
+    }
+    let Some(scheme_value) = scheme_str else {
+        return Err(HpackDecodeError::Request(RequestError::HttpRead(
+            HttpStatus::BadRequest,
+        )));
+    };
+    let scheme_bytes: &[u8] = scheme_value.as_bytes();
+    let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme_bytes
+            .iter()
+            .all(|byte: &u8| byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte));
+    if !(has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()) {
+        return Err(HpackDecodeError::Request(RequestError::HttpRead(
+            HttpStatus::BadRequest,
+        )));
+    }
+    Ok(())
+}
+
 /// Decodes a trailing HTTP/2 `HEADERS` block solely to keep [`HpackDynamicTable`] synchronized.
 ///
 /// # Arguments
@@ -500,43 +550,27 @@ pub(crate) fn decode_hpack_request(
         )));
     };
     let scheme_str: Option<&str> = scheme.or(scheme_owned.as_deref());
-    if method == Method::Connect {
-        if has_path || scheme_str.is_some() || !has_authority {
-            return Err(HpackDecodeError::Request(RequestError::HttpRead(
-                HttpStatus::BadRequest,
-            )));
-        }
-        target.clear();
-        target.push_str(DEFAULT_HTTP_PATH);
-    } else {
-        let scheme_ok: bool = if scheme.is_some() {
-            has_path
-        } else {
-            let Some(scheme_value) = scheme_str else {
-                return Err(HpackDecodeError::Request(RequestError::HttpRead(
-                    HttpStatus::BadRequest,
-                )));
-            };
-            let scheme_bytes: &[u8] = scheme_value.as_bytes();
-            let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
-                && scheme_bytes.iter().all(|byte: &u8| {
-                    byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte)
-                });
-            has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()
-        };
-        if !scheme_ok {
-            return Err(HpackDecodeError::Request(RequestError::HttpRead(
-                HttpStatus::BadRequest,
-            )));
-        }
-        if !is_root_path
-            && !target.starts_with(DEFAULT_HTTP_PATH)
-            && !(target == "*" && method == Method::Options)
-        {
-            return Err(HpackDecodeError::Request(RequestError::HttpRead(
-                HttpStatus::BadRequest,
-            )));
-        }
+    if method == Method::Connect || scheme.is_none() {
+        validate_hpack_connect_or_custom_scheme(
+            &method,
+            scheme_str,
+            has_path,
+            has_authority,
+            target,
+        )?;
+    } else if !has_path {
+        return Err(HpackDecodeError::Request(RequestError::HttpRead(
+            HttpStatus::BadRequest,
+        )));
+    }
+    if method != Method::Connect
+        && !is_root_path
+        && !target.starts_with(DEFAULT_HTTP_PATH)
+        && !(target == "*" && method == Method::Options)
+    {
+        return Err(HpackDecodeError::Request(RequestError::HttpRead(
+            HttpStatus::BadRequest,
+        )));
     }
     let split_target: Option<(&str, &str)> = if is_root_path || method == Method::Connect {
         None

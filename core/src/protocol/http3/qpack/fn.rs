@@ -967,9 +967,18 @@ fn decode_qpack_name_3_cached<'a>(
         .first()
         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
     let is_huffman: bool = (first & 0x08) != 0;
-    let (len_u64, int_bytes): (u64, usize) = decode_prefix_int(buf, 3)?;
-    let len: usize =
-        usize::try_from(len_u64).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let low: u8 = first & 0x07;
+    let (len, int_bytes): (usize, usize) = if low < 7 {
+        (usize::from(low), 1)
+    } else if let Some(&next) = buf.get(1)
+        && next < 0x80
+    {
+        (7 + usize::from(next), 2)
+    } else {
+        let (len_u64, consumed): (u64, usize) = decode_prefix_int(buf, 3)?;
+        let parsed: usize = len_u64.min(usize::MAX as u64) as usize;
+        (parsed, consumed)
+    };
     let end: usize = int_bytes
         .checked_add(len)
         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
@@ -1107,6 +1116,48 @@ fn validate_qpack_special_regular(
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Outlined validation for QPACK `CONNECT` or custom non-HTTP/HTTPS request schemes.
+///
+/// # Arguments
+///
+/// - `&Method` - Parsed HTTP method.
+/// - `Option<&str>` - Resolved scheme string, if present.
+/// - `bool` - Whether `:path` was provided.
+/// - `bool` - Whether `:authority` was provided.
+/// - `&mut String` - Request target string (normalized to `/` for `CONNECT`).
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` when valid, or `400 Bad Request`.
+#[cold]
+#[inline(never)]
+fn validate_qpack_connect_or_custom_scheme(
+    method: &Method,
+    scheme_str: Option<&str>,
+    has_path: bool,
+    has_authority: bool,
+    target: &mut String,
+) -> Result<(), RequestError> {
+    if *method == Method::Connect {
+        if has_path || scheme_str.is_some() || !has_authority {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        target.clear();
+        target.push_str(DEFAULT_HTTP_PATH);
+        return Ok(());
+    }
+    let scheme_value: &str = scheme_str.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let scheme_bytes: &[u8] = scheme_value.as_bytes();
+    let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme_bytes
+            .iter()
+            .all(|byte: &u8| byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte));
+    if !(has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()) {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     Ok(())
 }
@@ -1506,7 +1557,10 @@ pub(crate) fn decode_qpack_request_cached_full(
                     ));
                 }
             }
-            if !skip_special_check {
+            if !skip_special_check
+                && name_slice.len() <= 17
+                && ((QPACK_SPECIAL_LEN_MASK >> name_slice.len()) & 1) != 0
+            {
                 validate_qpack_special_regular(
                     name_slice,
                     val_slice,
@@ -1565,34 +1619,23 @@ pub(crate) fn decode_qpack_request_cached_full(
     }
     let method: Method = method.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
     let scheme_str: Option<&str> = scheme.or(scheme_owned.as_deref());
-    if method == Method::Connect {
-        if has_path || scheme_str.is_some() || !has_authority {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
-        target.clear();
-        target.push_str(DEFAULT_HTTP_PATH);
-    } else {
-        let scheme_ok: bool = if scheme.is_some() {
-            has_path
-        } else {
-            let scheme_value: &str =
-                scheme_str.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-            let scheme_bytes: &[u8] = scheme_value.as_bytes();
-            let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
-                && scheme_bytes.iter().all(|byte: &u8| {
-                    byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte)
-                });
-            has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()
-        };
-        if !scheme_ok {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
-        if !is_root_path
-            && !target.starts_with(DEFAULT_HTTP_PATH)
-            && !(target == "*" && method == Method::Options)
-        {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
+    if method == Method::Connect || scheme.is_none() {
+        validate_qpack_connect_or_custom_scheme(
+            &method,
+            scheme_str,
+            has_path,
+            has_authority,
+            target,
+        )?;
+    } else if !has_path {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    if method != Method::Connect
+        && !is_root_path
+        && !target.starts_with(DEFAULT_HTTP_PATH)
+        && !(target == "*" && method == Method::Options)
+    {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     let split_target: Option<(&str, &str)> = if is_root_path || method == Method::Connect {
         None
