@@ -47,6 +47,29 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
                 return None;
             }
         }
+        if len >= 8 {
+            let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 8`; both unaligned 8-byte loads lie within `0..len`.
+            unsafe {
+                let w0: u64 = ptr.cast::<u64>().read_unaligned().to_le();
+                let x0: u64 = w0 ^ spread;
+                let h0: u64 = x0.wrapping_sub(SWAR_LO_ONES) & !x0 & SWAR_HI_BITS;
+                if h0 != 0 {
+                    return Some((h0.trailing_zeros() as usize) >> 3);
+                }
+                if len > 8 {
+                    let tail_off: usize = len - 8;
+                    let w1: u64 = ptr.add(tail_off).cast::<u64>().read_unaligned().to_le();
+                    let x1: u64 = w1 ^ spread;
+                    let h1: u64 = x1.wrapping_sub(SWAR_LO_ONES) & !x1 & SWAR_HI_BITS;
+                    if h1 != 0 {
+                        return Some(tail_off + ((h1.trailing_zeros() as usize) >> 3));
+                    }
+                }
+                return None;
+            }
+        }
         bytes.iter().position(|&b: &u8| b == needle)
     }
     #[cfg(target_arch = "x86_64")]
@@ -70,6 +93,29 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
                 let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
                 if mask != 0 {
                     return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+        if len >= 8 {
+            let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 8`; both unaligned 8-byte loads lie within `0..len`.
+            unsafe {
+                let w0: u64 = ptr.cast::<u64>().read_unaligned().to_le();
+                let x0: u64 = w0 ^ spread;
+                let h0: u64 = x0.wrapping_sub(SWAR_LO_ONES) & !x0 & SWAR_HI_BITS;
+                if h0 != 0 {
+                    return Some((h0.trailing_zeros() as usize) >> 3);
+                }
+                if len > 8 {
+                    let tail_off: usize = len - 8;
+                    let w1: u64 = ptr.add(tail_off).cast::<u64>().read_unaligned().to_le();
+                    let x1: u64 = w1 ^ spread;
+                    let h1: u64 = x1.wrapping_sub(SWAR_LO_ONES) & !x1 & SWAR_HI_BITS;
+                    if h1 != 0 {
+                        return Some(tail_off + ((h1.trailing_zeros() as usize) >> 3));
+                    }
                 }
                 return None;
             }
@@ -284,6 +330,9 @@ pub(crate) fn matches_if_none_match_opaque(request: &Request, current: &[u8]) ->
             && &trimmed[2..] == current
         {
             return true;
+        }
+        if find_byte_simd(trimmed, BYTE_COMMA).is_none() {
+            return false;
         }
     }
     let mut matched: bool = false;
@@ -591,12 +640,27 @@ pub(crate) fn exempt_mask_may_match(
     (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
 }
 
+/// Inserts a fresh `ETag` response header directly when the caller already verified no `ETag` header is present.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Formatted `ETag` header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn insert_etag_header_direct(response: &mut Response, tag: &str) {
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(tag.to_owned());
+    let _: Option<VecDeque<String>> = response.get_mut_headers().insert(ETAG.to_owned(), vals);
+}
+
 /// Inserts or updates the `ETag` response header in place on small response maps avoiding SipHash.
 ///
 /// # Arguments
 ///
 /// - `&mut Response` - Outgoing HTTP response.
 /// - `&str` - Formatted `ETag` header value.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn upsert_etag_header_fast(response: &mut Response, tag: &str) {
@@ -760,12 +824,20 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// - `bool` - `true` when matched.
 #[inline]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == ROOT_SLASH {
+    let pb: &[u8] = prefix.as_bytes();
+    let plen: usize = pb.len();
+    if plen == 1 {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        rest.is_empty() || rest.starts_with('/')
-    } else {
-        false
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() < plen {
+        return false;
     }
+    if bytes.len() > plen && bytes[plen] != b'/' {
+        return false;
+    }
+    if bytes[plen - 1] != pb[plen - 1] {
+        return false;
+    }
+    &bytes[..plen] == pb
 }

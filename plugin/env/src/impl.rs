@@ -114,12 +114,12 @@ impl EnvPlugin {
         let mut out: BTreeMap<String, String> = BTreeMap::new();
         for_each_dotenv_line(content, |line_no: usize, trimmed: &str| {
             let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
-            let value: String =
-                parse_env_value(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
+            let value: Cow<'_, str> =
+                parse_env_value_cow(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
             if let Some(slot) = out.get_mut(key) {
-                *slot = value;
+                assign_str_reusing(slot, value.as_ref());
             } else {
-                let _: Option<String> = out.insert(key.to_owned(), value);
+                let _: Option<String> = out.insert(key.to_owned(), value.into_owned());
             }
             Ok(())
         })?;
@@ -381,51 +381,7 @@ impl EnvPlugin {
         let Some(raw) = self.get_str(key) else {
             return Ok(None);
         };
-        let bytes: &[u8] = raw.trim_ascii().as_bytes();
-        let parsed: Option<bool> = match bytes.len() {
-            1 => match bytes[0] {
-                b'1' => Some(true),
-                b'0' => Some(false),
-                _ => None,
-            },
-            2 => {
-                let w: u16 = u16::from_ne_bytes([bytes[0], bytes[1]]) | ASCII_LOWER_MASK_U16;
-                if w == BOOL_ON_U16 {
-                    Some(true)
-                } else if w == BOOL_NO_U16 {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-            3 => {
-                let w: u16 = u16::from_ne_bytes([bytes[0], bytes[1]]) | ASCII_LOWER_MASK_U16;
-                let last: u8 = bytes[2] | 0x20;
-                if w == BOOL_YE_U16 && last == b's' {
-                    Some(true)
-                } else if w == BOOL_OF_U16 && last == b'f' {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-            4 => {
-                let w: u32 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                    | ASCII_LOWER_MASK_U32;
-                if w == BOOL_TRUE_U32 { Some(true) } else { None }
-            }
-            5 => {
-                let w: u32 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                    | ASCII_LOWER_MASK_U32;
-                if w == BOOL_FALS_U32 && (bytes[4] | 0x20) == b'e' {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        match parsed {
+        match parse_bool_ascii(raw) {
             Some(flag) => Ok(Some(flag)),
             None => Err(EnvError::Parse {
                 key: self.full_key(key),
@@ -485,13 +441,30 @@ impl EnvPlugin {
         if let Some(addr) = self.get_str(KEY_ADDRESS) {
             cfg.set_address(addr.trim());
         } else if let (Some(host), Some(port)) = (self.get_str(KEY_HOST), self.get_str(KEY_PORT)) {
-            cfg.set_address(format!("{}:{}", host.trim(), port.trim()));
+            let h: &str = host.trim();
+            let p: &str = port.trim();
+            let mut addr: String = String::with_capacity(h.len() + 1 + p.len());
+            addr.push_str(h);
+            addr.push(':');
+            addr.push_str(p);
+            cfg.set_address(addr);
         }
         if let Some(nodelay) = self.get_bool(KEY_NODELAY)? {
             cfg.set_nodelay(Some(nodelay));
         }
-        let ttl: Option<u32> = self.get_parse(KEY_TTL)?;
-        if let Some(ttl_val) = ttl {
+        if let Some(ttl_raw) = self.get_str(KEY_TTL) {
+            let ttl_trim: &str = ttl_raw.trim_ascii();
+            let ttl_val: u32 =
+                match parse_u64_ascii(ttl_trim).and_then(|v: u64| u32::try_from(v).ok()) {
+                    Some(v) => v,
+                    None => {
+                        let err: ParseIntError = ttl_trim.parse::<u32>().unwrap_err();
+                        return Err(EnvError::Parse {
+                            key: self.full_key(KEY_TTL),
+                            reason: err.to_string(),
+                        });
+                    }
+                };
             cfg.set_ttl(Some(ttl_val));
         }
         if let Some(proto_raw) = self.get_str(KEY_PROTOCOL) {

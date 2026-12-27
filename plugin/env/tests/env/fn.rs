@@ -285,4 +285,13 @@ fn test_env_parser_errors_escaping_interpolation_and_config_branches() {
     assert!(bool_edge.get_bool("YEX").is_err());
     assert!(bool_edge.get_bool("OFX").is_err());
     assert!(bool_edge.get_bool("FALSX").is_err());
+
+    assert!(!is_valid_key("A123-"));
+    assert!(!is_valid_key("A1-"));
+    assert!(EnvPlugin::from_dotenv_str("A=\"\\").is_err());
+    parse_dotenv_into_map("# c\n\nA=2\nC=${A}", &mut non_empty.values).unwrap();
+    assert_eq!(non_empty.get_str("C"), Some("2"));
+    assert!(parse_dotenv_into_map("A=\"\\", &mut non_empty.values).is_err());
+    non_empty.set("PORT_NUM", "8080");
+    assert_eq!(non_empty.get_parse::<u32>("PORT_NUM").unwrap(), Some(8080));
 }

@@ -1195,4 +1195,77 @@ fn large_maps_and_heap_nonce_policy_coverage() {
         CspDecision::Continue
     );
     assert!(CspPlugin::init(CspConfig::default().with_exempt_path("bad")).is_err());
+
+    let mut two_seg_pol: CspPolicy = CspPolicy::empty().with_script_src("'self'");
+    two_seg_pol.set_nonce_in_script_src(true);
+    let two_seg_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_skip_if_present(false)
+            .with_policy(two_seg_pol),
+    )
+    .unwrap();
+    let mut two_seg_ctx: Context = Context::default();
+    set_req_path(&mut two_seg_ctx, "/two");
+    two_seg_ctx
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML);
+    assert!(two_seg_eng.apply_response(&mut two_seg_ctx));
+    assert!(two_seg_eng.apply_response(&mut two_seg_ctx));
+
+    let ro_skip_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_mode(CspMode::ReportOnly)
+            .with_content_type_filter(CspContentTypeFilter::HtmlOnly)
+            .with_skip_if_present(true)
+            .with_policy(CspPolicy::default()),
+    )
+    .unwrap();
+    let mut ro_plain: Context = Context::default();
+    set_req_path(&mut ro_plain, "/ro");
+    ro_plain
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "text/plain");
+    assert!(!ro_skip_eng.apply_response(&mut ro_plain));
+    let mut ro_fresh: Context = Context::default();
+    set_req_path(&mut ro_fresh, "/ro");
+    ro_fresh
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML)
+        .set_header("x-1234567890", "v")
+        .set_header("x-012345678901234567890123456789012", "v");
+    assert!(ro_skip_eng.apply_response(&mut ro_fresh));
+    assert!(!ro_skip_eng.apply_response(&mut ro_fresh));
+    let mut ro_ci: Context = Context::default();
+    set_req_path(&mut ro_ci, "/ro");
+    ro_ci
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML)
+        .set_header("Content-Security-Policy-Report-Only", "default-src 'none'");
+    assert!(!ro_skip_eng.apply_response(&mut ro_ci));
+    let ro_overwrite_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_mode(CspMode::ReportOnly)
+            .with_content_type_filter(CspContentTypeFilter::All)
+            .with_skip_if_present(false)
+            .with_policy(CspPolicy::default()),
+    )
+    .unwrap();
+    assert!(ro_overwrite_eng.apply_response(&mut ro_ci));
+    let mut ro_large: Context = Context::default();
+    set_req_path(&mut ro_large, "/ro-big");
+    for i in 0..20usize {
+        ro_large
+            .get_mut_response()
+            .set_header(format!("x-ro-{i}"), "v");
+    }
+    ro_large
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML);
+    assert!(ro_skip_eng.apply_response(&mut ro_large));
+    assert!(!ro_skip_eng.apply_response(&mut ro_large));
+    assert!(ro_overwrite_eng.apply_response(&mut ro_large));
+
+    assert!(parse_csp_violation_reports(b"123").is_none());
+    assert!(parse_csp_violation_reports(b"[123]").is_none());
+    assert!(parse_csp_violation_reports(b"{\"csp-report\":123}").is_none());
 }

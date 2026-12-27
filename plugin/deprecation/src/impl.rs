@@ -502,8 +502,15 @@ impl DeprecationEngine {
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut exact_root_indices: Option<Box<[usize]>> = None;
         let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_min_len: usize = usize::MAX;
         let mut exact_len_mask: u64 = 0;
         let mut exact_has_long: bool = false;
+        for path in exact_staging.keys() {
+            let len: usize = path.len();
+            if len > 1 && len < exact_min_len {
+                exact_min_len = len;
+            }
+        }
         let use_exact_small: bool = exact_staging.len() <= EXACT_LINEAR_THRESHOLD;
         if use_exact_small {
             exact_small_vec.reserve(exact_staging.len());
@@ -517,7 +524,7 @@ impl DeprecationEngine {
                 exact_root_indices = Some(boxed_indices);
                 continue;
             }
-            let b: usize = usize::from(pb[1]);
+            let b: usize = path_mix_bit(pb, exact_min_len);
             exact_mask[b >> 6] |= 1u64 << (b & 63);
             if pb.len() < 64 {
                 exact_len_mask |= 1u64 << pb.len();
@@ -555,12 +562,15 @@ impl DeprecationEngine {
             let bytes: &[u8] = bucket.prefix.as_bytes();
             if bytes.len() <= 1 {
                 prefix_has_root = true;
-                continue;
-            }
-            let b: usize = usize::from(bytes[1]);
-            prefix_mask[b >> 6] |= 1u64 << (b & 63);
-            if bytes.len() < prefix_min_len {
+            } else if bytes.len() < prefix_min_len {
                 prefix_min_len = bytes.len();
+            }
+        }
+        for bucket in &prefix_vec {
+            let bytes: &[u8] = bucket.prefix.as_bytes();
+            if bytes.len() > 1 {
+                let b: usize = path_mix_bit(bytes, prefix_min_len);
+                prefix_mask[b >> 6] |= 1u64 << (b & 63);
             }
         }
         let has_exact: bool =
@@ -576,6 +586,7 @@ impl DeprecationEngine {
                 exact_map,
                 exact_root_indices,
                 exact_mask,
+                exact_min_len,
                 exact_len_mask,
                 exact_has_long,
                 prefix_buckets: prefix_vec.into_boxed_slice(),
@@ -639,29 +650,31 @@ impl DeprecationEngine {
                     }
                 }
             } else {
-                let b: usize = usize::from(bytes[1]);
-                let byte_hit: bool = (inner.exact_mask[b >> 6] & (1u64 << (b & 63))) != 0;
                 let len_ok: bool = if bytes.len() < 64 {
                     ((inner.exact_len_mask >> bytes.len()) & 1) != 0
                 } else {
                     inner.exact_has_long
                 };
-                if byte_hit && len_ok {
-                    if !inner.exact_small.is_empty() {
-                        for (pattern, indices) in inner.exact_small.iter() {
-                            if pattern.as_ref() == norm_path {
-                                for &idx in indices.iter() {
-                                    if (inner.rules[idx].methods & method_bit) != 0 {
-                                        return Some(idx);
+                if len_ok {
+                    let b: usize = path_mix_bit(bytes, inner.exact_min_len);
+                    let byte_hit: bool = (inner.exact_mask[b >> 6] & (1u64 << (b & 63))) != 0;
+                    if byte_hit {
+                        if !inner.exact_small.is_empty() {
+                            for (pattern, indices) in inner.exact_small.iter() {
+                                if pattern.as_ref() == norm_path {
+                                    for &idx in indices.iter() {
+                                        if (inner.rules[idx].methods & method_bit) != 0 {
+                                            return Some(idx);
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
                             }
-                        }
-                    } else if let Some(indices) = inner.exact_map.get(norm_path) {
-                        for &idx in indices.iter() {
-                            if (inner.rules[idx].methods & method_bit) != 0 {
-                                return Some(idx);
+                        } else if let Some(indices) = inner.exact_map.get(norm_path) {
+                            for &idx in indices.iter() {
+                                if (inner.rules[idx].methods & method_bit) != 0 {
+                                    return Some(idx);
+                                }
                             }
                         }
                     }
@@ -674,7 +687,7 @@ impl DeprecationEngine {
             } else if bytes.len() < inner.prefix_min_len {
                 false
             } else {
-                let b: usize = usize::from(bytes[1]);
+                let b: usize = path_mix_bit(bytes, inner.prefix_min_len);
                 (inner.prefix_mask[b >> 6] & (1u64 << (b & 63))) != 0
             };
             if may_match {
@@ -843,6 +856,36 @@ impl DeprecationEngine {
         ctx.try_send_response(stream).await
     }
 
+    /// Applies dynamic per-request lifecycle headers on the cold path when `mark_deprecated` or `mark_sunset` was called.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Response` - Outgoing HTTP response.
+    /// - `&ArcAnySendSync` - Stored dynamic deprecation attribute.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<LifecycleApplyResult>` - Applied counts when downcast succeeded.
+    #[cold]
+    #[inline(never)]
+    fn apply_dynamic_attr(
+        &self,
+        response: &mut Response,
+        dyn_arc: &ArcAnySendSync,
+    ) -> Option<LifecycleApplyResult> {
+        let Self { inner } = self;
+        let dyn_state: &DynamicDeprecationState =
+            dyn_arc.downcast_ref::<DynamicDeprecationState>()?;
+        Some(apply_lifecycle_headers(
+            response,
+            dyn_state.deprecation_header.as_deref(),
+            dyn_state.sunset_header.as_deref(),
+            dyn_state.link_header.as_deref(),
+            inner.preserve_existing_link,
+            inner.skip_if_present,
+        ))
+    }
+
     /// Injects compiled rule and/or dynamic per-request `Deprecation`, `Sunset`, and `Link` headers onto `ctx`'s response.
     ///
     /// # Arguments
@@ -883,18 +926,10 @@ impl DeprecationEngine {
             total_skipped += sk;
         }
         let mut had_dynamic: bool = false;
-        if let Some(dyn_arc) = dynamic_arc
-            && let Some(dyn_state) = dyn_arc.downcast_ref::<DynamicDeprecationState>()
+        if let Some(ref dyn_arc) = dynamic_arc
+            && let Some((d, s, l, sk)) = self.apply_dynamic_attr(response, dyn_arc)
         {
             had_dynamic = true;
-            let (d, s, l, sk): (bool, bool, bool, u64) = apply_lifecycle_headers(
-                response,
-                dyn_state.deprecation_header.as_deref(),
-                dyn_state.sunset_header.as_deref(),
-                dyn_state.link_header.as_deref(),
-                inner.preserve_existing_link,
-                inner.skip_if_present,
-            );
             any_dep |= d;
             any_sun |= s;
             any_link |= l;
@@ -1061,11 +1096,24 @@ impl DeprecationPlugin {
         ctx: &Context,
         engine: &DeprecationEngine,
     ) -> Option<DeprecationMatch> {
-        let slot: MatchedRuleSlot = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_MATCH)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedRuleSlot>())
-            .copied()?;
+        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+        if attrs.is_empty() {
+            return None;
+        }
+        let slot: MatchedRuleSlot = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            attrs
+                .iter()
+                .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_MAP_KEY_MATCH)
+                .and_then(|(_, any): (&String, &ArcAnySendSync)| {
+                    any.downcast_ref::<MatchedRuleSlot>()
+                })
+                .copied()?
+        } else {
+            attrs
+                .get(ATTR_MAP_KEY_MATCH)
+                .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedRuleSlot>())
+                .copied()?
+        };
         Some(engine.build_match_descriptor(slot.rule_idx, slot.is_sunset))
     }
 

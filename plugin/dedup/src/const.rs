@@ -52,6 +52,9 @@ pub(crate) const ATTR_DEDUP_LEADER_GUARD: &str = "hyperlane.dedup.leader_guard";
 /// Internal [`hyperlane::Context`] attribute key marking a request that bypassed coalescing.
 pub(crate) const ATTR_DEDUP_BYPASSED: &str = "hyperlane.dedup.bypassed";
 
+/// Internal [`hyperlane::Context`] attribute key storing a follower flight handle staged by `try_handle_sync`.
+pub(crate) const ATTR_DEDUP_PENDING_FLIGHT: &str = "hyperlane.dedup.pending_flight";
+
 /// Path root slash used during prefix normalization.
 pub(crate) const PATH_SLASH: &str = "/";
 

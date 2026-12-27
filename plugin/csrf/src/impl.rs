@@ -715,12 +715,18 @@ impl CsrfPlugin {
         let Self { signing_key, .. } = self;
         let mac: [u8; 32] = hmac_sha256_with_key(signing_key, nonce.as_bytes());
         let hex: [u8; 64] = encode_hex_32_stack(&mac);
-        let mut out: String = String::with_capacity(nonce.len() + 1 + UNMASKED_MAC_HEX_LEN);
-        out.push_str(nonce);
-        out.push(BYTE_DOT as char);
-        // SAFETY: `encode_hex_32_stack` emits only ASCII hex digits `0-9a-f`.
-        out.push_str(unsafe { from_utf8_unchecked(&hex) });
-        out
+        let nlen: usize = nonce.len();
+        let total: usize = nlen + 1 + UNMASKED_MAC_HEX_LEN;
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        // SAFETY: `nonce` is valid UTF-8 and `hex` contains only ASCII hex digits.
+        unsafe {
+            let dst: *mut u8 = out.as_mut_ptr();
+            copy_nonoverlapping(nonce.as_ptr(), dst, nlen);
+            dst.add(nlen).write(BYTE_DOT);
+            copy_nonoverlapping(hex.as_ptr(), dst.add(nlen + 1), UNMASKED_MAC_HEX_LEN);
+            out.set_len(total);
+            String::from_utf8_unchecked(out)
+        }
     }
 
     /// Generates a fresh unique nonce and issues a canonical signed CSRF token.
@@ -824,7 +830,7 @@ impl CsrfPlugin {
             return false;
         };
         let expected: [u8; 32] = hmac_sha256_with_key(signing_key, nonce.as_bytes());
-        Self::constant_time_eq(&mac, &expected)
+        constant_time_eq_32(&mac, &expected)
     }
 
     /// Verifies that a double-submit cookie token and submitted header/form token are both validly signed and represent the same underlying `(nonce, mac)` in constant time.
@@ -843,17 +849,19 @@ impl CsrfPlugin {
         let Some((cookie_nonce, cookie_mac)) = parse_and_unmask_token(cookie_token) else {
             return false;
         };
-        let Some((submitted_nonce, submitted_mac)) = parse_and_unmask_token(submitted_token) else {
+        let Some((submitted_nonce, submitted_mac)) =
+            parse_and_unmask_token_unchecked_nonce(submitted_token)
+        else {
             return false;
         };
         if !Self::constant_time_eq(cookie_nonce.as_bytes(), submitted_nonce.as_bytes()) {
             return false;
         }
-        if !Self::constant_time_eq(&cookie_mac, &submitted_mac) {
+        if !constant_time_eq_32(&cookie_mac, &submitted_mac) {
             return false;
         }
         let expected: [u8; 32] = hmac_sha256_with_key(signing_key, cookie_nonce.as_bytes());
-        Self::constant_time_eq(&cookie_mac, &expected)
+        constant_time_eq_32(&cookie_mac, &expected)
     }
 
     /// Formats a `Set-Cookie` header value carrying `token` with all configured cookie attributes.
@@ -918,14 +926,16 @@ impl CsrfPlugin {
             CsrfOutcome::BlockedMissing => 4,
             CsrfOutcome::BlockedMismatch => 5,
         };
-        let value: ArcAnySendSync = Arc::clone(&table[idx]);
+        let value_ref: &ArcAnySendSync = &table[idx];
         if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_CSRF_OUTCOME) {
-            *slot = value;
+            if !Arc::ptr_eq(slot, value_ref) {
+                *slot = Arc::clone(value_ref);
+            }
             return;
         }
         let _: Option<ArcAnySendSync> = ctx
             .get_mut_attributes()
-            .insert(ATTR_CSRF_OUTCOME.to_owned(), value);
+            .insert(ATTR_CSRF_OUTCOME.to_owned(), Arc::clone(value_ref));
     }
 
     /// Reads the recorded [`CsrfOutcome`] from `ctx` attributes, if present.
@@ -995,22 +1005,22 @@ impl CsrfPlugin {
             && let Some(site) = headers.sec_fetch_site
         {
             let site_trimmed: &str = site.trim();
-            if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_ORIGIN)
-                || site_trimmed.eq_ignore_ascii_case(FETCH_SITE_NONE)
-            {
-                // Same-origin or direct navigation passes Fetch Metadata.
-            } else if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_SITE) {
-                if !config.get_allow_same_site()
-                    && !origin_header.is_some_and(|o: &str| self.matches_trusted_origin(o))
-                {
-                    return false;
+            match site_trimmed.len() {
+                11 if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_ORIGIN) => {}
+                4 if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_NONE) => {}
+                9 if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_SITE) => {
+                    if !config.get_allow_same_site()
+                        && !origin_header.is_some_and(|o: &str| self.matches_trusted_origin(o))
+                    {
+                        return false;
+                    }
                 }
-            } else if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_CROSS_SITE) {
-                if !origin_header.is_some_and(|o: &str| self.matches_trusted_origin(o)) {
-                    return false;
+                10 if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_CROSS_SITE) => {
+                    if !origin_header.is_some_and(|o: &str| self.matches_trusted_origin(o)) {
+                        return false;
+                    }
                 }
-            } else {
-                return false;
+                _ => return false,
             }
         }
         if config.get_check_origin() {

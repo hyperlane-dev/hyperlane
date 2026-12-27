@@ -332,13 +332,13 @@ impl DedupLeaderGuard {
         } = self;
         *finished = true;
         let removed: bool = {
-            let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+            let mut map: MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> =
                 lock_shard(&engine.shards[*shard_idx]);
             if map
-                .get(key.as_str())
+                .get(key.as_ref())
                 .is_some_and(|cur: &Arc<DedupFlight>| Arc::ptr_eq(cur, flight))
             {
-                let _: Option<Arc<DedupFlight>> = map.remove(key.as_str());
+                let _: Option<Arc<DedupFlight>> = map.remove(key.as_ref());
                 true
             } else {
                 false
@@ -408,13 +408,13 @@ impl Drop for DedupLeaderGuard {
             return;
         }
         let removed: bool = {
-            let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+            let mut map: MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> =
                 lock_shard(&engine.shards[*shard_idx]);
             if map
-                .get(key.as_str())
+                .get(key.as_ref())
                 .is_some_and(|cur: &Arc<DedupFlight>| Arc::ptr_eq(cur, flight))
             {
-                let _: Option<Arc<DedupFlight>> = map.remove(key.as_str());
+                let _: Option<Arc<DedupFlight>> = map.remove(key.as_ref());
                 true
             } else {
                 false
@@ -466,6 +466,12 @@ impl DedupEngine {
             usize,
             bool,
         ) = build_path_mix_mask(&exact_list);
+        let mut bypass_exact_len_mask: u64 = 0;
+        for item in &exact_list {
+            if item.len() > 1 {
+                bypass_exact_len_mask |= length_mask_bit(item.len());
+            }
+        }
         let (bypass_path_set, bypass_paths_small): (
             Option<HashSetXxHash3_64<String>>,
             Box<[String]>,
@@ -505,6 +511,7 @@ impl DedupEngine {
                 bypass_path_set,
                 bypass_paths_small,
                 bypass_exact_mask,
+                bypass_exact_len_mask,
                 bypass_exact_min_len,
                 has_root_bypass_exact,
                 bypass_prefixes,
@@ -555,12 +562,14 @@ impl DedupEngine {
         if !inner.has_path_bypasses {
             return false;
         }
-        if path_mix_may_match(
-            path,
-            &inner.bypass_exact_mask,
-            inner.bypass_exact_min_len,
-            inner.has_root_bypass_exact,
-        ) {
+        if (path.len() <= 1 || (inner.bypass_exact_len_mask & length_mask_bit(path.len())) != 0)
+            && path_mix_may_match(
+                path,
+                &inner.bypass_exact_mask,
+                inner.bypass_exact_min_len,
+                inner.has_root_bypass_exact,
+            )
+        {
             if let Some(ref set) = inner.bypass_path_set {
                 if set.contains(path) {
                     return true;
@@ -868,7 +877,9 @@ impl DedupEngine {
                 .stripe()
                 .bypassed_total
                 .fetch_add(1, Ordering::Relaxed);
-            mark_bypassed(ctx);
+            if inner.config.get_emit_status_header() {
+                mark_bypassed(ctx);
+            }
             return None;
         }
         let mut key_buf: [MaybeUninit<u8>; STACK_KEY_CAP] =
@@ -881,7 +892,7 @@ impl DedupEngine {
         let key_str: &str = key_cow.as_ref();
         let shard_idx: usize = dedup_shard_index(key_str);
         let max_flights: usize = inner.config.get_max_inflight_flights();
-        let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+        let mut map: MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> =
             lock_shard(&inner.shards[shard_idx]);
         if let Some(existing) = map.get(key_str) {
             return Some(Arc::clone(existing));
@@ -894,15 +905,17 @@ impl DedupEngine {
                 .stripe()
                 .bypassed_total
                 .fetch_add(1, Ordering::Relaxed);
-            mark_bypassed(ctx);
+            if inner.config.get_emit_status_header() {
+                mark_bypassed(ctx);
+            }
             return None;
         }
-        let leader_key: String = key_cow.into_owned();
+        let leader_key: Arc<str> = Arc::from(key_str);
         let created: Arc<DedupFlight> = Arc::new(DedupFlight {
             notify: Notify::new(),
             outcome: OnceLock::new(),
         });
-        let _: Option<Arc<DedupFlight>> = map.insert(leader_key.clone(), Arc::clone(&created));
+        let _: Option<Arc<DedupFlight>> = map.insert(Arc::clone(&leader_key), Arc::clone(&created));
         drop(map);
         inner.metrics.active_flights.fetch_add(1, Ordering::Relaxed);
         inner
@@ -923,21 +936,24 @@ impl DedupEngine {
         None
     }
 
-    /// Handles request entry against this engine (leader election, follower coalescing, or bypass).
+    /// Awaits a resolved follower `flight` handle, applying timeout and coalesced wire emission.
     ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Active connection stream.
     /// - `&mut Context` - Active request context.
+    /// - `Arc<DedupFlight>` - Shared leader flight handle.
     ///
     /// # Returns
     ///
     /// - `Status` - `Status::Reject` when satisfied via coalescing, `Status::Continue` otherwise.
-    pub async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
+    async fn follow_flight(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        flight: Arc<DedupFlight>,
+    ) -> Status {
         let Self { inner } = self;
-        let Some(flight) = self.try_elect_or_follow_sync(ctx) else {
-            return Status::Continue;
-        };
         let wait_ms: u64 = inner.config.get_wait_timeout_ms();
         let outcome: Option<DedupOutcome> = if wait_ms == 0 {
             Some(await_flight_outcome(&flight).await)
@@ -965,7 +981,9 @@ impl DedupEngine {
                     .stripe()
                     .bypassed_total
                     .fetch_add(1, Ordering::Relaxed);
-                mark_bypassed(ctx);
+                if inner.config.get_emit_status_header() {
+                    mark_bypassed(ctx);
+                }
                 Status::Continue
             }
             None => {
@@ -974,10 +992,33 @@ impl DedupEngine {
                     .stripe()
                     .timed_out_total
                     .fetch_add(1, Ordering::Relaxed);
-                mark_bypassed(ctx);
+                if inner.config.get_emit_status_header() {
+                    mark_bypassed(ctx);
+                }
                 Status::Continue
             }
         }
+    }
+
+    /// Handles request entry against this engine (leader election, follower coalescing, or bypass).
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` when satisfied via coalescing, `Status::Continue` otherwise.
+    pub async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let flight: Arc<DedupFlight> = match take_pending_flight(ctx) {
+            Some(staged) => staged,
+            None => match self.try_elect_or_follow_sync(ctx) {
+                Some(elected_follow) => elected_follow,
+                None => return Status::Continue,
+            },
+        };
+        self.follow_flight(stream, ctx, flight).await
     }
 
     /// Publishes a leader's response to waiting followers and stamps diagnostic headers.
@@ -1033,7 +1074,7 @@ impl DedupEngine {
             }
             return Status::Continue;
         }
-        if take_bypassed(ctx) && emit_header {
+        if emit_header && take_bypassed(ctx) {
             upsert_response_header_fast(
                 ctx.get_mut_response(),
                 HEADER_X_DEDUP_STATUS,
@@ -1124,7 +1165,7 @@ impl ServerHook for DedupRequestHook {
         Self
     }
 
-    /// Zero-overhead synchronous fast path for unconfigured and bypassed requests.
+    /// Zero-overhead synchronous fast path for unconfigured, bypassed, and newly elected leader requests.
     ///
     /// # Arguments
     ///
@@ -1133,24 +1174,18 @@ impl ServerHook for DedupRequestHook {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured or bypassed; `None` when eligible for coalescing.
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, bypassed, or elected leader; `None` only when awaiting an active flight as a follower.
     #[inline(always)]
     fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = DedupPlugin::get() else {
             return Some(Status::Continue);
         };
         let engine: &DedupEngine = plugin.get_engine();
-        if engine.should_bypass_request(ctx.get_request()) {
-            engine
-                .inner
-                .metrics
-                .stripe()
-                .bypassed_total
-                .fetch_add(1, Ordering::Relaxed);
-            mark_bypassed(ctx);
-            return Some(Status::Continue);
+        if let Some(flight) = engine.try_elect_or_follow_sync(ctx) {
+            put_pending_flight(ctx, flight);
+            return None;
         }
-        None
+        Some(Status::Continue)
     }
 
     /// Evaluates singleflight coalescing on incoming requests.

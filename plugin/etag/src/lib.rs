@@ -37,7 +37,6 @@ use std::arch::x86_64::{
 
 use std::{
     collections::{HashMap, VecDeque},
-    hash::Hasher,
     mem::MaybeUninit,
     ptr::copy_nonoverlapping,
     str::from_utf8_unchecked,
@@ -48,7 +47,8 @@ use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, ETAG, HttpStatus, IF_MATCH, IF_NONE_MATCH, Method,
         Request, RequestHeaders, Response, ResponseError, ResponseHeaders, ServerHook, Status,
-        Stream, XxHash3_64,
+        Stream,
     },
     lombok_macros::*,
+    twox_hash::XxHash3_64,
 };

@@ -118,7 +118,7 @@ pub(crate) struct DedupFlight {
 #[derive(Debug)]
 pub(crate) struct DedupShard {
     /// Active in-flight entries mapped by derived flight key.
-    pub(crate) flights: Mutex<HashMapXxHash3_64<String, Arc<DedupFlight>>>,
+    pub(crate) flights: Mutex<HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>>,
 }
 
 /// Shared interior state of [`DedupEngine`] referenced by RAII leader guards and hooks.
@@ -134,6 +134,8 @@ pub(crate) struct DedupEngineInner {
     pub(crate) bypass_paths_small: Box<[String]>,
     /// 256-bit mixed prefilter mask over non-root exact bypass paths.
     pub(crate) bypass_exact_mask: [u64; 4],
+    /// 64-bit length mask over non-root exact bypass paths (`len < 64`, bit 0 marks `len >= 64`).
+    pub(crate) bypass_exact_len_mask: u64,
     /// Minimum byte length across non-root exact bypass paths (`usize::MAX` when none).
     pub(crate) bypass_exact_min_len: usize,
     /// Whether a root `"/"` exact bypass path is configured.
@@ -161,8 +163,8 @@ pub(crate) struct DedupLeaderGuard {
     pub(crate) engine: Arc<DedupEngineInner>,
     /// Shard index owning `key`.
     pub(crate) shard_idx: usize,
-    /// Derived singleflight key.
-    pub(crate) key: String,
+    /// Derived singleflight key shared with the shard table.
+    pub(crate) key: Arc<str>,
     /// Active flight cell shared with waiting followers.
     pub(crate) flight: Arc<DedupFlight>,
     /// Set to `true` once [`DedupLeaderGuard::complete`] has published the outcome.

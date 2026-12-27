@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-msgpack-codec"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-dependency MessagePack binary HTTP content-negotiation, streaming structural validator, depth/element/ext-type/size DoS guard, and bidirectional MessagePack <-> JSON transcoding middleware plugin for Hyperlane with NEON/SSE2/SWAR header scanning, full MessagePack specification validation, segment-bounded path rules with 256-bit prefilter masks, Vary: Accept and X-MsgPack-Codec stamping, monitor-only audit mode, keep-alive summary slot reuse, frozen HTTP/1.1 400/406/413/415 full and HEAD wire frames, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "msgpack", "codec", "json", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

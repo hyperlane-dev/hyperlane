@@ -334,13 +334,21 @@ pub(crate) fn compile_exclude_paths(
 pub(crate) fn format_usize_stack(value: usize, buf: &mut [u8; USIZE_STACK_BUF_LEN]) -> &str {
     let mut rem: usize = value;
     let mut pos: usize = buf.len();
-    loop {
+    while rem >= 100 {
+        let pair: usize = (rem % 100) * 2;
+        rem /= 100;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[pair];
+        buf[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    }
+    if rem >= 10 {
+        let pair: usize = rem * 2;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[pair];
+        buf[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    } else {
         pos -= 1;
-        buf[pos] = b'0' + (rem % 10) as u8;
-        rem /= 10;
-        if rem == 0 {
-            break;
-        }
+        buf[pos] = b'0' + (rem as u8);
     }
     // SAFETY: Every byte written into `buf[pos..]` is an ASCII digit (`b'0'..=b'9'`).
     unsafe { from_utf8_unchecked(&buf[pos..]) }
@@ -568,6 +576,18 @@ pub(crate) fn parse_content_encoding_values(
     chain: &mut [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH],
     depth: &mut usize,
 ) -> Result<(), DecompressionRejectReason> {
+    if values.len() == 1 && *depth == 0 {
+        let raw: &str = values[0].as_str();
+        if raw.len() <= 8
+            && let Ok(parsed) = parse_encoding_token(raw, enabled)
+        {
+            if let Some(encoding) = parsed {
+                chain[0] = Some(encoding);
+                *depth = 1;
+            }
+            return Ok(());
+        }
+    }
     for raw in values.iter() {
         if !is_valid_header_value_simd(raw) {
             return Err(DecompressionRejectReason::CorruptPayload);
@@ -656,7 +676,119 @@ where
     })
 }
 
-/// Decompresses an RFC 1952 `gzip` payload with streaming byte-ceiling enforcement and ISIZE preallocation hint.
+/// Inflates raw deflate or zlib streams directly into `Vec<u8>` spare capacity using a reusable [`Decompress`].
+///
+/// # Arguments
+///
+/// - `&mut Decompress` - Reusable worker-local inflate state.
+/// - `bool` - `true` for zlib-wrapped streams, `false` for raw deflate.
+/// - `&[u8]` - Compressed deflate/zlib payload bytes.
+/// - `usize` - Hard decompressed output byte ceiling.
+/// - `usize` - Initial output vector capacity hint.
+///
+/// # Returns
+///
+/// - `Result<(Vec<u8>, usize), DecompressionRejectReason>` - `(decompressed_bytes, input_bytes_consumed)` or error.
+pub(crate) fn inflate_reusable_bounded(
+    decompress: &mut Decompress,
+    zlib_header: bool,
+    input: &[u8],
+    limit: usize,
+    hint: usize,
+) -> Result<(Vec<u8>, usize), DecompressionRejectReason> {
+    decompress.reset(zlib_header);
+    let hard_cap: usize = limit.saturating_add(1);
+    let initial_cap: usize = hint.min(hard_cap).min(MAX_PREALLOC_HINT_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(initial_cap);
+    let mut in_pos: usize = 0;
+    loop {
+        if out.len() == out.capacity() {
+            let add: usize = out.capacity().max(256).min(hard_cap - out.len());
+            out.reserve(add);
+        }
+        let allowed: usize = hard_cap - out.len();
+        let before_in: u64 = decompress.total_in();
+        let before_out: u64 = decompress.total_out();
+        let spare: &mut [MaybeUninit<u8>] = out.spare_capacity_mut();
+        let chunk_len: usize = spare.len().min(allowed);
+        let status: flate2::Status = decompress
+            .decompress_uninit(
+                &input[in_pos..],
+                &mut spare[..chunk_len],
+                FlushDecompress::Sync,
+            )
+            .map_err(|_: DecompressError| DecompressionRejectReason::CorruptPayload)?;
+        let consumed: usize = (decompress.total_in() - before_in) as usize;
+        let produced: usize = (decompress.total_out() - before_out) as usize;
+        in_pos += consumed;
+        // SAFETY: `decompress_uninit` initialized `produced <= chunk_len` bytes in spare capacity.
+        unsafe {
+            out.set_len(out.len() + produced);
+        }
+        if out.len() > limit {
+            return Err(DecompressionRejectReason::ZipBomb);
+        }
+        match status {
+            flate2::Status::StreamEnd => return Ok((out, in_pos)),
+            flate2::Status::Ok | flate2::Status::BufError => {
+                if consumed == 0 && produced == 0 {
+                    return Err(DecompressionRejectReason::CorruptPayload);
+                }
+            }
+        }
+    }
+}
+
+/// Parses an RFC 1952 single-member gzip header and returns `(deflate_offset, has_fhcrc)`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw gzip input bytes.
+///
+/// # Returns
+///
+/// - `Option<(usize, bool)>` - Deflate stream offset and `FHCRC` flag, or `None` if header is malformed.
+#[inline(always)]
+pub(crate) fn parse_gzip_header(input: &[u8]) -> Option<(usize, bool)> {
+    let len: usize = input.len();
+    if len < 18 || input[0] != 0x1F || input[1] != 0x8B || input[2] != 0x08 {
+        return None;
+    }
+    let flg: u8 = input[3];
+    if (flg & 0xE0) != 0 {
+        return None;
+    }
+    let mut pos: usize = 10;
+    let body_end: usize = len - 8;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > body_end {
+            return None;
+        }
+        let xlen: usize = usize::from(u16::from_le_bytes([input[pos], input[pos + 1]]));
+        pos += 2 + xlen;
+        if pos > body_end {
+            return None;
+        }
+    }
+    if (flg & 0x08) != 0 {
+        let rel: usize = input[pos..body_end].iter().position(|&b: &u8| b == 0)?;
+        pos += rel + 1;
+    }
+    if (flg & 0x10) != 0 {
+        let rel: usize = input[pos..body_end].iter().position(|&b: &u8| b == 0)?;
+        pos += rel + 1;
+    }
+    let has_fhcrc: bool = (flg & 0x02) != 0;
+    if has_fhcrc {
+        pos += 2;
+        if pos > body_end {
+            return None;
+        }
+    }
+    Some((pos, has_fhcrc))
+}
+
+/// Decompresses an RFC 1952 `gzip` payload using reusable thread-local inflate state with multi-member fallback.
 ///
 /// # Arguments
 ///
@@ -670,12 +802,45 @@ pub(crate) fn decompress_gzip(
     input: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, DecompressionRejectReason> {
-    let hint: usize = if input.len() >= 18 {
-        let tail: &[u8] = &input[input.len() - 4..];
-        u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize
-    } else {
-        input.len().saturating_mul(2)
+    let Some((deflate_start, has_fhcrc)) = parse_gzip_header(input) else {
+        return Err(DecompressionRejectReason::CorruptPayload);
     };
+    let trailer_start: usize = input.len() - 8;
+    let expected_crc: u32 = u32::from_le_bytes([
+        input[trailer_start],
+        input[trailer_start + 1],
+        input[trailer_start + 2],
+        input[trailer_start + 3],
+    ]);
+    let expected_isize: u32 = u32::from_le_bytes([
+        input[trailer_start + 4],
+        input[trailer_start + 5],
+        input[trailer_start + 6],
+        input[trailer_start + 7],
+    ]);
+    let hint: usize = expected_isize as usize;
+    if !has_fhcrc {
+        let deflate_slice: &[u8] = &input[deflate_start..trailer_start];
+        let fast_res: Result<(Vec<u8>, usize), DecompressionRejectReason> = TLS_DECOMPRESS_RAW
+            .with(|cell: &RefCell<Decompress>| {
+                let mut dec: RefMut<'_, Decompress> = cell.borrow_mut();
+                inflate_reusable_bounded(&mut dec, false, deflate_slice, limit, hint)
+            });
+        match fast_res {
+            Ok((out, consumed)) if consumed == deflate_slice.len() => {
+                let mut crc: Crc = Crc::new();
+                crc.update(&out);
+                if crc.sum() == expected_crc && (out.len() as u32) == expected_isize {
+                    return Ok(out);
+                }
+                return Err(DecompressionRejectReason::CorruptPayload);
+            }
+            Err(DecompressionRejectReason::ZipBomb) => {
+                return Err(DecompressionRejectReason::ZipBomb);
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
     let mut decoder: GzDecoder<&[u8]> = GzDecoder::new(input);
     read_bounded_stream_with_hint(&mut decoder, limit, hint)
 }
@@ -699,17 +864,25 @@ pub(crate) fn decompress_deflate(
         && (input[0] & 0x0F) == 8
         && (((u16::from(input[0]) << 8) | u16::from(input[1])) % 31 == 0);
     if looks_zlib {
-        let mut zlib_decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(input);
-        match read_bounded_stream_with_hint(&mut zlib_decoder, limit, hint) {
-            Ok(out) => return Ok(out),
+        let zlib_res: Result<(Vec<u8>, usize), DecompressionRejectReason> = TLS_DECOMPRESS_ZLIB
+            .with(|cell: &RefCell<Decompress>| {
+                let mut dec: RefMut<'_, Decompress> = cell.borrow_mut();
+                inflate_reusable_bounded(&mut dec, true, input, limit, hint)
+            });
+        match zlib_res {
+            Ok((out, _)) => return Ok(out),
             Err(DecompressionRejectReason::ZipBomb) => {
                 return Err(DecompressionRejectReason::ZipBomb);
             }
             Err(_) => {}
         }
     }
-    let mut raw_decoder: DeflateDecoder<&[u8]> = DeflateDecoder::new(input);
-    read_bounded_stream_with_hint(&mut raw_decoder, limit, hint)
+    TLS_DECOMPRESS_RAW
+        .with(|cell: &RefCell<Decompress>| {
+            let mut dec: RefMut<'_, Decompress> = cell.borrow_mut();
+            inflate_reusable_bounded(&mut dec, false, input, limit, hint)
+        })
+        .map(|(out, _): (Vec<u8>, usize)| out)
 }
 
 /// Decompresses an RFC 7932 Brotli (`br`) payload with streaming byte-ceiling enforcement.
@@ -870,10 +1043,12 @@ pub(crate) fn decompress_zstd(
             return Err(DecompressionRejectReason::UnsupportedEncoding);
         }
         let declared_fcs: Option<u64> = parse_zstd_fcs(input, &mut pos, fcs_flag, single_segment)?;
-        if let Some(fcs) = declared_fcs
-            && fcs > limit.saturating_sub(out.len()) as u64
-        {
-            return Err(DecompressionRejectReason::ZipBomb);
+        if let Some(fcs) = declared_fcs {
+            if fcs > limit.saturating_sub(out.len()) as u64 {
+                return Err(DecompressionRejectReason::ZipBomb);
+            }
+            let reserve_hint: usize = (fcs as usize).min(MAX_PREALLOC_HINT_BYTES);
+            out.reserve(reserve_hint);
         }
         let frame_start: usize = out.len();
         loop {
@@ -1057,33 +1232,35 @@ pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool, usi
     (mask, has_root, min_len)
 }
 
-/// Scans `headers` in a single zero-hash pass to detect lowercase and mixed-case `Content-Encoding` keys.
+/// Scans `headers` in a single zero-hash pass to locate lowercase and mixed-case `Content-Encoding` keys.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming request header map.
+/// - `&'a RequestHeaders` - Incoming request header map.
 ///
 /// # Returns
 ///
-/// - `(bool, bool)` - Tuple `(has_exact_lower, has_mixed_case)`.
+/// - `(Option<&'a VecDeque<String>>, bool)` - Tuple `(exact_lowercase_values, has_mixed_case)`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn scan_content_encoding_presence(headers: &RequestHeaders) -> (bool, bool) {
+pub(crate) fn scan_content_encoding_presence<'a>(
+    headers: &'a RequestHeaders,
+) -> (Option<&'a VecDeque<String>>, bool) {
     let ce_len: usize = CONTENT_ENCODING.len();
     let ce_bytes: &[u8] = CONTENT_ENCODING.as_bytes();
-    let mut has_exact_lower: bool = false;
+    let mut exact_vals: Option<&'a VecDeque<String>> = None;
     let mut has_mixed_case: bool = false;
-    for key in headers.keys() {
+    for (key, vals) in headers.iter() {
         let kb: &[u8] = key.as_bytes();
         if kb.len() == ce_len {
             if kb == ce_bytes {
-                has_exact_lower = true;
+                exact_vals = Some(vals);
             } else if kb.eq_ignore_ascii_case(ce_bytes) {
                 has_mixed_case = true;
             }
         }
     }
-    (has_exact_lower, has_mixed_case)
+    (exact_vals, has_mixed_case)
 }
 
 /// Strips `Content-Encoding` headers and rewrites `Content-Length` to `new_len` using `O(1)` removal when lowercase-only.
@@ -1110,7 +1287,17 @@ pub(crate) fn rewrite_decompressed_headers_fast(
     }
     let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
     let len_str: &str = format_usize_stack(new_len, &mut len_buf);
-    let existing_opt: Option<&mut VecDeque<String>> = headers.get_mut(CONTENT_LENGTH);
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == CONTENT_LENGTH {
+                found = Some(v);
+            }
+        }
+        found
+    } else {
+        headers.get_mut(CONTENT_LENGTH)
+    };
     if let Some(existing) = existing_opt {
         if let Some(slot) = existing.front_mut() {
             slot.clear();

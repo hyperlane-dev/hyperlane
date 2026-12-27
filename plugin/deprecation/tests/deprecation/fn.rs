@@ -1220,4 +1220,33 @@ fn deprecation_w15_prefilter_and_large_map_edges() {
         true,
         true,
     );
+
+    assert_eq!(path_mix_bit(b"/a", 2), b'a' as usize);
+    assert!(many_eng.match_rule_idx("/ex-x", &Method::Get).is_none());
+    assert!(many_eng.match_rule_idx("/eZ-0", &Method::Get).is_none());
+
+    let mut empty_dep_none: Response = Response::default();
+    let _: LifecycleApplyResult =
+        apply_lifecycle_headers(&mut empty_dep_none, None, Some("s"), None, true, false);
+    let mut ci_noskip_small: Response = Response::default();
+    ci_noskip_small.set_header("Deprecation", "@0");
+    ci_noskip_small.set_header("Sunset", "s0");
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut ci_noskip_small,
+        Some("@1"),
+        Some("s1"),
+        Some("</v2>; rel=\"successor-version\""),
+        true,
+        false,
+    );
+
+    let mut sm_no_match: Context = make_ctx(Method::Get, HttpVersion::Http1_1, "/v1");
+    sm_no_match.set_attribute("other", 1u8);
+    assert!(DeprecationPlugin::get_match_with_engine(&sm_no_match, &many_eng).is_none());
+    assert!(DeprecationPlugin::get_match_with_engine(&big_ctx, &many_eng).is_some());
+    let mut big_no_match: Context = make_ctx(Method::Get, HttpVersion::Http1_1, "/v1");
+    for i in 0..20usize {
+        big_no_match.set_attribute(format!("bnm-{i}"), i);
+    }
+    assert!(DeprecationPlugin::get_match_with_engine(&big_no_match, &many_eng).is_none());
 }

@@ -525,7 +525,7 @@ impl DecompressionEngine {
     pub fn evaluate_request(&self, ctx: &mut Context) -> DecompressionDecision {
         let Self { inner } = self;
         let stripe: &DecompressionTelemetryStripe = inner.stripe();
-        if !inner.enabled.load(Ordering::Acquire) {
+        if !inner.enabled.load(Ordering::Relaxed) {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return DecompressionDecision::BypassedKillSwitch;
         }
@@ -543,20 +543,46 @@ impl DecompressionEngine {
             return DecompressionDecision::Skipped;
         }
         let headers: &RequestHeaders = req.get_headers();
-        let (has_exact_lower, has_mixed_case): (bool, bool) =
+        let (exact_vals, has_mixed_case): (Option<&VecDeque<String>>, bool) =
             scan_content_encoding_presence(headers);
-        if !has_exact_lower && !has_mixed_case {
+        if exact_vals.is_none() && !has_mixed_case {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return DecompressionDecision::Skipped;
         }
-        self.process_compressed_request(ctx, has_exact_lower && !has_mixed_case)
+        let exact_lowercase_only: bool = exact_vals.is_some() && !has_mixed_case;
+        let enabled: (bool, bool, bool, bool) = (
+            inner.enable_gzip,
+            inner.enable_deflate,
+            inner.enable_brotli,
+            inner.enable_zstd,
+        );
+        let chain_result: Result<EncodingChain, DecompressionRejectReason> = if let Some(vals) =
+            exact_vals
+            && !has_mixed_case
+        {
+            let mut chain: [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH] =
+                [None; MAX_ALLOWED_CHAIN_DEPTH];
+            let mut depth: usize = 0;
+            parse_content_encoding_values(
+                vals,
+                inner.max_chain_depth,
+                enabled,
+                &mut chain,
+                &mut depth,
+            )
+            .map(|()| (chain, depth))
+        } else {
+            parse_content_encoding_chain(headers, inner.max_chain_depth, enabled)
+        };
+        self.process_compressed_request(ctx, chain_result, exact_lowercase_only)
     }
 
-    /// Slow path parsing `Content-Encoding`, running bounded streaming decompression, and updating request/telemetry.
+    /// Slow path executing bounded streaming decompression and updating request headers and telemetry.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active request context containing a non-empty body and `Content-Encoding` header.
+    /// - `Result<EncodingChain, DecompressionRejectReason>` - Pre-parsed encoding chain result.
     /// - `bool` - Whether only the canonical lowercase `content-encoding` header key is present.
     ///
     /// # Returns
@@ -565,37 +591,12 @@ impl DecompressionEngine {
     fn process_compressed_request(
         &self,
         ctx: &mut Context,
+        chain_result: Result<EncodingChain, DecompressionRejectReason>,
         exact_lowercase_only: bool,
     ) -> DecompressionDecision {
         let Self { inner } = self;
         let stripe: &DecompressionTelemetryStripe = inner.stripe();
         let bytes_in: usize = ctx.get_request().get_body().len();
-        let enabled: (bool, bool, bool, bool) = (
-            inner.enable_gzip,
-            inner.enable_deflate,
-            inner.enable_brotli,
-            inner.enable_zstd,
-        );
-        let chain_result: Result<EncodingChain, DecompressionRejectReason> = if exact_lowercase_only
-        {
-            let mut chain: [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH] =
-                [None; MAX_ALLOWED_CHAIN_DEPTH];
-            let mut depth: usize = 0;
-            parse_content_encoding_values(
-                &ctx.get_request().get_headers()[CONTENT_ENCODING],
-                inner.max_chain_depth,
-                enabled,
-                &mut chain,
-                &mut depth,
-            )
-            .map(|()| (chain, depth))
-        } else {
-            parse_content_encoding_chain(
-                ctx.get_request().get_headers(),
-                inner.max_chain_depth,
-                enabled,
-            )
-        };
         let chain: EncodingChain = match chain_result {
             Ok(chain) => chain,
             Err(reason) => {

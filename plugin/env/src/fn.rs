@@ -1,5 +1,62 @@
 use super::*;
 
+/// Parses a human-friendly ASCII boolean (`true/false/1/0/yes/no/on/off`) without allocations.
+///
+/// # Arguments
+///
+/// - `&str` - Raw boolean value string.
+///
+/// # Returns
+///
+/// - `Option<bool>` - Parsed boolean value, or `None` when unrecognized.
+#[inline(always)]
+pub(crate) fn parse_bool_ascii(raw: &str) -> Option<bool> {
+    let bytes: &[u8] = raw.trim_ascii().as_bytes();
+    match bytes.len() {
+        1 => match bytes[0] {
+            b'1' => Some(true),
+            b'0' => Some(false),
+            _ => None,
+        },
+        2 => {
+            let w: u16 = u16::from_ne_bytes([bytes[0], bytes[1]]) | ASCII_LOWER_MASK_U16;
+            if w == BOOL_ON_U16 {
+                Some(true)
+            } else if w == BOOL_NO_U16 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        3 => {
+            let w: u16 = u16::from_ne_bytes([bytes[0], bytes[1]]) | ASCII_LOWER_MASK_U16;
+            let last: u8 = bytes[2] | 0x20;
+            if w == BOOL_YE_U16 && last == b's' {
+                Some(true)
+            } else if w == BOOL_OF_U16 && last == b'f' {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        4 => {
+            let w: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | ASCII_LOWER_MASK_U32;
+            if w == BOOL_TRUE_U32 { Some(true) } else { None }
+        }
+        5 => {
+            let w: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | ASCII_LOWER_MASK_U32;
+            if w == BOOL_FALS_U32 && (bytes[4] | 0x20) == b'e' {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parses an ASCII unsigned base-10 integer using a branchless unchecked fast path for up to 19 digits.
 ///
 /// # Arguments
@@ -349,6 +406,16 @@ pub(crate) fn is_valid_key(key: &str) -> bool {
             }
         }
     }
+    while i + 4 <= tlen {
+        if !(KEY_CONT_LUT[tail[i] as usize]
+            & KEY_CONT_LUT[tail[i + 1] as usize]
+            & KEY_CONT_LUT[tail[i + 2] as usize]
+            & KEY_CONT_LUT[tail[i + 3] as usize])
+        {
+            return false;
+        }
+        i += 4;
+    }
     while i < tlen {
         if !KEY_CONT_LUT[tail[i] as usize] {
             return false;
@@ -358,20 +425,21 @@ pub(crate) fn is_valid_key(key: &str) -> bool {
     true
 }
 
-/// Strips an inline `" #..."` comment from an unquoted `.env` value using 16-byte SIMD `#` scanning.
+/// Strips an inline `" #..."` comment from an unquoted `.env` value starting from byte offset `start_offset`.
 ///
 /// # Arguments
 ///
 /// - `&str` - Trimmed unquoted value slice.
+/// - `usize` - First candidate byte offset (`>= 1`) where `'#'` may appear.
 ///
 /// # Returns
 ///
 /// - `&str` - Value slice with any trailing `" #..."` comment removed.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn strip_inline_comment(val: &str) -> &str {
+pub(crate) fn strip_inline_comment_from(val: &str, start_offset: usize) -> &str {
     let bytes: &[u8] = val.as_bytes();
-    let mut offset: usize = 1;
+    let mut offset: usize = start_offset.max(1);
     while offset < bytes.len() {
         let Some(rel) = find_byte_simd(&bytes[offset..], b'#') else {
             break;
@@ -383,6 +451,22 @@ pub(crate) fn strip_inline_comment(val: &str) -> &str {
         offset = pos + 1;
     }
     val
+}
+
+/// Strips an inline `" #..."` comment from an unquoted `.env` value using 16-byte SIMD `#` scanning.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed unquoted value slice.
+///
+/// # Returns
+///
+/// - `&str` - Value slice with any trailing `" #..."` comment removed.
+#[cfg(test)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn strip_inline_comment(val: &str) -> &str {
+    strip_inline_comment_from(val, 1)
 }
 
 /// Finds the first `${` interpolation opener inside `bytes` using 16-byte SIMD `$` scanning.
@@ -492,38 +576,58 @@ pub(crate) fn parse_double_quoted(raw: &str, line: usize) -> Result<Cow<'_, str>
         return Ok(Cow::Borrowed(&raw[..i]));
     }
     let mut out: String = String::with_capacity(raw.len());
-    out.push_str(&raw[..i]);
-    let mut chars: Chars<'_> = raw[i..].chars();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
+    let mut cursor: usize = 0;
+    let mut hit: usize = i;
+    loop {
+        out.push_str(&raw[cursor..hit]);
+        if bytes[hit] == b'"' {
             return Ok(Cow::Owned(out));
         }
-        if ch == '\\' {
-            let Some(esc) = chars.next() else {
-                return Err(EnvError::Syntax {
-                    line,
-                    reason: ERR_UNCLOSED_QUOTE.to_owned(),
-                });
-            };
-            match esc {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => {
+        let esc_pos: usize = hit + 1;
+        if esc_pos >= bytes.len() {
+            return Err(EnvError::Syntax {
+                line,
+                reason: ERR_UNCLOSED_QUOTE.to_owned(),
+            });
+        }
+        let esc_byte: u8 = bytes[esc_pos];
+        match esc_byte {
+            b'n' => {
+                out.push('\n');
+                cursor = esc_pos + 1;
+            }
+            b'r' => {
+                out.push('\r');
+                cursor = esc_pos + 1;
+            }
+            b't' => {
+                out.push('\t');
+                cursor = esc_pos + 1;
+            }
+            b'"' => {
+                out.push('"');
+                cursor = esc_pos + 1;
+            }
+            b'\\' => {
+                out.push('\\');
+                cursor = esc_pos + 1;
+            }
+            _ => {
+                for other in raw[esc_pos..].chars().take(1) {
                     out.push('\\');
                     out.push(other);
+                    cursor = esc_pos + other.len_utf8();
                 }
             }
-        } else {
-            out.push(ch);
         }
+        let Some(rel) = find_two_bytes_simd(&bytes[cursor..], b'"', ASCII_BACKSLASH) else {
+            return Err(EnvError::Syntax {
+                line,
+                reason: ERR_UNCLOSED_QUOTE.to_owned(),
+            });
+        };
+        hit = cursor + rel;
     }
-    Err(EnvError::Syntax {
-        line,
-        reason: ERR_UNCLOSED_QUOTE.to_owned(),
-    })
 }
 
 /// Splits and validates one non-empty, non-comment `.env` line into `(key, trimmed_raw_value)`.
@@ -539,10 +643,10 @@ pub(crate) fn parse_double_quoted(raw: &str, line: usize) -> Result<Cow<'_, str>
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn split_env_key_value(trimmed: &str, line_no: usize) -> Result<(&str, &str), EnvError> {
-    let body: &str = trimmed
-        .strip_prefix(EXPORT_PREFIX)
-        .unwrap_or(trimmed)
-        .trim_ascii_start();
+    let body: &str = match trimmed.strip_prefix(EXPORT_PREFIX) {
+        Some(rest) => rest.trim_ascii_start(),
+        None => trimmed,
+    };
     let Some(eq_idx) = find_byte_simd(body.as_bytes(), b'=') else {
         return Err(EnvError::Syntax {
             line: line_no,
@@ -559,60 +663,80 @@ pub(crate) fn split_env_key_value(trimmed: &str, line_no: usize) -> Result<(&str
     Ok((key, body[eq_idx + 1..].trim_ascii()))
 }
 
-/// Parses one trimmed raw `.env` value slice into an owned `String` with fused single-pass SIMD quote, comment, and `${VAR}` handling.
+/// Copies `src` into `dst` reusing existing heap capacity whenever possible.
 ///
 /// # Arguments
 ///
-/// - `&str` - Trimmed raw value slice after `=`.
-/// - `&EnvLookup<'a>` - Lookup function returning already-parsed values by key.
+/// - `&mut String` - Destination string slot.
+/// - `&str` - New value slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn assign_str_reusing(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+/// Parses one trimmed raw `.env` value slice into a zero-copy [`Cow`] when no escape or `${VAR}` expansion occurs.
+///
+/// # Arguments
+///
+/// - `&'a str` - Trimmed raw value slice after `=`.
+/// - `&EnvLookup<'b>` - Lookup function returning already-parsed values by key.
 /// - `usize` - 1-based line number for error reporting.
 ///
 /// # Returns
 ///
-/// - `EnvValueResult` - Final parsed value string or syntax error.
+/// - `EnvValueResult<'a>` - Borrowed or owned final parsed value, or syntax error.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn parse_env_value<'a>(
-    val_trim: &str,
-    lookup: &EnvLookup<'a>,
+pub(crate) fn parse_env_value_cow<'a, 'b>(
+    val_trim: &'a str,
+    lookup: &EnvLookup<'b>,
     line_no: usize,
-) -> EnvValueResult {
+) -> EnvValueResult<'a> {
     match val_trim.as_bytes().first().copied() {
         Some(b'\'') => {
-            let after_sq: &str = &val_trim[1..];
+            let after_sq: &'a str = &val_trim[1..];
             let Some(end) = find_byte_simd(after_sq.as_bytes(), b'\'') else {
                 return Err(EnvError::Syntax {
                     line: line_no,
                     reason: ERR_UNCLOSED_QUOTE.to_owned(),
                 });
             };
-            Ok(after_sq[..end].to_owned())
+            Ok(Cow::Borrowed(&after_sq[..end]))
         }
         Some(b'"') => {
-            let inner: &str = &val_trim[1..];
+            let inner: &'a str = &val_trim[1..];
             let ibytes: &[u8] = inner.as_bytes();
-            if let Some(pos) = find_three_bytes_simd(ibytes, b'"', ASCII_BACKSLASH, ASCII_DOLLAR)
-                && ibytes[pos] == b'"'
-            {
-                return Ok(inner[..pos].to_owned());
+            let Some(pos) = find_three_bytes_simd(ibytes, b'"', ASCII_BACKSLASH, ASCII_DOLLAR)
+            else {
+                return Err(EnvError::Syntax {
+                    line: line_no,
+                    reason: ERR_UNCLOSED_QUOTE.to_owned(),
+                });
+            };
+            if ibytes[pos] == b'"' {
+                return Ok(Cow::Borrowed(&inner[..pos]));
             }
-            let unescaped: Cow<'_, str> = parse_double_quoted(inner, line_no)?;
-            Ok(interp_cow(unescaped, lookup))
+            let unescaped: Cow<'a, str> = parse_double_quoted(inner, line_no)?;
+            Ok(Cow::Owned(interp_cow(unescaped, lookup)))
         }
         _ => {
             let vbytes: &[u8] = val_trim.as_bytes();
             let Some(first_special) = find_two_bytes_simd(vbytes, b'#', ASCII_DOLLAR) else {
-                return Ok(val_trim.to_owned());
+                return Ok(Cow::Borrowed(val_trim));
             };
             if vbytes[first_special] == b'#' {
-                let no_comment: &str = strip_inline_comment(val_trim);
+                let no_comment: &'a str = strip_inline_comment_from(val_trim, first_special);
                 if no_comment.len() <= first_special {
-                    return Ok(no_comment.to_owned());
+                    return Ok(Cow::Borrowed(no_comment));
                 }
-                return Ok(interp_cow(Cow::Borrowed(no_comment), lookup));
+                return Ok(Cow::Owned(interp_cow(Cow::Borrowed(no_comment), lookup)));
             }
-            let no_comment: &str = strip_inline_comment(val_trim);
-            Ok(interp_dyn(no_comment, lookup))
+            let no_comment: &'a str = strip_inline_comment_from(val_trim, first_special + 1);
+            Ok(Cow::Owned(interp_dyn(no_comment, lookup)))
         }
     }
 }
@@ -666,21 +790,28 @@ pub(crate) fn parse_dotenv_into_map(
     content: &str,
     out: &mut HashMapXxHash3_64<String, String>,
 ) -> Result<(), EnvError> {
+    let was_empty: bool = out.is_empty();
     let est_entries: usize = content.len() / 20;
     if est_entries > out.capacity() {
         out.reserve(est_entries - out.len());
     }
-    let was_empty: bool = out.is_empty();
+    if was_empty {
+        return for_each_dotenv_line(content, |line_no: usize, trimmed: &str| {
+            let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
+            let value: Cow<'_, str> =
+                parse_env_value_cow(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
+            let _: Option<String> = out.insert(key.to_owned(), value.into_owned());
+            Ok(())
+        });
+    }
     for_each_dotenv_line(content, |line_no: usize, trimmed: &str| {
         let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
-        let value: String =
-            parse_env_value(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
-        if was_empty {
-            let _: Option<String> = out.insert(key.to_owned(), value);
-        } else if let Some(slot) = out.get_mut(key) {
-            *slot = value;
+        let value: Cow<'_, str> =
+            parse_env_value_cow(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
+        if let Some(slot) = out.get_mut(key) {
+            assign_str_reusing(slot, value.as_ref());
         } else {
-            let _: Option<String> = out.insert(key.to_owned(), value);
+            let _: Option<String> = out.insert(key.to_owned(), value.into_owned());
         }
         Ok(())
     })

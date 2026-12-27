@@ -79,9 +79,7 @@ impl EtagPlugin {
     /// - `u64` - 64-bit digest.
     #[inline(always)]
     pub fn hash_entity_bytes(body: &[u8]) -> u64 {
-        let mut hasher: XxHash3_64 = XxHash3_64::default();
-        hasher.write(body);
-        hasher.finish()
+        XxHash3_64::oneshot(body)
     }
 
     /// Computes a formatted strong or weak ETag string for `body`.
@@ -391,7 +389,7 @@ impl EtagPlugin {
                 };
                 let is_match: bool =
                     has_req_headers && matches_if_none_match_opaque(request, opaque);
-                upsert_etag_header_fast(ctx.get_mut_response(), tag);
+                insert_etag_header_direct(ctx.get_mut_response(), tag);
                 is_match
             } else {
                 let digest: u64 = EtagPlugin::hash_entity_bytes(body);
@@ -401,7 +399,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf);
-                        upsert_etag_header_fast(ctx.get_mut_response(), tag);
+                        insert_etag_header_direct(ctx.get_mut_response(), tag);
                         is_match
                     }
                     EtagStrength::Weak => {
@@ -409,7 +407,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf[2..]);
-                        upsert_etag_header_fast(ctx.get_mut_response(), tag);
+                        insert_etag_header_direct(ctx.get_mut_response(), tag);
                         is_match
                     }
                 }

@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**130 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**131 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (130)
+## Official Plugins (131)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                        |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-msgpack-codec`](./msgpack_codec/README.md)                   | `plugin/msgpack_codec`          | `-175` / `-83`          | Zero-dep MessagePack HTTP negotiation (`Accept`/`Content-Type`), streaming validator, depth/element/ext DoS guard, bidirectional MessagePack/JSON transcoding, frozen wire & stats  |
 | [`hyperlane-plugin-cbor-codec`](./cbor_codec/README.md)                         | `plugin/cbor_codec`             | `-174` / `-82`          | Zero-alloc RFC 8949 CBOR content-negotiation, deterministic structural validator, depth/item/dup-key DoS guard, lossless CBOR<->JSON transcoding, frozen 400/406/413/415 & stats    |
 | [`hyperlane-plugin-sse-backpressure`](./sse_backpressure/README.md)             | `plugin/sse_backpressure`       | `-173` / `-81`          | Lock-free 64-shard SSE stream admission, slow-consumer backpressure & queue watermarks, DIR-16 proxy IP, SIMD `Last-Event-ID` replay clamp, `X-Accel-Buffering: no`, frozen wire    |
 | [`hyperlane-plugin-ws-ratelimit`](./ws_ratelimit/README.md)                     | `plugin/ws_ratelimit`           | `-172` / `-79`          | Lock-free 64-shard WebSocket handshake, concurrent-conn, message & byte GCRA rate limiter, DIR-16 proxy peeling, SIMD upgrade/compression-bomb guard, origin allowlist, frozen wire |

@@ -64,7 +64,16 @@ impl ChaCha20Rng {
         }
         let start: usize = *offset;
         *offset = start + NONCE_RAW_BYTES;
-        from_fn(|idx: usize| -> u8 { buffer[start + idx] })
+        let mut out: MaybeUninit<[u8; NONCE_RAW_BYTES]> = MaybeUninit::uninit();
+        // SAFETY: `start + NONCE_RAW_BYTES <= CHACHA_BLOCK_BYTES`.
+        unsafe {
+            copy_nonoverlapping(
+                buffer.as_ptr().add(start),
+                out.as_mut_ptr().cast::<u8>(),
+                NONCE_RAW_BYTES,
+            );
+            out.assume_init()
+        }
     }
 }
 
@@ -1292,8 +1301,7 @@ impl CspEngine {
             .report_only_policy
             .as_ref()
             .is_some_and(|ro: &CompiledCspPolicy| ro.requires_nonce);
-        if effective_mode == CspMode::Enforce
-            && inner.report_only_policy.is_none()
+        if inner.report_only_policy.is_none()
             && inner.reporting_endpoints_header.is_none()
             && ctx.get_response().get_headers().capacity() <= SMALL_MAP_CAP_LIMIT
         {
@@ -1309,6 +1317,38 @@ impl CspEngine {
             let mut ct_ok: bool = !need_ct;
             let mut csp_slot: Option<&mut VecDeque<String>> = None;
             let mut csp_ci_found: bool = false;
+            if effective_mode == CspMode::Enforce {
+                for (name, values) in headers.iter_mut() {
+                    let nlen: usize = name.len();
+                    if need_ct
+                        && nlen == CONTENT_TYPE.len()
+                        && name.eq_ignore_ascii_case(CONTENT_TYPE)
+                    {
+                        ct_ok = values.front().is_some_and(|v: &String| {
+                            matches_content_type_str(v.as_str(), effective_filter)
+                        });
+                    } else if nlen == CSP_HEADER.len() {
+                        if name.as_str() == CSP_HEADER {
+                            csp_slot = Some(values);
+                        } else if inner.skip_if_present && name.eq_ignore_ascii_case(CSP_HEADER) {
+                            csp_ci_found = true;
+                        }
+                    }
+                }
+                if !ct_ok || (inner.skip_if_present && (csp_slot.is_some() || csp_ci_found)) {
+                    stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                if let Some(vals) = csp_slot {
+                    write_compiled_policy_into_deque(vals, effective_policy, nonce);
+                } else {
+                    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                    dq.push_back(build_compiled_policy_string(effective_policy, nonce));
+                    let _: Option<VecDeque<String>> = headers.insert(CSP_HEADER.to_owned(), dq);
+                }
+                stripe.applied.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
             for (name, values) in headers.iter_mut() {
                 let nlen: usize = name.len();
                 if need_ct && nlen == CONTENT_TYPE.len() && name.eq_ignore_ascii_case(CONTENT_TYPE)
@@ -1316,19 +1356,17 @@ impl CspEngine {
                     ct_ok = values.front().is_some_and(|v: &String| {
                         matches_content_type_str(v.as_str(), effective_filter)
                     });
-                } else if nlen == CSP_HEADER.len() {
-                    if name.as_str() == CSP_HEADER {
+                } else if nlen == CSP_REPORT_ONLY_HEADER.len() {
+                    if name.as_str() == CSP_REPORT_ONLY_HEADER {
                         csp_slot = Some(values);
-                    } else if inner.skip_if_present && name.eq_ignore_ascii_case(CSP_HEADER) {
+                    } else if inner.skip_if_present
+                        && name.eq_ignore_ascii_case(CSP_REPORT_ONLY_HEADER)
+                    {
                         csp_ci_found = true;
                     }
                 }
             }
-            if !ct_ok {
-                stripe.skipped.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            if inner.skip_if_present && (csp_slot.is_some() || csp_ci_found) {
+            if !ct_ok || (inner.skip_if_present && (csp_slot.is_some() || csp_ci_found)) {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -1337,9 +1375,10 @@ impl CspEngine {
             } else {
                 let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
                 dq.push_back(build_compiled_policy_string(effective_policy, nonce));
-                let _: Option<VecDeque<String>> = headers.insert(CSP_HEADER.to_owned(), dq);
+                let _: Option<VecDeque<String>> =
+                    headers.insert(CSP_REPORT_ONLY_HEADER.to_owned(), dq);
             }
-            stripe.applied.fetch_add(1, Ordering::Relaxed);
+            stripe.report_only_applied.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         if !matches_content_type(ctx.get_response().get_headers(), effective_filter) {

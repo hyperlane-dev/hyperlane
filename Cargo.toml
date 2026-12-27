@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.118.0"
+version = "24.119.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -122,6 +122,7 @@ members = [
     "plugin/metrics",
     "plugin/mime_sniff_guard",
     "plugin/mq",
+    "plugin/msgpack_codec",
     "plugin/mtls_guard",
     "plugin/multipart",
     "plugin/negotiate",
@@ -183,13 +184,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.118.0" }
-http-type = { path = "type", version = "24.118.0" }
-hyperlane-core = { path = "core", version = "24.118.0" }
-http-request = { path = "request", version = "24.118.0" }
-http-compress = { path = "compress", version = "24.118.0" }
-http-constant = { path = "constant", version = "24.118.0" }
-hyperlane-macros = { path = "macros", version = "24.118.0" }
+hyperlane = { path = ".", version = "24.119.0" }
+http-type = { path = "type", version = "24.119.0" }
+hyperlane-core = { path = "core", version = "24.119.0" }
+http-request = { path = "request", version = "24.119.0" }
+http-compress = { path = "compress", version = "24.119.0" }
+http-constant = { path = "constant", version = "24.119.0" }
+hyperlane-macros = { path = "macros", version = "24.119.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"

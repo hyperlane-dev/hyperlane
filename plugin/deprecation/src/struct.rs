@@ -229,8 +229,10 @@ pub(crate) struct DeprecationEngineInner {
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, Box<[usize]>>,
     /// Optional exact-path rule indices for `"/"`.
     pub(crate) exact_root_indices: Option<Box<[usize]>>,
-    /// 256-bit second-byte prefilter mask for non-root exact rules.
+    /// 256-bit 2-byte mixed prefilter mask for non-root exact rules.
     pub(crate) exact_mask: [u64; 4],
+    /// Minimum normalized length across non-root exact rules.
+    pub(crate) exact_min_len: usize,
     /// 64-bit length mask for non-root exact rules (`len < 64`).
     pub(crate) exact_len_mask: u64,
     /// Whether any non-root exact rule has length `>= 64`.

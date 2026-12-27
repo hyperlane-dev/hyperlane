@@ -40,10 +40,11 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     fs, io,
     mem::MaybeUninit,
+    num::ParseIntError,
     path::Path,
     ptr::copy_nonoverlapping,
     slice::from_raw_parts,
-    str::{Chars, FromStr, from_utf8_unchecked},
+    str::{FromStr, from_utf8_unchecked},
     sync::OnceLock,
     time::Duration,
 };
