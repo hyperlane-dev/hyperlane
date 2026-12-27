@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**106 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**107 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,11 +29,12 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (106)
+## Official Plugins (107)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-stale-while-revalidate`](./stale_while_revalidate/README.md) | `plugin/stale_while_revalidate` | `-151` / `-15`          | Zero-alloc RFC 5861 `stale-while-revalidate`/`stale-if-error` `Cache-Control` compiler, SIMD directive scan, path/ext rules, keep-alive slot reuse & 32-stripe telemetry           |
+| [`hyperlane-plugin-graceful-drain`](./graceful_drain/README.md)                 | `plugin/graceful_drain`         | `-150` / `-16`          | Lock-free atomic graceful drain lifecycle (`Serving`/`Soft`/`Hard`/`Drained`), auto-escalation deadlines, H1.1 `Connection: close`, frozen `503` wire, bypass tokens & telemetry   |
 | [`hyperlane-plugin-x-robots-tag`](./x_robots_tag/README.md)                     | `plugin/x_robots_tag`           | `-149` / `-17`          | Zero-alloc `X-Robots-Tag` search & AI crawler directives, bot-targeted multi-headers, path/ext/staging-host rules, 256-bit prefilters, keep-alive slot reuse & 32-stripe telemetry |
 | [`hyperlane-plugin-link-canonical`](./link_canonical/README.md)                 | `plugin/link_canonical`         | `-148` / `-18`          | Zero-alloc RFC 6596 canonical `Link` header middleware, 16B SIMD/SWAR URL safety, tracking-param stripping, segment path rules, status/MIME gates, smart `Link` merge & telemetry  |
 | [`hyperlane-plugin-accept-patch`](./accept_patch/README.md)                     | `plugin/accept_patch`           | `-147` / `-19`          | Zero-alloc RFC 5789 `Accept-Patch`, `Accept-Post` & `Allow` enforcement/discovery, SIMD `Content-Type` validation, path rules, frozen `415`/`204` wire & 32-stripe telemetry       |

@@ -502,6 +502,18 @@ impl CsrfPlugin {
                 let _: bool = trusted_origins_set.insert(trimmed.to_ascii_lowercase());
             }
         }
+        let mut trusted_origins_len_mask: u64 = 0;
+        let trusted_origins_small: Option<Arc<[String]>> = if !trusted_origins_set.is_empty()
+            && trusted_origins_set.len() <= TRUSTED_ORIGIN_SMALL_LIMIT
+        {
+            let items: Vec<String> = trusted_origins_set.iter().cloned().collect();
+            for item in &items {
+                trusted_origins_len_mask |= 1u64 << item.len().min(63);
+            }
+            Some(Arc::from(items))
+        } else {
+            None
+        };
         let mut exempt_prefixes: Vec<String> = config
             .get_exempt_prefixes()
             .iter()
@@ -555,18 +567,20 @@ impl CsrfPlugin {
             config.get_reject_body(),
         );
         Self {
-            config,
-            signing_key,
             safe_methods_mask,
+            cookie_name_valid,
+            has_root_exempt,
+            trusted_origins_len_mask,
+            exempt_first_mask,
+            signing_key,
+            trusted_origins_small,
             trusted_origins_set,
             exempt_prefixes: Arc::from(exempt_prefixes),
-            exempt_first_mask,
-            has_root_exempt,
             header_lower,
-            cookie_name_valid,
             set_cookie_suffix,
             prebuilt_reject_wire,
             metrics: Arc::new(CsrfMetrics::default()),
+            config,
         }
     }
 
@@ -781,10 +795,7 @@ impl CsrfPlugin {
     pub fn issue_masked_token(&self, nonce: &str, mask: &[u8; 32]) -> String {
         let Self { signing_key, .. } = self;
         let mac: [u8; 32] = hmac_sha256_with_key(signing_key, nonce.as_bytes());
-        let mut xored: [u8; 32] = [0u8; 32];
-        for i in 0..32usize {
-            xored[i] = mac[i] ^ mask[i];
-        }
+        let xored: [u8; 32] = xor_32(&mac, mask);
         let mask_hex: [u8; 64] = encode_hex_32_stack(mask);
         let xored_hex: [u8; 64] = encode_hex_32_stack(&xored);
         let mut out: String = String::with_capacity(nonce.len() + 1 + MASKED_MAC_HEX_LEN);
@@ -932,6 +943,38 @@ impl CsrfPlugin {
             .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<CsrfOutcome>().copied())
     }
 
+    /// Checks whether `origin` is trusted using the small flat slice when available or the hash set otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Trimmed candidate origin string.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `origin` matches a configured trusted origin.
+    #[inline(always)]
+    fn matches_trusted_origin(&self, origin: &str) -> bool {
+        let Self {
+            trusted_origins_small,
+            trusted_origins_len_mask,
+            trusted_origins_set,
+            ..
+        } = self;
+        if let Some(small) = trusted_origins_small {
+            let olen: usize = origin.len();
+            if (*trusted_origins_len_mask & (1u64 << olen.min(63))) == 0 {
+                return false;
+            }
+            for item in small.iter() {
+                if item.len() == olen && item.eq_ignore_ascii_case(origin) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        is_trusted_origin(trusted_origins_set, origin)
+    }
+
     /// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Referer` headers in `O(1)` from pre-scanned headers.
     ///
     /// # Arguments
@@ -958,13 +1001,12 @@ impl CsrfPlugin {
                 // Same-origin or direct navigation passes Fetch Metadata.
             } else if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_SITE) {
                 if !config.get_allow_same_site()
-                    && !origin_header
-                        .is_some_and(|o: &str| is_trusted_origin(trusted_origins_set, o))
+                    && !origin_header.is_some_and(|o: &str| self.matches_trusted_origin(o))
                 {
                     return false;
                 }
             } else if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_CROSS_SITE) {
-                if !origin_header.is_some_and(|o: &str| is_trusted_origin(trusted_origins_set, o)) {
+                if !origin_header.is_some_and(|o: &str| self.matches_trusted_origin(o)) {
                     return false;
                 }
             } else {
@@ -981,7 +1023,7 @@ impl CsrfPlugin {
                     return false;
                 }
                 if !trusted_origins_set.is_empty() {
-                    if !is_trusted_origin(trusted_origins_set, origin) {
+                    if !self.matches_trusted_origin(origin) {
                         return false;
                     }
                 } else {

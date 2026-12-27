@@ -788,22 +788,28 @@ impl CompiledIpFilter {
             .set_header(CONTENT_TYPE, config.get_reject_content_type())
             .set_body(config.get_reject_body().clone());
         let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
+        let trust_forwarded_header: bool = config.get_trust_forwarded_header();
+        let trust_x_real_ip: bool = config.get_trust_x_real_ip();
+        let max_trusted_hops: usize = config.get_max_trusted_hops();
         Self {
-            config,
-            allowlist,
-            denylist,
+            has_exemptions,
+            has_root_prefix,
+            trust_forwarded_header,
+            trust_x_real_ip,
+            max_trusted_hops,
             trusted_proxies,
-            exempt_small,
-            exempt_set,
+            denylist,
+            allowlist,
             exempt_first_mask,
             min_exempt_len,
             max_exempt_len,
-            exempt_prefixes,
             prefix_first_mask,
-            has_root_prefix,
             min_prefix_len,
-            has_exemptions,
+            exempt_small,
+            exempt_set,
+            exempt_prefixes,
             prebuilt_reject_wire,
+            config,
         }
     }
 
@@ -907,7 +913,9 @@ impl CompiledIpFilter {
         headers: &RequestHeaders,
     ) -> Option<ClientIp> {
         let Self {
-            config,
+            trust_forwarded_header,
+            trust_x_real_ip,
+            max_trusted_hops,
             trusted_proxies,
             ..
         } = self;
@@ -919,7 +927,7 @@ impl CompiledIpFilter {
                 via_proxy: false,
             });
         }
-        let max_hops: usize = config.get_max_trusted_hops();
+        let max_hops: usize = *max_trusted_hops;
         if let Some(xff_vals) = find_header_values(headers, X_FORWARDED_FOR)
             && let Some(resolved) = peel_xff_right_to_left(xff_vals, trusted_proxies, max_hops)
         {
@@ -929,7 +937,7 @@ impl CompiledIpFilter {
                 via_proxy: true,
             });
         }
-        if config.get_trust_forwarded_header()
+        if *trust_forwarded_header
             && let Some(fwd_vals) = find_header_values(headers, FORWARDED)
             && let Some(resolved) =
                 peel_forwarded_right_to_left(fwd_vals, trusted_proxies, max_hops)
@@ -940,7 +948,7 @@ impl CompiledIpFilter {
                 via_proxy: true,
             });
         }
-        if config.get_trust_x_real_ip()
+        if *trust_x_real_ip
             && let Some(real_vals) = find_header_values(headers, X_REAL_IP)
             && let Some(raw_val) = real_vals.back()
             && let Some(resolved) = parse_forwarded_ip_token(raw_val)
@@ -976,7 +984,7 @@ impl CompiledIpFilter {
         } = self;
         match canonical {
             IpAddr::V4(v4) => {
-                if !denylist.is_empty() && denylist.contains_v4(v4) {
+                if denylist.contains_v4(v4) {
                     return false;
                 }
                 if !allowlist.is_empty() && !allowlist.contains_v4(v4) {
@@ -984,7 +992,7 @@ impl CompiledIpFilter {
                 }
             }
             IpAddr::V6(v6) => {
-                if !denylist.is_empty() && denylist.contains_v6(v6) {
+                if denylist.contains_v6(v6) {
                     return false;
                 }
                 if !allowlist.is_empty() && !allowlist.contains_v6(v6) {

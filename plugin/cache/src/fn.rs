@@ -68,7 +68,7 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[inline]
 pub(crate) fn response_header_back<'a>(resp: &'a Response, lower_key: &str) -> Option<&'a str> {
     let headers: &'a ResponseHeaders = resp.get_headers();
     if headers.is_empty() {
@@ -86,6 +86,47 @@ pub(crate) fn response_header_back<'a>(resp: &'a Response, lower_key: &str) -> O
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
+}
+
+/// Extracts `Cache-Control`, `Vary: *` flag, and `X-Cache` presence in a single pass on small response maps.
+///
+/// # Arguments
+///
+/// - `&'a Response` - Outgoing HTTP response.
+///
+/// # Returns
+///
+/// - `(Option<&'a str>, bool, bool)` - `(cache_control_val, vary_is_star, has_x_cache)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_response_cache_headers<'a>(resp: &'a Response) -> (Option<&'a str>, bool, bool) {
+    let headers: &'a ResponseHeaders = resp.get_headers();
+    if headers.is_empty() {
+        return (None, false, false);
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut cc_val: Option<&'a str> = None;
+        let mut vary_star: bool = false;
+        let mut has_x_cache: bool = false;
+        for (k, vals) in headers.iter() {
+            let name: &str = k.as_str();
+            if name == CACHE_CONTROL {
+                cc_val = vals.back().map(String::as_str);
+            } else if name == VARY {
+                vary_star = vals
+                    .back()
+                    .is_some_and(|val: &String| val.trim_ascii() == "*");
+            } else if name == HEADER_X_CACHE {
+                has_x_cache = true;
+            }
+        }
+        return (cc_val, vary_star, has_x_cache);
+    }
+    let cc_val: Option<&'a str> = response_header_back(resp, CACHE_CONTROL);
+    let vary_star: bool =
+        response_header_back(resp, VARY).is_some_and(|val: &str| val.trim_ascii() == "*");
+    let has_x_cache: bool = headers.contains_key(HEADER_X_CACHE);
+    (cc_val, vary_star, has_x_cache)
 }
 
 /// Evaluates whether request headers require bypassing HTTP response caching in a single pass on small maps.
@@ -142,6 +183,9 @@ pub(crate) fn format_u64_stack(
     mut value: u64,
     buf: &mut MaybeUninit<[u8; AGE_STACK_BUF_LEN]>,
 ) -> &str {
+    if value < 100 {
+        return DEC_0_99[value as usize];
+    }
     let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = AGE_STACK_BUF_LEN;
     unsafe {
@@ -287,7 +331,18 @@ pub(crate) fn find_comma_simd(bytes: &[u8]) -> Option<usize> {
 pub(crate) fn etag_matches_if_none_match(if_none_match: &str, cached_etag: &str) -> bool {
     let target: &str = cached_etag.trim_ascii();
     let target_opaque: &str = target.strip_prefix(WEAK_ETAG_PREFIX).unwrap_or(target);
-    let mut rest: &[u8] = if_none_match.as_bytes();
+    let trimmed_all: &str = if_none_match.trim_ascii();
+    if trimmed_all == IF_NONE_MATCH_WILDCARD || trimmed_all == target {
+        return true;
+    }
+    if trimmed_all
+        .strip_prefix(WEAK_ETAG_PREFIX)
+        .unwrap_or(trimmed_all)
+        == target_opaque
+    {
+        return true;
+    }
+    let mut rest: &[u8] = trimmed_all.as_bytes();
     loop {
         let (part, next): (&[u8], &[u8]) = match find_comma_simd(rest) {
             Some(pos) => (&rest[..pos], &rest[pos + 1..]),
@@ -675,20 +730,38 @@ pub(crate) fn parse_cache_control(header: Option<&str>) -> (bool, Option<u64>) {
             None => (rest, &[]),
         };
         let trimmed: &str = unsafe { from_utf8_unchecked(part.trim_ascii()) };
-        if trimmed.eq_ignore_ascii_case(CC_NO_STORE)
-            || trimmed.eq_ignore_ascii_case(CC_NO_CACHE)
-            || trimmed.eq_ignore_ascii_case(CC_PRIVATE)
-        {
-            return (false, None);
-        }
-        if let Some(secs_str) = strip_prefix_ignore_ascii_case(trimmed, CC_S_MAXAGE_PREFIX)
-            && let Some(secs) = parse_u64_ascii(secs_str.trim_ascii())
-        {
-            s_maxage_secs = Some(secs);
-        } else if let Some(secs_str) = strip_prefix_ignore_ascii_case(trimmed, CC_MAX_AGE_PREFIX)
-            && let Some(secs) = parse_u64_ascii(secs_str.trim_ascii())
-        {
-            max_age_secs = Some(secs);
+        if let Some(&first) = trimmed.as_bytes().first() {
+            match first | 0x20 {
+                b'n' => {
+                    if trimmed.eq_ignore_ascii_case(CC_NO_STORE)
+                        || trimmed.eq_ignore_ascii_case(CC_NO_CACHE)
+                    {
+                        return (false, None);
+                    }
+                }
+                b'p' => {
+                    if trimmed.eq_ignore_ascii_case(CC_PRIVATE) {
+                        return (false, None);
+                    }
+                }
+                b's' => {
+                    if let Some(secs_str) =
+                        strip_prefix_ignore_ascii_case(trimmed, CC_S_MAXAGE_PREFIX)
+                        && let Some(secs) = parse_u64_ascii(secs_str.trim_ascii())
+                    {
+                        s_maxage_secs = Some(secs);
+                    }
+                }
+                b'm' => {
+                    if let Some(secs_str) =
+                        strip_prefix_ignore_ascii_case(trimmed, CC_MAX_AGE_PREFIX)
+                        && let Some(secs) = parse_u64_ascii(secs_str.trim_ascii())
+                    {
+                        max_age_secs = Some(secs);
+                    }
+                }
+                _ => {}
+            }
         }
         if next.is_empty() {
             break;

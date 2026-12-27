@@ -3,9 +3,7 @@ use super::*;
 fn hex_of(bytes: &[u8]) -> String {
     let mut out: String = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let pair: [u8; 2] = HEX_ENCODE_PAIRS[b as usize];
-        out.push(pair[0] as char);
-        out.push(pair[1] as char);
+        out.push_str(&format!("{b:02x}"));
     }
     out
 }
@@ -99,19 +97,27 @@ fn test_csrf_crypto_fips180_rfc4231_rfc5869_and_constant_time() {
     assert!(!CsrfPlugin::constant_time_eq(b"secret", b"secreT"));
     assert!(!CsrfPlugin::constant_time_eq(b"secret", b"short"));
 
-    assert_eq!(decode_hex_nibble(b'0'), Some(0));
-    assert_eq!(decode_hex_nibble(b'9'), Some(9));
-    assert_eq!(decode_hex_nibble(b'a'), Some(10));
-    assert_eq!(decode_hex_nibble(b'f'), Some(15));
-    assert_eq!(decode_hex_nibble(b'A'), Some(10));
-    assert_eq!(decode_hex_nibble(b'F'), Some(15));
-    assert_eq!(decode_hex_nibble(b'g'), None);
+    let mixed_hex: [u8; 64] = *b"0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789";
+    let decoded_mixed: [u8; 32] = decode_hex_32_stack(&mixed_hex).unwrap();
+    assert_eq!(
+        encode_hex_32_stack(&decoded_mixed),
+        *b"0123456789abcdefabcdef01234567890123456789abcdefabcdef0123456789"
+    );
     assert!(decode_hex_32_stack(b"short").is_none());
     let mut bad_hex: [u8; 64] = [b'a'; 64];
     bad_hex[0] = b'z';
     assert!(decode_hex_32_stack(&bad_hex).is_none());
     bad_hex[0] = b'a';
-    bad_hex[1] = b'z';
+    bad_hex[1] = b'g';
+    assert!(decode_hex_32_stack(&bad_hex).is_none());
+    bad_hex[1] = b'a';
+    bad_hex[20] = b'z';
+    assert!(decode_hex_32_stack(&bad_hex).is_none());
+    bad_hex[20] = b'a';
+    bad_hex[40] = b'z';
+    assert!(decode_hex_32_stack(&bad_hex).is_none());
+    bad_hex[40] = b'a';
+    bad_hex[63] = b'z';
     assert!(decode_hex_32_stack(&bad_hex).is_none());
 }
 
@@ -927,5 +933,68 @@ fn test_csrf_wave15_large_maps_and_prefilter_edges() {
     assert_eq!(
         CsrfPlugin::get_outcome(&big_ctx),
         Some(CsrfOutcome::AllowExempt)
+    );
+
+    let pre: HmacSha256Key = precompute_hmac_sha256_key(b"wave16-hmac-secret");
+    let long_msg: [u8; 70] = [b'a'; 70];
+    let pad_msg: [u8; 60] = [b'b'; 60];
+    assert_eq!(
+        hmac_sha256_with_key(&pre, &long_msg),
+        CsrfPlugin::hmac_sha256(b"wave16-hmac-secret", &long_msg)
+    );
+    assert_eq!(
+        hmac_sha256_with_key(&pre, &pad_msg),
+        CsrfPlugin::hmac_sha256(b"wave16-hmac-secret", &pad_msg)
+    );
+
+    let bad_second_half: String = format!("n.{}{}", "0".repeat(64), "z".repeat(64));
+    assert!(parse_and_unmask_token(&bad_second_half).is_none());
+
+    let mut many_origins: Vec<String> = Vec::new();
+    for i in 0..10usize {
+        many_origins.push(format!("{}o{i}.example.com", concat!("https:", "/", "/")));
+    }
+    let big_orig_plugin: CsrfPlugin =
+        CsrfPlugin::new(CsrfConfig::new(b"orig-secret").with_trusted_origins(many_origins));
+    let mut big_orig_req: Request = req_with_headers(
+        Method::Post,
+        "/submit",
+        &[
+            (ORIGIN, concat!("https:", "/", "/", "o5.example.com")),
+            (SEC_FETCH_SITE, "cross-site"),
+        ],
+    );
+    assert_eq!(
+        big_orig_plugin.evaluate(&big_orig_req),
+        CsrfOutcome::BlockedMissing
+    );
+    let small_orig_plugin: CsrfPlugin =
+        CsrfPlugin::new(CsrfConfig::new(b"orig-secret").with_trusted_origins([
+            concat!("https:", "/", "/", "a.io"),
+            concat!("https:", "/", "/", "app.example.com"),
+        ]));
+    let _: Option<VecDeque<String>> = big_orig_req.get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "app.example.com").to_owned()]),
+    );
+    assert_eq!(
+        small_orig_plugin.evaluate(&big_orig_req),
+        CsrfOutcome::BlockedMissing
+    );
+    let _: Option<VecDeque<String>> = big_orig_req.get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "bad.example.com").to_owned()]),
+    );
+    assert_eq!(
+        small_orig_plugin.evaluate(&big_orig_req),
+        CsrfOutcome::BlockedOrigin
+    );
+    let _: Option<VecDeque<String>> = big_orig_req.get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "short.io").to_owned()]),
+    );
+    assert_eq!(
+        small_orig_plugin.evaluate(&big_orig_req),
+        CsrfOutcome::BlockedOrigin
     );
 }

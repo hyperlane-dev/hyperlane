@@ -111,6 +111,9 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 /// - `&[u8]` - Trimmed byte slice.
 #[inline(always)]
 pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    if !bytes.is_empty() && bytes[0] > BYTE_SPACE && bytes[bytes.len() - 1] > BYTE_SPACE {
+        return bytes;
+    }
     while let Some(&first) = bytes.first() {
         if first == BYTE_SPACE || first == BYTE_TAB {
             bytes = &bytes[1..];
@@ -310,6 +313,50 @@ pub(crate) fn matches_if_none_match_fast(request: &Request, current_etag: &str) 
     matches_if_none_match_opaque(request, current)
 }
 
+/// Encodes `digest` into 16 lowercase ASCII hex digits at `dst` using NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `u64` - 64-bit entity digest.
+/// - `*mut u8` - Destination pointer with capacity for at least 16 bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn write_hex16_simd(digest: u64, dst: *mut u8) {
+    let bytes: [u8; 8] = digest.to_be_bytes();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let hex_lut: uint8x16_t = vld1q_u8(HEX_DIGITS_16.as_ptr());
+        let raw: uint8x8_t = vld1_u8(bytes.as_ptr());
+        let hi: uint8x8_t = vshr_n_u8::<4>(raw);
+        let lo: uint8x8_t = vand_u8(raw, vdup_n_u8(0x0F));
+        let interleaved: uint8x16_t = vcombine_u8(vzip1_u8(hi, lo), vzip2_u8(hi, lo));
+        let ascii: uint8x16_t = vqtbl1q_u8(hex_lut, interleaved);
+        vst1q_u8(dst, ascii);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let raw: __m128i = _mm_loadl_epi64(bytes.as_ptr().cast::<__m128i>());
+        let v0f: __m128i = _mm_set1_epi8(0x0F);
+        let hi: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 4), v0f);
+        let lo: __m128i = _mm_and_si128(raw, v0f);
+        let nibbles: __m128i = _mm_unpacklo_epi8(hi, lo);
+        let gt9: __m128i = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
+        let offset: __m128i = _mm_add_epi8(
+            _mm_set1_epi8(b'0' as i8),
+            _mm_and_si128(gt9, _mm_set1_epi8((b'a' - b'0' - 10) as i8)),
+        );
+        let ascii: __m128i = _mm_add_epi8(nibbles, offset);
+        _mm_storeu_si128(dst.cast::<__m128i>(), ascii);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
+        let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
+        for (i, &byte) in bytes.iter().enumerate() {
+            copy_nonoverlapping(lut.add((byte as usize) * 2), dst.add(i * 2), 2);
+        }
+    }
+}
+
 /// Formats `digest` as a stack-allocated quoted strong ETag (`"<16 hex>"`).
 ///
 /// # Arguments
@@ -324,14 +371,10 @@ pub(crate) fn matches_if_none_match_fast(request: &Request, current_etag: &str) 
 pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
     let mut out: MaybeUninit<[u8; 18]> = MaybeUninit::uninit();
     let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
-    let bytes: [u8; 8] = digest.to_be_bytes();
-    let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
-    // SAFETY: All 18 bytes of `out` are initialized with ASCII quotes and hex digit pairs.
+    // SAFETY: All 18 bytes of `out` are initialized with ASCII quotes and 16 hex digits.
     unsafe {
         ptr.write(BYTE_QUOTE);
-        for (i, &byte) in bytes.iter().enumerate() {
-            copy_nonoverlapping(lut.add((byte as usize) * 2), ptr.add(1 + i * 2), 2);
-        }
+        write_hex16_simd(digest, ptr.add(1));
         ptr.add(17).write(BYTE_QUOTE);
         out.assume_init()
     }
@@ -351,15 +394,11 @@ pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
 pub(crate) fn format_weak_etag_stack(digest: u64) -> [u8; 20] {
     let mut out: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
     let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
-    let bytes: [u8; 8] = digest.to_be_bytes();
-    let lut: *const u8 = HEX_PAIR_LUT.as_ptr();
     // SAFETY: All 20 bytes of `out` are initialized with `W/"`, 16 hex digits, and `"`.
     unsafe {
         copy_nonoverlapping(WEAK_PREFIX_BYTES.as_ptr(), ptr, 2);
         ptr.add(2).write(BYTE_QUOTE);
-        for (i, &byte) in bytes.iter().enumerate() {
-            copy_nonoverlapping(lut.add((byte as usize) * 2), ptr.add(3 + i * 2), 2);
-        }
+        write_hex16_simd(digest, ptr.add(3));
         ptr.add(19).write(BYTE_QUOTE);
         out.assume_init()
     }
@@ -425,33 +464,6 @@ pub(crate) fn find_resp_header_back<'a>(
     headers
         .get(lower_key)
         .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
-}
-
-/// Sets or updates a response header in place on small response maps, avoiding SipHash and reallocation.
-///
-/// # Arguments
-///
-/// - `&mut Response` - Target HTTP response.
-/// - `&str` - Lowercased response header name.
-/// - `&str` - Header value to assign.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn upsert_resp_header_fast(response: &mut Response, name: &str, value: &str) {
-    let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        for (k, vals) in headers.iter_mut() {
-            if k.as_str() == name {
-                if let Some(slot) = vals.back_mut() {
-                    slot.clear();
-                    slot.push_str(value);
-                } else {
-                    vals.push_back(value.to_owned());
-                }
-                return;
-            }
-        }
-    }
-    response.set_header(name, value);
 }
 
 /// Builds a 256-bit first-segment byte prefilter mask and root flag over normalized exempt prefixes.

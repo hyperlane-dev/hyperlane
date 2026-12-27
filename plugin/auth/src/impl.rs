@@ -125,7 +125,7 @@ impl HmacSha256Key {
 
 /// Stack-backed JSON serialization buffer implementation.
 impl StackJsonBuf {
-    /// Creates an empty [`StackJsonBuf`] without heap allocation.
+    /// Creates an empty [`StackJsonBuf`] without zero-initializing the stack buffer or allocating.
     ///
     /// # Returns
     ///
@@ -133,7 +133,7 @@ impl StackJsonBuf {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            stack: [0u8; JWT_STACK_ENCODE_CAP],
+            stack: [MaybeUninit::uninit(); JWT_STACK_ENCODE_CAP],
             len: 0,
             heap: None,
         }
@@ -152,11 +152,13 @@ impl StackJsonBuf {
             return;
         }
         if *len < stack.len() {
-            stack[*len] = byte;
+            stack[*len].write(byte);
             *len += 1;
         } else {
             let mut vec: Vec<u8> = Vec::with_capacity(*len + 64);
-            vec.extend_from_slice(&stack[..*len]);
+            // SAFETY: `0..*len` bytes of `stack` were previously initialized.
+            let init_slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(stack, *len) };
+            vec.extend_from_slice(init_slice);
             vec.push(byte);
             *heap = Some(vec);
         }
@@ -176,11 +178,20 @@ impl StackJsonBuf {
         }
         let next_len: usize = len.saturating_add(buf.len());
         if next_len <= stack.len() {
-            stack[*len..next_len].copy_from_slice(buf);
+            // SAFETY: `next_len <= stack.len()` so `stack[*len..next_len]` is in bounds and non-overlapping.
+            unsafe {
+                copy_nonoverlapping(
+                    buf.as_ptr(),
+                    stack.as_mut_ptr().add(*len).cast::<u8>(),
+                    buf.len(),
+                );
+            }
             *len = next_len;
         } else {
             let mut vec: Vec<u8> = Vec::with_capacity(next_len + 64);
-            vec.extend_from_slice(&stack[..*len]);
+            // SAFETY: `0..*len` bytes of `stack` were previously initialized.
+            let init_slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(stack, *len) };
+            vec.extend_from_slice(init_slice);
             vec.extend_from_slice(buf);
             *heap = Some(vec);
         }
@@ -196,7 +207,8 @@ impl StackJsonBuf {
         let Self { stack, len, heap } = self;
         match heap {
             Some(buf) => buf.as_slice(),
-            None => &stack[..*len],
+            // SAFETY: `0..*len` bytes of `stack` were initialized by `push_byte`/`push_slice`.
+            None => unsafe { RawCast::uninit_slice_assume_init(stack, *len) },
         }
     }
 }
@@ -214,21 +226,7 @@ impl Write for StackJsonBuf {
     /// - `io::Result<usize>` - Number of bytes written.
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Self { stack, len, heap } = self;
-        if let Some(vec) = heap {
-            vec.extend_from_slice(buf);
-            return Ok(buf.len());
-        }
-        let next_len: usize = len.saturating_add(buf.len());
-        if next_len <= stack.len() {
-            stack[*len..next_len].copy_from_slice(buf);
-            *len = next_len;
-        } else {
-            let mut vec: Vec<u8> = Vec::with_capacity(next_len);
-            vec.extend_from_slice(&stack[..*len]);
-            vec.extend_from_slice(buf);
-            *heap = Some(vec);
-        }
+        self.push_slice(buf);
         Ok(buf.len())
     }
 
@@ -736,11 +734,17 @@ impl JwtCodec {
         if a.len() != b.len() {
             return false;
         }
-        let mut diff: u8 = 0;
-        for i in 0..a.len() {
-            diff |= a[i] ^ b[i];
+        let (a_chunks, a_tail): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+        let (b_chunks, b_tail): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+        let mut diff64: u64 = 0;
+        for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+            diff64 |= u64::from_ne_bytes(*ac) ^ u64::from_ne_bytes(*bc);
         }
-        diff == 0
+        let mut diff8: u8 = 0;
+        for (&ab, &bb) in a_tail.iter().zip(b_tail.iter()) {
+            diff8 |= ab ^ bb;
+        }
+        (diff64 | u64::from(diff8)) == 0
     }
 
     /// Encodes `input` using unpadded RFC 4648 base64url.
@@ -1505,11 +1509,19 @@ impl BasicAuthenticator {
                 Some(encoded) => {
                     let trimmed_b64: &[u8] = encoded.trim_end_matches('=').as_bytes();
                     let decoded_len: usize = (trimmed_b64.len() * 3) / 4;
-                    let mut stack_buf: [u8; BASIC_STACK_CAP] = [0u8; BASIC_STACK_CAP];
+                    let mut stack_buf: [MaybeUninit<u8>; BASIC_STACK_CAP] =
+                        [MaybeUninit::uninit(); BASIC_STACK_CAP];
                     let heap_buf: Vec<u8>;
                     let raw_opt: Option<&[u8]> = if decoded_len <= BASIC_STACK_CAP {
-                        decode_base64_into(trimmed_b64, &BASE64_STD_DECODE_TABLE, &mut stack_buf)
-                            .map(|written: usize| &stack_buf[..written])
+                        decode_base64_into_uninit(
+                            trimmed_b64,
+                            &BASE64_STD_DECODE_TABLE,
+                            &mut stack_buf,
+                        )
+                        .map(|written: usize| {
+                            // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `stack_buf`.
+                            unsafe { RawCast::uninit_slice_assume_init(&stack_buf, written) }
+                        })
                     } else if let Some(buf) = JwtCodec::base64_decode(encoded) {
                         heap_buf = buf;
                         Some(heap_buf.as_slice())
@@ -1710,15 +1722,15 @@ impl AuthPlugin {
             .set_body(Vec::new());
         let prebuilt_403_wire: Vec<u8> = resp_403.build();
         Self {
-            config,
-            authenticator,
-            exempt_set,
-            exempt_first_mask,
-            has_root_exempt,
             has_exempt_paths,
             has_required_roles,
+            has_root_exempt,
+            exempt_first_mask,
+            authenticator,
+            exempt_set,
             prebuilt_401_wire,
             prebuilt_403_wire,
+            config,
         }
     }
 

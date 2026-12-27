@@ -439,6 +439,76 @@ async fn test_cors_sync_fast_path_for_non_preflight_options_and_wildcard() {
             .await,
         Some(true)
     );
+    let mut ctx_large_no_acrm: Context = Context::default();
+    ctx_large_no_acrm
+        .get_mut_request()
+        .set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_no_acrm
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut ctx_large_no_acrm),
+        Some(Status::Continue)
+    );
+    let mut ctx_large_acrm: Context = Context::default();
+    ctx_large_acrm.get_mut_request().set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_acrm
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    ctx_large_acrm.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "a.com").to_owned()]),
+    );
+    ctx_large_acrm.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut ctx_large_acrm),
+        None
+    );
+    let mut ctx_large_acrm_no_orig: Context = Context::default();
+    ctx_large_acrm_no_orig
+        .get_mut_request()
+        .set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_acrm_no_orig
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    ctx_large_acrm_no_orig
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+            VecDeque::from(["POST".to_owned()]),
+        );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut ctx_large_acrm_no_orig),
+        Some(Status::Continue)
+    );
+    let mut ctx_small_opts_other: Context = Context::default();
+    ctx_small_opts_other
+        .get_mut_request()
+        .set_method(Method::Options);
+    ctx_small_opts_other
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            "host".to_owned(),
+            VecDeque::from(["example.com".to_owned()]),
+        );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut ctx_small_opts_other),
+        Some(Status::Continue)
+    );
     drop(stream);
     drop(client);
     drop(listener);
@@ -892,4 +962,232 @@ fn test_wave14_branch_coverage() {
         .get_mut_response()
         .set_header(ACCESS_CONTROL_ALLOW_ORIGIN, "*");
     cors_fixed.ensure_response_headers(&mut ctx_large_resp);
+
+    assert_eq!(
+        extract_origin_host(concat!("http:", "/", "/", "example.com:8080/path")),
+        "example.com"
+    );
+    let bad_exact: CompiledCors =
+        CompiledCors::compile(CorsConfig::default().with_allow_origin(AllowOrigin::exact([
+            concat!("https:", "/", "/", "bad\r\n.io"),
+        ])));
+    let mut bad_ex_ctx: Context = Context::default();
+    bad_ex_ctx.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "bad\r\n.io").to_owned()]),
+    );
+    assert!(!bad_exact.apply_request(&mut bad_ex_ctx));
+
+    let long_origin: String = format!(
+        "{}{}.example.com",
+        concat!("https:", "/", "/"),
+        "a".repeat(260)
+    );
+    let long_origin_upper: String = long_origin.to_ascii_uppercase();
+    let exact_small_cors: CompiledCors =
+        CompiledCors::compile(CorsConfig::default().with_allow_origin(AllowOrigin::exact([
+            concat!("https:", "/", "/", "a.io"),
+            concat!("https:", "/", "/", "app.example.com"),
+            long_origin.as_str(),
+        ])));
+    assert!(
+        exact_small_cors
+            .resolve_origin(concat!("https:", "/", "/", "app.example.com"))
+            .is_some()
+    );
+    assert!(
+        exact_small_cors
+            .resolve_origin(concat!("https:", "/", "/", "short.xyz"))
+            .is_none()
+    );
+    let mut ctx_ex_len_miss: Context = Context::default();
+    ctx_ex_len_miss.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "short.xyz").to_owned()]),
+    );
+    assert!(!exact_small_cors.apply_request(&mut ctx_ex_len_miss));
+    let mut ctx_ex_empty: Context = Context::default();
+    ctx_ex_empty
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["   ".to_owned()]));
+    assert!(!exact_small_cors.apply_request(&mut ctx_ex_empty));
+    let mut ctx_ex_ci: Context = Context::default();
+    ctx_ex_ci.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("HTTPS:", "/", "/", "APP.EXAMPLE.COM").to_owned()]),
+    );
+    assert!(!exact_small_cors.apply_request(&mut ctx_ex_ci));
+    assert!(
+        ctx_ex_ci
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_ex_long_ci: Context = Context::default();
+    ctx_ex_long_ci
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([long_origin_upper]));
+    assert!(!exact_small_cors.apply_request(&mut ctx_ex_long_ci));
+    assert!(
+        ctx_ex_long_ci
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_ex_same_len_miss: Context = Context::default();
+    ctx_ex_same_len_miss
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from([concat!("https:", "/", "/", "bad.example.com").to_owned()]),
+        );
+    assert!(!exact_small_cors.apply_request(&mut ctx_ex_same_len_miss));
+    assert!(
+        !ctx_ex_same_len_miss
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+#[tokio::test]
+async fn test_wave16_cors_preflight_large_map_and_wildcard_empty_origin() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let _client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+
+    let origin_a: String = concat!("https:", "/", "/", "a.com").to_owned();
+    let cors_pna: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::Any)
+            .with_allow_headers(["*"])
+            .with_allow_private_network(true),
+    );
+    let mut ctx_large_no_acrm: Context = Context::default();
+    ctx_large_no_acrm
+        .get_mut_request()
+        .set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_no_acrm
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(
+        cors_pna
+            .try_send_fast_preflight(&mut stream, &ctx_large_no_acrm)
+            .await,
+        None
+    );
+
+    let mut ctx_large_acrm: Context = Context::default();
+    ctx_large_acrm.get_mut_request().set_method(Method::Options);
+    for i in 0..20usize {
+        ctx_large_acrm
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    ctx_large_acrm
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([origin_a.clone()]));
+    ctx_large_acrm.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    ctx_large_acrm.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_HEADERS.to_owned(),
+        VecDeque::from(["x-req".to_owned()]),
+    );
+    ctx_large_acrm.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK.to_owned(),
+        VecDeque::from(["true".to_owned()]),
+    );
+    assert_eq!(
+        cors_pna
+            .try_send_fast_preflight(&mut stream, &ctx_large_acrm)
+            .await,
+        Some(true)
+    );
+
+    let cors_wild_fixed: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::Any)
+            .with_allow_headers(["content-type"])
+            .with_allow_private_network(false),
+    );
+    assert_eq!(
+        cors_wild_fixed
+            .try_send_fast_preflight(&mut stream, &ctx_large_acrm)
+            .await,
+        Some(true)
+    );
+
+    let mut ctx_wild_blank: Context = Context::default();
+    ctx_wild_blank.get_mut_request().set_method(Method::Options);
+    ctx_wild_blank
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["   ".to_owned()]));
+    ctx_wild_blank.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    assert_eq!(
+        cors_wild_fixed
+            .try_send_fast_preflight(&mut stream, &ctx_wild_blank)
+            .await,
+        None
+    );
+
+    let cors_wild_fixed_pna: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::Any)
+            .with_allow_headers(["content-type"])
+            .with_allow_private_network(true),
+    );
+    let mut ctx_small_pna_fast: Context = Context::default();
+    ctx_small_pna_fast
+        .get_mut_request()
+        .set_method(Method::Options);
+    ctx_small_pna_fast
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            "host".to_owned(),
+            VecDeque::from(["example.com".to_owned()]),
+        );
+    ctx_small_pna_fast
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([origin_a]));
+    ctx_small_pna_fast
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+            VecDeque::from(["POST".to_owned()]),
+        );
+    ctx_small_pna_fast
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK.to_owned(),
+            VecDeque::from(["true".to_owned()]),
+        );
+    assert_eq!(
+        cors_wild_fixed_pna
+            .try_send_fast_preflight(&mut stream, &ctx_small_pna_fast)
+            .await,
+        Some(true)
+    );
+    assert_eq!(
+        cors_pna
+            .try_send_fast_preflight(&mut stream, &ctx_small_pna_fast)
+            .await,
+        Some(true)
+    );
 }

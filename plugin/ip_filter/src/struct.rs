@@ -92,36 +92,42 @@ pub struct CidrTable {
 /// Precompiled zero-allocation IP filter engine backing [`IpFilterPlugin`].
 #[derive(Clone, Debug)]
 pub struct CompiledIpFilter {
-    /// Original configuration retained for inspection.
-    pub(crate) config: IpFilterConfig,
-    /// Compiled CIDR allowlist (`is_empty()` means allow-all).
-    pub(crate) allowlist: CidrTable,
-    /// Compiled CIDR denylist (checked first).
-    pub(crate) denylist: CidrTable,
+    /// `true` when at least one exact exempt path or prefix is configured.
+    pub(crate) has_exemptions: bool,
+    /// Whether a root `"/"` exempt prefix exists.
+    pub(crate) has_root_prefix: bool,
+    /// Cached `trust_forwarded_header` flag avoiding cold `config` reads.
+    pub(crate) trust_forwarded_header: bool,
+    /// Cached `trust_x_real_ip` flag avoiding cold `config` reads.
+    pub(crate) trust_x_real_ip: bool,
+    /// Cached `max_trusted_hops` limit avoiding cold `config` reads.
+    pub(crate) max_trusted_hops: usize,
     /// Compiled trusted proxy CIDR table.
     pub(crate) trusted_proxies: CidrTable,
-    /// Small inline exact exempt path list used when `len <= EXEMPT_SET_THRESHOLD`.
-    pub(crate) exempt_small: Box<[String]>,
-    /// Exact exempt paths in an `O(1)` `XxHash3_64` hash set when `len > EXEMPT_SET_THRESHOLD`.
-    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Compiled CIDR denylist (checked first).
+    pub(crate) denylist: CidrTable,
+    /// Compiled CIDR allowlist (`is_empty()` means allow-all).
+    pub(crate) allowlist: CidrTable,
     /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exact exempt paths.
     pub(crate) exempt_first_mask: u64,
     /// Minimum byte length among exact exempt paths.
     pub(crate) min_exempt_len: usize,
     /// Maximum byte length among exact exempt paths.
     pub(crate) max_exempt_len: usize,
-    /// Normalized exempt path prefixes.
-    pub(crate) exempt_prefixes: Box<[String]>,
     /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
     pub(crate) prefix_first_mask: u64,
-    /// Whether a root `"/"` exempt prefix exists.
-    pub(crate) has_root_prefix: bool,
     /// Minimum byte length among exempt prefixes.
     pub(crate) min_prefix_len: usize,
-    /// `true` when at least one exact exempt path or prefix is configured.
-    pub(crate) has_exemptions: bool,
+    /// Small inline exact exempt path list used when `len <= EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_small: Box<[String]>,
+    /// Exact exempt paths in an `O(1)` `XxHash3_64` hash set when `len > EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Normalized exempt path prefixes.
+    pub(crate) exempt_prefixes: Box<[String]>,
     /// Pre-serialized HTTP rejection response wire bytes sent without allocating.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Original configuration retained for inspection.
+    pub(crate) config: IpFilterConfig,
 }
 
 /// Process-wide [`IpFilterPlugin`] singleton holding a compiled [`CompiledIpFilter`].

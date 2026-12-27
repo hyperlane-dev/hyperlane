@@ -65,16 +65,22 @@ pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool 
 pub(crate) fn extract_origin_host(origin: &str) -> &str {
     let trimmed: &str = origin.trim_ascii();
     let bytes: &[u8] = trimmed.as_bytes();
-    let Some(colon_pos) = find_byte_simd(bytes, BYTE_COLON) else {
-        return "";
+    let rest: &[u8] = if let Some(after) = bytes.strip_prefix(SCHEME_HTTPS_PREFIX) {
+        after
+    } else if let Some(after) = bytes.strip_prefix(SCHEME_HTTP_PREFIX) {
+        after
+    } else {
+        let Some(colon_pos) = find_byte_simd(bytes, BYTE_COLON) else {
+            return "";
+        };
+        bytes[colon_pos + 1..].strip_prefix(b"//").unwrap_or(&[])
     };
-    let rest: &[u8] = bytes[colon_pos + 1..].strip_prefix(b"//").unwrap_or(&[]);
     if rest.is_empty() {
         return "";
     }
     let auth_len: usize = find_byte_simd(rest, BYTE_SLASH).unwrap_or(rest.len());
     let auth_bytes: &[u8] = &rest[..auth_len];
-    let host_bytes: &[u8] = if auth_bytes.first() == Some(&BYTE_LBRACKET) {
+    let host_bytes: &[u8] = if auth_bytes[0] == BYTE_LBRACKET {
         match find_byte_simd(auth_bytes, BYTE_RBRACKET) {
             Some(end) => &auth_bytes[..=end],
             None => return "",

@@ -31,6 +31,16 @@ pub(crate) const NANOS_PER_MS: u64 = 1_000_000;
 /// Nanoseconds per second conversion factor.
 pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 
+/// Granlund-Montgomery reciprocal shift for exact division by [`NANOS_PER_SEC`].
+pub(crate) const NANOS_PER_SEC_SHIFT: u32 = 29;
+
+/// Granlund-Montgomery reciprocal multiplier for exact division by [`NANOS_PER_SEC`].
+pub(crate) const NANOS_PER_SEC_MULT: u64 =
+    ((1u128 << 94).div_ceil(NANOS_PER_SEC as u128) - (1u128 << 64)) as u64;
+
+/// Maximum per-shard bucket count scanned linearly before hashing in [`ShardedRateLimiter::check_direct`].
+pub(crate) const SHARD_LINEAR_SCAN_LIMIT: usize = 2;
+
 /// Fallback key used when no peer address or forwarding header is available.
 pub(crate) const FALLBACK_CLIENT_KEY: &str = "anonymous";
 

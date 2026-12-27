@@ -328,9 +328,18 @@ impl CompiledCors {
     ///
     /// - `Self` - Precompiled policy ready for hot-path request evaluation.
     pub fn compile(config: CorsConfig) -> Self {
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_validated: bool = false;
         let exact_small: Option<Box<[String]>> = match config.get_allow_origin() {
             AllowOrigin::Exact(set) if set.len() <= CORS_SMALL_EXACT_LIMIT => {
                 let items: Vec<String> = set.iter().cloned().collect();
+                exact_validated = true;
+                for item in &items {
+                    exact_len_mask |= 1u64 << item.len().min(63);
+                    if !is_valid_cors_header_value(item) {
+                        exact_validated = false;
+                    }
+                }
                 Some(items.into_boxed_slice())
             }
             _ => None,
@@ -404,19 +413,41 @@ impl CompiledCors {
         preflight_lines.extend_from_slice(PREFLIGHT_WIRE_CRLF);
         let allow_credentials: bool = config.get_allow_credentials();
         let allow_private_network: bool = config.get_allow_private_network();
+        let preflight_static_lines: Box<[u8]> = preflight_lines.into_boxed_slice();
+        let frozen_wildcard_preflight: Option<Box<[u8]>> =
+            if is_any_wildcard && !mirror_headers && !allow_private_network {
+                let mut wire: Vec<u8> = Vec::with_capacity(
+                    PREFLIGHT_WIRE_STATUS_ORIGIN.len()
+                        + CORS_WILDCARD.len()
+                        + PREFLIGHT_WIRE_CRLF.len()
+                        + preflight_static_lines.len()
+                        + PREFLIGHT_WIRE_CRLF.len(),
+                );
+                wire.extend_from_slice(PREFLIGHT_WIRE_STATUS_ORIGIN);
+                wire.extend_from_slice(CORS_WILDCARD.as_bytes());
+                wire.extend_from_slice(PREFLIGHT_WIRE_CRLF);
+                wire.extend_from_slice(&preflight_static_lines);
+                wire.extend_from_slice(PREFLIGHT_WIRE_CRLF);
+                Some(wire.into_boxed_slice())
+            } else {
+                None
+            };
         Self {
-            config,
-            exact_small,
             is_any_wildcard,
             allow_credentials,
             allow_private_network,
-            methods_header,
             mirror_headers,
-            headers_header,
-            expose_header,
-            max_age_header,
-            preflight_static_lines: preflight_lines.into_boxed_slice(),
             vary_origin,
+            exact_validated,
+            exact_len_mask,
+            exact_small,
+            expose_header,
+            methods_header,
+            headers_header,
+            max_age_header,
+            preflight_static_lines,
+            frozen_wildcard_preflight,
+            config,
         }
     }
 
@@ -446,6 +477,7 @@ impl CompiledCors {
         let Self {
             config,
             exact_small,
+            exact_len_mask,
             is_any_wildcard,
             ..
         } = self;
@@ -458,6 +490,9 @@ impl CompiledCors {
         }
         if let Some(small) = exact_small {
             let t_len: usize = trimmed.len();
+            if (*exact_len_mask & (1u64 << t_len.min(63))) == 0 {
+                return None;
+            }
             for allowed in small.iter() {
                 if allowed.len() == t_len && allowed.eq_ignore_ascii_case(trimmed) {
                     return Some(trimmed);
@@ -482,6 +517,9 @@ impl CompiledCors {
             is_any_wildcard,
             allow_credentials,
             expose_header,
+            exact_small,
+            exact_len_mask,
+            exact_validated,
             ..
         } = self;
         let Some(origin) = request_header_back(ctx.get_request(), ORIGIN) else {
@@ -510,27 +548,71 @@ impl CompiledCors {
             }
             return;
         }
-        let Some(allow_origin_val) = self.resolve_origin(origin) else {
-            return;
-        };
-        let raw_bytes: &[u8] = allow_origin_val.as_bytes();
         let mut origin_stack: [MaybeUninit<u8>; ORIGIN_LOWER_STACK_CAP] =
             [MaybeUninit::uninit(); ORIGIN_LOWER_STACK_CAP];
         let mut origin_stack_len: usize = 0;
         let mut origin_heap: Option<String> = None;
-        if raw_bytes.len() <= ORIGIN_LOWER_STACK_CAP {
-            unsafe {
-                copy_nonoverlapping(
-                    raw_bytes.as_ptr(),
-                    origin_stack.as_mut_ptr().cast::<u8>(),
-                    raw_bytes.len(),
-                );
+        let mut borrowed_exact: Option<&str> = None;
+        let mut skip_ctl_check: bool = false;
+        if let Some(small) = exact_small {
+            let trimmed: &str = origin.trim_ascii();
+            let t_len: usize = trimmed.len();
+            if t_len == 0 || (*exact_len_mask & (1u64 << t_len.min(63))) == 0 {
+                return;
             }
-            origin_stack_len = raw_bytes.len();
+            let t_bytes: &[u8] = trimmed.as_bytes();
+            let mut found: bool = false;
+            for allowed in small.iter() {
+                if allowed.len() == t_len {
+                    if allowed.as_bytes() == t_bytes {
+                        borrowed_exact = Some(allowed.as_str());
+                        skip_ctl_check = *exact_validated;
+                        found = true;
+                        break;
+                    }
+                    if allowed.eq_ignore_ascii_case(trimmed) {
+                        if t_len <= ORIGIN_LOWER_STACK_CAP {
+                            unsafe {
+                                copy_nonoverlapping(
+                                    t_bytes.as_ptr(),
+                                    origin_stack.as_mut_ptr().cast::<u8>(),
+                                    t_len,
+                                );
+                            }
+                            origin_stack_len = t_len;
+                        } else {
+                            origin_heap = Some(trimmed.to_owned());
+                        }
+                        skip_ctl_check = *exact_validated;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return;
+            }
         } else {
-            origin_heap = Some(allow_origin_val.to_owned());
+            let Some(allow_origin_val) = self.resolve_origin(origin) else {
+                return;
+            };
+            let raw_bytes: &[u8] = allow_origin_val.as_bytes();
+            if raw_bytes.len() <= ORIGIN_LOWER_STACK_CAP {
+                unsafe {
+                    copy_nonoverlapping(
+                        raw_bytes.as_ptr(),
+                        origin_stack.as_mut_ptr().cast::<u8>(),
+                        raw_bytes.len(),
+                    );
+                }
+                origin_stack_len = raw_bytes.len();
+            } else {
+                origin_heap = Some(allow_origin_val.to_owned());
+            }
         }
-        let allow_origin_str: &str = if let Some(ref owned) = origin_heap {
+        let allow_origin_str: &str = if let Some(exact) = borrowed_exact {
+            exact
+        } else if let Some(ref owned) = origin_heap {
             owned.as_str()
         } else {
             unsafe {
@@ -544,7 +626,7 @@ impl CompiledCors {
         if response.get_headers().is_empty() {
             let mut batch: [(&str, &str); 4] = [("", ""); 4];
             let mut batch_len: usize = 0;
-            if is_valid_cors_header_value(allow_origin_str) {
+            if skip_ctl_check || is_valid_cors_header_value(allow_origin_str) {
                 batch[batch_len] = (ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
                 batch_len += 1;
             }
@@ -838,32 +920,76 @@ impl CompiledCors {
             allow_private_network,
             mirror_headers,
             preflight_static_lines,
+            frozen_wildcard_preflight,
             ..
         } = self;
         let req: &Request = ctx.get_request();
+        let headers: &RequestHeaders = req.get_headers();
         if !req.get_method().is_options()
             || !req.get_version().is_http1_1()
             || !ctx.get_response().get_headers().is_empty()
-            || !req
-                .get_headers()
-                .contains_key(ACCESS_CONTROL_REQUEST_METHOD)
+            || headers.is_empty()
         {
             return None;
         }
-        let origin: &str = request_header_back(req, ORIGIN)?;
+        let mut has_acrm: bool = false;
+        let mut origin_opt: Option<&str> = None;
+        let mut acrh_opt: Option<&str> = None;
+        let mut acrp_opt: Option<&str> = None;
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            for (key, values) in headers {
+                let k: &str = key.as_str();
+                if k == ORIGIN {
+                    origin_opt = values.back().map(String::as_str);
+                } else if k == ACCESS_CONTROL_REQUEST_METHOD {
+                    has_acrm = true;
+                } else if *mirror_headers && k == ACCESS_CONTROL_REQUEST_HEADERS {
+                    acrh_opt = values.back().map(String::as_str);
+                } else if *allow_private_network && k == ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK {
+                    acrp_opt = values.back().map(String::as_str);
+                }
+            }
+        } else {
+            has_acrm = headers.contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+            if has_acrm {
+                origin_opt = headers
+                    .get(ORIGIN)
+                    .and_then(|values: &VecDeque<String>| values.back())
+                    .map(String::as_str);
+                if *mirror_headers {
+                    acrh_opt = headers
+                        .get(ACCESS_CONTROL_REQUEST_HEADERS)
+                        .and_then(|values: &VecDeque<String>| values.back())
+                        .map(String::as_str);
+                }
+                if *allow_private_network {
+                    acrp_opt = headers
+                        .get(ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK)
+                        .and_then(|values: &VecDeque<String>| values.back())
+                        .map(String::as_str);
+                }
+            }
+        }
+        if !has_acrm {
+            return None;
+        }
+        let origin: &str = origin_opt?;
+        if let Some(frozen) = frozen_wildcard_preflight {
+            let trimmed: &str = origin.trim_ascii();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let _: Result<(), ResponseError> = stream.try_send(frozen.as_ref()).await;
+            return Some(true);
+        }
         let allow_origin_val: &str = self.resolve_origin(origin)?;
         if allow_origin_val != CORS_WILDCARD && !is_valid_cors_header_value(allow_origin_val) {
             return Some(false);
         }
-        let mirrored_headers: Option<&str> = if *mirror_headers {
-            request_header_back(req, ACCESS_CONTROL_REQUEST_HEADERS)
-                .filter(|v: &&str| is_valid_cors_header_value(v))
-        } else {
-            None
-        };
-        let wants_private_net: bool = *allow_private_network
-            && request_header_back(req, ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK)
-                .is_some_and(|val: &str| val.trim_ascii().eq_ignore_ascii_case(HEADER_VALUE_TRUE));
+        let mirrored_headers: Option<&str> =
+            acrh_opt.filter(|v: &&str| is_valid_cors_header_value(v));
+        let wants_private_net: bool = acrp_opt
+            .is_some_and(|val: &str| val.trim_ascii().eq_ignore_ascii_case(HEADER_VALUE_TRUE));
         let mut total_len: usize = PREFLIGHT_WIRE_STATUS_ORIGIN.len()
             + allow_origin_val.len()
             + PREFLIGHT_WIRE_CRLF.len()
@@ -1061,14 +1187,39 @@ impl ServerHook for CorsRequestHook {
         let compiled: &CompiledCors = plugin.get_compiled();
         let req: &Request = ctx.get_request();
         if req.get_method().is_options() {
-            if !req.get_headers().is_empty()
-                && req
-                    .get_headers()
-                    .contains_key(ACCESS_CONTROL_REQUEST_METHOD)
-                && let Some(origin) = request_header_back(req, ORIGIN)
-                && compiled.resolve_origin(origin).is_some()
-            {
-                return None;
+            let headers: &RequestHeaders = req.get_headers();
+            if !headers.is_empty() {
+                let (has_acrm, origin_opt): (bool, Option<&str>) =
+                    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                        let mut acrm: bool = false;
+                        let mut orig: Option<&str> = None;
+                        for (k, vals) in headers {
+                            let ks: &str = k.as_str();
+                            if ks == ACCESS_CONTROL_REQUEST_METHOD {
+                                acrm = true;
+                            } else if ks == ORIGIN {
+                                orig = vals.back().map(String::as_str);
+                            }
+                        }
+                        (acrm, orig)
+                    } else {
+                        let acrm: bool = headers.contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+                        let orig: Option<&str> = if acrm {
+                            headers
+                                .get(ORIGIN)
+                                .and_then(|vals: &VecDeque<String>| vals.back())
+                                .map(String::as_str)
+                        } else {
+                            None
+                        };
+                        (acrm, orig)
+                    };
+                if has_acrm
+                    && let Some(origin) = origin_opt
+                    && compiled.resolve_origin(origin).is_some()
+                {
+                    return None;
+                }
             }
             compiled.apply_non_preflight(ctx);
             return Some(Status::Continue);

@@ -8,7 +8,12 @@ pub const DEFAULT_PRECONDITION_CONTENT_TYPE: &str = "application/json; charset=u
 pub const DEFAULT_PRECONDITION_BODY: &[u8] =
     br#"{"error":"precondition_failed","message":"entity tag precondition failed"}"#;
 
-/// Two-character lowercase hexadecimal lookup table for fast byte-to-hex formatting.
+/// Lowercase hexadecimal alphabet used by 16-byte NEON `vqtbl1q_u8` encoding.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEX_DIGITS_16: [u8; 16] = *b"0123456789abcdef";
+
+/// Two-character lowercase hexadecimal lookup table for portable scalar byte-to-hex formatting.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_PAIR_LUT: &[u8; 512] = b"\
 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\

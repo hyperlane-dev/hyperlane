@@ -92,8 +92,10 @@ pub(crate) struct BucketEntry {
 
 /// Shared interior state of [`ShardedRateLimiter`].
 pub(crate) struct ShardedRateLimiterInner {
-    /// Active policy parameters.
-    pub(crate) policy: RateLimitPolicy,
+    /// Cached flag indicating fixed-window mode (`false` = GCRA).
+    pub(crate) is_fixed_window: bool,
+    /// Cached effective quota limit (`burst.max(1)` for GCRA, `requests_per_window.max(1)` for fixed window).
+    pub(crate) effective_limit: u64,
     /// Monotonic origin timestamp for nanosecond arithmetic.
     pub(crate) epoch: Instant,
     /// Precomputed GCRA emission interval in nanoseconds (`window_ns / requests_per_window`).
@@ -108,12 +110,14 @@ pub(crate) struct ShardedRateLimiterInner {
     pub(crate) window_div: FastDiv64,
     /// Minimum nanoseconds elapsed before refreshing `BucketEntry::last_seen_ns` to avoid dirtying cache lines.
     pub(crate) last_seen_step_ns: u64,
+    /// 64-way cache-aligned lock-striped key tables.
+    pub(crate) shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]>,
     /// Lock-free count of tracked keys across all 64 shards on its own cache line.
     pub(crate) key_count: PaddedAtomicUsize,
     /// Single-flight flag preventing concurrent 64-shard purge storms under capacity pressure.
     pub(crate) purging: AtomicBool,
-    /// 64-way cache-aligned lock-striped key tables.
-    pub(crate) shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]>,
+    /// Active policy parameters.
+    pub(crate) policy: RateLimitPolicy,
 }
 
 /// High-concurrency 64-way sharded lock-free in-memory [`RateLimitStore`].
@@ -160,22 +164,28 @@ pub(crate) struct StackFmtWriter<'a> {
 /// Process-wide [`RateLimitPlugin`] registry storing policy, [`RateLimitStore`], and [`KeyExtractor`].
 #[derive(Clone)]
 pub struct RateLimitPlugin {
-    /// Active rate-limiting policy.
-    pub(crate) policy: RateLimitPolicy,
-    /// Backend store evaluating quota decisions.
-    pub(crate) store: Arc<dyn RateLimitStore>,
+    /// Fast flag skipping exempt-path checks when no exempt paths are configured.
+    pub(crate) has_exempt_paths: bool,
+    /// Whether any exempt path has length `<= 1` (such as `"/"`).
+    pub(crate) has_root_exempt: bool,
+    /// Expected limit value matching `preformatted_limit`.
+    pub(crate) expected_limit: u64,
+    /// 256-bit prefilter mask over byte 1 of configured exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
     /// Optional direct [`ShardedRateLimiter`] handle bypassing `dyn RateLimitStore` virtual dispatch.
     pub(crate) fast_store: Option<ShardedRateLimiter>,
     /// Preformatted default `RateLimit-Limit` header value.
     pub(crate) preformatted_limit: String,
     /// Pre-baked HTTP/1.1 `429 Too Many Requests` wire header prefix through the first dynamic field.
     pub(crate) prebuilt_429_prefix: Box<[u8]>,
-    /// Expected limit value matching `preformatted_limit`.
-    pub(crate) expected_limit: u64,
-    /// Partition key extractor.
-    pub(crate) key_extractor: Arc<dyn KeyExtractor>,
     /// Optional O(1) lookup set for exempt paths when `policy.exempt_paths.len() > EXEMPT_PATH_SET_THRESHOLD`.
     pub(crate) exempt_path_set: Option<HashSet<String>>,
+    /// Backend store evaluating quota decisions.
+    pub(crate) store: Arc<dyn RateLimitStore>,
+    /// Partition key extractor.
+    pub(crate) key_extractor: Arc<dyn KeyExtractor>,
+    /// Active rate-limiting policy.
+    pub(crate) policy: RateLimitPolicy,
 }
 
 /// Keep-alive reusable attribute slot carrying a staged synchronous rate-limit rejection.

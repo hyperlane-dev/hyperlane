@@ -463,6 +463,7 @@ async fn test_etag_global_singleton_and_hooks() {
         resp_ctx.get_response().try_get_header_back(ETAG).as_deref(),
         Some(expected.as_str())
     );
+    let _: &'static EtagPlugin = EtagPlugin::init(EtagConfig::default());
 }
 
 #[test]
@@ -476,6 +477,7 @@ fn test_etag_simd_matching_edge_cases() {
     assert_eq!(trim_ows(b""), b"");
     assert_eq!(trim_ows(b" \t "), b"");
     assert_eq!(trim_ows(b" \t\"tag\"\t "), b"\"tag\"");
+    assert_eq!(trim_ows(b"\"tag\" "), b"\"tag\"");
     assert_eq!(parse_entity_tag_opaque(b""), None);
     assert_eq!(parse_entity_tag_opaque(b"W\"abc\""), None);
     assert_eq!(parse_entity_tag_opaque(b"noquote"), None);
@@ -582,7 +584,7 @@ fn test_etag_wave15_large_maps_upsert_and_mask_edges() {
         find_resp_header_back(big_resp.get_headers(), "x-missing"),
         None
     );
-    upsert_resp_header_fast(&mut big_resp, ETAG, "\"big\"");
+    big_resp.set_header(ETAG, "\"big\"");
     assert_eq!(
         find_resp_header_back(big_resp.get_headers(), ETAG),
         Some("\"big\"")
@@ -592,8 +594,8 @@ fn test_etag_wave15_large_maps_upsert_and_mask_edges() {
     let _: Option<VecDeque<String>> = small_resp
         .get_mut_headers()
         .insert(ETAG.to_owned(), VecDeque::new());
-    upsert_resp_header_fast(&mut small_resp, ETAG, "\"first\"");
-    upsert_resp_header_fast(&mut small_resp, ETAG, "\"second\"");
+    small_resp.set_header(ETAG, "\"first\"");
+    small_resp.set_header(ETAG, "\"second\"");
     assert_eq!(
         find_resp_header_back(small_resp.get_headers(), ETAG),
         Some("\"second\"")

@@ -146,30 +146,34 @@ pub struct CsrfConfig {
 /// Compiled zero-allocation CSRF protection engine and process-wide singleton facade.
 #[derive(Clone)]
 pub struct CsrfPlugin {
-    /// Original user configuration.
-    pub(crate) config: CsrfConfig,
-    /// Precomputed HKDF-derived HMAC-SHA256 signing key midstates.
-    pub(crate) signing_key: HmacSha256Key,
     /// Bitmask of safe HTTP methods for 1-cycle short-circuiting.
     pub(crate) safe_methods_mask: u16,
+    /// Pre-validated RFC 6265 validity of the configured cookie name.
+    pub(crate) cookie_name_valid: bool,
+    /// Whether a root `"/"` exempt prefix is configured.
+    pub(crate) has_root_exempt: bool,
+    /// 64-bit length mask over `trusted_origins_small` for `O(1)` reject prefiltering.
+    pub(crate) trusted_origins_len_mask: u64,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Precomputed HKDF-derived HMAC-SHA256 signing key midstates.
+    pub(crate) signing_key: HmacSha256Key,
+    /// Small flat slice of lowercase trusted origins scanned linearly when `len <= 8`.
+    pub(crate) trusted_origins_small: Option<Arc<[String]>>,
     /// Precompiled lowercase `O(1)` trusted origin lookup table.
     pub(crate) trusted_origins_set: HashSetXxHash3_64<String>,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Arc<[String]>,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
-    pub(crate) exempt_first_mask: [u64; 4],
-    /// Whether a root `"/"` exempt prefix is configured.
-    pub(crate) has_root_exempt: bool,
     /// Lowercased CSRF request header name for `O(1)` lookup.
     pub(crate) header_lower: String,
-    /// Pre-validated RFC 6265 validity of the configured cookie name.
-    pub(crate) cookie_name_valid: bool,
     /// Preformatted static `Set-Cookie` attribute suffix (`; Path=/; Secure; SameSite=Lax`).
     pub(crate) set_cookie_suffix: String,
     /// Prebuilt HTTP/1.1 wire rejection response bytes.
     pub(crate) prebuilt_reject_wire: Arc<[u8]>,
     /// Cache-line-isolated lock-free telemetry counters.
     pub(crate) metrics: Arc<CsrfMetrics>,
+    /// Original user configuration.
+    pub(crate) config: CsrfConfig,
 }
 
 /// Monotonic nanosecond anchor avoiding per-token `SystemTime::now()` syscalls.

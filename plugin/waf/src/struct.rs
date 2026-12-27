@@ -118,6 +118,20 @@ pub(crate) struct CompiledRuleMeta {
 /// Alphabet-compressed flat-table Aho-Corasick DFA for zero-allocation `O(n)` multi-pattern matching.
 #[derive(Clone, Debug)]
 pub(crate) struct AhoCorasickDfa {
+    /// `true` when every compiled pattern has length `>= 2`, enabling 2-byte Teddy SIMD skipping.
+    pub(crate) use_teddy: bool,
+    /// 8-bucket Teddy byte-0 low-nibble mask table (case-folded with `| 0x20`).
+    pub(crate) teddy_b0_lo: [u8; 16],
+    /// 8-bucket Teddy byte-0 high-nibble mask table (case-folded with `| 0x20`).
+    pub(crate) teddy_b0_hi: [u8; 16],
+    /// 8-bucket Teddy byte-1 low-nibble mask table (case-folded with `| 0x20`).
+    pub(crate) teddy_b1_lo: [u8; 16],
+    /// 8-bucket Teddy byte-1 high-nibble mask table (case-folded with `| 0x20`).
+    pub(crate) teddy_b1_hi: [u8; 16],
+    /// Low-nibble bitmask table for exact 1-byte SIMD root-state fallback when 1-byte patterns exist.
+    pub(crate) root_start_lo: [u8; 16],
+    /// High-nibble bitmask table for exact 1-byte SIMD root-state fallback when 1-byte patterns exist.
+    pub(crate) root_start_hi: [u8; 16],
     /// Case-folded byte-to-equivalence-class lookup table (`0` represents all unused bytes).
     pub(crate) class_map: [u8; 256],
     /// Number of equivalence classes per state row (stride of `transitions`).
@@ -128,10 +142,6 @@ pub(crate) struct AhoCorasickDfa {
     pub(crate) outputs: Box<[u32]>,
     /// Compiled rule metadata indexed by `outputs[state]`.
     pub(crate) rules: Box<[CompiledRuleMeta]>,
-    /// Low-nibble bitmask table for exact SIMD root-state byte acceleration.
-    pub(crate) root_start_lo: [u8; 16],
-    /// High-nibble bitmask table for exact SIMD root-state byte acceleration.
-    pub(crate) root_start_hi: [u8; 16],
 }
 
 /// Single cache-line-aligned per-thread telemetry counter stripe for [`WafMetrics`].
@@ -164,26 +174,12 @@ pub(crate) struct WafRejectPending {
 /// Precompiled zero-allocation Web Application Firewall engine.
 #[derive(Debug)]
 pub struct WafEngine {
-    /// Retained configuration snapshot.
-    pub(crate) config: WafConfig,
-    /// Primary Aho-Corasick DFA for path, query, header, and body payloads.
-    pub(crate) payload_dfa: AhoCorasickDfa,
-    /// Dedicated Aho-Corasick DFA for automated scanner `User-Agent` signatures.
-    pub(crate) ua_dfa: AhoCorasickDfa,
-    /// Optional O(1) hash set of exact exempt paths when count exceeds [`EXEMPT_HASH_THRESHOLD`].
-    pub(crate) exempt_path_set: Option<HashSetXxHash3_64<String>>,
-    /// Small linear list of exact exempt paths when hash set is not used.
-    pub(crate) exempt_paths_small: Vec<String>,
-    /// Normalized segment-bounded exempt path prefixes.
-    pub(crate) exempt_prefixes: Vec<String>,
-    /// 256-bit prefilter mask over byte 1 of all exact exempt paths and exempt prefixes.
-    pub(crate) exempt_first_mask: [u64; 4],
-    /// Whether any exempt path or prefix has length `<= 1` (such as `"/"`).
-    pub(crate) has_root_exempt: bool,
-    /// Fast boolean skipping all exemption checks when no exemptions are configured.
-    pub(crate) has_exemptions: bool,
     /// Cached enforcement mode avoiding repeated config getter lookups.
     pub(crate) mode: WafMode,
+    /// Fast boolean skipping all exemption checks when no exemptions are configured.
+    pub(crate) has_exemptions: bool,
+    /// Whether any exempt path or prefix has length `<= 1` (such as `"/"`).
+    pub(crate) has_root_exempt: bool,
     /// Cached path-inspection enablement flag.
     pub(crate) inspect_path: bool,
     /// Cached query-inspection enablement flag.
@@ -196,10 +192,24 @@ pub struct WafEngine {
     pub(crate) has_ua_dfa: bool,
     /// Cached maximum body bytes scanned per request.
     pub(crate) max_body_inspect_bytes: usize,
-    /// Prebuilt frozen HTTP/1.1 rejection wire bytes for zero-allocation blocking.
-    pub(crate) prebuilt_reject_wire: Arc<[u8]>,
+    /// 256-bit prefilter mask over byte 1 of all exact exempt paths and exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Primary Aho-Corasick DFA for path, query, header, and body payloads.
+    pub(crate) payload_dfa: AhoCorasickDfa,
+    /// Dedicated Aho-Corasick DFA for automated scanner `User-Agent` signatures.
+    pub(crate) ua_dfa: AhoCorasickDfa,
     /// Lock-free atomic telemetry counters.
     pub(crate) metrics: WafMetrics,
+    /// Small linear list of exact exempt paths when hash set is not used.
+    pub(crate) exempt_paths_small: Vec<String>,
+    /// Normalized segment-bounded exempt path prefixes.
+    pub(crate) exempt_prefixes: Vec<String>,
+    /// Optional O(1) hash set of exact exempt paths when count exceeds [`EXEMPT_HASH_THRESHOLD`].
+    pub(crate) exempt_path_set: Option<HashSetXxHash3_64<String>>,
+    /// Prebuilt frozen HTTP/1.1 rejection wire bytes for zero-allocation blocking.
+    pub(crate) prebuilt_reject_wire: Arc<[u8]>,
+    /// Retained configuration snapshot.
+    pub(crate) config: WafConfig,
 }
 
 /// Opt-in process-wide WAF plugin wrapper holding a shared [`WafEngine`].
