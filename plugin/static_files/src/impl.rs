@@ -618,17 +618,22 @@ impl StaticFilesRuntime {
                 .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
     }
 
-    /// Resolves a matching [`CachedFile`] and `HEAD` flag for the incoming request context.
+    /// Resolves a matching [`CachedFile`] and `HEAD` flag for the incoming request context using a pre-extracted `Accept-Encoding` header.
     ///
     /// # Arguments
     ///
     /// - `&Context` - Active Hyperlane request context.
+    /// - `Option<&str>` - Pre-extracted `Accept-Encoding` header slice.
     ///
     /// # Returns
     ///
     /// - `Option<(Arc<CachedFile>, bool)>` - Resolved file and `is_head` flag, or `None` if unmatched.
     #[inline]
-    async fn resolve_file_for_context(&self, ctx: &Context) -> Option<(Arc<CachedFile>, bool)> {
+    async fn resolve_file_with_ae(
+        &self,
+        ctx: &Context,
+        ae_hdr: Option<&str>,
+    ) -> Option<(Arc<CachedFile>, bool)> {
         let Self { inner } = self;
         let request: &Request = ctx.get_request();
         let is_get: bool = request.get_method().is_get();
@@ -644,7 +649,7 @@ impl StaticFilesRuntime {
             )?;
         let cache_key: &str = safe_rel.as_ref();
         let enc_mask: u8 = if inner.config.get_serve_precompressed() {
-            get_request_header_back_ref(request, ACCEPT_ENCODING).map_or(0, accept_encoding_mask)
+            ae_hdr.map_or(0, accept_encoding_mask)
         } else {
             0
         };
@@ -677,14 +682,15 @@ impl StaticFilesRuntime {
     #[inline]
     fn populate_response(&self, ctx: &mut Context, file: &CachedFile, is_head: bool) {
         let Self { inner } = self;
-        let is_not_modified: bool = get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
+        let (_, inm_hdr, range_hdr): ScannedStaticHeaders<'_> =
+            scan_static_request_headers(ctx.get_request(), false);
+        let is_not_modified: bool = inm_hdr
             .is_some_and(|inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag));
         let total: usize = file.bytes.len();
         let range_eval: Option<Option<(usize, usize)>> = if is_not_modified {
             None
         } else {
-            get_request_header_back_ref(ctx.get_request(), RANGE)
-                .map(|range_val: &str| StaticFilesPlugin::parse_byte_range(range_val, total))
+            range_hdr.map(|range_val: &str| StaticFilesPlugin::parse_byte_range(range_val, total))
         };
         let cache_control: &str = inner.config.get_cache_control();
         let response: &mut Response = ctx.get_mut_response();
@@ -751,7 +757,11 @@ impl StaticFilesRuntime {
     ///
     /// - `bool` - `true` when a static file (or `304`/`206`/`416`) was served; `false` otherwise.
     pub async fn serve_context(&self, ctx: &mut Context) -> bool {
-        let Some((file, is_head)) = self.resolve_file_for_context(ctx).await else {
+        let Self { inner } = self;
+        let need_ae: bool = inner.config.get_serve_precompressed();
+        let (ae_hdr, _, _): ScannedStaticHeaders<'_> =
+            scan_static_request_headers(ctx.get_request(), need_ae);
+        let Some((file, is_head)) = self.resolve_file_with_ae(ctx, ae_hdr).await else {
             return false;
         };
         self.populate_response(ctx, &file, is_head);
@@ -808,9 +818,14 @@ impl StaticFilesRuntime {
         ctx: &mut Context,
     ) -> Status {
         let Self { inner } = self;
-        let Some((file, is_head)) = self.resolve_file_for_context(ctx).await else {
+        let need_ae: bool = inner.config.get_serve_precompressed();
+        let (ae_hdr, _, _): ScannedStaticHeaders<'_> =
+            scan_static_request_headers(ctx.get_request(), need_ae);
+        let Some((file, is_head)) = self.resolve_file_with_ae(ctx, ae_hdr).await else {
             return Status::Continue;
         };
+        let (_, inm_hdr, range_hdr): ScannedStaticHeaders<'_> =
+            scan_static_request_headers(ctx.get_request(), false);
         let resp: &Response = ctx.get_response();
         let can_http1_fast: bool = ctx.get_request().get_version().is_http1_1()
             && resp.get_version().is_http1_1()
@@ -819,10 +834,8 @@ impl StaticFilesRuntime {
             let cache_control: &str = inner.config.get_cache_control();
             let extra_headers: &ResponseHeaders = resp.get_headers();
             let headers_empty: bool = extra_headers.is_empty();
-            let is_not_modified: bool =
-                get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH).is_some_and(
-                    |inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag),
-                );
+            let is_not_modified: bool = inm_hdr
+                .is_some_and(|inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag));
             if is_not_modified {
                 let wire: &[u8] = file.get_wire_304(cache_control);
                 if headers_empty {
@@ -835,7 +848,7 @@ impl StaticFilesRuntime {
                     let _: Result<(), ResponseError> = stream.try_send(&spliced).await;
                     return Status::Reject;
                 }
-            } else if get_request_header_back_ref(ctx.get_request(), RANGE).is_none() {
+            } else if range_hdr.is_none() {
                 let wire: &[u8] = if is_head {
                     file.get_wire_head(cache_control)
                 } else {

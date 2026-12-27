@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-url-normalize"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise RFC 3986 URL normalization and canonicalization middleware plugin for Hyperlane with 16-byte NEON/SSE2 and 8-byte SWAR zero-allocation canonical fast paths, duplicate-slash collapsing, dot-segment resolution, percent-encoding normalization, ASCII path lowercasing, trailing-slash and query-parameter canonicalization, Rewrite/Redirect/AuditOnly modes, frozen HTTP/1.1 wire frames, 256-bit prefix prefilter masks, keep-alive Context slot reuse, curated presets, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "url", "rfc3986", "canonical", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -932,13 +932,7 @@ impl<'a> JsonScanner<'a> {
     fn read_unescaped_segment(&mut self, scratch: &mut String) -> Result<(), ValidationFailure> {
         let Self { bytes, pos, .. } = self;
         let seg_start: usize = *pos;
-        while *pos < bytes.len() {
-            let cur: u8 = bytes[*pos];
-            if cur == b'"' || cur == b'\\' || cur < 0x20 {
-                break;
-            }
-            *pos += 1;
-        }
+        *pos = scan_json_string_plain_simd(bytes, seg_start);
         let seg: &str =
             from_utf8(&bytes[seg_start..*pos]).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
         scratch.push_str(seg);
@@ -1226,18 +1220,23 @@ impl<'a> JsonScanner<'a> {
                     ));
                 }
                 if rule.get_min_num().is_some() || rule.get_max_num().is_some() {
-                    let num_val: f64 = raw_num
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v: &f64| v.is_finite())
-                        .ok_or_else(|| {
-                            make_failure(
-                                ValidationErrorKind::Body,
-                                prop_name,
-                                MSG_INVALID_FLOAT,
-                                semantic_status,
-                            )
-                        })?;
+                    let num_val: f64 =
+                        if is_int && let Some(fast_int) = parse_json_i64_fast(raw_num) {
+                            fast_int as f64
+                        } else {
+                            raw_num
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|v: &f64| v.is_finite())
+                                .ok_or_else(|| {
+                                    make_failure(
+                                        ValidationErrorKind::Body,
+                                        prop_name,
+                                        MSG_INVALID_FLOAT,
+                                        semantic_status,
+                                    )
+                                })?
+                        };
                     if let Some(min_v) = rule.get_min_num()
                         && num_val < min_v
                     {
@@ -1350,7 +1349,21 @@ impl CompiledJsonBodySchema {
         prop_index.reserve(schema.get_properties().len());
         let mut required_mask: u64 = 0;
         let mut required_overflow: Vec<usize> = Vec::new();
+        let mut prop_first_mask: [u64; 4] = [0u64; 4];
+        let mut prop_min_len: usize = usize::MAX;
+        let mut prop_max_len: usize = 0;
         for (idx, prop) in schema.get_properties().iter().enumerate() {
+            let name_bytes: &[u8] = prop.get_name().as_bytes();
+            let nlen: usize = name_bytes.len();
+            if nlen < prop_min_len {
+                prop_min_len = nlen;
+            }
+            if nlen > prop_max_len {
+                prop_max_len = nlen;
+            }
+            if let Some(&b0) = name_bytes.first() {
+                mask256_set(&mut prop_first_mask, b0);
+            }
             let _: Option<usize> = prop_index.insert(prop.get_name().clone(), idx);
             if prop.get_required() {
                 if idx < 64 {
@@ -1378,12 +1391,15 @@ impl CompiledJsonBodySchema {
             schema,
             prop_index,
             prop_small,
+            prop_first_mask,
+            prop_min_len,
+            prop_max_len,
             required_mask,
             required_overflow,
         }
     }
 
-    /// Resolves property index for `key_str` using linear scan on small schemas before hashing.
+    /// Resolves property index for `key_str` using prefilter + linear scan on small schemas before hashing.
     ///
     /// # Arguments
     ///
@@ -1398,11 +1414,24 @@ impl CompiledJsonBodySchema {
         let Self {
             prop_index,
             prop_small,
+            prop_first_mask,
+            prop_min_len,
+            prop_max_len,
             ..
         } = self;
+        let kb: &[u8] = key_str.as_bytes();
+        let klen: usize = kb.len();
+        if klen < *prop_min_len || klen > *prop_max_len {
+            return None;
+        }
+        if let Some(&b0) = kb.first()
+            && !mask256_has(prop_first_mask, b0)
+        {
+            return None;
+        }
         if !prop_small.is_empty() {
             for (name, idx) in prop_small.iter() {
-                if name.as_ref() == key_str {
+                if name.len() == klen && name.as_bytes() == kb {
                     return Some(*idx);
                 }
             }
@@ -1747,6 +1776,46 @@ impl CompiledRouteSchema {
 
 /// Inherent internals for [`ValidationPluginInner`].
 impl ValidationPluginInner {
+    /// Checks whether `path` matches any configured bypass path using 256-bit prefiltering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `path` is bypassed.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn is_bypassed_path(&self, path: &str) -> bool {
+        let Self {
+            bypass_paths,
+            bypass_small,
+            bypass_mask,
+            bypass_has_root,
+            bypass_min_len,
+            bypass_max_len,
+            ..
+        } = self;
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if plen < *bypass_min_len || plen > *bypass_max_len {
+            return false;
+        }
+        if !*bypass_has_root && !mask256_has(bypass_mask, pb[1]) {
+            return false;
+        }
+        if !bypass_small.is_empty() {
+            for item in bypass_small.iter() {
+                if item.len() == plen && item.as_bytes() == pb {
+                    return true;
+                }
+            }
+            return false;
+        }
+        bypass_paths.contains(path)
+    }
+
     /// Finds the first matching compiled route schema for `(path, method)`.
     ///
     /// # Arguments
@@ -1762,30 +1831,50 @@ impl ValidationPluginInner {
         let Self {
             exact_routes,
             exact_small,
+            exact_mask,
+            exact_has_root,
+            exact_min_len,
+            exact_max_len,
             prefix_routes,
+            prefix_mask,
+            prefix_has_root,
+            prefix_min_len,
             ..
         } = self;
-        if !exact_small.is_empty() {
-            for (route_path, candidates) in exact_small.iter() {
-                if route_path.as_ref() == path {
-                    for schema in candidates {
-                        if schema.matches_method(method) {
-                            return Some(schema);
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if plen >= *exact_min_len
+            && plen <= *exact_max_len
+            && (*exact_has_root || mask256_has(exact_mask, pb[1]))
+        {
+            if !exact_small.is_empty() {
+                for (route_path, candidates) in exact_small.iter() {
+                    if route_path.len() == plen && route_path.as_bytes() == pb {
+                        for schema in candidates {
+                            if schema.matches_method(method) {
+                                return Some(schema);
+                            }
                         }
+                        break;
                     }
-                    break;
                 }
-            }
-        } else if let Some(candidates) = exact_routes.get(path) {
-            for schema in candidates {
-                if schema.matches_method(method) {
-                    return Some(schema);
+            } else if let Some(candidates) = exact_routes.get(path) {
+                for schema in candidates {
+                    if schema.matches_method(method) {
+                        return Some(schema);
+                    }
                 }
             }
         }
-        prefix_routes.iter().find(|schema: &&CompiledRouteSchema| {
-            prefix_matches(path, &schema.path) && schema.matches_method(method)
-        })
+        if !prefix_routes.is_empty()
+            && plen >= *prefix_min_len
+            && (*prefix_has_root || mask256_has(prefix_mask, pb[1]))
+        {
+            return prefix_routes.iter().find(|schema: &&CompiledRouteSchema| {
+                prefix_matches(path, &schema.path) && schema.matches_method(method)
+            });
+        }
+        None
     }
 
     /// Emits an RFC 9457 `application/problem+json` response onto `stream` safely for H1/H2/H3/HEAD.
@@ -1854,6 +1943,53 @@ impl ValidationPlugin {
         for path in config.get_bypass_paths() {
             let _: bool = bypass_paths.insert(normalize_route_path(path));
         }
+        let mut bypass_mask: [u64; 4] = [0u64; 4];
+        let mut bypass_has_root: bool = false;
+        let mut bypass_min_len: usize = usize::MAX;
+        let mut bypass_max_len: usize = 0;
+        for path in bypass_paths.iter() {
+            let pb: &[u8] = path.as_bytes();
+            let plen: usize = pb.len();
+            if plen < bypass_min_len {
+                bypass_min_len = plen;
+            }
+            if plen > bypass_max_len {
+                bypass_max_len = plen;
+            }
+            if plen <= 1 {
+                bypass_has_root = true;
+            } else {
+                mask256_set(&mut bypass_mask, pb[1]);
+            }
+        }
+        let bypass_small: Box<[Box<str>]> = if bypass_paths.len() <= SMALL_BYPASS_LINEAR_LIMIT {
+            bypass_paths
+                .drain()
+                .map(String::into_boxed_str)
+                .collect::<Vec<Box<str>>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_has_root: bool = false;
+        let mut exact_min_len: usize = usize::MAX;
+        let mut exact_max_len: usize = 0;
+        for path in exact_routes.keys() {
+            let pb: &[u8] = path.as_bytes();
+            let plen: usize = pb.len();
+            if plen < exact_min_len {
+                exact_min_len = plen;
+            }
+            if plen > exact_max_len {
+                exact_max_len = plen;
+            }
+            if plen <= 1 {
+                exact_has_root = true;
+            } else {
+                mask256_set(&mut exact_mask, pb[1]);
+            }
+        }
         let mut exact_small: Box<[(Box<str>, Vec<CompiledRouteSchema>)]> = Box::new([]);
         if exact_routes.len() <= SMALL_ROUTE_LINEAR_LIMIT {
             exact_small = exact_routes
@@ -1862,13 +1998,40 @@ impl ValidationPlugin {
                 .collect::<Vec<(Box<str>, Vec<CompiledRouteSchema>)>>()
                 .into_boxed_slice();
         }
+        let mut prefix_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_has_root: bool = false;
+        let mut prefix_min_len: usize = usize::MAX;
+        for schema in prefix_routes.iter() {
+            let pb: &[u8] = schema.path.as_bytes();
+            let plen: usize = pb.len();
+            if plen < prefix_min_len {
+                prefix_min_len = plen;
+            }
+            if plen <= 1 {
+                prefix_has_root = true;
+            } else {
+                mask256_set(&mut prefix_mask, pb[1]);
+            }
+        }
         Self {
             inner: Arc::new(ValidationPluginInner {
                 config,
                 exact_routes,
                 exact_small,
+                exact_mask,
+                exact_has_root,
+                exact_min_len,
+                exact_max_len,
                 prefix_routes,
+                prefix_mask,
+                prefix_has_root,
+                prefix_min_len,
                 bypass_paths,
+                bypass_small,
+                bypass_mask,
+                bypass_has_root,
+                bypass_min_len,
+                bypass_max_len,
                 metrics: ValidationMetrics::new(),
             }),
         }
@@ -1911,7 +2074,7 @@ impl ValidationPlugin {
         let Self { inner } = self;
         let stripe: &ValidationMetricStripe = inner.metrics.stripe();
         let path: &str = request.get_path().as_str();
-        if !inner.bypass_paths.is_empty() && inner.bypass_paths.contains(path) {
+        if inner.is_bypassed_path(path) {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }

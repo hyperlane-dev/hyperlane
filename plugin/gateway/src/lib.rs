@@ -52,8 +52,8 @@ use {
     http_request::{HttpRequest, HttpResponse, RequestBuilder, RequestError},
     hyperlane::{
         CONNECTION, Context, HOST, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus,
-        KEEP_ALIVE, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, Request, RequestQuerys, Response,
-        ResponseError, ServerHook, Status, Stream, TRANSFER_ENCODING,
+        KEEP_ALIVE, Request, RequestHeaders, RequestQuerys, Response, ResponseError, ServerHook,
+        Status, Stream,
     },
     lombok_macros::*,
 };

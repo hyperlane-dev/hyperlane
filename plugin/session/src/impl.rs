@@ -966,14 +966,14 @@ impl SessionPlugin {
         out
     }
 
-    /// Installs or resets the per-request [`SessionHandle`] in `ctx`, reusing unique attribute slots without heap allocation.
+    /// Resets or installs the per-request [`SessionHandle`] in `ctx` in place, avoiding global empty-map atomic contention.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Request context.
     /// - `&str` - Session identifier slice.
     /// - `Option<String>` - Optional already-owned session identifier for overflow fallback.
-    /// - `Arc<HashMap<String, String>>` - Loaded or shared empty session attributes.
+    /// - `Option<Arc<HashMap<String, String>>>` - Loaded session map, or `None` to bind the shared empty map.
     /// - `bool` - Whether the session already existed in the store.
     ///
     /// # Returns
@@ -984,7 +984,7 @@ impl SessionPlugin {
         ctx: &mut Context,
         sid: &str,
         owned_sid: Option<String>,
-        values: Arc<HashMap<String, String>>,
+        values: Option<Arc<HashMap<String, String>>>,
         existed: bool,
     ) -> SessionHandle {
         if let Some(slot) =
@@ -1003,7 +1003,15 @@ impl SessionPlugin {
                         state.id.push_str(sid);
                     }
                     state.previous_id = None;
-                    state.values = values;
+                    match values {
+                        Some(loaded) => state.values = loaded,
+                        None => {
+                            let empty_ref: &Arc<HashMap<String, String>> = empty_session_values();
+                            if !Arc::ptr_eq(&state.values, empty_ref) {
+                                state.values = Arc::clone(empty_ref);
+                            }
+                        }
+                    }
                     state.existed = existed;
                     state.dirty = false;
                     state.destroyed = false;
@@ -1011,19 +1019,55 @@ impl SessionPlugin {
                     return existing.clone();
                 }
                 let id_string: String = owned_sid.unwrap_or_else(|| sid.to_owned());
-                let handle: SessionHandle = SessionHandle::new(id_string, values, existed);
+                let map_arc: Arc<HashMap<String, String>> =
+                    values.unwrap_or_else(|| Arc::clone(empty_session_values()));
+                let handle: SessionHandle = SessionHandle::new(id_string, map_arc, existed);
                 *existing = handle.clone();
                 return handle;
             }
             let id_string: String = owned_sid.unwrap_or_else(|| sid.to_owned());
-            let handle: SessionHandle = SessionHandle::new(id_string, values, existed);
+            let map_arc: Arc<HashMap<String, String>> =
+                values.unwrap_or_else(|| Arc::clone(empty_session_values()));
+            let handle: SessionHandle = SessionHandle::new(id_string, map_arc, existed);
             *slot = Arc::new(handle.clone());
             return handle;
         }
         let id_string: String = owned_sid.unwrap_or_else(|| sid.to_owned());
-        let handle: SessionHandle = SessionHandle::new(id_string, values, existed);
+        let map_arc: Arc<HashMap<String, String>> =
+            values.unwrap_or_else(|| Arc::clone(empty_session_values()));
+        let handle: SessionHandle = SessionHandle::new(id_string, map_arc, existed);
         ctx.set_attribute(ATTR_SESSION_HANDLE, handle.clone());
         handle
+    }
+
+    /// Resets or installs an anonymous empty [`SessionHandle`] in `ctx` without cloning/dropping an extra `Arc` handle.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Request context.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn install_anonymous_in_place(ctx: &mut Context) {
+        if let Some(slot) =
+            find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_SESSION_HANDLE_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<SessionHandle>()
+            && let Some(inner_mut) = Arc::get_mut(&mut existing.inner)
+            && let Ok(state) = inner_mut.state.get_mut()
+        {
+            state.id.clear();
+            state.previous_id = None;
+            let empty_ref: &Arc<HashMap<String, String>> = empty_session_values();
+            if !Arc::ptr_eq(&state.values, empty_ref) {
+                state.values = Arc::clone(empty_ref);
+            }
+            state.existed = false;
+            state.dirty = false;
+            state.destroyed = false;
+            *inner_mut.dirty.get_mut() = false;
+            return;
+        }
+        let _: SessionHandle = Self::install_handle(ctx, "", None, None, false);
     }
 
     /// Extracts and verifies the incoming session cookie identifier from `ctx`, if present and valid.
@@ -1101,9 +1145,51 @@ impl SessionPlugin {
             let sid_ref: &str = unsafe {
                 from_utf8_unchecked(from_raw_parts(sid_stack.as_ptr().cast::<u8>(), sid_len))
             };
-            return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
+            return Self::install_handle(ctx, sid_ref, owned_sid, Some(values), true);
         }
-        Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false)
+        Self::install_handle(ctx, "", None, None, false)
+    }
+
+    /// Synchronously loads or resets the [`SessionHandle`] into `ctx` without cloning an extra return handle.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `&InMemorySessionStore` - Built-in sharded in-memory store.
+    #[inline]
+    fn load_into_context_sync_in_place(&self, ctx: &mut Context, mem_store: &InMemorySessionStore) {
+        let mut sid_stack: [MaybeUninit<u8>; SID_STACK_CAP] =
+            [MaybeUninit::uninit(); SID_STACK_CAP];
+        let mut sid_len: usize = 0;
+        let mut owned_sid: Option<String> = None;
+        let mut loaded_values: Option<Arc<HashMap<String, String>>> = None;
+        if let Some(sid) = self.extract_verified_session_id(ctx)
+            && let Some(values) = mem_store.load_sync_shared(sid)
+        {
+            let sid_bytes: &[u8] = sid.as_bytes();
+            if sid_bytes.len() <= SID_STACK_CAP {
+                unsafe {
+                    copy_nonoverlapping(
+                        sid_bytes.as_ptr(),
+                        sid_stack.as_mut_ptr().cast::<u8>(),
+                        sid_bytes.len(),
+                    );
+                }
+                sid_len = sid_bytes.len();
+            } else {
+                owned_sid = Some(sid.to_owned());
+            }
+            loaded_values = Some(values);
+        }
+        if let Some(values) = loaded_values {
+            let sid_ref: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(sid_stack.as_ptr().cast::<u8>(), sid_len))
+            };
+            let _: SessionHandle =
+                Self::install_handle(ctx, sid_ref, owned_sid, Some(values), true);
+            return;
+        }
+        Self::install_anonymous_in_place(ctx);
     }
 
     /// Attempts to load the per-request session synchronously for built-in stores or anonymous custom-store requests.
@@ -1115,17 +1201,17 @@ impl SessionPlugin {
     /// # Returns
     ///
     /// - `bool` - `true` when loaded synchronously; `false` when an async custom store lookup is required.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn try_load_sync(&self, ctx: &mut Context) -> bool {
         let Self { fast_store, .. } = self;
         if let Some(mem_store) = fast_store {
-            let _: SessionHandle = self.load_into_context_sync(ctx, mem_store);
+            self.load_into_context_sync_in_place(ctx, mem_store);
             return true;
         }
         let pending_sid: Option<String> = self.extract_verified_session_id(ctx).map(str::to_owned);
         let Some(sid) = pending_sid else {
-            let _: SessionHandle =
-                Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false);
+            Self::install_anonymous_in_place(ctx);
             return true;
         };
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
@@ -1165,10 +1251,9 @@ impl SessionPlugin {
         };
         if let Some(sid) = staged_sid {
             if let Some(values) = store.load(&sid).await.map(Arc::new) {
-                let _: SessionHandle = Self::install_handle(ctx, "", Some(sid), values, true);
+                let _: SessionHandle = Self::install_handle(ctx, "", Some(sid), Some(values), true);
             } else {
-                let _: SessionHandle =
-                    Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false);
+                Self::install_anonymous_in_place(ctx);
             }
             return;
         }
@@ -1218,9 +1303,9 @@ impl SessionPlugin {
             let sid_ref: &str = unsafe {
                 from_utf8_unchecked(from_raw_parts(sid_stack.as_ptr().cast::<u8>(), sid_len))
             };
-            return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
+            return Self::install_handle(ctx, sid_ref, owned_sid, Some(values), true);
         }
-        Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false)
+        Self::install_handle(ctx, "", None, None, false)
     }
 
     /// Synchronously persists dirty session state for the built-in [`InMemorySessionStore`].

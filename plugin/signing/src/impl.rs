@@ -572,19 +572,32 @@ impl SigningEngineInner {
         let Self {
             method_mask,
             include_prefixes,
+            include_mask,
+            include_has_root,
+            include_min_len,
             exempt_prefixes,
+            exempt_mask,
+            exempt_has_root,
+            exempt_min_len,
             ..
         } = self;
         if (method_to_mask(request.get_method()) & *method_mask) == 0 {
             return false;
         }
         let path: &str = request.get_path().as_str();
-        for exempt in exempt_prefixes {
-            if path_matches_prefix(path, exempt) {
-                return false;
+        if !exempt_prefixes.is_empty()
+            && prefix_filter_may_match(path, exempt_mask, *exempt_has_root, *exempt_min_len)
+        {
+            for exempt in exempt_prefixes {
+                if path_matches_prefix(path, exempt) {
+                    return false;
+                }
             }
         }
         if !include_prefixes.is_empty() {
+            if !prefix_filter_may_match(path, include_mask, *include_has_root, *include_min_len) {
+                return false;
+            }
             let mut matched: bool = false;
             for inc in include_prefixes {
                 if path_matches_prefix(path, inc) {
@@ -597,6 +610,34 @@ impl SigningEngineInner {
             }
         }
         true
+    }
+
+    /// Resolves a compiled signing key using the compact linear ring when small before hashing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Trimmed key identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledKey>` - Matching precomputed key midstate, if registered.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn lookup_key(&self, key_id: &str) -> Option<&CompiledKey> {
+        let Self {
+            keys, keys_small, ..
+        } = self;
+        if !keys_small.is_empty() {
+            let kb: &[u8] = key_id.as_bytes();
+            let klen: usize = kb.len();
+            for (kid, compiled) in keys_small.iter() {
+                if kid.len() == klen && kid.as_bytes() == kb {
+                    return Some(compiled);
+                }
+            }
+            return None;
+        }
+        keys.get(key_id)
     }
 
     /// Atomically checks and records `(key_id, nonce)` in its cache-line-aligned replay shard.
@@ -712,7 +753,6 @@ impl SigningEngineInner {
     /// - `SigningOutcome` - Verification or rejection outcome.
     fn evaluate_at(&self, ctx: &mut Context, now_secs: u64) -> SigningOutcome {
         let Self {
-            keys,
             key_id_header,
             timestamp_header,
             nonce_header,
@@ -778,7 +818,7 @@ impl SigningEngineInner {
             store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         }
-        let Some(compiled_key) = keys.get(key_id) else {
+        let Some(compiled_key) = self.lookup_key(key_id) else {
             self.record_outcome(SigningOutcome::RejectedUnknownKey);
             store_outcome_attr(ctx, SigningOutcome::RejectedUnknownKey);
             return SigningOutcome::RejectedUnknownKey;
@@ -809,12 +849,51 @@ impl SigningEngineInner {
             store_outcome_attr(ctx, SigningOutcome::RejectedReplay);
             return SigningOutcome::RejectedReplay;
         }
-        let identity: SigningIdentity = SigningIdentity {
-            key_id: key_id.to_owned(),
-            timestamp,
-            nonce: nonce_trimmed.to_owned(),
+        let mut kid_stack: [MaybeUninit<u8>; STACK_IDENTITY_KEY_CAP] =
+            [MaybeUninit::uninit(); STACK_IDENTITY_KEY_CAP];
+        let mut nonce_stack: [MaybeUninit<u8>; STACK_IDENTITY_NONCE_CAP] =
+            [MaybeUninit::uninit(); STACK_IDENTITY_NONCE_CAP];
+        let kid_bytes: &[u8] = key_id.as_bytes();
+        let nonce_bytes: &[u8] = nonce_trimmed.as_bytes();
+        let kid_len: usize = kid_bytes.len();
+        let nonce_len: usize = nonce_bytes.len();
+        let kid_owned: Option<String> = if kid_len <= STACK_IDENTITY_KEY_CAP {
+            unsafe {
+                copy_nonoverlapping(
+                    kid_bytes.as_ptr(),
+                    kid_stack.as_mut_ptr().cast::<u8>(),
+                    kid_len,
+                );
+            }
+            None
+        } else {
+            Some(key_id.to_owned())
         };
-        set_attr_reuse(ctx, ATTR_SIGNING_IDENTITY_MAP_KEY, Arc::new(identity));
+        let nonce_owned: Option<String> = if nonce_len <= STACK_IDENTITY_NONCE_CAP {
+            unsafe {
+                copy_nonoverlapping(
+                    nonce_bytes.as_ptr(),
+                    nonce_stack.as_mut_ptr().cast::<u8>(),
+                    nonce_len,
+                );
+            }
+            None
+        } else {
+            Some(nonce_trimmed.to_owned())
+        };
+        let kid_ref: &str = match kid_owned {
+            Some(ref owned) => owned.as_str(),
+            None => unsafe {
+                from_utf8_unchecked(from_raw_parts(kid_stack.as_ptr().cast::<u8>(), kid_len))
+            },
+        };
+        let nonce_ref: &str = match nonce_owned {
+            Some(ref owned) => owned.as_str(),
+            None => unsafe {
+                from_utf8_unchecked(from_raw_parts(nonce_stack.as_ptr().cast::<u8>(), nonce_len))
+            },
+        };
+        store_identity_reuse(ctx, kid_ref, timestamp, nonce_ref);
         store_outcome_attr(ctx, SigningOutcome::Verified);
         self.record_outcome(SigningOutcome::Verified);
         SigningOutcome::Verified
@@ -1060,6 +1139,18 @@ impl SigningPlugin {
             }
             exempt_prefixes.push(normalize_prefix(prefix));
         }
+        let keys_small: Box<[(Box<str>, CompiledKey)]> = if keys.len() <= SMALL_KEY_LINEAR_LIMIT {
+            keys.drain()
+                .map(|(kid, compiled): (String, CompiledKey)| (kid.into_boxed_str(), compiled))
+                .collect::<Vec<(Box<str>, CompiledKey)>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let (include_mask, include_has_root, include_min_len): PrefixFilterMeta =
+            build_prefix_filter(&include_prefixes);
+        let (exempt_mask, exempt_has_root, exempt_min_len): PrefixFilterMeta =
+            build_prefix_filter(&exempt_prefixes);
         let max_nonces_per_shard: usize =
             (config.get_max_nonces() / NONCE_SHARD_COUNT).max(MIN_NONCES_PER_SHARD);
         let nonce_shards: Box<[NonceShard; NONCE_SHARD_COUNT]> =
@@ -1070,6 +1161,7 @@ impl SigningPlugin {
             Box::new(from_fn(|_: usize| SigningTelemetryStripe::default()));
         let inner: SigningEngineInner = SigningEngineInner {
             keys,
+            keys_small,
             mode: config.get_mode(),
             key_id_header,
             timestamp_header,
@@ -1077,7 +1169,13 @@ impl SigningPlugin {
             signature_header,
             signed_headers,
             include_prefixes,
+            include_mask,
+            include_has_root,
+            include_min_len,
             exempt_prefixes,
+            exempt_mask,
+            exempt_has_root,
+            exempt_min_len,
             method_mask: config.get_method_mask(),
             max_skew_secs: config.get_max_skew_secs(),
             max_nonces_per_shard,

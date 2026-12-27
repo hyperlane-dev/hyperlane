@@ -587,6 +587,7 @@ jobs:
             "hyperlane-plugin-tracing"
             "hyperlane-plugin-trailing-slash"
             "hyperlane-plugin-tus"
+            "hyperlane-plugin-url-normalize"
             "hyperlane-plugin-validation"
             "hyperlane-plugin-vary-normalize"
             "hyperlane-plugin-waf"

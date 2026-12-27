@@ -82,6 +82,32 @@ pub(crate) const SHARD_COUNT: usize = 32;
 /// Threshold above which exact-path lists promote from linear scan to `XxHash3_64` hash sets.
 pub(crate) const EXACT_SET_THRESHOLD: usize = 8;
 
+/// Maximum hash map capacity eligible for zero-SipHash linear scanning.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// 64-bit FxHash mixing multiplier for fast 8-byte word token shard hashing.
+pub(crate) const TOKEN_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// 128-bit ASCII bitset (16 bytes) marking valid RFC 6750 `b64token` characters for 6-instruction NEON `vqtbl1q_u8`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BEARER_TOKEN_BITSET_128: [u8; 16] = {
+    let mut table: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if BEARER_TOKEN_CHAR_TABLE[b] {
+            table[b >> 3] |= 1u8 << (b & 7);
+        }
+        b += 1;
+    }
+    table
+};
+
+/// 8-bit single-bit selection table `[1, 2, 4, 8, 16, 32, 64, 128, ...]` for NEON `vqtbl1q_u8` bitset lookup.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_BIT_MASK_LUT: [u8; 16] = [
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 /// RFC 6750 Bearer scheme prefix bytes (case-insensitive match against `"Bearer "`).
 pub(crate) const BEARER_PREFIX: &[u8] = b"bearer ";
 

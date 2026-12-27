@@ -393,7 +393,7 @@ impl SecurityPlugin {
         let bytes: &[u8] = path.as_bytes();
         let len: usize = bytes.len();
         let mut idx: usize = 0;
-        let simd_hit: bool = if len >= 16 {
+        let first_hit: usize = if len >= 16 {
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 let ptr: *const u8 = bytes.as_ptr();
@@ -401,26 +401,39 @@ impl SecurityPlugin {
                 let vdot: uint8x16_t = vdupq_n_u8(BYTE_DOT);
                 let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
                 let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
-                let mut acc: uint8x16_t = vzero;
-                while idx + 16 <= len {
+                let mut found: usize = len;
+                while idx + 16 < len {
                     let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                     let hit: uint8x16_t = vorrq_u8(
                         vorrq_u8(vceqq_u8(chunk, vzero), vceqq_u8(chunk, vbs)),
                         vorrq_u8(vceqq_u8(chunk, vdot), vceqq_u8(chunk, vpct)),
                     );
-                    acc = vorrq_u8(acc, hit);
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        found = idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                        break;
+                    }
                     idx += 16;
                 }
-                if idx < len {
-                    let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                if found == len {
+                    let tail_start: usize = len - 16;
+                    let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
                     let hit: uint8x16_t = vorrq_u8(
                         vorrq_u8(vceqq_u8(tail, vzero), vceqq_u8(tail, vbs)),
                         vorrq_u8(vceqq_u8(tail, vdot), vceqq_u8(tail, vpct)),
                     );
-                    acc = vorrq_u8(acc, hit);
-                    idx = len;
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        found = tail_start + ((nibbles.trailing_zeros() as usize) >> 2);
+                    }
                 }
-                vmaxvq_u8(acc) != 0
+                found
             }
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -429,36 +442,70 @@ impl SecurityPlugin {
                 let vdot: __m128i = _mm_set1_epi8(BYTE_DOT as i8);
                 let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
                 let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
-                let mut acc: __m128i = vzero;
-                while idx + 16 <= len {
+                let mut found: usize = len;
+                while idx + 16 < len {
                     let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                     let hit: __m128i = _mm_or_si128(
                         _mm_or_si128(_mm_cmpeq_epi8(chunk, vzero), _mm_cmpeq_epi8(chunk, vbs)),
                         _mm_or_si128(_mm_cmpeq_epi8(chunk, vdot), _mm_cmpeq_epi8(chunk, vpct)),
                     );
-                    acc = _mm_or_si128(acc, hit);
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        found = idx + (mask.trailing_zeros() as usize);
+                        break;
+                    }
                     idx += 16;
                 }
-                if idx < len {
-                    let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                if found == len {
+                    let tail_start: usize = len - 16;
+                    let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
                     let hit: __m128i = _mm_or_si128(
                         _mm_or_si128(_mm_cmpeq_epi8(tail, vzero), _mm_cmpeq_epi8(tail, vbs)),
                         _mm_or_si128(_mm_cmpeq_epi8(tail, vdot), _mm_cmpeq_epi8(tail, vpct)),
                     );
-                    acc = _mm_or_si128(acc, hit);
-                    idx = len;
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        found = tail_start + (mask.trailing_zeros() as usize);
+                    }
                 }
-                _mm_movemask_epi8(acc) != 0
+                found
             }
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             {
-                false
+                0
             }
-        } else {
-            false
-        };
-        let start_pos: usize = if simd_hit {
-            0
+        } else if len >= 8 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 8` guarantees both overlapping 8-byte unaligned loads stay within `0..len`.
+            let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+            let z0: u64 = w0.wrapping_sub(SWAR_LO_ONES) & !w0 & SWAR_HI_BITS;
+            let xd0: u64 = w0 ^ SWAR_DOT;
+            let hd0: u64 = xd0.wrapping_sub(SWAR_LO_ONES) & !xd0 & SWAR_HI_BITS;
+            let xp0: u64 = w0 ^ SWAR_PERCENT;
+            let hp0: u64 = xp0.wrapping_sub(SWAR_LO_ONES) & !xp0 & SWAR_HI_BITS;
+            let xb0: u64 = w0 ^ SWAR_BACKSLASH;
+            let hb0: u64 = xb0.wrapping_sub(SWAR_LO_ONES) & !xb0 & SWAR_HI_BITS;
+            let hit0: u64 = (z0 | hd0) | (hp0 | hb0);
+            if hit0 != 0 {
+                (hit0.trailing_zeros() as usize) >> 3
+            } else {
+                let tail_start: usize = len - 8;
+                let w1: u64 =
+                    u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() });
+                let z1: u64 = w1.wrapping_sub(SWAR_LO_ONES) & !w1 & SWAR_HI_BITS;
+                let xd1: u64 = w1 ^ SWAR_DOT;
+                let hd1: u64 = xd1.wrapping_sub(SWAR_LO_ONES) & !xd1 & SWAR_HI_BITS;
+                let xp1: u64 = w1 ^ SWAR_PERCENT;
+                let hp1: u64 = xp1.wrapping_sub(SWAR_LO_ONES) & !xp1 & SWAR_HI_BITS;
+                let xb1: u64 = w1 ^ SWAR_BACKSLASH;
+                let hb1: u64 = xb1.wrapping_sub(SWAR_LO_ONES) & !xb1 & SWAR_HI_BITS;
+                let hit1: u64 = (z1 | hd1) | (hp1 | hb1);
+                if hit1 != 0 {
+                    tail_start + ((hit1.trailing_zeros() as usize) >> 3)
+                } else {
+                    len
+                }
+            }
         } else {
             let mut tail_hit: usize = len;
             while idx < len {
@@ -472,12 +519,12 @@ impl SecurityPlugin {
                 }
                 idx += 1;
             }
-            if tail_hit == len {
-                return false;
-            }
             tail_hit
         };
-        let mut i: usize = start_pos;
+        if first_hit == len {
+            return false;
+        }
+        let mut i: usize = first_hit;
         while i < len {
             let b: u8 = bytes[i];
             if b == BYTE_BACKSLASH || b == 0 {
@@ -797,14 +844,52 @@ impl SecurityPlugin {
             ..
         } = self;
         let headers_slice: &[(&'static str, String)] = compiled_headers.as_ref();
-        if response.get_headers().is_empty() {
+        let resp_headers: &ResponseHeaders = response.get_headers();
+        if resp_headers.is_empty() {
             response.set_headers_batch(headers_slice);
+            return;
+        }
+        if resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut present_mask: u16 = 0;
+            let mut has_powered_by: bool = false;
+            let xpb_bytes: &[u8] = X_POWERED_BY.as_bytes();
+            let xpb_len: usize = xpb_bytes.len();
+            for existing_key in resp_headers.keys() {
+                let kb: &[u8] = existing_key.as_bytes();
+                let klen: usize = kb.len();
+                if *remove_powered_by && klen == xpb_len && kb == xpb_bytes {
+                    has_powered_by = true;
+                    continue;
+                }
+                for (bit_idx, (name, _)) in headers_slice.iter().enumerate() {
+                    let nb: &[u8] = name.as_bytes();
+                    if klen == nb.len() && kb == nb {
+                        present_mask |= 1u16 << bit_idx;
+                        break;
+                    }
+                }
+            }
+            let all_mask: u16 = (1u16 << headers_slice.len()) - 1;
+            if present_mask != all_mask {
+                let mut missing: [(&str, &str); 9] = [("", ""); 9];
+                let mut missing_len: usize = 0;
+                for (bit_idx, (name, value)) in headers_slice.iter().enumerate() {
+                    if (present_mask & (1u16 << bit_idx)) == 0 {
+                        missing[missing_len] = (*name, value.as_str());
+                        missing_len += 1;
+                    }
+                }
+                response.set_headers_batch(&missing[..missing_len]);
+            }
+            if has_powered_by {
+                let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
+            }
             return;
         }
         let mut missing: [(&str, &str); 9] = [("", ""); 9];
         let mut missing_len: usize = 0;
         for (name, value) in headers_slice {
-            if !resp_headers_contains_key(response.get_headers(), name) {
+            if !resp_headers.contains_key(*name) {
                 missing[missing_len] = (*name, value.as_str());
                 missing_len += 1;
             }
@@ -947,7 +1032,10 @@ impl SecurityPlugin {
             && resp_headers_contains_key(resp_headers, first_name)
             && (headers_slice.len() == 1 || resp_headers_contains_key(resp_headers, last_name))
         {
-            if *remove_powered_by && resp_headers.len() > headers_slice.len() {
+            if *remove_powered_by
+                && resp_headers.len() > headers_slice.len()
+                && resp_headers_contains_key(resp_headers, X_POWERED_BY)
+            {
                 let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
             }
             return;

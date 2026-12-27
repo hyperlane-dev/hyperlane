@@ -31,7 +31,7 @@ pub(crate) fn current_telemetry_stripe() -> usize {
     OAUTH2_THREAD_STRIPE.with(|stripe: &usize| *stripe)
 }
 
-/// Computes a deterministic 64-bit shard hash for `token`.
+/// Computes a deterministic 64-bit shard hash for `token` using 8-byte unaligned word mixing.
 ///
 /// # Arguments
 ///
@@ -40,14 +40,217 @@ pub(crate) fn current_telemetry_stripe() -> usize {
 /// # Returns
 ///
 /// - `u64` - 64-bit mixed hash value.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn token_hash_u64(token: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in token.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let bytes: &[u8] = token.as_bytes();
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    let mut hash: u64 = bytes.len() as u64;
+    for &block in chunks {
+        let word: u64 = u64::from_ne_bytes(block);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(TOKEN_HASH_K);
+    }
+    for &byte in tail {
+        hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(TOKEN_HASH_K);
     }
     hash ^ (hash >> 32)
+}
+
+/// Sets `byte` inside a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Destination 256-bit mask.
+/// - `u8` - Byte value to insert.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_has(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Borrows the first value of lowercased request header `lower_name`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request headers.
+/// - `&str` - Lowercased header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_header_front_ref<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let tb: &[u8] = lower_name.as_bytes();
+        let tlen: usize = tb.len();
+        for (k, vals) in headers.iter() {
+            if k.len() == tlen && k.as_bytes() == tb {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
+}
+
+/// Borrows the first value of query parameter `key`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestQuerys` - Incoming HTTP request query map.
+/// - `&str` - Exact query parameter name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first query value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_query_front_ref<'a>(querys: &'a RequestQuerys, key: &str) -> Option<&'a str> {
+    if querys.is_empty() {
+        return None;
+    }
+    if querys.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let tb: &[u8] = key.as_bytes();
+        let tlen: usize = tb.len();
+        for (k, vals) in querys.iter() {
+            if k.len() == tlen && k.as_bytes() == tb {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    querys
+        .get(key)
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
+}
+
+/// Borrows an attribute slot from `attrs`, avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in attrs.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(key)
+}
+
+/// Borrows a mutable attribute slot from `attrs`, avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable context attribute map.
+/// - `&str` - Preformatted internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
+/// Sets or updates a single-value request header in place, reusing existing key/buffer allocations on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Target request header map.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value to write.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_req_header_reuse(headers: &mut RequestHeaders, name: &str, value: &str) {
+    let slot_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nb: &[u8] = name.as_bytes();
+        let nlen: usize = nb.len();
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, vals) in headers.iter_mut() {
+            if k.len() == nlen && k.as_bytes() == nb {
+                found = Some(vals);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(vals) = slot_opt {
+        if let Some(first) = vals.front_mut() {
+            first.clear();
+            first.push_str(value);
+            vals.truncate(1);
+        } else {
+            vals.push_back(value.to_owned());
+        }
+        return;
+    }
+    let _: Option<VecDeque<String>> =
+        headers.insert(name.to_owned(), VecDeque::from([value.to_owned()]));
 }
 
 /// Maps a Hyperlane [`Method`] into its corresponding 16-bit method bitmask bit.
@@ -166,7 +369,7 @@ pub(crate) fn is_valid_scope_token(scope: &str) -> bool {
             .all(|byte: u8| SCOPE_TOKEN_TABLE[usize::from(byte)])
 }
 
-/// Validates an RFC 6750 `b64token` Bearer token using 16-byte NEON/SSE2 SIMD with a scalar table tail.
+/// Validates an RFC 6750 `b64token` Bearer token using 6-instruction NEON `vqtbl1q_u8` / SSE2 SIMD with a scalar table tail.
 ///
 /// # Arguments
 ///
@@ -175,7 +378,8 @@ pub(crate) fn is_valid_scope_token(scope: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when non-empty, within [`MAX_BEARER_TOKEN_LEN`], and every byte is a valid `b64token` character.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     if len == 0 || len > MAX_BEARER_TOKEN_LEN {
@@ -185,48 +389,23 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
     if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(b'a');
-            let vlz: uint8x16_t = vdupq_n_u8(b'z');
-            let vua: uint8x16_t = vdupq_n_u8(b'A');
-            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vdash: uint8x16_t = vdupq_n_u8(b'-');
-            let vdot: uint8x16_t = vdupq_n_u8(b'.');
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
-            let vtilde: uint8x16_t = vdupq_n_u8(b'~');
-            let vplus: uint8x16_t = vdupq_n_u8(b'+');
-            let vslash: uint8x16_t = vdupq_n_u8(b'/');
-            let veq: uint8x16_t = vdupq_n_u8(b'=');
+            let bitset: uint8x16_t = vld1q_u8(BEARER_TOKEN_BITSET_128.as_ptr());
+            let bit_lut: uint8x16_t = vld1q_u8(NEON_BIT_MASK_LUT.as_ptr());
+            let v7: uint8x16_t = vdupq_n_u8(7);
+            let mut acc: uint8x16_t = vdupq_n_u8(0xFF);
             let mut idx: usize = 0;
-            loop {
+            while idx + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let punct_a: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vdot)),
-                    vorrq_u8(vceqq_u8(chunk, vunder), vceqq_u8(chunk, vtilde)),
-                );
-                let punct_b: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, vplus), vceqq_u8(chunk, vslash)),
-                    vceqq_u8(chunk, veq),
-                );
-                let ok: uint8x16_t = vorrq_u8(
-                    vorrq_u8(is_lower, is_upper),
-                    vorrq_u8(is_digit, vorrq_u8(punct_a, punct_b)),
-                );
-                if vminvq_u8(ok) == 0 {
-                    return false;
-                }
-                if idx + 16 >= len {
-                    return true;
-                }
+                let row: uint8x16_t = vqtbl1q_u8(bitset, vshrq_n_u8::<3>(chunk));
+                let mask: uint8x16_t = vqtbl1q_u8(bit_lut, vandq_u8(chunk, v7));
+                acc = vandq_u8(acc, vtstq_u8(row, mask));
                 idx += 16;
-                if idx + 16 > len {
-                    idx = len - 16;
-                }
             }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let row: uint8x16_t = vqtbl1q_u8(bitset, vshrq_n_u8::<3>(tail));
+            let mask: uint8x16_t = vqtbl1q_u8(bit_lut, vandq_u8(tail, v7));
+            acc = vandq_u8(acc, vtstq_u8(row, mask));
+            return vminvq_u8(acc) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -235,8 +414,7 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
         unsafe {
             let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
             let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
-            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
-            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let vcase: __m128i = _mm_set1_epi8(0x20);
             let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
             let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
             let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
@@ -249,10 +427,9 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
             let mut idx: usize = 0;
             loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let is_lower: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
-                let is_upper: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                let folded: __m128i = _mm_or_si128(chunk, vcase);
+                let is_alpha: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(folded, vla), _mm_cmplt_epi8(folded, vlz));
                 let is_digit: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
                 let punct_a: __m128i = _mm_or_si128(
@@ -264,8 +441,8 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
                     _mm_cmpeq_epi8(chunk, veq),
                 );
                 let ok: __m128i = _mm_or_si128(
-                    _mm_or_si128(is_lower, is_upper),
-                    _mm_or_si128(is_digit, _mm_or_si128(punct_a, punct_b)),
+                    _mm_or_si128(is_alpha, is_digit),
+                    _mm_or_si128(punct_a, punct_b),
                 );
                 if _mm_movemask_epi8(ok) != 0xFFFF {
                     return false;

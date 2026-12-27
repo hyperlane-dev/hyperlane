@@ -27,7 +27,7 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,
@@ -43,8 +43,8 @@ use std::{
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vmaxvq_u8,
-    vminvq_u8, vorrq_u8,
+    uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8,
+    vqtbl1q_u8, vshrq_n_u8, vtstq_u8,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -55,9 +55,10 @@ use std::arch::x86_64::{
 
 use {
     hyperlane::{
-        AUTHORIZATION, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
-        HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method, RequestHeaders, Response,
-        ResponseError, ServerHook, Status, Stream, WWW_AUTHENTICATE, request_middleware,
+        AUTHORIZATION, ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64,
+        HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method,
+        RequestHeaders, RequestQuerys, Response, ResponseError, ServerHook, Status, Stream,
+        WWW_AUTHENTICATE, request_middleware,
     },
     lombok_macros::*,
     ring::digest::{Digest, SHA256, digest},

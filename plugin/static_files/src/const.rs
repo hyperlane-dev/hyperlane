@@ -195,6 +195,25 @@ pub(crate) const AE_COMMON_GZIP_DEFLATE_BR: &str = "gzip, deflate, br";
 /// Common browser `Accept-Encoding` literal supporting Brotli, Gzip, and Zstd.
 pub(crate) const AE_COMMON_GZIP_DEFLATE_BR_ZSTD: &str = "gzip, deflate, br, zstd";
 
+/// Common `Accept-Encoding` literal requesting Gzip only.
+pub(crate) const AE_COMMON_GZIP: &str = "gzip";
+
+/// Common `Accept-Encoding` literal requesting Brotli only.
+pub(crate) const AE_COMMON_BR: &str = "br";
+
+/// Common `Accept-Encoding` literal requesting Gzip and Brotli.
+pub(crate) const AE_COMMON_GZIP_BR: &str = "gzip, br";
+
+/// Common `Accept-Encoding` literal requesting Brotli and Gzip.
+pub(crate) const AE_COMMON_BR_GZIP: &str = "br, gzip";
+
+/// Common `Accept-Encoding` literal requesting Gzip and Deflate.
+pub(crate) const AE_COMMON_GZIP_DEFLATE: &str = "gzip, deflate";
+
+/// Bitmask of byte lengths matching static-file conflict header names (`4, 12, 13, 14, 16`).
+pub(crate) const CONFLICT_HEADER_LEN_MASK: u32 =
+    ((1 << 4) | (1 << 12)) | ((1 << 13) | (1 << 14)) | (1 << 16);
+
 /// ASCII comma delimiter byte.
 pub(crate) const BYTE_COMMA: u8 = b',';
 

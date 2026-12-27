@@ -40,9 +40,6 @@ pub(crate) const PROTO_HTTP: &str = "http";
 /// Lowercase `close` token commonly present in `Connection` headers.
 pub(crate) const HEADER_VALUE_CLOSE: &str = "close";
 
-/// Lowercase `proxy-connection` legacy hop-by-hop header name.
-pub(crate) const HEADER_PROXY_CONNECTION: &str = "proxy-connection";
-
 /// Lowercase `content-length` header name.
 pub(crate) const HEADER_CONTENT_LENGTH: &str = "content-length";
 
@@ -51,6 +48,36 @@ pub(crate) const ASCII_SLASH: u8 = b'/';
 
 /// Route count threshold above which [`crate::GatewayRuntime`] switches to first-segment hash indexing.
 pub(crate) const GATEWAY_ROUTE_INDEX_THRESHOLD: usize = 4;
+
+/// Maximum hash map capacity eligible for zero-SipHash linear scanning.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Packed little-endian lowercase `"proxy-co"` prefix of `"proxy-connection"`.
+pub(crate) const PACKED_PROXY_CONN_0: u64 = u64::from_le_bytes(*b"proxy-co");
+
+/// Packed little-endian lowercase `"nnection"` suffix of `"proxy-connection"`.
+pub(crate) const PACKED_PROXY_CONN_1: u64 = u64::from_le_bytes(*b"nnection");
+
+/// Packed little-endian lowercase `"transfer"` prefix of `"transfer-encoding"`.
+pub(crate) const PACKED_TRANSFER_0: u64 = u64::from_le_bytes(*b"transfer");
+
+/// Packed little-endian lowercase `"encoding"` suffix of `"transfer-encoding"`.
+pub(crate) const PACKED_TRANSFER_1: u64 = u64::from_le_bytes(*b"encoding");
+
+/// Packed little-endian lowercase `"proxy-au"` prefix of `"proxy-authenticate"` / `"proxy-authorization"`.
+pub(crate) const PACKED_PROXY_AU_0: u64 = u64::from_le_bytes(*b"proxy-au");
+
+/// Packed little-endian lowercase `"thentica"` middle of `"proxy-authenticate"`.
+pub(crate) const PACKED_PROXY_AUTH_1: u64 = u64::from_le_bytes(*b"thentica");
+
+/// Packed little-endian lowercase `"te"` tail of `"proxy-authenticate"`.
+pub(crate) const PACKED_PROXY_AUTH_2: u16 = u16::from_le_bytes(*b"te");
+
+/// Packed little-endian lowercase `"thorizat"` middle of `"proxy-authorization"`.
+pub(crate) const PACKED_PROXY_AUTHZ_1: u64 = u64::from_le_bytes(*b"thorizat");
+
+/// Packed little-endian lowercase `"tion"` tail of `"proxy-authorization"`.
+pub(crate) const PACKED_PROXY_AUTHZ_2: u32 = u32::from_le_bytes(*b"tion");
 
 /// Stack buffer capacity for zero-allocation formatting of client IP addresses.
 pub(crate) const GATEWAY_PEER_IP_STACK_CAP: usize = 48;

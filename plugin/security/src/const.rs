@@ -39,6 +39,7 @@ pub const DEFAULT_MAX_URI_BYTES: usize = 8 * 1024;
 pub const DEFAULT_SECURITY_MAX_BODY_BYTES: usize = 0;
 
 /// Lowercase hexadecimal digits used for HMAC signature encoding.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Allowed RFC 2616 / RFC 6265 punctuation bytes inside a valid cookie name token.
@@ -90,6 +91,7 @@ pub(crate) const SHA256_INIT: [u32; 8] = [
 ];
 
 /// Two-character lowercase hexadecimal lookup table for every byte `0x00..=0xFF`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
     let mut i: usize = 0;
@@ -99,6 +101,25 @@ pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     }
     table
 };
+
+/// 16-byte lowercase ASCII hex alphabet loaded directly into NEON table registers.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEX_LOWER_ALPHABET: [u8; 16] = *b"0123456789abcdef";
+
+/// SWAR broadcast constant with the lowest bit set in every byte lane.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant with the highest bit set in every byte lane.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `'.'` (`0x2E`) for 8-byte parallel path-traversal prefiltering.
+pub(crate) const SWAR_DOT: u64 = 0x2E2E_2E2E_2E2E_2E2E;
+
+/// SWAR broadcast of `'%'` (`0x25`) for 8-byte parallel path-traversal prefiltering.
+pub(crate) const SWAR_PERCENT: u64 = 0x2525_2525_2525_2525;
+
+/// SWAR broadcast of `'\\'` (`0x5C`) for 8-byte parallel path-traversal prefiltering.
+pub(crate) const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
 /// 256-entry RFC 6265 / RFC 2616 cookie token character validity lookup table.
 pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {

@@ -533,6 +533,44 @@ pub(crate) fn find_path_special_simd(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Validates one slash-separated path segment, updating `has_special` or returning `false` on traversal/disallowed dotfile.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Segment bytes between `/` delimiters.
+/// - `bool` - Whether this segment is followed by a trailing `/`.
+/// - `bool` - Whether hidden dotfiles/dotdirs are permitted.
+/// - `&mut bool` - Flag set when `.` or `//` components are encountered.
+///
+/// # Returns
+///
+/// - `bool` - `true` when segment is safe.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn validate_rel_segment(
+    seg: &[u8],
+    has_trailing_slash: bool,
+    allow_dotfiles: bool,
+    has_special: &mut bool,
+) -> bool {
+    if seg.is_empty() {
+        if has_trailing_slash {
+            *has_special = true;
+        }
+        return true;
+    }
+    if seg[0] == BYTE_DOT {
+        if seg.len() == 1 {
+            *has_special = true;
+            return true;
+        }
+        if (seg.len() == 2 && seg[1] == BYTE_DOT) || !allow_dotfiles {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validates and percent-decodes `relative_url` in a single SIMD-accelerated pass, returning `(path, has_special)`.
 ///
 /// # Arguments
@@ -560,6 +598,169 @@ pub(crate) fn validate_and_decode_relative_with_special<'a>(
     }
     let mut has_special: bool = false;
     let mut seg_start: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if len >= 16 {
+        let ptr: *const u8 = trimmed_bytes.as_ptr();
+        let mut idx: usize = 0;
+        // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_nul: uint8x16_t = vdupq_n_u8(0);
+            let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            let v_pct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+            let v_slash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let hit: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
+                    vorrq_u8(vceqq_u8(chunk, v_pct), vceqq_u8(chunk, v_slash)),
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    let mut nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    while nibbles != 0 {
+                        let lane: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                        let pos: usize = idx + lane;
+                        let b: u8 = trimmed_bytes[pos];
+                        if b == 0 || b == BYTE_BACKSLASH {
+                            return None;
+                        }
+                        if b == BYTE_PERCENT {
+                            let decoded: String = percent_decode_path(relative_url)?;
+                            let trimmed: &str = decoded.trim_start_matches('/');
+                            let special: bool =
+                                scan_decoded_segments(trimmed.as_bytes(), allow_dotfiles)?;
+                            return Some((Cow::Owned(trimmed.to_owned()), special));
+                        }
+                        if !validate_rel_segment(
+                            &trimmed_bytes[seg_start..pos],
+                            true,
+                            allow_dotfiles,
+                            &mut has_special,
+                        ) {
+                            return None;
+                        }
+                        seg_start = pos + 1;
+                        nibbles &= !(0xFu64 << (lane << 2));
+                    }
+                }
+                idx += 16;
+            }
+        }
+        while idx < len {
+            let b: u8 = trimmed_bytes[idx];
+            if b == 0 || b == BYTE_BACKSLASH {
+                return None;
+            }
+            if b == BYTE_PERCENT {
+                let decoded: String = percent_decode_path(relative_url)?;
+                let trimmed: &str = decoded.trim_start_matches('/');
+                let special: bool = scan_decoded_segments(trimmed.as_bytes(), allow_dotfiles)?;
+                return Some((Cow::Owned(trimmed.to_owned()), special));
+            }
+            if b == BYTE_SLASH {
+                if !validate_rel_segment(
+                    &trimmed_bytes[seg_start..idx],
+                    true,
+                    allow_dotfiles,
+                    &mut has_special,
+                ) {
+                    return None;
+                }
+                seg_start = idx + 1;
+            }
+            idx += 1;
+        }
+        if !validate_rel_segment(
+            &trimmed_bytes[seg_start..len],
+            false,
+            allow_dotfiles,
+            &mut has_special,
+        ) {
+            return None;
+        }
+        return Some((Cow::Borrowed(&relative_url[start..]), has_special));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = trimmed_bytes.as_ptr();
+        let mut idx: usize = 0;
+        // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_nul: __m128i = _mm_set1_epi8(0);
+            let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let v_pct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+            let v_slash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_pct), _mm_cmpeq_epi8(chunk, v_slash)),
+                );
+                let mut mask: u32 = _mm_movemask_epi8(hit) as u32;
+                while mask != 0 {
+                    let lane: usize = mask.trailing_zeros() as usize;
+                    let pos: usize = idx + lane;
+                    let b: u8 = trimmed_bytes[pos];
+                    if b == 0 || b == BYTE_BACKSLASH {
+                        return None;
+                    }
+                    if b == BYTE_PERCENT {
+                        let decoded: String = percent_decode_path(relative_url)?;
+                        let trimmed: &str = decoded.trim_start_matches('/');
+                        let special: bool =
+                            scan_decoded_segments(trimmed.as_bytes(), allow_dotfiles)?;
+                        return Some((Cow::Owned(trimmed.to_owned()), special));
+                    }
+                    if !validate_rel_segment(
+                        &trimmed_bytes[seg_start..pos],
+                        true,
+                        allow_dotfiles,
+                        &mut has_special,
+                    ) {
+                        return None;
+                    }
+                    seg_start = pos + 1;
+                    mask &= mask - 1;
+                }
+                idx += 16;
+            }
+        }
+        while idx < len {
+            let b: u8 = trimmed_bytes[idx];
+            if b == 0 || b == BYTE_BACKSLASH {
+                return None;
+            }
+            if b == BYTE_PERCENT {
+                let decoded: String = percent_decode_path(relative_url)?;
+                let trimmed: &str = decoded.trim_start_matches('/');
+                let special: bool = scan_decoded_segments(trimmed.as_bytes(), allow_dotfiles)?;
+                return Some((Cow::Owned(trimmed.to_owned()), special));
+            }
+            if b == BYTE_SLASH {
+                if !validate_rel_segment(
+                    &trimmed_bytes[seg_start..idx],
+                    true,
+                    allow_dotfiles,
+                    &mut has_special,
+                ) {
+                    return None;
+                }
+                seg_start = idx + 1;
+            }
+            idx += 1;
+        }
+        if !validate_rel_segment(
+            &trimmed_bytes[seg_start..len],
+            false,
+            allow_dotfiles,
+            &mut has_special,
+        ) {
+            return None;
+        }
+        return Some((Cow::Borrowed(&relative_url[start..]), has_special));
+    }
     loop {
         let seg_end: usize = match find_path_special_simd(&trimmed_bytes[seg_start..]) {
             Some(rel) => {
@@ -578,16 +779,12 @@ pub(crate) fn validate_and_decode_relative_with_special<'a>(
             }
             None => len,
         };
-        let seg: &[u8] = &trimmed_bytes[seg_start..seg_end];
-        if seg.is_empty() {
-            if seg_end < len {
-                has_special = true;
-            }
-        } else if seg.len() == 1 && seg[0] == BYTE_DOT {
-            has_special = true;
-        } else if (seg.len() == 2 && seg[0] == BYTE_DOT && seg[1] == BYTE_DOT)
-            || (!allow_dotfiles && seg[0] == BYTE_DOT)
-        {
+        if !validate_rel_segment(
+            &trimmed_bytes[seg_start..seg_end],
+            seg_end < len,
+            allow_dotfiles,
+            &mut has_special,
+        ) {
             return None;
         }
         if seg_end == len {
@@ -815,8 +1012,16 @@ fn is_qvalue_zero(raw: &[u8]) -> bool {
 pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
     if accept_encoding == AE_COMMON_GZIP_DEFLATE_BR
         || accept_encoding == AE_COMMON_GZIP_DEFLATE_BR_ZSTD
+        || accept_encoding == AE_COMMON_GZIP_BR
+        || accept_encoding == AE_COMMON_BR_GZIP
     {
         return ENCODING_MASK_BR | ENCODING_MASK_GZIP;
+    }
+    if accept_encoding == AE_COMMON_GZIP || accept_encoding == AE_COMMON_GZIP_DEFLATE {
+        return ENCODING_MASK_GZIP;
+    }
+    if accept_encoding == AE_COMMON_BR {
+        return ENCODING_MASK_BR;
     }
     let mut mask: u8 = 0;
     for part in accept_encoding.split(',') {
@@ -858,36 +1063,6 @@ pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
         }
     }
     mask
-}
-
-/// Borrows the last value of lowercase request header `name` without allocating.
-///
-/// # Arguments
-///
-/// - `&'a Request` - Incoming HTTP request.
-/// - `&str` - Lowercase header key.
-///
-/// # Returns
-///
-/// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline]
-pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    let headers: &'a RequestHeaders = request.get_headers();
-    if headers.is_empty() {
-        return None;
-    }
-    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
-        for (k, values) in headers.iter() {
-            if k.as_str() == name {
-                return values.back().map(String::as_str);
-            }
-        }
-        return None;
-    }
-    headers
-        .get(name)
-        .and_then(|values: &VecDeque<String>| values.back())
-        .map(String::as_str)
 }
 
 /// Joins an already-validated normalized relative URL path onto `root_dir` without re-decoding.
@@ -1106,6 +1281,65 @@ pub(crate) fn load_route_entry_sync(
     })
 }
 
+/// Extracts `Accept-Encoding`, `If-None-Match`, and `Range` in a single pass on small request header maps.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `bool` - Whether `Accept-Encoding` should be extracted.
+///
+/// # Returns
+///
+/// - `ScannedStaticHeaders<'a>` - Borrowed `(accept_encoding, if_none_match, range)` header slices.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_static_request_headers<'a>(
+    request: &'a Request,
+    need_ae: bool,
+) -> ScannedStaticHeaders<'a> {
+    let headers: &'a RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return (None, None, None);
+    }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        let mut ae: Option<&'a str> = None;
+        let mut inm: Option<&'a str> = None;
+        let mut range: Option<&'a str> = None;
+        let ae_b: &[u8] = ACCEPT_ENCODING.as_bytes();
+        let inm_b: &[u8] = IF_NONE_MATCH.as_bytes();
+        let rng_b: &[u8] = RANGE.as_bytes();
+        for (k, vals) in headers.iter() {
+            let kb: &[u8] = k.as_bytes();
+            let klen: usize = kb.len();
+            if need_ae && klen == ae_b.len() && kb == ae_b {
+                ae = vals.back().map(String::as_str);
+            } else if klen == inm_b.len() && kb == inm_b {
+                inm = vals.back().map(String::as_str);
+            } else if klen == rng_b.len() && kb == rng_b {
+                range = vals.back().map(String::as_str);
+            }
+        }
+        return (ae, inm, range);
+    }
+    let ae: Option<&'a str> = if need_ae {
+        headers
+            .get(ACCEPT_ENCODING)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .map(String::as_str)
+    } else {
+        None
+    };
+    let inm: Option<&'a str> = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|values: &VecDeque<String>| values.back())
+        .map(String::as_str);
+    let range: Option<&'a str> = headers
+        .get(RANGE)
+        .and_then(|values: &VecDeque<String>| values.back())
+        .map(String::as_str);
+    (ae, inm, range)
+}
+
 /// Reports whether `headers` contains any static-file framing or validator header that must not be duplicated.
 ///
 /// # Arguments
@@ -1118,13 +1352,16 @@ pub(crate) fn load_route_entry_sync(
 #[inline]
 pub(crate) fn has_conflicting_static_headers(headers: &ResponseHeaders) -> bool {
     headers.keys().any(|key: &String| {
-        key.eq_ignore_ascii_case(CONTENT_TYPE)
-            || key.eq_ignore_ascii_case(ETAG)
-            || key.eq_ignore_ascii_case(ACCEPT_RANGES)
-            || key.eq_ignore_ascii_case(CACHE_CONTROL)
-            || key.eq_ignore_ascii_case(CONTENT_ENCODING)
-            || key.eq_ignore_ascii_case(VARY)
-            || key.eq_ignore_ascii_case(CONTENT_LENGTH_LOWER)
+        let klen: usize = key.len();
+        klen <= 16
+            && ((CONFLICT_HEADER_LEN_MASK >> klen) & 1) != 0
+            && (key.eq_ignore_ascii_case(CONTENT_TYPE)
+                || key.eq_ignore_ascii_case(ETAG)
+                || key.eq_ignore_ascii_case(ACCEPT_RANGES)
+                || key.eq_ignore_ascii_case(CACHE_CONTROL)
+                || key.eq_ignore_ascii_case(CONTENT_ENCODING)
+                || key.eq_ignore_ascii_case(VARY)
+                || key.eq_ignore_ascii_case(CONTENT_LENGTH_LOWER))
     })
 }
 

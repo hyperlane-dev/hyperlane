@@ -656,11 +656,30 @@ impl GatewayRuntime {
             segment_routes = Some(Arc::new(frozen));
             root_routes = Arc::from(roots);
         }
+        let mut route_first_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_route: bool = false;
+        let mut min_prefix_len: usize = usize::MAX;
+        for item in compiled.iter() {
+            let pb: &[u8] = item.normalized_prefix.as_bytes();
+            let plen: usize = pb.len();
+            if plen < min_prefix_len {
+                min_prefix_len = plen;
+            }
+            if plen <= 1 {
+                has_root_route = true;
+            } else {
+                let b1: u8 = pb[1];
+                route_first_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+            }
+        }
         Self {
             config,
             routes: Arc::from(compiled),
             segment_routes,
             root_routes,
+            route_first_mask,
+            has_root_route,
+            min_prefix_len,
             interceptors: Arc::from(Vec::new()),
             any_host_route,
         }
@@ -684,6 +703,9 @@ impl GatewayRuntime {
             routes,
             segment_routes,
             root_routes,
+            route_first_mask,
+            has_root_route,
+            min_prefix_len,
             interceptors,
             any_host_route,
         } = self;
@@ -694,6 +716,9 @@ impl GatewayRuntime {
             routes,
             segment_routes,
             root_routes,
+            route_first_mask,
+            has_root_route,
+            min_prefix_len,
             interceptors: Arc::from(list),
             any_host_route,
         }
@@ -725,14 +750,31 @@ impl GatewayRuntime {
             routes,
             segment_routes,
             root_routes,
+            route_first_mask,
+            has_root_route,
+            min_prefix_len,
             ..
         } = self;
         if routes.is_empty() {
             return None;
         }
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if !*has_root_route {
+            if plen < *min_prefix_len {
+                return None;
+            }
+            let b1: u8 = pb[1];
+            if (route_first_mask[(b1 >> 6) as usize] & (1u64 << (b1 & 63))) == 0 {
+                return None;
+            }
+        }
         if let Some(index) = segment_routes {
             let seg: &str = first_path_segment(path);
             if !seg.is_empty()
+                && (route_first_mask[(seg.as_bytes()[0] >> 6) as usize]
+                    & (1u64 << (seg.as_bytes()[0] & 63)))
+                    != 0
                 && let Some(candidates) = index.get(seg)
             {
                 for &idx in candidates.iter() {
@@ -1223,10 +1265,42 @@ impl GatewayPlugin {
                             | u64::from(t ^ PACKED_KEEP_TAIL))
                             == 0
                 },
-                16 => name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION),
-                17 => name.eq_ignore_ascii_case(TRANSFER_ENCODING),
-                18 => name.eq_ignore_ascii_case(PROXY_AUTHENTICATE),
-                _ => name.eq_ignore_ascii_case(PROXY_AUTHORIZATION),
+                16 => unsafe {
+                    let p: *const u8 = name_bytes.as_ptr();
+                    let h: u64 = read_unaligned(p.cast::<u64>()) | CASE_FOLD_U64;
+                    let t: u64 = read_unaligned(p.add(8).cast::<u64>()) | CASE_FOLD_U64;
+                    ((h ^ PACKED_PROXY_CONN_0)
+                        | u64::from(name_bytes[5] ^ ASCII_DASH)
+                        | (t ^ PACKED_PROXY_CONN_1))
+                        == 0
+                },
+                17 => unsafe {
+                    let p: *const u8 = name_bytes.as_ptr();
+                    let h: u64 = read_unaligned(p.cast::<u64>()) | CASE_FOLD_U64;
+                    let t: u64 = read_unaligned(p.add(9).cast::<u64>()) | CASE_FOLD_U64;
+                    ((h ^ PACKED_TRANSFER_0)
+                        | u64::from(name_bytes[8] ^ ASCII_DASH)
+                        | (t ^ PACKED_TRANSFER_1))
+                        == 0
+                },
+                18 => unsafe {
+                    let p: *const u8 = name_bytes.as_ptr();
+                    let h: u64 = read_unaligned(p.cast::<u64>()) | CASE_FOLD_U64;
+                    let m: u64 = read_unaligned(p.add(8).cast::<u64>()) | CASE_FOLD_U64;
+                    let t: u16 = read_unaligned(p.add(16).cast::<u16>()) | CASE_FOLD_U16;
+                    (((h ^ PACKED_PROXY_AU_0) | u64::from(name_bytes[5] ^ ASCII_DASH))
+                        | ((m ^ PACKED_PROXY_AUTH_1) | u64::from(t ^ PACKED_PROXY_AUTH_2)))
+                        == 0
+                },
+                _ => unsafe {
+                    let p: *const u8 = name_bytes.as_ptr();
+                    let h: u64 = read_unaligned(p.cast::<u64>()) | CASE_FOLD_U64;
+                    let m: u64 = read_unaligned(p.add(8).cast::<u64>()) | CASE_FOLD_U64;
+                    let t: u32 = read_unaligned(p.add(15).cast::<u32>()) | CASE_FOLD_U32;
+                    (((h ^ PACKED_PROXY_AU_0) | u64::from(name_bytes[5] ^ ASCII_DASH))
+                        | ((m ^ PACKED_PROXY_AUTHZ_1) | u64::from(t ^ PACKED_PROXY_AUTHZ_2)))
+                        == 0
+                },
             };
         if is_standard {
             return true;

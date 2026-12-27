@@ -9,3 +9,6 @@ pub(crate) type StaticMissShardMap = HashMap<String, Instant, BuildHasherDefault
 
 /// Single-flight deduplication map tracking in-progress disk loads per cache shard.
 pub(crate) type StaticInFlightMap = HashMap<String, Arc<Notify>, BuildHasherDefault<FxHasher>>;
+
+/// Single-pass extracted request headers `(accept_encoding, if_none_match, range)`.
+pub(crate) type ScannedStaticHeaders<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);

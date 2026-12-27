@@ -64,6 +64,18 @@ pub(crate) const ATTR_SIGNING_REJECT_MAP_KEY: &str = "External(\"hyperlane.signi
 /// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// Maximum signing key count scanned linearly in a compact flat slice avoiding hashing.
+pub(crate) const SMALL_KEY_LINEAR_LIMIT: usize = 8;
+
+/// Stack buffer capacity for sorting canonical query parameter pairs without heap allocation.
+pub(crate) const STACK_QUERY_SORT_CAP: usize = 16;
+
+/// Stack buffer capacity for copying a verified `key_id` across context borrows without heap allocation.
+pub(crate) const STACK_IDENTITY_KEY_CAP: usize = 64;
+
+/// Stack buffer capacity for copying a verified `nonce` across context borrows without heap allocation.
+pub(crate) const STACK_IDENTITY_NONCE_CAP: usize = 128;
+
 /// Precomputed lowercase hex SHA-256 digest of an empty HTTP request body (`b""`).
 pub(crate) const EMPTY_BODY_SHA256_HEX: &[u8; 64] =
     b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

@@ -918,4 +918,38 @@ fn test_gateway_connection_fast_path_and_header_length_collisions() {
     let mut long_tokens: HashSet<String> = HashSet::new();
     collect_custom_connection_tokens("x-very-long-custom-header-name-only", &mut long_tokens);
     assert!(long_tokens.contains("x-very-long-custom-header-name-only"));
+
+    let mut large_req: Request = Request::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = large_req
+            .get_mut_headers()
+            .insert(format!("x-extra-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert_eq!(request_header_back(&large_req, "x-missing"), None);
+    assert_eq!(request_header_back(&large_req, "x-extra-3"), Some("v"));
+    assert!(extract_request_connection_tokens(&large_req).is_empty());
+    let _: Option<VecDeque<String>> = large_req.get_mut_headers().insert(
+        CONNECTION.to_owned(),
+        VecDeque::from(["x-hop-a".to_owned()]),
+    );
+    let conn_large: HashSet<String> = extract_request_connection_tokens(&large_req);
+    assert!(conn_large.contains("x-hop-a"));
+
+    let mut small_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = small_req
+        .get_mut_headers()
+        .insert("x-same-len".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(extract_request_connection_tokens(&small_req).is_empty());
+    assert_eq!(request_header_back(&small_req, "x-diff-key"), None);
+
+    let mut short_cfg: GatewayConfig = GatewayConfig::default();
+    short_cfg.set_routes(vec![GatewayRoute::new(
+        "/api/v1",
+        vec![UpstreamTarget::new(format!(
+            "http:{}127.0.0.1:1",
+            concat!("/", "/")
+        ))],
+    )]);
+    let short_rt: GatewayRuntime = GatewayRuntime::new(short_cfg);
+    assert!(short_rt.match_route(None, "/a").is_none());
 }

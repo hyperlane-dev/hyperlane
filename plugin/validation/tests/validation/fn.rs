@@ -893,4 +893,132 @@ fn test_wave14_branch_coverage() {
         .set_method(Method::Get)
         .set_path("/unknown".to_owned());
     assert_eq!(plugin.validate_request(&r_path_miss), Ok(false));
+
+    assert!(prefix_matches("/any/path", "/"));
+    assert!(!prefix_matches("no-leading-slash", "/"));
+    assert!(!prefix_matches("/other/path", "/api"));
+    let mut bad_utf8_json: Vec<u8> = b"{\"num\":\"".to_vec();
+    bad_utf8_json.push(0xFF);
+    bad_utf8_json.extend_from_slice(b"\\n\"}");
+    let utf8_schema: CompiledJsonBodySchema = CompiledJsonBodySchema::compile(
+        JsonBodySchema::object().with_property(JsonPropertyRule::new("num", JsonValueType::String)),
+    );
+    assert!(utf8_schema.validate_body(&bad_utf8_json, 422).is_err());
+    assert_eq!(parse_json_i64_fast(""), None);
+    assert_eq!(parse_json_i64_fast("1234567890123456789"), None);
+    assert_eq!(parse_json_i64_fast("-42"), Some(-42));
+    assert_eq!(parse_json_i64_fast("42"), Some(42));
+
+    let mut small_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    let _: Option<ArcAnySendSync> = small_attrs.insert("ak-0".to_owned(), Arc::new(0usize));
+    assert!(find_attr_slot_mut(&mut small_attrs, "ak-0").is_some());
+    assert!(find_attr_slot_mut(&mut small_attrs, "ak-9").is_none());
+    assert!(find_attr_slot_mut(&mut small_attrs, "short").is_none());
+
+    let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    for i in 0..20usize {
+        let _: Option<ArcAnySendSync> = large_attrs.insert(format!("ak-{i}"), Arc::new(i));
+    }
+    assert!(find_attr_slot_mut(&mut large_attrs, "ak-4").is_some());
+    assert!(find_attr_slot_mut(&mut large_attrs, "ak-missing").is_none());
+
+    let mut num_rule: JsonPropertyRule = JsonPropertyRule::new("num", JsonValueType::Integer);
+    let _: &mut JsonPropertyRule = num_rule.set_min_num(Some(0.0));
+    let small_schema: JsonBodySchema = JsonBodySchema::object()
+        .with_property(JsonPropertyRule::new("", JsonValueType::String))
+        .with_property(num_rule);
+    let compiled_small: CompiledJsonBodySchema = CompiledJsonBodySchema::compile(small_schema);
+    assert!(
+        compiled_small
+            .validate_body(br#"{"": "ok", "nxx": 1, "num": 12345678901234567890}"#, 422)
+            .is_ok()
+    );
+
+    let mut big_schema: JsonBodySchema =
+        JsonBodySchema::object().with_property(JsonPropertyRule::new("", JsonValueType::String));
+    for i in 0..20usize {
+        big_schema = big_schema.with_property(JsonPropertyRule::new(
+            format!("p_{i}"),
+            JsonValueType::Integer,
+        ));
+    }
+    let compiled_big: CompiledJsonBodySchema = CompiledJsonBodySchema::compile(big_schema);
+    assert!(
+        compiled_big
+            .validate_body(br#"{"": "ok", "p_5": 12, "z_unknown": 1}"#, 422)
+            .is_ok()
+    );
+
+    let mut many_cfg: ValidationConfig = ValidationConfig::default()
+        .with_bypass_path("/")
+        .with_route(RouteSchema::exact("/").with_methods(vec![Method::Post]))
+        .with_route(RouteSchema::prefix("/").with_methods(vec![Method::Put]));
+    for i in 0..12usize {
+        many_cfg = many_cfg.with_bypass_path(format!("/bp/{i}"));
+    }
+    for i in 0..20usize {
+        many_cfg = many_cfg
+            .with_route(RouteSchema::exact(format!("/ex/{i}")).with_methods(vec![Method::Get]));
+    }
+    let many_plugin: ValidationPlugin = ValidationPlugin::new(many_cfg);
+    let mut r_bp_hit: Request = Request::default();
+    r_bp_hit
+        .set_method(Method::Get)
+        .set_path("/bp/5".to_owned());
+    assert_eq!(many_plugin.validate_request(&r_bp_hit), Ok(false));
+    let mut r_bp_miss: Request = Request::default();
+    r_bp_miss
+        .set_method(Method::Get)
+        .set_path("/bp/99".to_owned());
+    assert_eq!(many_plugin.validate_request(&r_bp_miss), Ok(false));
+    let mut r_ex_hit: Request = Request::default();
+    r_ex_hit
+        .set_method(Method::Get)
+        .set_path("/ex/5".to_owned());
+    assert_eq!(many_plugin.validate_request(&r_ex_hit), Ok(true));
+    let mut r_ex_mm: Request = Request::default();
+    r_ex_mm
+        .set_method(Method::Post)
+        .set_path("/ex/5".to_owned());
+    assert_eq!(many_plugin.validate_request(&r_ex_mm), Ok(false));
+    let mut r_ex_root: Request = Request::default();
+    r_ex_root.set_method(Method::Post).set_path("/".to_owned());
+    assert_eq!(many_plugin.validate_request(&r_ex_root), Ok(false));
+    let mut r_pref_root: Request = Request::default();
+    r_pref_root
+        .set_method(Method::Put)
+        .set_path("/anything".to_owned());
+    assert_eq!(many_plugin.validate_request(&r_pref_root), Ok(true));
+
+    let no_root_bp: ValidationConfig = ValidationConfig::default()
+        .with_bypass_path("/health")
+        .with_bypass_path("/healthz-long")
+        .with_route(RouteSchema::exact("/a/b").with_methods(vec![Method::Get]))
+        .with_route(RouteSchema::prefix("/api").with_methods(vec![Method::Get]))
+        .with_route(RouteSchema::prefix("/app").with_methods(vec![Method::Get]))
+        .with_route(RouteSchema::prefix("/api/v2").with_methods(vec![Method::Get]));
+    let nr_plugin: ValidationPlugin = ValidationPlugin::new(no_root_bp);
+    let mut r_short: Request = Request::default();
+    r_short.set_method(Method::Get).set_path("/".to_owned());
+    assert_eq!(nr_plugin.validate_request(&r_short), Ok(false));
+    let mut r_miss_b1: Request = Request::default();
+    r_miss_b1
+        .set_method(Method::Get)
+        .set_path("/zzzzzz".to_owned());
+    assert_eq!(nr_plugin.validate_request(&r_miss_b1), Ok(false));
+    let mut r_bp_sm_hit: Request = Request::default();
+    r_bp_sm_hit
+        .set_method(Method::Get)
+        .set_path("/health".to_owned());
+    assert_eq!(nr_plugin.validate_request(&r_bp_sm_hit), Ok(false));
+    let mut r_bp_sm_miss: Request = Request::default();
+    r_bp_sm_miss
+        .set_method(Method::Get)
+        .set_path("/h_miss".to_owned());
+    assert_eq!(nr_plugin.validate_request(&r_bp_sm_miss), Ok(false));
+    let mut r_bp_sm_len: Request = Request::default();
+    r_bp_sm_len
+        .set_method(Method::Get)
+        .set_path("/h_short".to_owned());
+    assert_eq!(nr_plugin.validate_request(&r_bp_sm_len), Ok(false));
 }

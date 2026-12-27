@@ -161,6 +161,12 @@ pub struct GatewayRuntime {
     pub(crate) segment_routes: Option<Arc<HashMapXxHash3_64<String, Box<[usize]>>>>,
     /// Indices of catch-all `"/"` routes consulted when `segment_routes` is enabled.
     pub(crate) root_routes: Arc<[usize]>,
+    /// 256-bit prefilter mask over byte 1 of every non-root route prefix.
+    pub(crate) route_first_mask: [u64; 4],
+    /// `true` when at least one catch-all `"/"` route is configured.
+    pub(crate) has_root_route: bool,
+    /// Minimum normalized prefix length across all non-root routes (`usize::MAX` when empty).
+    pub(crate) min_prefix_len: usize,
     /// Pluggable interceptors invoked around upstream forwarding.
     pub(crate) interceptors: Arc<[Arc<dyn GatewayInterceptor>]>,
     /// `true` when at least one route carries a `Host` matcher.
