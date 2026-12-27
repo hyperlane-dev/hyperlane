@@ -161,6 +161,9 @@ pub(crate) const AUDIT_FIELD_SEP: u8 = b'|';
 /// Stack buffer capacity for base-10 formatting of 64-bit unsigned integers.
 pub(crate) const U64_STACK_BUF_LEN: usize = 20;
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// ASCII `'0'` byte for fast decimal conversion.
 pub(crate) const ASCII_ZERO: u8 = b'0';
 

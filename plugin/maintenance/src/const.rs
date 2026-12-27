@@ -15,6 +15,9 @@ pub const DEFAULT_MAINTENANCE_BODY: &[u8] =
 pub const DEFAULT_READ_ONLY_BODY: &[u8] =
     br#"{"error":"read_only_mode","message":"service is temporarily in read-only mode"}"#;
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Exact exempt path count threshold switching from linear scan to hash set.
 pub(crate) const EXEMPT_SET_THRESHOLD: usize = 8;
 

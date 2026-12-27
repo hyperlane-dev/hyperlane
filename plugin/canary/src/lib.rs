@@ -19,7 +19,7 @@ pub use {r#const::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     hash::Hasher,
     mem::MaybeUninit,
     ptr::copy_nonoverlapping,
@@ -30,8 +30,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, COOKIE, Context, Request, RequestHeaders, Response, ServerHook, Status,
-        Stream, VARY, XxHash3_64,
+        ArcAnySendSync, COOKIE, Context, Request, RequestHeaders, Response, ResponseHeaders,
+        ServerHook, Status, Stream, VARY, XxHash3_64,
     },
     lombok_macros::*,
 };

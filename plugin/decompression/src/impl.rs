@@ -222,29 +222,45 @@ impl DecompressionEngineInner {
     pub(crate) fn matches_route(&self, path: &str) -> bool {
         let Self {
             include_prefixes,
+            include_first_mask,
+            has_root_include,
+            include_min_len,
             exclude_small,
             exclude_set,
             exclude_prefixes,
+            exclude_first_mask,
+            has_root_exclude,
+            has_exclusions,
             ..
         } = self;
-        if !exclude_small.is_empty() {
-            for exact in exclude_small.iter() {
-                if exact == path {
+        let pb: &[u8] = path.as_bytes();
+        if *has_exclusions
+            && (*has_root_exclude || (pb.len() >= 2 && mask256_contains(exclude_first_mask, pb[1])))
+        {
+            if !exclude_small.is_empty() {
+                for exact in exclude_small.iter() {
+                    if exact == path {
+                        return false;
+                    }
+                }
+            } else if let Some(set) = exclude_set
+                && set.contains(path)
+            {
+                return false;
+            }
+            for prefix in exclude_prefixes.iter() {
+                if path_matches_prefix(path, prefix) {
                     return false;
                 }
-            }
-        } else if let Some(set) = exclude_set
-            && set.contains(path)
-        {
-            return false;
-        }
-        for prefix in exclude_prefixes.iter() {
-            if path_matches_prefix(path, prefix) {
-                return false;
             }
         }
         if include_prefixes.is_empty() {
             return true;
+        }
+        if pb.len() < *include_min_len
+            || (!*has_root_include && !mask256_contains(include_first_mask, pb[1]))
+        {
+            return false;
         }
         for prefix in include_prefixes.iter() {
             if path_matches_prefix(path, prefix) {
@@ -359,9 +375,19 @@ impl DecompressionEngine {
             return Err(DecompressionError::InvalidChainDepth);
         }
         let include_prefixes: Box<[String]> = compile_prefixes(config.get_include_prefixes())?;
+        let (include_first_mask, has_root_include, include_min_len): ([u64; 4], bool, usize) =
+            build_prefix_filter_meta(&include_prefixes);
         let (exclude_small, exclude_set): CompiledExcludePaths =
             compile_exclude_paths(config.get_exclude_paths())?;
         let exclude_prefixes: Box<[String]> = compile_prefixes(config.get_exclude_prefixes())?;
+        let mut all_excl: Vec<String> =
+            Vec::with_capacity(config.get_exclude_paths().len() + exclude_prefixes.len());
+        all_excl.extend(config.get_exclude_paths().iter().cloned());
+        all_excl.extend(exclude_prefixes.iter().cloned());
+        let (exclude_first_mask, has_root_exclude, _): ([u64; 4], bool, usize) =
+            build_prefix_filter_meta(&all_excl);
+        let has_exclusions: bool =
+            !exclude_small.is_empty() || exclude_set.is_some() || !exclude_prefixes.is_empty();
         let error_content_type: &str = config.get_error_content_type().as_str();
         if error_content_type.is_empty() || !is_valid_header_value_simd(error_content_type) {
             return Err(DecompressionError::InvalidHeaderValue(
@@ -435,9 +461,15 @@ impl DecompressionEngine {
                 enable_zstd: config.get_enable_zstd(),
                 allowed_methods: config.get_allowed_methods(),
                 include_prefixes,
+                include_first_mask,
+                has_root_include,
+                include_min_len,
                 exclude_small,
                 exclude_set,
                 exclude_prefixes,
+                exclude_first_mask,
+                has_root_exclude,
+                has_exclusions,
                 error_content_type: error_content_type.to_owned(),
                 zip_bomb_body,
                 unsupported_body,
@@ -511,13 +543,8 @@ impl DecompressionEngine {
             return DecompressionDecision::Skipped;
         }
         let headers: &RequestHeaders = req.get_headers();
-        let ce_len: usize = CONTENT_ENCODING.len();
-        let has_exact_lower: bool = headers.contains_key(CONTENT_ENCODING);
-        let has_mixed_case: bool = headers.keys().any(|key: &String| {
-            key.len() == ce_len
-                && key.as_str() != CONTENT_ENCODING
-                && key.eq_ignore_ascii_case(CONTENT_ENCODING)
-        });
+        let (has_exact_lower, has_mixed_case): (bool, bool) =
+            scan_content_encoding_presence(headers);
         if !has_exact_lower && !has_mixed_case {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return DecompressionDecision::Skipped;
@@ -743,7 +770,7 @@ impl DecompressionEngine {
     pub(crate) fn try_handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
         match self.evaluate_request(ctx) {
             DecompressionDecision::Rejected(reason) => {
-                ctx.set_attribute(ATTR_DECOMPRESSION_PENDING_REJECT, reason);
+                put_pending_reject(ctx, reason);
                 None
             }
             _ => Some(Status::Continue),
@@ -765,10 +792,8 @@ impl DecompressionEngine {
         stream: &mut Stream,
         ctx: &mut Context,
     ) -> Status {
-        let pending: Option<DecompressionRejectReason> = ctx
-            .try_get_attribute::<DecompressionRejectReason, _>(ATTR_DECOMPRESSION_PENDING_REJECT);
+        let pending: Option<DecompressionRejectReason> = take_pending_reject(ctx);
         let reason: Option<DecompressionRejectReason> = if pending.is_some() {
-            ctx.remove_attribute(ATTR_DECOMPRESSION_PENDING_REJECT);
             pending
         } else {
             match self.evaluate_request(ctx) {
@@ -941,7 +966,9 @@ impl DecompressionPlugin {
     /// - `Option<DecompressionDecisionRecord>` - Recorded decision metadata, if present.
     #[inline(always)]
     pub fn decision(ctx: &Context) -> Option<DecompressionDecisionRecord> {
-        ctx.try_get_attribute::<DecompressionDecisionRecord, _>(ATTR_DECOMPRESSION_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_DECOMPRESSION_DECISION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<DecompressionDecisionRecord>())
+            .copied()
     }
 }
 

@@ -411,4 +411,198 @@ fn test_canary_single_and_multi_header_subject_resolution() {
         .unwrap()
         .push_back("accept-encoding".to_owned());
     merge_vary_header(ctx_resp_reuse.get_mut_response(), "x-uid");
+
+    let long_exp: String = "e".repeat(90);
+    let long_subj: String = "s".repeat(90);
+    let _: u16 = CanaryPlugin::bucket_basis_points(&long_exp, &long_subj);
+
+    let scoped_canary: CanaryPlugin = CanaryPlugin::new(
+        CanaryConfig::default()
+            .with_experiment(
+                ExperimentRule::new("exp1", "/checkout", "ctrl").with_variant("v2", 5000),
+            )
+            .with_sticky_cookie("sid"),
+    );
+    let mut req_short: Request = Request::default();
+    req_short.set_path("/a".to_owned());
+    assert!(scoped_canary.evaluate(&req_short).is_none());
+    let mut req_miss: Request = Request::default();
+    req_miss.set_path("/zzzzzzzzzz".to_owned());
+    assert!(scoped_canary.evaluate(&req_miss).is_none());
+    let mut req_hit_miss: Request = Request::default();
+    req_hit_miss.set_path("/catalog1234".to_owned());
+    assert!(scoped_canary.evaluate(&req_hit_miss).is_none());
+
+    let multi_catch_all: CanaryPlugin = CanaryPlugin::new(
+        CanaryConfig::default()
+            .with_experiment(ExperimentRule::new("e1", "/api", "ctrl"))
+            .with_experiment(ExperimentRule::new("e1b", "/app", "ctrl"))
+            .with_experiment(ExperimentRule::new("e2", "/", "fallback")),
+    );
+    let mut req_ca: Request = Request::default();
+    req_ca.set_path("/other-route".to_owned());
+    assert_eq!(
+        multi_catch_all.evaluate(&req_ca).unwrap().get_experiment(),
+        "e2"
+    );
+
+    let mut req_same_len_small: Request = Request::default();
+    req_same_len_small.set_path("/checkout".to_owned());
+    req_same_len_small.get_mut_headers().insert(
+        "x-canary-overrid1".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    req_same_len_small
+        .get_mut_headers()
+        .insert("x-user-i1".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_same_len_small).is_some());
+
+    let mut req_cookie_empty: Request = Request::default();
+    req_cookie_empty.set_path("/checkout".to_owned());
+    req_cookie_empty
+        .get_mut_headers()
+        .insert("cooki1".to_owned(), VecDeque::from(["v".to_owned()]));
+    req_cookie_empty
+        .get_mut_headers()
+        .insert("cookie".to_owned(), VecDeque::new());
+    assert!(scoped_canary.evaluate(&req_cookie_empty).is_some());
+
+    let mut req_three_no_opts: Request = Request::default();
+    req_three_no_opts.set_path("/checkout".to_owned());
+    req_three_no_opts
+        .get_mut_headers()
+        .insert("h1".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_three_no_opts
+        .get_mut_headers()
+        .insert("h2".to_owned(), VecDeque::from(["2".to_owned()]));
+    req_three_no_opts
+        .get_mut_headers()
+        .insert("cookie".to_owned(), VecDeque::from(["other=1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(&req_three_no_opts, "/p", None, "", None),
+        ("/p", false)
+    );
+    assert_eq!(
+        resolve_canary_subject(&req_three_no_opts, "/p", None, "", Some("sid")),
+        ("/p", false)
+    );
+    let mut ctx_small_unrelated: Context = Context::default();
+    ctx_small_unrelated
+        .get_mut_request()
+        .set_path("/checkout".to_owned());
+    ctx_small_unrelated.set_attribute("unrelated", 1usize);
+    scoped_canary.evaluate_into_context(&mut ctx_small_unrelated);
+
+    let mut req_two: Request = Request::default();
+    req_two.set_path("/checkout".to_owned());
+    req_two
+        .get_mut_headers()
+        .insert("x-user-id".to_owned(), VecDeque::from(["u1".to_owned()]));
+    req_two
+        .get_mut_headers()
+        .insert("cookie".to_owned(), VecDeque::from(["sid=c1".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_two).is_some());
+
+    let mut req_two_cookie: Request = Request::default();
+    req_two_cookie.set_path("/checkout".to_owned());
+    req_two_cookie.get_mut_headers().insert(
+        "x-canary-override".to_owned(),
+        VecDeque::from(["  ".to_owned()]),
+    );
+    req_two_cookie
+        .get_mut_headers()
+        .insert("cookie".to_owned(), VecDeque::from(["sid=c2".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_two_cookie).is_some());
+
+    let mut req_two_empty: Request = Request::default();
+    req_two_empty.set_path("/checkout".to_owned());
+    req_two_empty
+        .get_mut_headers()
+        .insert("x-canary-override".to_owned(), VecDeque::new());
+    req_two_empty
+        .get_mut_headers()
+        .insert("x-user-id".to_owned(), VecDeque::new());
+    assert!(scoped_canary.evaluate(&req_two_empty).is_some());
+
+    let mut req_two_nocookie: Request = Request::default();
+    req_two_nocookie.set_path("/checkout".to_owned());
+    req_two_nocookie
+        .get_mut_headers()
+        .insert("cookie".to_owned(), VecDeque::from(["other=1".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_two_nocookie).is_some());
+
+    let mut req_three_ov: Request = Request::default();
+    req_three_ov.set_path("/checkout".to_owned());
+    req_three_ov
+        .get_mut_headers()
+        .insert("h1".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_three_ov
+        .get_mut_headers()
+        .insert("h2".to_owned(), VecDeque::from(["2".to_owned()]));
+    req_three_ov.get_mut_headers().insert(
+        "x-canary-override".to_owned(),
+        VecDeque::from(["forced".to_owned()]),
+    );
+    assert_eq!(
+        scoped_canary.evaluate(&req_three_ov).unwrap().get_variant(),
+        "forced"
+    );
+
+    let mut req_three_blank: Request = Request::default();
+    req_three_blank.set_path("/checkout".to_owned());
+    req_three_blank
+        .get_mut_headers()
+        .insert("h1".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_three_blank.get_mut_headers().insert(
+        "x-canary-override".to_owned(),
+        VecDeque::from([" ".to_owned()]),
+    );
+    req_three_blank
+        .get_mut_headers()
+        .insert("x-user-id".to_owned(), VecDeque::from(["u3".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_three_blank).is_some());
+
+    let mut req_three_cookie: Request = Request::default();
+    req_three_cookie.set_path("/checkout".to_owned());
+    req_three_cookie
+        .get_mut_headers()
+        .insert("h1".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_three_cookie
+        .get_mut_headers()
+        .insert("h2".to_owned(), VecDeque::from(["2".to_owned()]));
+    req_three_cookie
+        .get_mut_headers()
+        .insert("cookie".to_owned(), VecDeque::from(["sid=c3".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_three_cookie).is_some());
+
+    let mut req_three_fallback: Request = Request::default();
+    req_three_fallback.set_path("/checkout".to_owned());
+    req_three_fallback
+        .get_mut_headers()
+        .insert("h1".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_three_fallback
+        .get_mut_headers()
+        .insert("h2".to_owned(), VecDeque::from(["2".to_owned()]));
+    req_three_fallback
+        .get_mut_headers()
+        .insert("h3".to_owned(), VecDeque::from(["3".to_owned()]));
+    assert!(scoped_canary.evaluate(&req_three_fallback).is_some());
+
+    let mut ctx_large: Context = Context::default();
+    ctx_large.get_mut_request().set_path("/checkout".to_owned());
+    for i in 0..20usize {
+        ctx_large.set_attribute(format!("a_{i}"), i);
+        let _: &mut Response = ctx_large
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "v");
+    }
+    scoped_canary.apply_response_headers(&mut ctx_large);
+    scoped_canary.evaluate_into_context(&mut ctx_large);
+    scoped_canary.evaluate_into_context(&mut ctx_large);
+    scoped_canary.apply_response_headers(&mut ctx_large);
+    scoped_canary.apply_response_headers(&mut ctx_large);
+
+    let mut ctx_small_miss: Context = Context::default();
+    ctx_small_miss.set_attribute("unrelated", 1usize);
+    scoped_canary.apply_response_headers(&mut ctx_small_miss);
 }

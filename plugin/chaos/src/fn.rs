@@ -337,6 +337,59 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
     }
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Builds a 256-bit first-byte prefilter mask, root flag, and minimum length over normalized paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path entries.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool, usize)` - `(first_byte_mask, has_root_entry, min_len)`.
+pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool, usize) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    let mut min_len: usize = usize::MAX;
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < min_len {
+            min_len = pb.len();
+        }
+        if pb.len() == 1 {
+            has_root = true;
+        } else {
+            mask256_set(&mut mask, pb[1]);
+        }
+    }
+    (mask, has_root, min_len)
+}
+
 /// Finds the first value of a request header matching `target_lower` ASCII case-insensitively.
 ///
 /// # Arguments
@@ -356,13 +409,23 @@ pub(crate) fn find_header_value_ci<'a>(
     if headers.is_empty() {
         return None;
     }
+    let tlen: usize = target_lower.len();
+    if headers.len() <= 2 {
+        for (name, values) in headers.iter() {
+            if name.len() == tlen && name.eq_ignore_ascii_case(target_lower) {
+                return values.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
     if let Some(values) = headers.get(target_lower)
         && let Some(first) = values.front()
     {
         return Some(first.as_str());
     }
     for (name, values) in headers.iter() {
-        if name.eq_ignore_ascii_case(target_lower)
+        if name.len() == tlen
+            && name.eq_ignore_ascii_case(target_lower)
             && let Some(first) = values.front()
         {
             return Some(first.as_str());
@@ -390,13 +453,45 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
-            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get_mut(map_key)
+}
+
+/// Borrows an attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
 }
 
 /// Stores [`ChaosDecisionRecord`] in `ctx`, reusing any unique existing `Arc` slot in place.
@@ -542,7 +637,21 @@ pub(crate) fn take_pending_req(ctx: &mut Context) -> ChaosPendingRequest {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if let Some(values) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.len() <= 2 {
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == name {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(values) = existing_opt {
         if values.len() == 1 {
             let first: &mut String = &mut values[0];
             if first.as_str() != value {

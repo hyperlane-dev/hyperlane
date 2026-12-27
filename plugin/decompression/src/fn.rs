@@ -1004,6 +1004,88 @@ pub(crate) fn decompress_chain(
     Ok(current)
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Builds a 256-bit first-byte prefilter mask, root flag, and minimum length over normalized paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path entries.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool, usize)` - `(first_byte_mask, has_root_entry, min_len)`.
+pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool, usize) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    let mut min_len: usize = usize::MAX;
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < min_len {
+            min_len = pb.len();
+        }
+        if pb.len() == 1 {
+            has_root = true;
+        } else {
+            mask256_set(&mut mask, pb[1]);
+        }
+    }
+    (mask, has_root, min_len)
+}
+
+/// Scans `headers` in a single zero-hash pass to detect lowercase and mixed-case `Content-Encoding` keys.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming request header map.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - Tuple `(has_exact_lower, has_mixed_case)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_content_encoding_presence(headers: &RequestHeaders) -> (bool, bool) {
+    let ce_len: usize = CONTENT_ENCODING.len();
+    let ce_bytes: &[u8] = CONTENT_ENCODING.as_bytes();
+    let mut has_exact_lower: bool = false;
+    let mut has_mixed_case: bool = false;
+    for key in headers.keys() {
+        let kb: &[u8] = key.as_bytes();
+        if kb.len() == ce_len {
+            if kb == ce_bytes {
+                has_exact_lower = true;
+            } else if kb.eq_ignore_ascii_case(ce_bytes) {
+                has_mixed_case = true;
+            }
+        }
+    }
+    (has_exact_lower, has_mixed_case)
+}
+
 /// Strips `Content-Encoding` headers and rewrites `Content-Length` to `new_len` using `O(1)` removal when lowercase-only.
 ///
 /// # Arguments
@@ -1028,7 +1110,8 @@ pub(crate) fn rewrite_decompressed_headers_fast(
     }
     let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
     let len_str: &str = format_usize_stack(new_len, &mut len_buf);
-    if let Some(existing) = headers.get_mut(CONTENT_LENGTH) {
+    let existing_opt: Option<&mut VecDeque<String>> = headers.get_mut(CONTENT_LENGTH);
+    if let Some(existing) = existing_opt {
         if let Some(slot) = existing.front_mut() {
             slot.clear();
             slot.push_str(len_str);
@@ -1054,6 +1137,66 @@ pub(crate) fn rewrite_decompressed_headers(headers: &mut RequestHeaders, new_len
     rewrite_decompressed_headers_fast(headers, new_len, false);
 }
 
+/// Borrows an attribute slot by `map_key`, bypassing SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Finds a mutable attribute slot by `map_key`, bypassing SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
 /// Stores a [`DecompressionDecisionRecord`] into `ctx`, reusing the keep-alive attribute slot in place.
 ///
 /// # Arguments
@@ -1063,17 +1206,72 @@ pub(crate) fn rewrite_decompressed_headers(headers: &mut RequestHeaders, new_len
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_decision_record(ctx: &mut Context, record: DecompressionDecisionRecord) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_DECOMPRESSION_DECISION_MAP_KEY)
-        && let Some(any_mut) = Arc::get_mut(slot)
-        && let Some(existing) = any_mut.downcast_mut::<DecompressionDecisionRecord>()
-    {
-        *existing = record;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_DECOMPRESSION_DECISION_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<DecompressionDecisionRecord>()
+        {
+            *existing = record;
+            return;
+        }
+        *slot = Arc::new(record);
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+    let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_DECOMPRESSION_DECISION_MAP_KEY.to_owned(),
         Arc::new(record),
     );
+}
+
+/// Stashes a pending synchronous rejection reason in `ctx`, reusing any unique slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `DecompressionRejectReason` - Rejection classification.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_pending_reject(ctx: &mut Context, reason: DecompressionRejectReason) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<DecompressionRejectReason>>()
+        {
+            *existing = Some(reason);
+            return;
+        }
+        *slot = Arc::new(Some(reason));
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY.to_owned(),
+        Arc::new(Some(reason)),
+    );
+}
+
+/// Takes a pending synchronous rejection reason from `ctx`, retaining the unique slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<DecompressionRejectReason>` - Stashed rejection reason, if any.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_pending_reject(ctx: &mut Context) -> Option<DecompressionRejectReason> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync =
+        find_attr_slot_mut(attrs, ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<Option<DecompressionRejectReason>>()
+    {
+        return existing.take();
+    }
+    let val: Option<DecompressionRejectReason> = slot
+        .downcast_ref::<Option<DecompressionRejectReason>>()
+        .and_then(|opt: &Option<DecompressionRejectReason>| *opt);
+    let _: Option<ArcAnySendSync> = attrs.remove(ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY);
+    val
 }

@@ -1023,4 +1023,123 @@ fn test_simd_tail_and_large_header_map_actions() {
         &empty_map, "x-miss", "X-Miss", true
     ));
     assert!(find_matching_header_mut(&mut empty_map, "x-add", "X-Add", true).is_none());
+
+    assert_eq!(redact_header_value("secret", 0, '*', &None), "[REDACTED]");
+    assert_eq!(redact_header_value("ab", 4, '*', &None), "[REDACTED]");
+    assert_eq!(redact_header_value("abcdef", 2, '*', &None), "****ef");
+    assert_eq!(redact_header_value("秘密1234", 4, '*', &None), "**1234");
+    assert_eq!(redact_header_value("秘密", 4, '*', &None), "[REDACTED]");
+
+    let root_ht: HeaderTransformEngine = HeaderTransformEngine::compile(
+        HeaderTransformConfig::default()
+            .with_exempt_prefix("/")
+            .with_rule(
+                HeaderTransformRule::request(HeaderAction::Set {
+                    name: "x-a".to_owned(),
+                    value: "1".to_owned(),
+                })
+                .with_scope(HeaderRuleScope::default().with_path_prefix("/")),
+            ),
+    )
+    .unwrap();
+    let mut ctx_re: Context = Context::default();
+    ctx_re.get_mut_request().set_path("/x".to_owned());
+    assert!(root_ht.apply_request(&mut ctx_re).get_skipped());
+
+    let scoped_ht: HeaderTransformEngine = HeaderTransformEngine::compile(
+        HeaderTransformConfig::default()
+            .with_exempt_path("/healthz")
+            .with_rule(
+                HeaderTransformRule::request(HeaderAction::Set {
+                    name: "x-req".to_owned(),
+                    value: "1".to_owned(),
+                })
+                .with_scope(
+                    HeaderRuleScope::default()
+                        .with_path_prefix("/api")
+                        .with_exclude_prefix("/api/internal"),
+                ),
+            )
+            .with_rule(
+                HeaderTransformRule::response(HeaderAction::Set {
+                    name: "X-Resp".to_owned(),
+                    value: "1".to_owned(),
+                })
+                .with_scope(HeaderRuleScope::default().with_path_prefix("/api")),
+            ),
+    )
+    .unwrap();
+    let mut ctx_long_scoped: Context = Context::default();
+    ctx_long_scoped
+        .get_mut_request()
+        .set_path(format!("/api/{}", "z".repeat(280)));
+    ctx_long_scoped.get_mut_response().set_status_code(200);
+    assert!(
+        scoped_ht
+            .apply_request(&mut ctx_long_scoped)
+            .get_transformed()
+    );
+    assert!(
+        scoped_ht
+            .apply_response(&mut ctx_long_scoped)
+            .get_transformed()
+    );
+
+    let mut ctx_root_miss: Context = Context::default();
+    ctx_root_miss.get_mut_request().set_path("/".to_owned());
+    ctx_root_miss.get_mut_response().set_status_code(200);
+    assert!(scoped_ht.apply_request(&mut ctx_root_miss).get_skipped());
+    ctx_root_miss.get_mut_request().set_path("/zzz".to_owned());
+    assert!(scoped_ht.apply_request(&mut ctx_root_miss).get_skipped());
+
+    let root_excl_scope: HeaderTransformEngine = HeaderTransformEngine::compile(
+        HeaderTransformConfig::default().with_rule(
+            HeaderTransformRule::request(HeaderAction::Set {
+                name: "x-a".to_owned(),
+                value: "1".to_owned(),
+            })
+            .with_scope(HeaderRuleScope::default().with_exclude_prefix("/")),
+        ),
+    )
+    .unwrap();
+    let mut ctx_rx: Context = Context::default();
+    ctx_rx.get_mut_request().set_path("/x".to_owned());
+    assert!(root_excl_scope.apply_request(&mut ctx_rx).get_skipped());
+
+    let mut small_map_same_len: RequestHeaders = RequestHeaders::default();
+    small_map_same_len.insert("x-mis1".to_owned(), VecDeque::from(["1".to_owned()]));
+    small_map_same_len.insert("x-ad1".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(!has_matching_header_key(
+        &small_map_same_len,
+        "x-miss",
+        "X-Miss",
+        true
+    ));
+    assert!(find_matching_header_mut(&mut small_map_same_len, "x-add", "X-Add", true).is_none());
+
+    let excl_only_scope: HeaderTransformEngine = HeaderTransformEngine::compile(
+        HeaderTransformConfig::default().with_rule(
+            HeaderTransformRule::request(HeaderAction::Set {
+                name: "x-eo".to_owned(),
+                value: "1".to_owned(),
+            })
+            .with_scope(HeaderRuleScope::default().with_exclude_prefix("/admin")),
+        ),
+    )
+    .unwrap();
+    let mut ctx_eo: Context = Context::default();
+    ctx_eo.get_mut_request().set_path("/public".to_owned());
+    assert!(excl_only_scope.apply_request(&mut ctx_eo).get_transformed());
+
+    let root_inc_scope: HeaderTransformEngine = HeaderTransformEngine::compile(
+        HeaderTransformConfig::default().with_rule(
+            HeaderTransformRule::request(HeaderAction::Set {
+                name: "x-a".to_owned(),
+                value: "1".to_owned(),
+            })
+            .with_scope(HeaderRuleScope::default().with_path_prefix("/")),
+        ),
+    )
+    .unwrap();
+    assert!(root_inc_scope.apply_request(&mut ctx_rx).get_transformed());
 }

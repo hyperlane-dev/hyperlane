@@ -1387,4 +1387,148 @@ fn test_redirect_large_maps_and_hop_parser_coverage() {
     let mut small_other: Context = Context::default();
     small_other.set_attribute("other", 1u8);
     assert!(RedirectPlugin::get_decision(&small_other).is_none());
+
+    let mut req_2_hdr: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[("x-ab", "1"), ("x-other", "2")],
+        &[],
+    );
+    let sc_no_fwd: ScannedRedirectHeaders<'_> =
+        scan_redirect_headers(req_2_hdr.get_headers(), false);
+    assert!(sc_no_fwd.host.is_none());
+    let req_2_fwd: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[(FORWARDED, "proto=https"), (X_FORWARDED_PROTO, "https")],
+        &[],
+    );
+    let sc_fwd: ScannedRedirectHeaders<'_> = scan_redirect_headers(req_2_fwd.get_headers(), true);
+    assert_eq!(sc_fwd.forwarded, Some("proto=https"));
+    assert_eq!(sc_fwd.x_forwarded_proto, Some("https"));
+    let req_2_nofwd: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[(FORWARDED, "proto=https"), (X_FORWARDED_PROTO, "https")],
+        &[],
+    );
+    let sc_nf: ScannedRedirectHeaders<'_> = scan_redirect_headers(req_2_nofwd.get_headers(), false);
+    assert!(sc_nf.forwarded.is_none());
+    assert!(sc_nf.x_forwarded_proto.is_none());
+    let req_2_hops: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[(HEADER_REDIRECT_HOPS, "1"), ("x-redirect-foo1", "2")],
+        &[],
+    );
+    assert_eq!(
+        scan_redirect_headers(req_2_hops.get_headers(), false).hops,
+        Some("1")
+    );
+    let req_3_hdr: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[
+            (HOST, "example.com"),
+            (HEADER_REDIRECT_HOPS, "2"),
+            (FORWARDED, "proto=https"),
+        ],
+        &[],
+    );
+    let sc_3_true: ScannedRedirectHeaders<'_> =
+        scan_redirect_headers(req_3_hdr.get_headers(), true);
+    assert_eq!(sc_3_true.forwarded, Some("proto=https"));
+    let sc_3_false: ScannedRedirectHeaders<'_> =
+        scan_redirect_headers(req_3_hdr.get_headers(), false);
+    assert!(sc_3_false.forwarded.is_none());
+    let req_3_xfp: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[
+            (HOST, "example.com"),
+            (X_FORWARDED_PROTO, "https"),
+            ("x-other", "1"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        scan_redirect_headers(req_3_xfp.get_headers(), true).x_forwarded_proto,
+        Some("https")
+    );
+    req_2_hdr.set_path("/".to_owned());
+
+    let empty_hdrs: RequestHeaders = RequestHeaders::default();
+    assert!(header_back_ref(&empty_hdrs, HOST).is_none());
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    small_hdrs.insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(header_back_ref(&small_hdrs, HOST).is_none());
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        big_hdrs.insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert!(header_back_ref(&big_hdrs, HOST).is_none());
+    big_hdrs.insert(
+        HOST.to_owned(),
+        VecDeque::from(["big.example.com".to_owned()]),
+    );
+    assert_eq!(header_back_ref(&big_hdrs, HOST), Some("big.example.com"));
+
+    let req_2_same_len: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[("x-forward", "1"), ("x-forwarded-prot1", "2")],
+        &[],
+    );
+    let sc_sl: ScannedRedirectHeaders<'_> =
+        scan_redirect_headers(req_2_same_len.get_headers(), true);
+    assert!(sc_sl.forwarded.is_none());
+    assert!(sc_sl.x_forwarded_proto.is_none());
+
+    let eng_root_exact: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default().with_exact_rule(RedirectRule::found("/", "/home")),
+    )
+    .unwrap();
+    let mut ctx_re2: Context = Context::default();
+    ctx_re2.get_mut_request().set_path("/".to_owned());
+    assert_eq!(
+        eng_root_exact.evaluate(&mut ctx_re2).get_reason(),
+        RedirectReason::ExactRule
+    );
+
+    let eng_root_excl: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default()
+            .with_excluded_path("/")
+            .with_exact_rule(RedirectRule::found("/", "/home"))
+            .with_prefix_rule(RedirectRule::found("/", "/all")),
+    )
+    .unwrap();
+    let mut ctx_re: Context = Context::default();
+    ctx_re.set_request(req_2_hdr);
+    assert_eq!(
+        eng_root_excl.evaluate(&mut ctx_re).get_reason(),
+        RedirectReason::Skipped
+    );
+
+    let eng_non_root: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default()
+            .with_excluded_path("/healthz")
+            .with_exact_rule(RedirectRule::found("/old", "/new"))
+            .with_prefix_rule(RedirectRule::found("/legacy", "/v2")),
+    )
+    .unwrap();
+    for p in ["/", "/other", "/open", "/list"] {
+        let mut ctx_p: Context = Context::default();
+        ctx_p.get_mut_request().set_path(p.to_owned());
+        assert_eq!(
+            eng_non_root.evaluate(&mut ctx_p).get_reason(),
+            RedirectReason::None
+        );
+    }
 }

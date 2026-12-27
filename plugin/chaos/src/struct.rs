@@ -134,12 +134,24 @@ pub(crate) struct ChaosEngineInner {
     pub(crate) activation_header: Option<CompiledHeaderGuard>,
     /// Segment-bounded included path prefixes.
     pub(crate) include_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root included prefixes.
+    pub(crate) include_first_mask: [u64; 4],
+    /// Whether a root `"/"` include prefix is configured.
+    pub(crate) has_root_include: bool,
+    /// Minimum byte length among configured include prefixes.
+    pub(crate) include_min_len: usize,
     /// Linear small exact excluded path table.
     pub(crate) exclude_small: Box<[String]>,
     /// Optional `XxHash3_64` exact excluded path set when count exceeds [`EXCLUDE_SET_THRESHOLD`].
     pub(crate) exclude_set: Option<HashSetXxHash3_64<String>>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of excluded paths and prefixes.
+    pub(crate) exclude_first_mask: [u64; 4],
+    /// Whether a root `"/"` exclusion exists.
+    pub(crate) has_root_exclude: bool,
+    /// Fast flag skipping exclusion checks when no exclusions exist.
+    pub(crate) has_exclusions: bool,
     /// Validated `Content-Type` header for abort responses.
     pub(crate) abort_content_type: String,
     /// Response body bytes for abort responses.

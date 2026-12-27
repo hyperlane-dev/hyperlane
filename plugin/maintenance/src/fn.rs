@@ -116,6 +116,55 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Builds a 256-bit first-byte prefilter mask and root flag over normalized paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path entries.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
+pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() == 1 {
+            has_root = true;
+        } else {
+            mask256_set(&mut mask, pb[1]);
+        }
+    }
+    (mask, has_root)
+}
+
 /// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing any existing unique attribute slot and bypassing SipHash on small maps.
 ///
 /// # Arguments
@@ -127,7 +176,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDecision) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if !attrs.is_empty() {
-        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
             let mut found: Option<&mut ArcAnySendSync> = None;
             for (k, v) in attrs.iter_mut() {
                 if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
@@ -172,7 +221,7 @@ pub(crate) fn take_reject_decision(ctx: &mut Context) -> Option<MaintenanceDecis
     if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = if attrs.capacity() <= 7 {
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut found: Option<&mut ArcAnySendSync> = None;
         for (k, v) in attrs.iter_mut() {
             if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {

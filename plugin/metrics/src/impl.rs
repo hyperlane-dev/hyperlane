@@ -800,10 +800,11 @@ impl MetricsRegistry {
         shard
             .response_bytes_total
             .fetch_add(response_bytes as u64, Ordering::Relaxed);
-        let mut bucket_idx: usize = 0;
-        for &bound_ns in &DEFAULT_LATENCY_BUCKETS_NS {
-            bucket_idx += usize::from(bound_ns < duration_ns);
-        }
+        let mut bucket_idx: usize = usize::from(DEFAULT_LATENCY_BUCKETS_NS[5] < duration_ns) * 6;
+        bucket_idx += usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx + 2] < duration_ns) * 3;
+        bucket_idx += usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx] < duration_ns)
+            + usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx + 1] < duration_ns)
+            + usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx + 2] < duration_ns);
         shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
         shard
             .duration_nanos_sum
@@ -842,10 +843,11 @@ impl MetricsRegistry {
             .response_bytes_total
             .fetch_add(response_bytes as u64, Ordering::Relaxed);
         if duration_secs.is_finite() {
-            let mut bucket_idx: usize = 0;
-            for &bound in &DEFAULT_LATENCY_BUCKETS {
-                bucket_idx += usize::from(bound < duration_secs);
-            }
+            let mut bucket_idx: usize = usize::from(DEFAULT_LATENCY_BUCKETS[5] < duration_secs) * 6;
+            bucket_idx += usize::from(DEFAULT_LATENCY_BUCKETS[bucket_idx + 2] < duration_secs) * 3;
+            bucket_idx += usize::from(DEFAULT_LATENCY_BUCKETS[bucket_idx] < duration_secs)
+                + usize::from(DEFAULT_LATENCY_BUCKETS[bucket_idx + 1] < duration_secs)
+                + usize::from(DEFAULT_LATENCY_BUCKETS[bucket_idx + 2] < duration_secs);
             shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
             if (0.0..MAX_SHARD_DURATION_SECS).contains(&duration_secs) {
                 let nanos: u64 = (duration_secs * NANOS_PER_SEC_F64) as u64;
@@ -940,8 +942,7 @@ impl MetricsRegistry {
         for &count in &bucket_totals {
             dur_count_total = dur_count_total.wrapping_add(count);
         }
-        let dur_sum_secs: f64 = ((dur_nanos_total as f64) / NANOS_PER_SEC_F64)
-            + f64::from_bits(inner.duration_extra_sum_bits.load(Ordering::Relaxed));
+        let extra_bits: u64 = inner.duration_extra_sum_bits.load(Ordering::Relaxed);
         let tpl: &str = &inner.prom_template;
         let off: &[usize; PROM_BUILTIN_SEGMENT_COUNT + 1] = &inner.prom_offsets;
         for (idx, count) in status_totals.iter().enumerate() {
@@ -981,7 +982,7 @@ impl MetricsRegistry {
             let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
             out.push_str(total_str);
             out.push_str(&tpl[off[21]..off[22]]);
-            push_f64_nl(dur_sum_secs, out);
+            push_duration_sum_nl(dur_nanos_total, extra_bits, out);
             out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(total_str);
         } else {
@@ -997,7 +998,7 @@ impl MetricsRegistry {
             let text: &str = unsafe { from_utf8_unchecked(formatted) };
             out.push_str(text);
             out.push_str(&tpl[off[21]..off[22]]);
-            push_f64_nl(dur_sum_secs, out);
+            push_duration_sum_nl(dur_nanos_total, extra_bits, out);
             out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(text);
         }

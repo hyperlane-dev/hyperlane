@@ -154,6 +154,19 @@ pub(crate) struct RedirectTelemetryStripe {
     pub(crate) skipped: AtomicU64,
 }
 
+/// Borrowed redirect-relevant request headers extracted in a single small-map scan.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannedRedirectHeaders<'a> {
+    /// Borrowed last `Host` header value, if present.
+    pub(crate) host: Option<&'a str>,
+    /// Borrowed last `X-Redirect-Hops` header value, if present.
+    pub(crate) hops: Option<&'a str>,
+    /// Borrowed last `X-Forwarded-Proto` header value, if present.
+    pub(crate) x_forwarded_proto: Option<&'a str>,
+    /// Borrowed last `Forwarded` header value, if present.
+    pub(crate) forwarded: Option<&'a str>,
+}
+
 /// Shared immutable compiled state backing [`RedirectEngine`].
 pub(crate) struct RedirectEngineInner {
     /// Operating mode (`Enforce` or `Monitor`).
@@ -164,10 +177,20 @@ pub(crate) struct RedirectEngineInner {
     pub(crate) exact_global: HashMapXxHash3_64<String, usize>,
     /// `O(1)` host-scoped exact-path lookup (`lowercased_host -> (path -> rule_idx)`).
     pub(crate) exact_by_host: HashMapXxHash3_64<String, HashMapXxHash3_64<String, usize>>,
+    /// Precomputed flag indicating whether any exact rule is registered.
+    pub(crate) has_exact_rules: bool,
+    /// 256-bit prefilter mask over byte 1 of exact rule paths.
+    pub(crate) exact_first_mask: [u64; 4],
+    /// Whether a root `"/"` exact rule exists.
+    pub(crate) has_root_exact: bool,
     /// Arena of segment-bounded prefix trie nodes (node `0` is root).
     pub(crate) prefix_nodes: Vec<PrefixTrieNode>,
     /// Whether any prefix rule is registered.
     pub(crate) has_prefixes: bool,
+    /// 256-bit prefilter mask over byte 1 of non-root prefix rule paths.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Whether a root `"/"` prefix rule exists.
+    pub(crate) has_root_prefix: bool,
     /// Whether HTTPS upgrades are enabled.
     pub(crate) force_https: bool,
     /// Whether `X-Forwarded-Proto` / `Forwarded` headers are trusted.
@@ -194,10 +217,18 @@ pub(crate) struct RedirectEngineInner {
     pub(crate) excluded_paths_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Vec<String>,
+    /// 256-bit prefilter mask over byte 1 of excluded paths and prefixes.
+    pub(crate) excluded_path_first_mask: [u64; 4],
+    /// Whether a root `"/"` excluded path or prefix exists.
+    pub(crate) has_root_excluded_path: bool,
+    /// Whether any excluded path or excluded prefix is configured.
+    pub(crate) has_path_exclusions: bool,
     /// Small list of lowercased excluded hosts (`<= EXCLUDE_HASH_THRESHOLD`).
     pub(crate) excluded_hosts_small: Vec<String>,
     /// Hash set of lowercased excluded hosts (`> EXCLUDE_HASH_THRESHOLD`).
     pub(crate) excluded_hosts_set: Option<HashSetXxHash3_64<String>>,
+    /// Whether any excluded host is configured.
+    pub(crate) has_host_exclusions: bool,
     /// Precomputed flag indicating whether any exclusion is configured.
     pub(crate) has_exclusions: bool,
     /// Precomputed flag indicating whether any canonicalization policy is active.

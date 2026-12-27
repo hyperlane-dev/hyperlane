@@ -65,12 +65,16 @@ pub const METHOD_MASK_MUTATING: u16 =
 /// HTTP method bitmask matching all HTTP methods.
 pub const METHOD_MASK_ALL: u16 = 0x03ff;
 
-/// Internal [`Context`](hyperlane::Context) attribute key passing a pending rejection from `try_handle_sync` to `handle`.
-pub(crate) const ATTR_DECOMPRESSION_PENDING_REJECT: &str = "hyperlane.decompression.pending_reject";
-
 /// Preformatted `Context` attribute map key for [`ATTR_DECOMPRESSION_DECISION`].
 pub(crate) const ATTR_DECOMPRESSION_DECISION_MAP_KEY: &str =
     "External(\"hyperlane.decompression.decision\")";
+
+/// Preformatted `Context` attribute map key for staged synchronous rejection reason.
+pub(crate) const ATTR_DECOMPRESSION_PENDING_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane.decompression.pending_reject\")";
+
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Maximum initial output vector preallocation cap in bytes (`64 KiB`).
 pub(crate) const MAX_PREALLOC_HINT_BYTES: usize = 65_536;

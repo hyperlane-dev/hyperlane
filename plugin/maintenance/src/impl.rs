@@ -186,6 +186,16 @@ impl MaintenancePlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let mut exact_list: Vec<String> = Vec::with_capacity(exempt_small.len());
+        exact_list.extend(exempt_small.iter().cloned());
+        if let Some(ref set) = exempt_set {
+            exact_list.extend(set.iter().cloned());
+        }
+        let (exempt_exact_mask, has_root_exact_exempt): ([u64; 4], bool) =
+            build_prefix_filter_meta(&exact_list);
+        let (exempt_prefix_mask, has_root_prefix_exempt): ([u64; 4], bool) =
+            build_prefix_filter_meta(&exempt_prefixes);
+        let has_exemptions: bool = !exact_list.is_empty() || !exempt_prefixes.is_empty();
         let maintenance_wire: Vec<u8> = build_reject_wire(
             config.get_status(),
             config.get_content_type(),
@@ -205,7 +215,12 @@ impl MaintenancePlugin {
             bypass_tokens,
             exempt_small,
             exempt_set,
+            exempt_exact_mask,
+            has_root_exact_exempt,
             exempt_prefixes,
+            exempt_prefix_mask,
+            has_root_prefix_exempt,
+            has_exemptions,
             maintenance_wire,
             read_only_wire,
         }
@@ -298,21 +313,33 @@ impl MaintenancePlugin {
         let Self {
             exempt_small,
             exempt_set,
+            exempt_exact_mask,
+            has_root_exact_exempt,
             exempt_prefixes,
+            exempt_prefix_mask,
+            has_root_prefix_exempt,
+            has_exemptions,
             ..
         } = self;
-        if let Some(set) = exempt_set {
-            if set.contains(path) {
-                return true;
-            }
-        } else {
-            for exact in exempt_small.iter() {
-                if exact.as_str() == path {
-                    return true;
-                }
-            }
+        if !*has_exemptions {
+            return false;
+        }
+        let pb: &[u8] = path.as_bytes();
+        let b1: u8 = if pb.len() >= 2 { pb[1] } else { 0 };
+        if (*has_root_exact_exempt || (pb.len() >= 2 && mask256_contains(exempt_exact_mask, b1)))
+            && (if let Some(set) = exempt_set {
+                set.contains(path)
+            } else {
+                exempt_small
+                    .iter()
+                    .any(|exact: &String| exact.as_str() == path)
+            })
+        {
+            return true;
         }
         !exempt_prefixes.is_empty()
+            && (*has_root_prefix_exempt
+                || (pb.len() >= 2 && mask256_contains(exempt_prefix_mask, b1)))
             && exempt_prefixes
                 .iter()
                 .any(|prefix: &String| path_matches_prefix(path, prefix))
@@ -338,10 +365,11 @@ impl MaintenancePlugin {
         if bypass_tokens.is_empty() || bypass_header_lower.is_empty() || headers.is_empty() {
             return false;
         }
-        let values: &VecDeque<String> = if headers.capacity() <= 7 {
+        let values: &VecDeque<String> = if headers.len() <= 2 {
+            let blen: usize = bypass_header_lower.len();
             let mut found: Option<&VecDeque<String>> = None;
             for (k, v) in headers.iter() {
-                if k.as_str() == bypass_header_lower.as_str() {
+                if k.len() == blen && k.as_str() == bypass_header_lower.as_str() {
                     found = Some(v);
                     break;
                 }

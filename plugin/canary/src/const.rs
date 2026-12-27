@@ -26,5 +26,8 @@ pub(crate) const VARIANT_STACK_CAP: usize = 64;
 /// ASCII forward-slash byte (`/`).
 pub(crate) const ASCII_SLASH: u8 = b'/';
 
+/// Maximum hash map capacity eligible for linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Domain separator byte written between experiment name and sticky subject when bucketing.
 pub(crate) const BUCKET_HASH_SEP: u8 = 0xffu8;

@@ -471,10 +471,20 @@ impl AuditPlugin {
         let mutations_only: bool = config.get_mutations_only();
         let epoch_instant: Instant = Instant::now();
         let epoch_unix_ms: u64 = current_unix_ms();
+        let (include_first_mask, has_root_include, include_min_len): ([u64; 4], bool, usize) =
+            build_prefix_filter_meta(&include_prefixes);
+        let (exclude_first_mask, has_root_exclude, exclude_min_len): ([u64; 4], bool, usize) =
+            build_prefix_filter_meta(&exclude_prefixes);
         Self {
             mutations_only,
             include_prefixes,
+            include_first_mask,
+            has_root_include,
+            include_min_len,
             exclude_prefixes,
+            exclude_first_mask,
+            has_root_exclude,
+            exclude_min_len,
             capture_headers,
             request_id_header_lower,
             epoch_instant,
@@ -584,7 +594,13 @@ impl AuditPlugin {
         let Self {
             mutations_only,
             include_prefixes,
+            include_first_mask,
+            has_root_include,
+            include_min_len,
             exclude_prefixes,
+            exclude_first_mask,
+            has_root_exclude,
+            exclude_min_len,
             ..
         } = self;
         if *mutations_only && !is_mutating_method(request.get_method()) {
@@ -594,19 +610,27 @@ impl AuditPlugin {
             return true;
         }
         let path: &str = request.get_path();
-        if !exclude_prefixes.is_empty()
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() >= *exclude_min_len
+            && (*has_root_exclude || mask256_contains(exclude_first_mask, pb[1]))
             && exclude_prefixes
                 .iter()
                 .any(|p: &String| path_matches_prefix(path, p))
         {
             return false;
         }
-        if !include_prefixes.is_empty()
-            && !include_prefixes
+        if !include_prefixes.is_empty() {
+            if pb.len() < *include_min_len
+                || (!*has_root_include && !mask256_contains(include_first_mask, pb[1]))
+            {
+                return false;
+            }
+            if !include_prefixes
                 .iter()
                 .any(|p: &String| path_matches_prefix(path, p))
-        {
-            return false;
+            {
+                return false;
+            }
         }
         true
     }
@@ -642,7 +666,7 @@ impl AuditPlugin {
         let mut actor_ref: &str = ANONYMOUS_ACTOR;
         let mut action_ref: &str = EMPTY_STR;
         if attrs_len > 0 {
-            if attrs.capacity() <= 7 {
+            if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
                 for (k, v) in attrs.iter() {
                     if k == ATTR_AUDIT_START_MAP_KEY {
                         if let Some(started) = v.downcast_ref::<Instant>() {
@@ -695,10 +719,11 @@ impl AuditPlugin {
         let req_headers_empty: bool = req_headers.is_empty();
         let request_id_ref: &str = if req_headers_empty || request_id_header_lower.is_empty() {
             EMPTY_STR
-        } else if req_headers.capacity() <= 7 {
+        } else if req_headers.len() <= 3 {
             let mut found: &str = EMPTY_STR;
+            let req_id_len: usize = request_id_header_lower.len();
             for (k, vals) in req_headers.iter() {
-                if k.as_str() == request_id_header_lower.as_str() {
+                if k.len() == req_id_len && k.as_str() == request_id_header_lower.as_str() {
                     if let Some(v) = vals.back() {
                         found = v.as_str();
                     }
@@ -715,10 +740,29 @@ impl AuditPlugin {
         };
         let headers: Vec<(String, String)> = if req_headers_empty || capture_headers.is_empty() {
             Vec::new()
+        } else if req_headers.len() <= 3 {
+            let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers.len());
+            for (name, is_redacted) in capture_headers.iter() {
+                let nlen: usize = name.len();
+                for (k, vals) in req_headers.iter() {
+                    if k.len() == nlen && k.as_str() == name.as_str() {
+                        if let Some(val) = vals.back() {
+                            let out_val: String = if *is_redacted {
+                                REDACTED_VALUE.to_owned()
+                            } else {
+                                val.clone()
+                            };
+                            list.push((name.clone(), out_val));
+                        }
+                        break;
+                    }
+                }
+            }
+            list
         } else {
             let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers.len());
             for (name, is_redacted) in capture_headers.iter() {
-                if let Some(vals) = request.get_headers().get(name.as_str())
+                if let Some(vals) = req_headers.get(name.as_str())
                     && let Some(val) = vals.back()
                 {
                     let out_val: String = if *is_redacted {
@@ -860,7 +904,7 @@ impl AuditPlugin {
     pub(crate) fn put_audit_start(ctx: &mut Context, started: Instant) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if !attrs.is_empty() {
-            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= 7 {
+            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
                 let mut found: Option<&mut ArcAnySendSync> = None;
                 for (k, v) in attrs.iter_mut() {
                     if k == ATTR_AUDIT_START_MAP_KEY {

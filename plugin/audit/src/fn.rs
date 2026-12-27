@@ -588,6 +588,7 @@ pub(crate) fn method_as_str(method: &Method) -> &str {
 /// # Returns
 ///
 /// - `&[u8]` - Borrowed ASCII decimal digit slice.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn format_u64_bytes(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]) -> &[u8] {
     let mut pos: usize = U64_STACK_BUF_LEN;
@@ -705,6 +706,59 @@ pub(crate) fn compute_record_hash_with_suffix(
     hasher.finalize_hex()
 }
 
+/// Marks `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Builds a 256-bit first-byte prefilter mask, root flag, and minimum length over normalized prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path prefixes.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool, usize)` - `(first_byte_mask, has_root_entry, min_len)`.
+pub(crate) fn build_prefix_filter_meta(prefixes: &[String]) -> ([u64; 4], bool, usize) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    let mut min_len: usize = usize::MAX;
+    for prefix in prefixes {
+        let pb: &[u8] = prefix.as_bytes();
+        if pb.len() < min_len {
+            min_len = pb.len();
+        }
+        if pb.len() == 1 {
+            has_root = true;
+        } else {
+            mask256_set(&mut mask, pb[1]);
+        }
+    }
+    (mask, has_root, min_len)
+}
+
 /// Computes the canonical 64-byte ASCII hex SHA-256 digest for audit fields without heap allocation.
 ///
 /// # Arguments
@@ -727,11 +781,83 @@ pub(crate) fn compute_record_hash_bytes(
     let (sequence, timestamp_ms, status_code): (u64, u64, usize) = meta;
     let (method, path): (&str, &str) = req;
     let (actor, action, request_id): (&str, &str, &str) = ctx_fields;
+    let mut seq_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+    let seq_bytes: &[u8] = format_u64_uninit(sequence, &mut seq_buf);
+    let mut ts_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+    let ts_bytes: &[u8] = format_u64_uninit(timestamp_ms, &mut ts_buf);
+    let mut st_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+    let st_bytes: &[u8] = format_u64_uninit(status_code as u64, &mut st_buf);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let total_len: usize = 8
+            + seq_bytes.len()
+            + ts_bytes.len()
+            + prev_hash.len()
+            + method.len()
+            + path.len()
+            + st_bytes.len()
+            + actor.len()
+            + action.len()
+            + request_id.len();
+        if total_len <= AUDIT_FAST_MSG_STACK_CAP {
+            let mut msg_stack: MaybeUninit<[u8; AUDIT_FAST_MSG_STACK_CAP]> = MaybeUninit::uninit();
+            let msg_slice: &[u8] = unsafe {
+                let dst: *mut u8 = msg_stack.as_mut_ptr().cast::<u8>();
+                let mut off: usize = 0;
+                dst.add(off)
+                    .copy_from_nonoverlapping(seq_bytes.as_ptr(), seq_bytes.len());
+                off += seq_bytes.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(ts_bytes.as_ptr(), ts_bytes.len());
+                off += ts_bytes.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(prev_hash.as_ptr(), prev_hash.len());
+                off += prev_hash.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(method.as_ptr(), method.len());
+                off += method.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(path.as_ptr(), path.len());
+                off += path.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(st_bytes.as_ptr(), st_bytes.len());
+                off += st_bytes.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(actor.as_ptr(), actor.len());
+                off += actor.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(action.as_ptr(), action.len());
+                off += action.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(request_id.as_ptr(), request_id.len());
+                from_raw_parts(dst.cast_const(), total_len)
+            };
+            return sha256_oneshot_aarch64_or_sw(msg_slice, has_aarch64_sha2());
+        }
+    }
     let mut hasher: AuditSha256 = AuditSha256::new();
-    let mut num_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-    hasher.update(format_u64_bytes(sequence, &mut num_buf));
+    hasher.update(seq_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
-    hasher.update(format_u64_bytes(timestamp_ms, &mut num_buf));
+    hasher.update(ts_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
     hasher.update(prev_hash);
     hasher.update_byte(AUDIT_FIELD_SEP);
@@ -739,7 +865,7 @@ pub(crate) fn compute_record_hash_bytes(
     hasher.update_byte(AUDIT_FIELD_SEP);
     hasher.update(path.as_bytes());
     hasher.update_byte(AUDIT_FIELD_SEP);
-    hasher.update(format_u64_bytes(status_code as u64, &mut num_buf));
+    hasher.update(st_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
     hasher.update(actor.as_bytes());
     hasher.update_byte(AUDIT_FIELD_SEP);
