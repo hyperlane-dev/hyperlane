@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-clear-site-data"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path W3C Clear-Site-Data header middleware plugin for Hyperlane with typed directive bitflags, precompiled frozen header tables, exact and segment-bounded longest-prefix path rules with HTTP method bitmasks, optional query/header triggers, 2xx/3xx success and W3C HTTPS secure-context guards, dynamic Context imperative triggers, 16-byte SIMD directive validation, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "security", "clear-site-data", "w3c", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

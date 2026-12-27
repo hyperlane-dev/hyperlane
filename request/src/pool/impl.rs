@@ -181,6 +181,7 @@ impl<T> H1PoolStripe<T> {
         Self {
             entries: Vec::new(),
             total: 0,
+            recycled: None,
         }
     }
 
@@ -191,7 +192,12 @@ impl<T> H1PoolStripe<T> {
     /// - `Instant` - Current timestamp.
     /// - `Duration` - Idle expiration TTL.
     pub(crate) fn evict_expired(&mut self, now: Instant, ttl: Duration) {
-        let Self { entries, total } = self;
+        let Self {
+            entries,
+            total,
+            recycled,
+        } = self;
+        *recycled = None;
         let mut remaining: usize = 0;
         entries.retain_mut(|(_, queue): &mut (PoolKey, VecDeque<PooledConn<T>>)| {
             queue.retain(|item: &PooledConn<T>| {
@@ -268,7 +274,7 @@ impl<T> StripedH1Pool<T> {
             }
         }
         if stripe.entries[pos].1.is_empty() {
-            let _: H1StripeEntry<T> = stripe.entries.swap_remove(pos);
+            stripe.recycled = Some(stripe.entries.swap_remove(pos));
         }
         if stripe.total == 0 {
             non_empty_mask.fetch_and(!(1u64 << stripe_idx), Ordering::Release);
@@ -394,7 +400,11 @@ impl<T> StripedH1Pool<T> {
                 return;
             }
         }
-        let H1PoolStripe { entries, total } = &mut *stripe;
+        let H1PoolStripe {
+            entries,
+            total,
+            recycled,
+        } = &mut *stripe;
         let queue_idx: usize = if let Some(pos) =
             entries.iter().position(|(k, _): &H1StripeEntry<T>| {
                 pool_key_matches(
@@ -408,6 +418,20 @@ impl<T> StripedH1Pool<T> {
                 )
             }) {
             pos
+        } else if let Some(mut bucket) = recycled.take()
+            && pool_key_matches(
+                &bucket.0,
+                lookup.is_https,
+                lookup.host,
+                lookup.port,
+                lookup.proxy,
+                lookup.root_fp,
+                lookup.sync_timeout_ms,
+            )
+        {
+            bucket.1.clear();
+            entries.push(bucket);
+            entries.len() - 1
         } else {
             let key: PoolKey = make_pool_key(
                 lookup.is_https,

@@ -1231,12 +1231,6 @@ impl HttpRequest {
             configured_buf.min(SYNC_READ_SCRATCH_CAP)
         };
         let timeout_ms: u64 = self.get_config().get_timeout();
-        let deadline: Option<Instant> = if timeout_ms > 0 {
-            Some(Instant::now() + Duration::from_millis(timeout_ms))
-        } else {
-            None
-        };
-        let mut timeout_adjusted: bool = false;
         if read_buf.len() < read_chunk {
             read_buf.resize(read_chunk.max(SYNC_READ_SCRATCH_CAP), 0);
         }
@@ -1309,6 +1303,12 @@ impl HttpRequest {
                 head = Some(parsed_head);
             }
         }
+        let deadline: Option<Instant> = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        let mut timeout_adjusted: bool = false;
         let mut filled: usize = first_n;
         let chunked_prefed: bool = pre_chunked.is_some();
         let mut chunked: ChunkedDecoder = pre_chunked.unwrap_or_else(ChunkedDecoder::new);

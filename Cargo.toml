@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.42.0"
+version = "24.44.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -60,6 +60,7 @@ members = [
     "plugin/canary",
     "plugin/chaos",
     "plugin/circuit_breaker",
+    "plugin/clear_site_data",
     "plugin/client_hints",
     "plugin/compression",
     "plugin/concurrency",
@@ -132,13 +133,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.42.0" }
-http-type = { path = "type", version = "24.42.0" }
-hyperlane-core = { path = "core", version = "24.42.0" }
-http-request = { path = "request", version = "24.42.0" }
-http-compress = { path = "compress", version = "24.42.0" }
-http-constant = { path = "constant", version = "24.42.0" }
-hyperlane-macros = { path = "macros", version = "24.42.0" }
+hyperlane = { path = ".", version = "24.44.0" }
+http-type = { path = "type", version = "24.44.0" }
+hyperlane-core = { path = "core", version = "24.44.0" }
+http-request = { path = "request", version = "24.44.0" }
+http-compress = { path = "compress", version = "24.44.0" }
+http-constant = { path = "constant", version = "24.44.0" }
+hyperlane-macros = { path = "macros", version = "24.44.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"
@@ -174,9 +175,6 @@ socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1.54.2", features = ["full"] }
 serde = { version = "1.0.230", features = ["derive"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
-flate2 = { version = "1.1.11", default-features = false, features = [
-    "zlib-rs",
-] }
 notify = { version = "9.0.0", default-features = false, features = [
     "macos_fsevent",
 ] }
@@ -196,6 +194,10 @@ rustls = { version = "0.23.48", default-features = false, features = [
 quinn-proto = { version = "0.11.19", default-features = false, features = [
     "log",
     "rustls-ring",
+] }
+flate2 = { version = "1.1.11", default-features = false, features = [
+    "zlib-rs",
+    "runtime_detection",
 ] }
 quinn = { version = "0.11.12", default-features = false, features = [
     "log",

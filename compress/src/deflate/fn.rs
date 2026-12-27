@@ -72,6 +72,7 @@ pub(crate) fn decompress_with_state(
 ) -> Option<usize> {
     decompressor.reset(keep_header_mode);
     let limit: usize = max_total_len.saturating_add(1);
+    let mut flush: FlushDecompress = FlushDecompress::Finish;
     loop {
         let max_room: usize = limit - out.len();
         if out.capacity() == out.len() {
@@ -85,9 +86,7 @@ pub(crate) fn decompress_with_state(
         let input: &[u8] = &data[consumed..];
         let before_in: u64 = decompressor.total_in();
         let before_out: u64 = decompressor.total_out();
-        let status: Status = decompressor
-            .decompress_vec(input, out, FlushDecompress::None)
-            .ok()?;
+        let status: Status = decompressor.decompress_vec(input, out, flush).ok()?;
         if out.len() > max_total_len {
             return None;
         }
@@ -99,6 +98,7 @@ pub(crate) fn decompress_with_state(
         if out.len() < out.capacity() && progress == 0 {
             return None;
         }
+        flush = FlushDecompress::None;
     }
 }
 

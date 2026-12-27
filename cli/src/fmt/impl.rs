@@ -84,7 +84,7 @@ impl HyperlaneFormatter {
         root: &Path,
         check: bool,
     ) -> io::Result<(usize, Vec<String>)> {
-        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(FMT_WORKER_READ_BUF_CAP);
         let mut scratch: String = String::new();
         let mut changed: Vec<String> = Vec::new();
         let mut scanned: usize = 0;
@@ -96,6 +96,7 @@ impl HyperlaneFormatter {
         } else if root.is_dir() {
             let mut work_dirs: Vec<PathBuf> = Vec::new();
             let mut level1_dirs: Vec<PathBuf> = Vec::new();
+            let mut level2_dirs: Vec<PathBuf> = Vec::new();
             Self::split_dir_entries(
                 root,
                 check,
@@ -113,8 +114,27 @@ impl HyperlaneFormatter {
                     &mut scratch,
                     &mut scanned,
                     &mut changed,
-                    &mut work_dirs,
+                    &mut level2_dirs,
                 )?;
+            }
+            for dir in level2_dirs {
+                let should_flatten: bool = dir
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name: &str| FMT_FLATTEN_SUBDIRS.contains(&name));
+                if should_flatten {
+                    Self::split_dir_entries(
+                        &dir,
+                        check,
+                        &mut raw_buf,
+                        &mut scratch,
+                        &mut scanned,
+                        &mut changed,
+                        &mut work_dirs,
+                    )?;
+                } else {
+                    work_dirs.push(dir);
+                }
             }
             let workers: usize = if work_dirs.len() >= FMT_PARALLEL_MIN_DIRS {
                 available_parallelism()
@@ -289,7 +309,7 @@ impl HyperlaneFormatter {
     ) -> io::Result<(usize, Vec<String>)> {
         let mut changed: Vec<String> = Vec::new();
         let mut scanned: usize = 0;
-        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(FMT_WORKER_READ_BUF_CAP);
         let mut scratch: String = String::new();
         let mut dir_buf: PathBuf = PathBuf::with_capacity(256);
         let total: usize = dirs.len();
@@ -350,11 +370,11 @@ impl HyperlaneFormatter {
                 .map_err(|err: Utf8Error| io::Error::new(ErrorKind::InvalidData, err))?
         };
         if check {
-            if source_needs_hyperlane_attr_format(source, scratch) {
+            if source_needs_hyperlane_attr_format_from(source, hit_pos, scratch) {
                 changed.push(file_path.display().to_string());
             }
         } else if let Some((formatted, _)) =
-            try_format_hyperlane_attributes_with_scratch(source, scratch)
+            try_format_hyperlane_attributes_from(source, hit_pos, scratch)
         {
             changed.push(file_path.display().to_string());
             fs::write(file_path, formatted)?;

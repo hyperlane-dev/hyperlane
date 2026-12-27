@@ -256,6 +256,12 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         &mut scratch
     ));
     assert!(try_format_hyperlane_attributes_with_scratch(trailing_cr_only, &mut scratch).is_none());
+    let long_gap_after_hash: &str = "#[derive(Clone)]\npub fn long_clean_body_padding_0123456789abcdef_0123456789abcdef() {}\n#[methods( get , post )]\npub fn after_gap() {}\n";
+    assert!(source_needs_hyperlane_attr_format_from(
+        long_gap_after_hash,
+        0,
+        &mut scratch
+    ));
 
     let parallel_dir: PathBuf = temp_dir().join("hyperlane_cli_parallel_fmt_test");
     let _: Result<(), io::Error> = fs::remove_dir_all(&parallel_dir);
@@ -307,6 +313,9 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         fs::create_dir_all(&skipped).unwrap();
         fs::write(skipped.join("gen.rs"), "#[methods( get , post )]\n").unwrap();
     }
+    let flat_leaf: PathBuf = deep_dir.join("crate_flat").join("src").join("sub_mod");
+    fs::create_dir_all(&flat_leaf).unwrap();
+    fs::write(flat_leaf.join("lib.rs"), "pub fn flat_mod() {}\n").unwrap();
     let linked_target: PathBuf = temp_dir().join("hyperlane_cli_deep_symlink_target");
     let _: Result<(), io::Error> = fs::remove_dir_all(&linked_target);
     fs::create_dir_all(&linked_target).unwrap();

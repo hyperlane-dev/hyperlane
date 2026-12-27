@@ -104,6 +104,16 @@ impl ChunkedDecoder {
             if &body_bytes[data_end..next] != HTTP_BR_BYTES {
                 return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
             }
+            if decoded.is_empty()
+                && next + CHUNKED_ZERO_END.len() <= total_len
+                && &body_bytes[next..next + CHUNKED_ZERO_END.len()] == CHUNKED_ZERO_END
+            {
+                *decoded = body_bytes[data_start..data_end].to_vec();
+                let end: usize = next + CHUNKED_ZERO_END.len();
+                *cursor = end;
+                *wire_end = Some(end);
+                return Ok(true);
+            }
             if decoded.is_empty() {
                 decoded.reserve(total_len.saturating_sub(*cursor));
             }
