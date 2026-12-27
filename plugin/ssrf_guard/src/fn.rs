@@ -533,12 +533,58 @@ pub(crate) fn classify_ipv6(
     None
 }
 
+/// Computes the 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - String byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn length_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
+}
+
+/// Records `byte` into a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit bitset.
+/// - `u8` - Byte value to mark.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    let idx: usize = usize::from(byte);
+    mask[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+/// Checks whether `byte` is present in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit bitset.
+/// - `u8` - Byte value to test.
+///
+/// # Returns
+///
+/// - `bool` - `true` when bit is set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    let idx: usize = usize::from(byte);
+    (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
 /// Checks whether lowercase `host` matches any exact host or leading-dot wildcard suffix list.
 ///
 /// # Arguments
 ///
 /// - `&str` - Lowercase normalized hostname (without trailing dot).
 /// - `&[Box<str>]` - Exact lowercase hostnames.
+/// - `u64` - 64-bit length prefilter mask for `exact_hosts`.
 /// - `&[Box<str>]` - Leading-dot lowercase suffixes (e.g., `".example.com"`).
 ///
 /// # Returns
@@ -549,11 +595,14 @@ pub(crate) fn classify_ipv6(
 pub(crate) fn matches_host_lists(
     host: &str,
     exact_hosts: &[Box<str>],
+    exact_len_mask: u64,
     suffix_hosts: &[Box<str>],
 ) -> bool {
-    for h in exact_hosts.iter() {
-        if h.as_ref() == host {
-            return true;
+    if (exact_len_mask & length_mask_bit(host.len())) != 0 {
+        for h in exact_hosts.iter() {
+            if h.as_ref() == host {
+                return true;
+            }
         }
     }
     for suf in suffix_hosts.iter() {
@@ -603,6 +652,7 @@ pub(crate) fn evaluate_normalized_host(
         if matches_host_lists(
             bare_v6,
             &policy.blocked_exact_hosts,
+            policy.blocked_exact_len_mask,
             &policy.blocked_suffix_hosts,
         ) {
             return Some(SsrfGuardThreat::BlockedHost);
@@ -611,6 +661,7 @@ pub(crate) fn evaluate_normalized_host(
             && !matches_host_lists(
                 bare_v6,
                 &policy.allowed_exact_hosts,
+                policy.allowed_exact_len_mask,
                 &policy.allowed_suffix_hosts,
             )
         {
@@ -622,7 +673,12 @@ pub(crate) fn evaluate_normalized_host(
     if host.is_empty() {
         return Some(SsrfGuardThreat::MalformedUrl);
     }
-    if policy.block_cloud_metadata && CLOUD_METADATA_HOSTS.contains(&host) {
+    let hb: &[u8] = host.as_bytes();
+    if policy.block_cloud_metadata
+        && (hb[0] == b'm' || hb[0] == b'i')
+        && (13..=25).contains(&hb.len())
+        && CLOUD_METADATA_HOSTS.contains(&host)
+    {
         return Some(SsrfGuardThreat::CloudMetadataHost);
     }
     if host == HOST_LOCALHOST || host.ends_with(SUFFIX_LOCALHOST) {
@@ -647,6 +703,7 @@ pub(crate) fn evaluate_normalized_host(
     if matches_host_lists(
         host,
         &policy.blocked_exact_hosts,
+        policy.blocked_exact_len_mask,
         &policy.blocked_suffix_hosts,
     ) {
         return Some(SsrfGuardThreat::BlockedHost);
@@ -655,6 +712,7 @@ pub(crate) fn evaluate_normalized_host(
         && !matches_host_lists(
             host,
             &policy.allowed_exact_hosts,
+            policy.allowed_exact_len_mask,
             &policy.allowed_suffix_hosts,
         )
     {
@@ -898,21 +956,40 @@ pub(crate) fn compile_policy(
         compile_host_patterns(policy.get_allowed_hosts())?;
     let (blocked_exact_hosts, blocked_suffix_hosts): CompiledHostPatterns =
         compile_host_patterns(policy.get_blocked_hosts())?;
+    let mut allowed_exact_len_mask: u64 = 0;
+    for h in allowed_exact_hosts.iter() {
+        allowed_exact_len_mask |= length_mask_bit(h.len());
+    }
+    let mut blocked_exact_len_mask: u64 = 0;
+    for h in blocked_exact_hosts.iter() {
+        blocked_exact_len_mask |= length_mask_bit(h.len());
+    }
     let mut query_params: Vec<Box<str>> = Vec::with_capacity(policy.get_query_params().len());
+    let mut query_param_first_mask: [u64; 4] = [0u64; 4];
+    let mut query_param_len_mask: u64 = 0;
     for raw_param in policy.get_query_params() {
         let trimmed: &str = raw_param.trim();
         if trimmed.is_empty() || has_unsafe_url_bytes_simd(trimmed.as_bytes()) {
             return Err(SsrfGuardError::InvalidParamName(raw_param.clone()));
         }
+        let tb: &[u8] = trimmed.as_bytes();
+        mask256_set(&mut query_param_first_mask, tb[0]);
+        query_param_len_mask |= length_mask_bit(tb.len());
         query_params.push(Box::from(trimmed));
     }
     let mut header_names: Vec<Box<str>> = Vec::with_capacity(policy.get_header_names().len());
+    let mut header_name_first_mask: [u64; 4] = [0u64; 4];
+    let mut header_name_len_mask: u64 = 0;
     for raw_header in policy.get_header_names() {
         let trimmed: &str = raw_header.trim();
         if trimmed.is_empty() || has_unsafe_url_bytes_simd(trimmed.as_bytes()) {
             return Err(SsrfGuardError::InvalidHeaderName(raw_header.clone()));
         }
-        header_names.push(trimmed.to_ascii_lowercase().into_boxed_str());
+        let lowered: String = trimmed.to_ascii_lowercase();
+        let lb: &[u8] = lowered.as_bytes();
+        mask256_set(&mut header_name_first_mask, lb[0]);
+        header_name_len_mask |= length_mask_bit(lb.len());
+        header_names.push(lowered.into_boxed_str());
     }
     let reject_status: SsrfGuardRejectStatus = policy.get_reject_status();
     let emit_guard_header: bool = policy.get_emit_guard_header();
@@ -953,11 +1030,17 @@ pub(crate) fn compile_policy(
         max_url_length,
         allowed_ports: policy.get_allowed_ports().clone().into_boxed_slice(),
         allowed_exact_hosts,
+        allowed_exact_len_mask,
         allowed_suffix_hosts,
         blocked_exact_hosts,
+        blocked_exact_len_mask,
         blocked_suffix_hosts,
         query_params: query_params.into_boxed_slice(),
+        query_param_first_mask,
+        query_param_len_mask,
         header_names: header_names.into_boxed_slice(),
+        header_name_first_mask,
+        header_name_len_mask,
         emit_guard_header,
         wire_reject_full,
         wire_reject_head,
@@ -1000,6 +1083,13 @@ pub(crate) fn inspect_request_targets(
     if !querys.is_empty() && !policy.query_params.is_empty() {
         if querys.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
             for (k, vals) in querys.iter() {
+                let kb: &[u8] = k.as_bytes();
+                if kb.is_empty()
+                    || (policy.query_param_len_mask & length_mask_bit(kb.len())) == 0
+                    || !mask256_contains(&policy.query_param_first_mask, kb[0])
+                {
+                    continue;
+                }
                 let mut matched: bool = false;
                 for p in policy.query_params.iter() {
                     if p.as_ref() == k.as_str() {
@@ -1041,6 +1131,13 @@ pub(crate) fn inspect_request_targets(
     if !headers.is_empty() && !policy.header_names.is_empty() {
         if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
             for (k, vals) in headers.iter() {
+                let kb: &[u8] = k.as_bytes();
+                if kb.is_empty()
+                    || (policy.header_name_len_mask & length_mask_bit(kb.len())) == 0
+                    || !mask256_contains(&policy.header_name_first_mask, kb[0])
+                {
+                    continue;
+                }
                 let mut matched: bool = false;
                 for h in policy.header_names.iter() {
                     if h.as_ref() == k.as_str() {
@@ -1157,6 +1254,40 @@ pub(crate) fn find_context_attr_ref<'a>(
     attrs.get(map_key)
 }
 
+/// Inserts or updates a [`Context`] attribute slot from a shared handle, skipping atomic refcount traffic when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `&ArcAnySendSync` - Shared attribute payload handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_reusing_slot_ref(
+    ctx: &mut Context,
+    map_key: &str,
+    value: &ArcAnySendSync,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing_slot {
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
+    }
+}
+
 /// Inserts or updates a [`Context`] attribute slot while reusing the existing key on keep-alive connections.
 ///
 /// # Arguments
@@ -1238,7 +1369,17 @@ pub(crate) fn write_response_header(
     value: &str,
     skip_if_present: bool,
 ) -> bool {
-    if let Some(existing) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = existing_opt {
         if skip_if_present && !existing.is_empty() {
             return false;
         }

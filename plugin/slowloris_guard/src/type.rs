@@ -20,3 +20,13 @@ pub(crate) type CompiledTrustedCidrs = (Box<[Ipv4Cidr]>, Box<[Ipv6Cidr]>);
 
 /// Result of acquiring a per-IP concurrency slot `(acquired, violation, active_count, strikes, banned)`.
 pub(crate) type SlotAcquireResult = (bool, SlowlorisViolation, u32, u32, bool);
+
+/// Single-pass extracted request header metrics and optional proxy headers.
+pub(crate) type CombinedHeaderScan<'a> = (
+    usize,
+    usize,
+    Option<u64>,
+    Option<&'a VecDeque<String>>,
+    Option<&'a VecDeque<String>>,
+    Option<&'a VecDeque<String>>,
+);

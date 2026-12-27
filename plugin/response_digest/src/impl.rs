@@ -254,11 +254,14 @@ impl Debug for ResponseDigestEngine {
     /// - `fmt::Result` - Formatting result.
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let Self { inner } = self;
+        let exact_count: usize = usize::from(inner.exact_root_rule.is_some())
+            + inner.exact_rules_small.len()
+            + inner.exact_rules.as_ref().map_or(0, HashMapXxHash3_64::len);
         formatter
             .debug_struct(DEBUG_ENGINE_NAME)
             .field(DEBUG_FIELD_ENABLED, &inner.enabled)
             .field(DEBUG_FIELD_EMIT_RULE_HEADER, &inner.emit_rule_header)
-            .field(DEBUG_FIELD_EXACT_RULES, &inner.exact_rules.len())
+            .field(DEBUG_FIELD_EXACT_RULES, &exact_count)
             .field(DEBUG_FIELD_PREFIX_RULES, &inner.prefix_rules.len())
             .finish()
     }
@@ -277,12 +280,36 @@ impl ResponseDigestEngine {
     /// - `Result<Self, ResponseDigestError>` - Compiled engine or validation error.
     pub fn compile(config: &ResponseDigestConfig) -> Result<Self, ResponseDigestError> {
         let default_policy: CompiledDigestPolicy = compile_policy(config.get_default_policy())?;
-        let mut excluded_paths: HashSet<Box<str>> =
-            HashSet::with_capacity(config.get_excluded_paths().len());
+        let mut excluded_root_exact: bool = false;
+        let mut excluded_exact_mask: PrefixMask256 = PrefixMask256::default();
+        let mut excluded_exact_len_mask: u64 = 0;
+        let mut excluded_exact_vec: Vec<Box<str>> =
+            Vec::with_capacity(config.get_excluded_paths().len());
         for raw in config.get_excluded_paths() {
             let norm: String = normalize_path_pattern(raw)?;
-            let _: bool = excluded_paths.insert(norm.into_boxed_str());
+            if norm == ROOT_PATH {
+                excluded_root_exact = true;
+            } else {
+                let nb: &[u8] = norm.as_bytes();
+                excluded_exact_mask.insert(nb[1]);
+                excluded_exact_len_mask |= length_mask_bit(nb.len());
+                let boxed: Box<str> = norm.into_boxed_str();
+                if !excluded_exact_vec.contains(&boxed) {
+                    excluded_exact_vec.push(boxed);
+                }
+            }
         }
+        let (excluded_exact_small, excluded_exact_set): ExactPathPartition =
+            if excluded_exact_vec.len() <= EXACT_SMALL_LIMIT {
+                (excluded_exact_vec.into_boxed_slice(), None)
+            } else {
+                let mut set: HashSetXxHash3_64<Box<str>> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for item in excluded_exact_vec {
+                    let _: bool = set.insert(item);
+                }
+                (Box::from([]), Some(set))
+            };
         let mut excluded_prefixes_vec: Vec<Arc<str>> =
             Vec::with_capacity(config.get_excluded_prefixes().len());
         let mut excluded_prefix_mask: PrefixMask256 = PrefixMask256::default();
@@ -297,7 +324,15 @@ impl ResponseDigestEngine {
             excluded_prefixes_vec.push(Arc::from(norm));
         }
         excluded_prefixes_vec.sort_by_key(|p: &Arc<str>| Reverse(p.len()));
-        let mut exact_rules: HashMap<Box<str>, CompiledExactRule> = HashMap::new();
+        let has_exclusions: bool = excluded_root_exact
+            || !excluded_exact_small.is_empty()
+            || excluded_exact_set.is_some()
+            || !excluded_prefixes_vec.is_empty();
+        let mut exact_root_rule: Option<CompiledExactRule> = None;
+        let mut exact_rule_mask: PrefixMask256 = PrefixMask256::default();
+        let mut exact_rule_len_mask: u64 = 0;
+        let mut exact_rules_map: HashMapXxHash3_64<Box<str>, CompiledExactRule> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prefix_rules_vec: Vec<CompiledPrefixRule> = Vec::new();
         let mut rule_prefix_mask: PrefixMask256 = PrefixMask256::default();
         let mut has_root_prefix_rule: bool = false;
@@ -307,13 +342,23 @@ impl ResponseDigestEngine {
             let compiled_policy: CompiledDigestPolicy = compile_policy(rule.get_policy())?;
             match rule.get_match_kind() {
                 ResponseDigestPathMatch::Exact => {
-                    let _: Option<CompiledExactRule> = exact_rules.insert(
-                        pattern.into_boxed_str(),
-                        CompiledExactRule {
+                    if pattern == ROOT_PATH {
+                        exact_root_rule = Some(CompiledExactRule {
                             name,
                             policy: compiled_policy,
-                        },
-                    );
+                        });
+                    } else {
+                        let pb: &[u8] = pattern.as_bytes();
+                        exact_rule_mask.insert(pb[1]);
+                        exact_rule_len_mask |= length_mask_bit(pb.len());
+                        let _: Option<CompiledExactRule> = exact_rules_map.insert(
+                            pattern.into_boxed_str(),
+                            CompiledExactRule {
+                                name,
+                                policy: compiled_policy,
+                            },
+                        );
+                    }
                 }
                 ResponseDigestPathMatch::Prefix => {
                     if pattern == ROOT_PATH {
@@ -329,15 +374,32 @@ impl ResponseDigestEngine {
                 }
             }
         }
+        let (exact_rules_small, exact_rules): ExactRulePartition = if exact_rules_map.len()
+            <= EXACT_SMALL_LIMIT
+        {
+            let small: Vec<(Box<str>, CompiledExactRule)> = exact_rules_map.into_iter().collect();
+            (small.into_boxed_slice(), None)
+        } else {
+            (Box::from([]), Some(exact_rules_map))
+        };
         prefix_rules_vec.sort_by_key(|rule: &CompiledPrefixRule| Reverse(rule.prefix.len()));
         let inner: ResponseDigestEngineInner = ResponseDigestEngineInner {
             enabled: config.get_enabled(),
             emit_rule_header: config.get_emit_rule_header(),
             default_policy,
-            excluded_paths,
+            has_exclusions,
+            excluded_root_exact,
+            excluded_exact_mask,
+            excluded_exact_len_mask,
+            excluded_exact_small,
+            excluded_exact_set,
             excluded_prefixes: excluded_prefixes_vec.into_boxed_slice(),
             excluded_prefix_mask,
             excluded_root_prefix,
+            exact_root_rule,
+            exact_rule_mask,
+            exact_rule_len_mask,
+            exact_rules_small,
             exact_rules,
             prefix_rules: prefix_rules_vec.into_boxed_slice(),
             rule_prefix_mask,
@@ -362,8 +424,31 @@ impl ResponseDigestEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn is_path_excluded(&self, path: &str) -> bool {
         let Self { inner } = self;
-        if !inner.excluded_paths.is_empty() && inner.excluded_paths.contains(path) {
-            return true;
+        if !inner.has_exclusions {
+            return false;
+        }
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        if len <= 1 {
+            if inner.excluded_root_exact || inner.excluded_root_prefix {
+                return true;
+            }
+            return false;
+        }
+        if (inner.excluded_exact_len_mask & length_mask_bit(len)) != 0
+            && inner.excluded_exact_mask.contains(bytes[1])
+        {
+            if let Some(ref set) = inner.excluded_exact_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else {
+                for candidate in inner.excluded_exact_small.iter() {
+                    if candidate.as_ref() == path {
+                        return true;
+                    }
+                }
+            }
         }
         if inner.excluded_prefixes.is_empty() {
             return false;
@@ -371,8 +456,7 @@ impl ResponseDigestEngine {
         if inner.excluded_root_prefix {
             return true;
         }
-        let bytes: &[u8] = path.as_bytes();
-        if bytes.len() < 2 || !inner.excluded_prefix_mask.contains(bytes[1]) {
+        if !inner.excluded_prefix_mask.contains(bytes[1]) {
             return false;
         }
         inner
@@ -394,15 +478,30 @@ impl ResponseDigestEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn resolve_policy(&self, path: &str) -> ResolvedPolicy<'_> {
         let Self { inner } = self;
-        if !inner.exact_rules.is_empty()
-            && let Some(exact) = inner.exact_rules.get(path)
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        if len <= 1 {
+            if let Some(ref exact) = inner.exact_root_rule {
+                return (exact.name.as_ref(), &exact.policy, true);
+            }
+        } else if (inner.exact_rule_len_mask & length_mask_bit(len)) != 0
+            && inner.exact_rule_mask.contains(bytes[1])
         {
-            return (exact.name.as_ref(), &exact.policy, true);
+            if let Some(ref map) = inner.exact_rules {
+                if let Some(exact) = map.get(path) {
+                    return (exact.name.as_ref(), &exact.policy, true);
+                }
+            } else {
+                for (pat, exact) in inner.exact_rules_small.iter() {
+                    if pat.as_ref() == path {
+                        return (exact.name.as_ref(), &exact.policy, true);
+                    }
+                }
+            }
         }
         if !inner.prefix_rules.is_empty() {
-            let bytes: &[u8] = path.as_bytes();
             let can_match: bool = inner.has_root_prefix_rule
-                || (bytes.len() >= 2 && inner.rule_prefix_mask.contains(bytes[1]));
+                || (len >= 2 && inner.rule_prefix_mask.contains(bytes[1]));
             if can_match {
                 for rule in inner.prefix_rules.iter() {
                     if path_matches_prefix(path, rule.prefix.as_ref()) {
@@ -429,21 +528,39 @@ impl ResponseDigestEngine {
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
-            let mut summary: ResponseDigestSummary = ResponseDigestSummary::default();
-            summary.set_rule_name(RULE_LABEL_BYPASSED.to_owned());
-            summary.set_bypassed(true);
-            summary.set_skip_reason(ResponseDigestSkipReason::Disabled);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, RULE_LABEL_BYPASSED);
+                summary.want_repr = WantDigestPreference::default();
+                summary.want_content = WantDigestPreference::default();
+                summary.bypassed = true;
+                summary.matched_rule = false;
+                summary.monitor_only = false;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = 0;
+                summary.skip_reason = ResponseDigestSkipReason::Disabled;
+            });
             return Status::Continue;
         }
         let path: &str = normalize_request_path(ctx.get_request().get_path().as_str());
         if self.is_path_excluded(path) {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
-            let mut summary: ResponseDigestSummary = ResponseDigestSummary::default();
-            summary.set_rule_name(RULE_LABEL_BYPASSED.to_owned());
-            summary.set_bypassed(true);
-            summary.set_skip_reason(ResponseDigestSkipReason::Bypassed);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, RULE_LABEL_BYPASSED);
+                summary.want_repr = WantDigestPreference::default();
+                summary.want_content = WantDigestPreference::default();
+                summary.bypassed = true;
+                summary.matched_rule = false;
+                summary.monitor_only = false;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = 0;
+                summary.skip_reason = ResponseDigestSkipReason::Bypassed;
+            });
             return Status::Continue;
         }
         let (rule_name, policy, matched_rule): ResolvedPolicy<'_> = self.resolve_policy(path);
@@ -452,12 +569,20 @@ impl ResponseDigestEngine {
         }
         if policy.bypass {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
-            let mut summary: ResponseDigestSummary = ResponseDigestSummary::default();
-            summary.set_rule_name(rule_name.to_owned());
-            summary.set_bypassed(true);
-            summary.set_matched_rule(matched_rule);
-            summary.set_skip_reason(ResponseDigestSkipReason::Bypassed);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = WantDigestPreference::default();
+                summary.want_content = WantDigestPreference::default();
+                summary.bypassed = true;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = false;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = 0;
+                summary.skip_reason = ResponseDigestSkipReason::Bypassed;
+            });
             return Status::Continue;
         }
         let ((want_repr, want_content), saw_want): (ParsedWantPair, bool) =
@@ -475,13 +600,21 @@ impl ResponseDigestEngine {
         if saw_want {
             stripe.want_headers_parsed.fetch_add(1, Ordering::Relaxed);
         }
-        let mut summary: ResponseDigestSummary = ResponseDigestSummary::default();
-        summary.set_rule_name(rule_name.to_owned());
-        summary.set_want_repr(want_repr);
-        summary.set_want_content(want_content);
-        summary.set_matched_rule(matched_rule);
-        summary.set_monitor_only(policy.monitor_only);
-        set_summary_attr_reusing_slot(ctx, summary);
+        let monitor_only: bool = policy.monitor_only;
+        with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+            assign_str_reusing(&mut summary.rule_name, rule_name);
+            summary.want_repr = want_repr;
+            summary.want_content = want_content;
+            summary.bypassed = false;
+            summary.matched_rule = matched_rule;
+            summary.monitor_only = monitor_only;
+            summary.repr_digest_emitted = false;
+            summary.content_digest_emitted = false;
+            summary.repr_digest_value = None;
+            summary.content_digest_value = None;
+            summary.body_bytes = 0;
+            summary.skip_reason = ResponseDigestSkipReason::None;
+        });
         Status::Continue
     }
 
@@ -502,29 +635,32 @@ impl ResponseDigestEngine {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         }
-        let existing_summary: Option<ResponseDigestSummary> = read_summary_attr(ctx);
-        if let Some(ref summary) = existing_summary
-            && summary.get_bypassed()
-        {
+        let existing_meta: Option<(bool, WantDigestPreference, WantDigestPreference)> =
+            find_summary_ref(ctx).map(|s: &ResponseDigestSummary| {
+                (s.get_bypassed(), s.get_want_repr(), s.get_want_content())
+            });
+        if let Some((true, _, _)) = existing_meta {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             if inner.emit_rule_header {
                 set_response_header_case_insensitive(
                     ctx.get_mut_response().get_mut_headers(),
                     HEADER_X_RESPONSE_DIGEST_RULE,
                     RULE_LABEL_BYPASSED,
+                    true,
                 );
                 stripe.rule_headers_written.fetch_add(1, Ordering::Relaxed);
             }
             return Status::Continue;
         }
         let path: &str = normalize_request_path(ctx.get_request().get_path().as_str());
-        if existing_summary.is_none() && self.is_path_excluded(path) {
+        if existing_meta.is_none() && self.is_path_excluded(path) {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             if inner.emit_rule_header {
                 set_response_header_case_insensitive(
                     ctx.get_mut_response().get_mut_headers(),
                     HEADER_X_RESPONSE_DIGEST_RULE,
                     RULE_LABEL_BYPASSED,
+                    true,
                 );
                 stripe.rule_headers_written.fetch_add(1, Ordering::Relaxed);
             }
@@ -538,13 +674,14 @@ impl ResponseDigestEngine {
                     ctx.get_mut_response().get_mut_headers(),
                     HEADER_X_RESPONSE_DIGEST_RULE,
                     RULE_LABEL_BYPASSED,
+                    true,
                 );
                 stripe.rule_headers_written.fetch_add(1, Ordering::Relaxed);
             }
             return Status::Continue;
         }
-        let (want_repr, want_content): ParsedWantPair = match existing_summary {
-            Some(ref s) => (s.get_want_repr(), s.get_want_content()),
+        let (want_repr, want_content): ParsedWantPair = match existing_meta {
+            Some((_, wr, wc)) => (wr, wc),
             None => {
                 if policy.honor_want_headers {
                     parse_request_want_headers(ctx.get_request().get_headers()).0
@@ -556,45 +693,101 @@ impl ResponseDigestEngine {
                 }
             }
         };
-        let mut summary: ResponseDigestSummary = ResponseDigestSummary::default();
-        summary.set_rule_name(rule_name.to_owned());
-        summary.set_want_repr(want_repr);
-        summary.set_want_content(want_content);
-        summary.set_matched_rule(matched_rule);
-        summary.set_monitor_only(policy.monitor_only);
         let status_code: usize = ctx.get_response().get_status_code();
         if !policy.status_mask.contains(status_code) {
             stripe
                 .responses_skipped_status
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::StatusNotEligible);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = policy.monitor_only;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = 0;
+                summary.skip_reason = ResponseDigestSkipReason::StatusNotEligible;
+            });
             return Status::Continue;
         }
-        if !is_content_type_eligible(policy, ctx.get_response().get_headers()) {
+        let (ct_ok, has_existing_repr, has_existing_content, has_mixed_case_digest): (
+            bool,
+            bool,
+            bool,
+            bool,
+        ) = {
+            let (raw_ct, has_repr, has_content, has_mixed): ResponseHeaderScan<'_> =
+                inspect_response_headers_single_pass(ctx.get_response().get_headers());
+            (
+                is_content_type_str_eligible(policy, raw_ct),
+                has_repr,
+                has_content,
+                has_mixed,
+            )
+        };
+        if !ct_ok {
             stripe
                 .responses_skipped_content_type
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::ContentTypeNotEligible);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = policy.monitor_only;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = 0;
+                summary.skip_reason = ResponseDigestSkipReason::ContentTypeNotEligible;
+            });
             return Status::Continue;
         }
         let body_len: usize = ctx.get_response().get_body().len();
-        summary.set_body_bytes(body_len);
         if body_len < policy.min_body_bytes {
             stripe
                 .responses_skipped_body_bounds
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::BodyTooSmall);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = policy.monitor_only;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = body_len;
+                summary.skip_reason = ResponseDigestSkipReason::BodyTooSmall;
+            });
             return Status::Continue;
         }
         if body_len > policy.max_body_bytes {
             stripe
                 .responses_skipped_body_bounds
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::BodyTooLarge);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = policy.monitor_only;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = body_len;
+                summary.skip_reason = ResponseDigestSkipReason::BodyTooLarge;
+            });
             return Status::Continue;
         }
         let repr_algs_raw: AlgDecision =
@@ -605,16 +798,22 @@ impl ResponseDigestEngine {
             stripe
                 .responses_skipped_unnegotiated
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::NoNegotiatedAlgorithm);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = policy.monitor_only;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = body_len;
+                summary.skip_reason = ResponseDigestSkipReason::NoNegotiatedAlgorithm;
+            });
             return Status::Continue;
         }
-        let has_existing_repr: bool =
-            find_response_header_value(ctx.get_response().get_headers(), HEADER_REPR_DIGEST)
-                .is_some();
-        let has_existing_content: bool =
-            find_response_header_value(ctx.get_response().get_headers(), HEADER_CONTENT_DIGEST)
-                .is_some();
         let repr_algs: AlgDecision = if !policy.overwrite_existing && has_existing_repr {
             (false, false)
         } else {
@@ -629,8 +828,20 @@ impl ResponseDigestEngine {
             stripe
                 .responses_skipped_existing
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::ExistingHeaderPreserved);
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = policy.monitor_only;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                summary.repr_digest_value = None;
+                summary.content_digest_value = None;
+                summary.body_bytes = body_len;
+                summary.skip_reason = ResponseDigestSkipReason::ExistingHeaderPreserved;
+            });
             return Status::Continue;
         }
         let need_sha256: bool = repr_algs.0 || content_algs.0;
@@ -666,7 +877,9 @@ impl ResponseDigestEngine {
             None
         };
         let mut content_buf: DigestHeaderStack = [MaybeUninit::uninit(); DIGEST_HEADER_STACK_CAP];
-        let content_val: Option<&str> = if content_algs.0 || content_algs.1 {
+        let content_val: Option<&str> = if content_algs == repr_algs {
+            repr_val
+        } else if content_algs.0 || content_algs.1 {
             Some(format_digest_header_into(
                 if content_algs.0 { sha256_b64 } else { None },
                 if content_algs.1 { sha512_b64 } else { None },
@@ -675,50 +888,85 @@ impl ResponseDigestEngine {
         } else {
             None
         };
-        if let Some(val) = repr_val {
-            summary.set_repr_digest_value(Some(val.to_owned()));
-        }
-        if let Some(val) = content_val {
-            summary.set_content_digest_value(Some(val.to_owned()));
-        }
         if policy.monitor_only {
             stripe
                 .responses_monitor_only
                 .fetch_add(1, Ordering::Relaxed);
-            summary.set_skip_reason(ResponseDigestSkipReason::MonitorOnly);
             if inner.emit_rule_header {
                 set_response_header_case_insensitive(
                     ctx.get_mut_response().get_mut_headers(),
                     HEADER_X_RESPONSE_DIGEST_RULE,
                     RULE_LABEL_MONITOR_ONLY,
+                    true,
                 );
                 stripe.rule_headers_written.fetch_add(1, Ordering::Relaxed);
             }
-            set_summary_attr_reusing_slot(ctx, summary);
+            with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+                assign_str_reusing(&mut summary.rule_name, rule_name);
+                summary.want_repr = want_repr;
+                summary.want_content = want_content;
+                summary.bypassed = false;
+                summary.matched_rule = matched_rule;
+                summary.monitor_only = true;
+                summary.repr_digest_emitted = false;
+                summary.content_digest_emitted = false;
+                assign_opt_str_reusing(&mut summary.repr_digest_value, repr_val);
+                assign_opt_str_reusing(&mut summary.content_digest_value, content_val);
+                summary.body_bytes = body_len;
+                summary.skip_reason = ResponseDigestSkipReason::MonitorOnly;
+            });
             return Status::Continue;
         }
         let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-        if let Some(val) = repr_val {
-            set_response_header_case_insensitive(resp_headers, HEADER_REPR_DIGEST, val);
-            summary.set_repr_digest_emitted(true);
+        let repr_emitted: bool = if let Some(val) = repr_val {
+            set_response_header_case_insensitive(
+                resp_headers,
+                HEADER_REPR_DIGEST,
+                val,
+                has_mixed_case_digest,
+            );
             stripe.repr_digests_emitted.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(val) = content_val {
-            set_response_header_case_insensitive(resp_headers, HEADER_CONTENT_DIGEST, val);
-            summary.set_content_digest_emitted(true);
+            true
+        } else {
+            false
+        };
+        let content_emitted: bool = if let Some(val) = content_val {
+            set_response_header_case_insensitive(
+                resp_headers,
+                HEADER_CONTENT_DIGEST,
+                val,
+                has_mixed_case_digest,
+            );
             stripe
                 .content_digests_emitted
                 .fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        } else {
+            false
+        };
         if inner.emit_rule_header {
             set_response_header_case_insensitive(
                 resp_headers,
                 HEADER_X_RESPONSE_DIGEST_RULE,
                 rule_name,
+                true,
             );
             stripe.rule_headers_written.fetch_add(1, Ordering::Relaxed);
         }
-        set_summary_attr_reusing_slot(ctx, summary);
+        with_summary_slot_mut(ctx, |summary: &mut ResponseDigestSummary| {
+            assign_str_reusing(&mut summary.rule_name, rule_name);
+            summary.want_repr = want_repr;
+            summary.want_content = want_content;
+            summary.bypassed = false;
+            summary.matched_rule = matched_rule;
+            summary.monitor_only = false;
+            summary.repr_digest_emitted = repr_emitted;
+            summary.content_digest_emitted = content_emitted;
+            assign_opt_str_reusing(&mut summary.repr_digest_value, repr_val);
+            assign_opt_str_reusing(&mut summary.content_digest_value, content_val);
+            summary.body_bytes = body_len;
+            summary.skip_reason = ResponseDigestSkipReason::None;
+        });
         Status::Continue
     }
 

@@ -46,15 +46,18 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
-    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,
+    string::Drain,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread_local,
 };
+
+#[cfg(test)]
+use std::ptr::copy_nonoverlapping;
 
 use {
     hyperlane::{

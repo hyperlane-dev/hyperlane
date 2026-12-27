@@ -1286,4 +1286,159 @@ fn reporting_api_w15_simd_prefilter_and_large_map_edges() {
     let mut ctx_loop_miss: Context =
         make_request_ctx(HttpVersion::Http1_1, Method::Get, "/apx/item", &[], b"");
     non_root_eng.apply_response(&mut ctx_loop_miss);
+
+    let mut req_len_miss: Request = Request::default();
+    let mut d: VecDeque<String> = VecDeque::new();
+    d.push_back("http".to_owned());
+    let _: Option<VecDeque<String>> = req_len_miss
+        .get_mut_headers()
+        .insert("x-9-chars".to_owned(), d.clone());
+    let _: Option<VecDeque<String>> = req_len_miss
+        .get_mut_headers()
+        .insert("x-12-char-xx".to_owned(), d.clone());
+    let _: Option<VecDeque<String>> = req_len_miss
+        .get_mut_headers()
+        .insert("x-15-char-xxxxx".to_owned(), d.clone());
+    let _: Option<VecDeque<String>> = req_len_miss
+        .get_mut_headers()
+        .insert("x-17-char-xxxxxxx".to_owned(), d.clone());
+    let _: Option<VecDeque<String>> = req_len_miss
+        .get_mut_headers()
+        .insert(HEADER_FORWARDED.to_owned(), d.clone());
+    let _: Option<VecDeque<String>> = req_len_miss
+        .get_mut_headers()
+        .insert(HEADER_FRONT_END_HTTPS.to_owned(), d);
+    assert!(!is_https_request(&req_len_miss, true));
+
+    let short_pref_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_ingest_path("/_rep")
+            .with_endpoint(ReportingEndpoint::new(
+                "default",
+                concat!("https:", "/", "/reports.example.com/ingest"),
+            ))
+            .with_nel(NelConfig::new("default", 3600))
+            .with_path_rule(ReportingPathRule::new("/a").with_nel(NelConfig::disabled())),
+    )
+    .unwrap();
+    let mut ctx_ing_miss: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Post, "/_rex", &[], b"");
+    assert_eq!(
+        short_pref_eng.evaluate_request_sync(&mut ctx_ing_miss),
+        Some(Status::Continue)
+    );
+    let mut ctx_hdrs: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/z", &[], b"");
+    ctx_hdrs
+        .get_mut_response()
+        .set_header("x-19-char-header-xx", "1");
+    ctx_hdrs.get_mut_response().set_header("x-3", "1");
+    let _: Option<VecDeque<String>> = ctx_hdrs
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_REPORTING_ENDPOINTS.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = ctx_hdrs
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_NEL.to_owned(), VecDeque::new());
+    short_pref_eng.apply_response(&mut ctx_hdrs);
+    short_pref_eng.apply_response(&mut ctx_hdrs);
+    ctx_hdrs
+        .get_mut_response()
+        .set_header(HEADER_REPORTING_ENDPOINTS, "old");
+    ctx_hdrs.get_mut_response().set_header(HEADER_NEL, "old");
+    short_pref_eng.apply_response(&mut ctx_hdrs);
+
+    let skip_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(true)
+            .with_endpoint(ReportingEndpoint::new(
+                "default",
+                concat!("https:", "/", "/reports.example.com/ingest"),
+            ))
+            .with_nel(NelConfig::new("default", 3600)),
+    )
+    .unwrap();
+    skip_eng.apply_response(&mut ctx_hdrs);
+    for i in 0..24 {
+        ctx_hdrs
+            .get_mut_response()
+            .set_header(format!("x-bulk-{i}"), "1");
+    }
+    skip_eng.apply_response(&mut ctx_hdrs);
+    short_pref_eng.apply_response(&mut ctx_hdrs);
+    let _: bool =
+        set_response_header_in_place(ctx_hdrs.get_mut_response(), "x-small-only", "v", true);
+    let mut small_resp: Response = Response::default();
+    small_resp.set_header("x-k", "1");
+    assert!(!set_response_header_in_place(
+        &mut small_resp,
+        "x-k",
+        "2",
+        true
+    ));
+    assert!(set_response_header_in_place(
+        &mut small_resp,
+        "x-k",
+        "2",
+        false
+    ));
+
+    let nel_only_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_nel(NelConfig::disabled()),
+    )
+    .unwrap();
+    let mut ctx_nel_only: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/z", &[], b"");
+    ctx_nel_only.get_mut_response().set_header("x-a", "1");
+    nel_only_eng.apply_response(&mut ctx_nel_only);
+    for i in 0..24 {
+        ctx_nel_only
+            .get_mut_response()
+            .set_header(format!("x-b-{i}"), "1");
+    }
+    nel_only_eng.apply_response(&mut ctx_nel_only);
+
+    let ep_only_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_endpoint(ReportingEndpoint::new(
+                "default",
+                concat!("https:", "/", "/reports.example.com/ingest"),
+            )),
+    )
+    .unwrap();
+    let mut ctx_ep_only: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/z", &[], b"");
+    ctx_ep_only.get_mut_response().set_header("x-a", "1");
+    ep_only_eng.apply_response(&mut ctx_ep_only);
+    for i in 0..24 {
+        ctx_ep_only
+            .get_mut_response()
+            .set_header(format!("x-b-{i}"), "1");
+    }
+    ep_only_eng.apply_response(&mut ctx_ep_only);
+
+    let mut req_empty_https: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_empty_https
+        .get_mut_headers()
+        .insert(HEADER_FORWARDED.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = req_empty_https
+        .get_mut_headers()
+        .insert(HEADER_FRONT_END_HTTPS.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = req_empty_https
+        .get_mut_headers()
+        .insert(HEADER_X_URL_SCHEME.to_owned(), VecDeque::new());
+    assert!(!is_https_request(&req_empty_https, true));
+
+    let mut ctx_nel_19: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/z", &[], b"");
+    ctx_nel_19
+        .get_mut_response()
+        .set_header("x-19-char-header-xx", "1");
+    nel_only_eng.apply_response(&mut ctx_nel_19);
 }

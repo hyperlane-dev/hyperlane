@@ -605,7 +605,6 @@ impl ReportingApiEngine {
                 b.prefix.len().cmp(&a.prefix.len())
             },
         );
-        let mut path_rule_mask: [u64; 4] = [0u64; 4];
         let mut path_rule_min_len: usize = usize::MAX;
         let mut path_rule_has_root: bool = false;
         for rule in &compiled_rules {
@@ -614,10 +613,16 @@ impl ReportingApiEngine {
                 path_rule_has_root = true;
                 continue;
             }
-            let b: usize = usize::from(bytes[1]);
-            path_rule_mask[b >> 6] |= 1u64 << (b & 63);
             if bytes.len() < path_rule_min_len {
                 path_rule_min_len = bytes.len();
+            }
+        }
+        let mut path_rule_mask: [u64; 4] = [0u64; 4];
+        for rule in &compiled_rules {
+            let bytes: &[u8] = rule.prefix.as_bytes();
+            if bytes.len() > 1 {
+                let b: usize = prefix_filter_bit(bytes, path_rule_min_len);
+                path_rule_mask[b >> 6] |= 1u64 << (b & 63);
             }
         }
         let telemetry: Box<[ReportingApiTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
@@ -719,7 +724,7 @@ impl ReportingApiEngine {
             if bytes.len() < inner.path_rule_min_len {
                 return &inner.default_policy;
             }
-            let b: usize = usize::from(bytes[1]);
+            let b: usize = prefix_filter_bit(bytes, inner.path_rule_min_len);
             if (inner.path_rule_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
                 return &inner.default_policy;
             }
@@ -747,7 +752,8 @@ impl ReportingApiEngine {
         let stripe: &ReportingApiTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         let ingest_path: &str = inner.ingest_path.as_deref()?;
-        if request.get_path() != ingest_path {
+        let req_path: &str = request.get_path();
+        if req_path.len() != ingest_path.len() || req_path != ingest_path {
             return None;
         }
         Some(self.process_ingest_request(request, stripe))
@@ -784,6 +790,8 @@ impl ReportingApiEngine {
     /// # Returns
     ///
     /// - `IngestResponseKind` - HTTP response classification to emit.
+    #[cold]
+    #[inline(never)]
     fn process_ingest_request(
         &self,
         request: &Request,
@@ -913,10 +921,11 @@ impl ReportingApiEngine {
     #[inline]
     pub fn apply_response(&self, ctx: &mut Context) {
         let Self { inner } = self;
-        let stripe: &ReportingApiTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         if inner.only_on_https && !is_https_request(ctx.get_request(), inner.trust_forwarded_proto)
         {
-            stripe.skipped_insecure.fetch_add(1, Ordering::Relaxed);
+            inner.telemetry[current_telemetry_stripe()]
+                .skipped_insecure
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         let policy: &CompiledReportingPolicy = self.resolve_policy(ctx.get_request().get_path());
@@ -928,6 +937,7 @@ impl ReportingApiEngine {
         if resp.get_headers().is_empty() {
             let mut batch: [(&str, &str); 2] = [("", ""); 2];
             let mut batch_len: usize = 0;
+            let stripe: &ReportingApiTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
             if let Some(endpoints_hdr) = policy.endpoints_header.as_deref() {
                 batch[batch_len] = (HEADER_REPORTING_ENDPOINTS, endpoints_hdr);
                 batch_len += 1;
@@ -943,20 +953,20 @@ impl ReportingApiEngine {
             }
             return;
         }
-        if let Some(endpoints_hdr) = policy.endpoints_header.as_deref()
-            && set_response_header_in_place(
-                resp,
-                HEADER_REPORTING_ENDPOINTS,
-                endpoints_hdr,
-                skip_if_present,
-            )
-        {
-            stripe.endpoints_injected.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(nel_hdr) = policy.nel_header.as_deref()
-            && set_response_header_in_place(resp, HEADER_NEL, nel_hdr, skip_if_present)
-        {
-            stripe.nel_injected.fetch_add(1, Ordering::Relaxed);
+        let (ep_written, nel_written): (bool, bool) = upsert_reporting_headers_in_place(
+            resp,
+            policy.endpoints_header.as_deref(),
+            policy.nel_header.as_deref(),
+            skip_if_present,
+        );
+        if ep_written || nel_written {
+            let stripe: &ReportingApiTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
+            if ep_written {
+                stripe.endpoints_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if nel_written {
+                stripe.nel_injected.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 

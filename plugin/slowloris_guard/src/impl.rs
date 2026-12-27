@@ -600,8 +600,22 @@ impl SlowlorisGuardEngine {
                 prefix_norm.push(norm);
             }
         }
-        let (excluded_first_mask, has_root_excluded): PathMaskAndRoot =
-            build_excluded_mask(&exact_norm, &prefix_norm);
+        let (excluded_exact_mask, has_root_excluded_exact): PathMaskAndRoot =
+            build_path_mask(&exact_norm);
+        let mut excluded_exact_len_mask: u64 = 0;
+        for item in &exact_norm {
+            if item.len() > 1 {
+                excluded_exact_len_mask |= length_mask_bit(item.len());
+            }
+        }
+        let (excluded_prefix_mask, has_root_excluded_prefix): PathMaskAndRoot =
+            build_path_mask(&prefix_norm);
+        let mut excluded_prefix_min_len: usize = usize::MAX;
+        for item in &prefix_norm {
+            if item.len() > 1 && item.len() < excluded_prefix_min_len {
+                excluded_prefix_min_len = item.len();
+            }
+        }
         let has_exclusions: bool = !exact_norm.is_empty() || !prefix_norm.is_empty();
         let (excluded_small, excluded_set): CompiledExactExclusions =
             compile_exact_exclusions(exact_norm);
@@ -657,8 +671,12 @@ impl SlowlorisGuardEngine {
                 trusted_v4,
                 trusted_v6,
                 has_exclusions,
-                has_root_excluded,
-                excluded_first_mask,
+                has_root_excluded_exact,
+                has_root_excluded_prefix,
+                excluded_exact_len_mask,
+                excluded_exact_mask,
+                excluded_prefix_mask,
+                excluded_prefix_min_len,
                 excluded_small,
                 excluded_set,
                 excluded_prefixes,
@@ -693,15 +711,16 @@ impl SlowlorisGuardEngine {
     /// # Returns
     ///
     /// - `u64` - Monotonic milliseconds since engine initialization.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn now_ms(&self) -> u64 {
         let Self { inner } = self;
-        (inner
-            .origin
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX - 1)) as u64)
-            + 1
+        let elapsed: Duration = inner.origin.elapsed();
+        elapsed
+            .as_secs()
+            .saturating_mul(MS_PER_SEC)
+            .saturating_add(u64::from(elapsed.subsec_millis()))
+            .saturating_add(1)
     }
 
     /// Resolves the canonical client IP from `peer_ip` and trusted forwarding headers (`XFF`, `Forwarded`, `X-Real-IP`).
@@ -764,19 +783,37 @@ impl SlowlorisGuardEngine {
             return false;
         }
         let path: &str = normalize_request_path(raw_path);
-        if !excluded_mask_may_match(path, &inner.excluded_first_mask, inner.has_root_excluded) {
-            return false;
+        let pb: &[u8] = path.as_bytes();
+        let len: usize = pb.len();
+        if len <= 1 {
+            return inner.has_root_excluded_exact || inner.has_root_excluded_prefix;
         }
-        if let Some(ref set) = inner.excluded_set {
-            if set.contains(path) {
-                return true;
-            }
-        } else {
-            for exact in inner.excluded_small.iter() {
-                if exact.as_ref() == path {
+        let b1: u8 = pb[1];
+        let word_idx: usize = (b1 >> 6) as usize;
+        let bit: u64 = 1u64 << (b1 & 63);
+        if (inner.excluded_exact_len_mask & length_mask_bit(len)) != 0
+            && (inner.excluded_exact_mask[word_idx] & bit) != 0
+        {
+            if let Some(ref set) = inner.excluded_set {
+                if set.contains(path) {
                     return true;
                 }
+            } else {
+                for exact in inner.excluded_small.iter() {
+                    if exact.as_ref() == path {
+                        return true;
+                    }
+                }
             }
+        }
+        if inner.excluded_prefixes.is_empty() {
+            return false;
+        }
+        if !inner.has_root_excluded_prefix
+            && (len < inner.excluded_prefix_min_len
+                || (inner.excluded_prefix_mask[word_idx] & bit) == 0)
+        {
+            return false;
         }
         for prefix in inner.excluded_prefixes.iter() {
             if path_matches_prefix(path, prefix.as_ref()) {
@@ -805,10 +842,17 @@ impl SlowlorisGuardEngine {
     ) -> Option<usize> {
         let Self { inner } = self;
         let shard: &SlowlorisShard = &inner.shards[shard_idx];
+        let start: usize = ((ip_key >> 7) as usize) & SHARD_SLOT_MASK;
+        if shard.slots[start].key.load(Ordering::Relaxed) == ip_key {
+            return Some(start);
+        }
         let mut empty_idx: Option<usize> = None;
         let mut evict_idx: Option<usize> = None;
         let mut evict_ts: u64 = u64::MAX;
-        for (idx, slot) in shard.slots.iter().enumerate() {
+        let mut step: usize = 0;
+        while step < SHARD_SLOT_COUNT {
+            let idx: usize = (start + step) & SHARD_SLOT_MASK;
+            let slot: &SlowlorisIpSlot = &shard.slots[idx];
             let k: u64 = slot.key.load(Ordering::Acquire);
             if k == ip_key {
                 return Some(idx);
@@ -817,17 +861,18 @@ impl SlowlorisGuardEngine {
                 if empty_idx.is_none() {
                     empty_idx = Some(idx);
                 }
-                continue;
-            }
-            let active: u32 = slot.in_flight.load(Ordering::Acquire);
-            let ban_until: u64 = slot.ban_until_ms.load(Ordering::Acquire);
-            if active == 0 && ban_until <= now_ms {
-                let seen: u64 = slot.last_seen_ms.load(Ordering::Relaxed);
-                if seen < evict_ts {
-                    evict_ts = seen;
-                    evict_idx = Some(idx);
+            } else if empty_idx.is_none() {
+                let active: u32 = slot.in_flight.load(Ordering::Acquire);
+                let ban_until: u64 = slot.ban_until_ms.load(Ordering::Acquire);
+                if active == 0 && ban_until <= now_ms {
+                    let seen: u64 = slot.last_seen_ms.load(Ordering::Relaxed);
+                    if seen < evict_ts {
+                        evict_ts = seen;
+                        evict_idx = Some(idx);
+                    }
                 }
             }
+            step += 1;
         }
         let candidate: usize = empty_idx.or(evict_idx)?;
         let slot: &SlowlorisIpSlot = &shard.slots[candidate];
@@ -923,7 +968,7 @@ impl SlowlorisGuardEngine {
         enforce_ban: bool,
     ) -> SlotAcquireResult {
         let Self { inner } = self;
-        let ban_until: u64 = slot.ban_until_ms.load(Ordering::Acquire);
+        let ban_until: u64 = slot.ban_until_ms.load(Ordering::Relaxed);
         if ban_until > now_ms {
             let active: u32 = slot.in_flight.load(Ordering::Relaxed);
             let strikes: u32 = slot.strikes.load(Ordering::Relaxed);
@@ -936,17 +981,19 @@ impl SlowlorisGuardEngine {
             );
         }
         if inner.max_concurrent_per_ip == 0 {
-            slot.last_seen_ms.store(now_ms, Ordering::Release);
+            if slot.last_seen_ms.load(Ordering::Relaxed) != now_ms {
+                slot.last_seen_ms.store(now_ms, Ordering::Relaxed);
+            }
             let active: u32 = slot
                 .in_flight
-                .fetch_add(1, Ordering::AcqRel)
+                .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
             let strikes: u32 = slot.strikes.load(Ordering::Relaxed);
             return (true, SlowlorisViolation::None, active, strikes, false);
         }
-        let prev: u32 = slot.in_flight.fetch_add(1, Ordering::AcqRel);
+        let prev: u32 = slot.in_flight.fetch_add(1, Ordering::Relaxed);
         if prev >= inner.max_concurrent_per_ip {
-            let _: u32 = slot.in_flight.fetch_sub(1, Ordering::AcqRel);
+            let _: u32 = slot.in_flight.fetch_sub(1, Ordering::Release);
             let (strikes, banned): (u32, bool) = self.record_slot_strike(slot, now_ms, enforce_ban);
             return (
                 false,
@@ -956,7 +1003,9 @@ impl SlowlorisGuardEngine {
                 banned,
             );
         }
-        slot.last_seen_ms.store(now_ms, Ordering::Release);
+        if slot.last_seen_ms.load(Ordering::Relaxed) != now_ms {
+            slot.last_seen_ms.store(now_ms, Ordering::Relaxed);
+        }
         let strikes: u32 = slot.strikes.load(Ordering::Relaxed);
         (true, SlowlorisViolation::None, prev + 1, strikes, false)
     }
@@ -971,33 +1020,38 @@ impl SlowlorisGuardEngine {
     pub(crate) fn release_slot(&self, shard_idx: usize, slot_idx: usize, ip_key: u64) {
         let Self { inner } = self;
         let slot: &SlowlorisIpSlot = &inner.shards[shard_idx].slots[slot_idx];
-        if slot.key.load(Ordering::Acquire) != ip_key {
+        if slot.key.load(Ordering::Relaxed) != ip_key {
             return;
         }
-        let prev: u32 = slot.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let prev: u32 = slot.in_flight.fetch_sub(1, Ordering::Release);
         if prev == 0 {
-            let _: u32 = slot.in_flight.fetch_add(1, Ordering::AcqRel);
+            let _: u32 = slot.in_flight.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Evaluates header budgets, incomplete Slow-POST anomalies, and optional body upload throughput.
+    /// Evaluates header budgets, incomplete Slow-POST anomalies, and optional body upload throughput from pre-scanned header counts.
     ///
     /// # Arguments
     ///
-    /// - `&Request` - Incoming HTTP request.
-    /// - `u64` - Elapsed upload duration in milliseconds (`0` when evaluated immediately at ingress).
+    /// - `usize` - Header field count.
+    /// - `usize` - Cumulative header byte size.
+    /// - `Option<u64>` - Parsed `Content-Length` if present.
+    /// - `u64` - Actual request body length in bytes.
+    /// - `u64` - Elapsed upload duration in milliseconds (`0` at normal ingress).
     ///
     /// # Returns
     ///
     /// - `(SlowlorisViolation, u64)` - `(detected_violation, declared_content_length)`.
-    pub(crate) fn inspect_request_payload(
+    #[inline]
+    pub(crate) fn classify_payload_violation(
         &self,
-        req: &Request,
+        header_count: usize,
+        total_header_bytes: usize,
+        content_length_opt: Option<u64>,
+        body_len: u64,
         elapsed_upload_ms: u64,
     ) -> (SlowlorisViolation, u64) {
         let Self { inner } = self;
-        let (header_count, total_header_bytes, content_length_opt): (usize, usize, Option<u64>) =
-            inspect_request_headers(req.get_headers());
         let declared_cl: u64 = content_length_opt.unwrap_or(0);
         if inner.max_header_count > 0 && header_count > inner.max_header_count {
             return (SlowlorisViolation::HeaderCountExceeded, declared_cl);
@@ -1005,7 +1059,6 @@ impl SlowlorisGuardEngine {
         if inner.max_total_header_bytes > 0 && total_header_bytes > inner.max_total_header_bytes {
             return (SlowlorisViolation::HeaderBytesExceeded, declared_cl);
         }
-        let body_len: u64 = req.get_body().len() as u64;
         if declared_cl > 0 {
             if inner.max_content_length_without_body > 0
                 && declared_cl > inner.max_content_length_without_body
@@ -1064,7 +1117,7 @@ impl SlowlorisGuardEngine {
         let stripe: &SlowlorisTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         if self.is_path_excluded(ctx.get_request().get_path().as_str()) {
             let _: u64 = stripe.requests_exempt.fetch_add(1, Ordering::Relaxed);
-            write_summary_reusing_slot(
+            write_summary_and_slot_reusing(
                 ctx,
                 SlowlorisGuardSummary {
                     action: SlowlorisAction::Exempt,
@@ -1073,9 +1126,6 @@ impl SlowlorisGuardEngine {
                     strikes_for_ip: 0,
                     in_flight_tracked: false,
                 },
-            );
-            write_guard_slot(
-                ctx,
                 SlowlorisGuardSlot {
                     reject_kind: StagedRejectKind::None,
                     permit_held: false,
@@ -1090,12 +1140,54 @@ impl SlowlorisGuardEngine {
             return Some(Status::Continue);
         }
         let now_ms: u64 = self.now_ms();
-        let client_ip: IpAddr = self.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
+        let canonical_peer: Option<IpAddr> = peer_ip.map(canonicalize_ip);
+        let peer_is_trusted: bool = inner.has_trusted_proxies
+            && canonical_peer.is_some_and(|ip: IpAddr| {
+                ip_in_trusted_cidrs(ip, &inner.trusted_v4, &inner.trusted_v6)
+            });
+        let (client_ip, payload_violation, declared_cl): (IpAddr, SlowlorisViolation, u64) = {
+            let req: &Request = ctx.get_request();
+            let (hdr_count, hdr_bytes, cl_opt, xff_opt, fwd_opt, real_opt): CombinedHeaderScan<'_> =
+                inspect_headers_and_proxy_single_pass(req.get_headers(), peer_is_trusted);
+            let resolved_ip: IpAddr = match canonical_peer {
+                None => FALLBACK_UNSPECIFIED_IP,
+                Some(cpeer) if !peer_is_trusted => cpeer,
+                Some(cpeer) => {
+                    if let Some(xff_vals) = xff_opt
+                        && let Some(ip) =
+                            peel_xff_right_to_left(xff_vals, &inner.trusted_v4, &inner.trusted_v6)
+                    {
+                        ip
+                    } else if let Some(fwd_vals) = fwd_opt
+                        && let Some(ip) = peel_forwarded_right_to_left(
+                            fwd_vals,
+                            &inner.trusted_v4,
+                            &inner.trusted_v6,
+                        )
+                    {
+                        ip
+                    } else if let Some(real_vals) = real_opt
+                        && let Some(last) = real_vals.back()
+                        && let Some(ip) = parse_forwarded_ip_bytes(last.as_bytes())
+                    {
+                        ip
+                    } else {
+                        cpeer
+                    }
+                }
+            };
+            let (viol, dcl): (SlowlorisViolation, u64) = self.classify_payload_violation(
+                hdr_count,
+                hdr_bytes,
+                cl_opt,
+                req.get_body().len() as u64,
+                elapsed_upload_ms,
+            );
+            (resolved_ip, viol, dcl)
+        };
         let ip_key: u64 = hash_ip_key(client_ip);
         let shard_idx: usize = ((ip_key >> 1) as usize) & IP_SHARD_MASK;
         let slot_opt: Option<usize> = self.find_or_claim_slot(shard_idx, ip_key, now_ms);
-        let (payload_violation, declared_cl): (SlowlorisViolation, u64) =
-            self.inspect_request_payload(ctx.get_request(), elapsed_upload_ms);
         if payload_violation != SlowlorisViolation::None {
             if payload_violation == SlowlorisViolation::HeaderCountExceeded
                 || payload_violation == SlowlorisViolation::HeaderBytesExceeded
@@ -1118,7 +1210,7 @@ impl SlowlorisGuardEngine {
             }
             if inner.monitor_only {
                 let _: u64 = stripe.requests_monitored.fetch_add(1, Ordering::Relaxed);
-                write_summary_reusing_slot(
+                write_summary_and_slot_reusing(
                     ctx,
                     SlowlorisGuardSummary {
                         action: SlowlorisAction::Monitored,
@@ -1127,9 +1219,6 @@ impl SlowlorisGuardEngine {
                         strikes_for_ip: strikes,
                         in_flight_tracked: false,
                     },
-                );
-                write_guard_slot(
-                    ctx,
                     SlowlorisGuardSlot {
                         reject_kind: StagedRejectKind::None,
                         permit_held: false,
@@ -1144,7 +1233,7 @@ impl SlowlorisGuardEngine {
                 return Some(Status::Continue);
             }
             let _: u64 = stripe.rejected_timeout_408.fetch_add(1, Ordering::Relaxed);
-            write_summary_reusing_slot(
+            write_summary_and_slot_reusing(
                 ctx,
                 SlowlorisGuardSummary {
                     action: SlowlorisAction::RejectedTimeout,
@@ -1153,9 +1242,6 @@ impl SlowlorisGuardEngine {
                     strikes_for_ip: strikes,
                     in_flight_tracked: false,
                 },
-            );
-            write_guard_slot(
-                ctx,
                 SlowlorisGuardSlot {
                     reject_kind: StagedRejectKind::Timeout408,
                     permit_held: false,
@@ -1192,7 +1278,7 @@ impl SlowlorisGuardEngine {
         if !acquired {
             if inner.monitor_only {
                 let _: u64 = stripe.requests_monitored.fetch_add(1, Ordering::Relaxed);
-                write_summary_reusing_slot(
+                write_summary_and_slot_reusing(
                     ctx,
                     SlowlorisGuardSummary {
                         action: SlowlorisAction::Monitored,
@@ -1201,9 +1287,6 @@ impl SlowlorisGuardEngine {
                         strikes_for_ip: strikes,
                         in_flight_tracked: false,
                     },
-                );
-                write_guard_slot(
-                    ctx,
                     SlowlorisGuardSlot {
                         reject_kind: StagedRejectKind::None,
                         permit_held: false,
@@ -1218,7 +1301,7 @@ impl SlowlorisGuardEngine {
                 return Some(Status::Continue);
             }
             let _: u64 = stripe.rejected_rate_429.fetch_add(1, Ordering::Relaxed);
-            write_summary_reusing_slot(
+            write_summary_and_slot_reusing(
                 ctx,
                 SlowlorisGuardSummary {
                     action: SlowlorisAction::RejectedTooManyRequests,
@@ -1227,9 +1310,6 @@ impl SlowlorisGuardEngine {
                     strikes_for_ip: strikes,
                     in_flight_tracked: false,
                 },
-            );
-            write_guard_slot(
-                ctx,
                 SlowlorisGuardSlot {
                     reject_kind: StagedRejectKind::TooManyRequests429,
                     permit_held: false,
@@ -1245,7 +1325,7 @@ impl SlowlorisGuardEngine {
         }
         let _: u64 = stripe.requests_allowed.fetch_add(1, Ordering::Relaxed);
         let _: u64 = stripe.in_flight_entered.fetch_add(1, Ordering::Relaxed);
-        write_summary_reusing_slot(
+        write_summary_and_slot_reusing(
             ctx,
             SlowlorisGuardSummary {
                 action: SlowlorisAction::Allowed,
@@ -1254,9 +1334,6 @@ impl SlowlorisGuardEngine {
                 strikes_for_ip: strikes,
                 in_flight_tracked: true,
             },
-        );
-        write_guard_slot(
-            ctx,
             SlowlorisGuardSlot {
                 reject_kind: StagedRejectKind::None,
                 permit_held: true,

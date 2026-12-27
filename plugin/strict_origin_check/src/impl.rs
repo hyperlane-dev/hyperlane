@@ -326,32 +326,48 @@ impl StrictOriginCheckEngine {
                 wildcard_rules.push(wild);
             }
         }
-        let (trusted_exact_small, trusted_exact_set): (Box<[Box<str>]>, HashSet<Box<str>>) =
+        let (trusted_exact_small, trusted_exact_set): ExactStrPartition =
             if exact_trusted_list.len() <= EXACT_LINEAR_THRESHOLD {
-                (exact_trusted_list.into_boxed_slice(), HashSet::new())
+                (exact_trusted_list.into_boxed_slice(), None)
             } else {
-                let set: HashSet<Box<str>> = exact_trusted_list.into_iter().collect();
-                (Box::new([]), set)
+                let mut set: HashSetXxHash3_64<Box<str>> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for item in exact_trusted_list {
+                    let _: bool = set.insert(item);
+                }
+                (Box::new([]), Some(set))
             };
         let mut excluded_exact_list: Vec<Box<str>> = Vec::new();
+        let mut excluded_root_exact: bool = false;
+        let mut excluded_exact_mask: PrefixMask256 = PrefixMask256::default();
         let mut excluded_exact_len_mask: u64 = 0;
         for raw_path in config.get_excluded_paths() {
             let norm: String = normalize_path_rule(raw_path)?;
-            excluded_exact_len_mask |= length_mask_bit(norm.len());
-            if !excluded_exact_list
-                .iter()
-                .map(Box::as_ref)
-                .any(|item: &str| item == norm.as_str())
-            {
-                excluded_exact_list.push(norm.into_boxed_str());
+            if norm.as_str() == ROOT_PATH {
+                excluded_root_exact = true;
+            } else {
+                let nb: &[u8] = norm.as_bytes();
+                excluded_exact_mask.insert(nb[1]);
+                excluded_exact_len_mask |= length_mask_bit(nb.len());
+                if !excluded_exact_list
+                    .iter()
+                    .map(Box::as_ref)
+                    .any(|item: &str| item == norm.as_str())
+                {
+                    excluded_exact_list.push(norm.into_boxed_str());
+                }
             }
         }
-        let (excluded_exact_small, excluded_exact_set): (Box<[Box<str>]>, HashSet<Box<str>>) =
+        let (excluded_exact_small, excluded_exact_set): ExactStrPartition =
             if excluded_exact_list.len() <= EXACT_LINEAR_THRESHOLD {
-                (excluded_exact_list.into_boxed_slice(), HashSet::new())
+                (excluded_exact_list.into_boxed_slice(), None)
             } else {
-                let set: HashSet<Box<str>> = excluded_exact_list.into_iter().collect();
-                (Box::new([]), set)
+                let mut set: HashSetXxHash3_64<Box<str>> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for item in excluded_exact_list {
+                    let _: bool = set.insert(item);
+                }
+                (Box::new([]), Some(set))
             };
         let mut excluded_prefix_list: Vec<String> = Vec::new();
         let mut excluded_prefix_mask: PrefixMask256 = PrefixMask256::default();
@@ -377,8 +393,9 @@ impl StrictOriginCheckEngine {
             .into_iter()
             .map(String::into_boxed_str)
             .collect();
-        let has_exclusions: bool = !excluded_exact_small.is_empty()
-            || !excluded_exact_set.is_empty()
+        let has_exclusions: bool = excluded_root_exact
+            || !excluded_exact_small.is_empty()
+            || excluded_exact_set.is_some()
             || excluded_root_prefix
             || !excluded_prefix_list.is_empty();
         let inject_vary: bool = config.get_inject_vary();
@@ -415,6 +432,8 @@ impl StrictOriginCheckEngine {
                 trusted_exact_set,
                 trusted_wildcards: wildcard_rules.into_boxed_slice(),
                 has_exclusions,
+                excluded_root_exact,
+                excluded_exact_mask,
                 excluded_exact_len_mask,
                 excluded_exact_small,
                 excluded_exact_set,
@@ -844,14 +863,16 @@ impl StrictOriginCheckEngine {
         if let Some(norm) = normalized
             && (inner.trusted_exact_len_mask & length_mask_bit(norm.len())) != 0
         {
-            if !inner.trusted_exact_small.is_empty() {
+            if let Some(ref set) = inner.trusted_exact_set {
+                if set.contains(norm) {
+                    return true;
+                }
+            } else {
                 for entry in inner.trusted_exact_small.iter() {
                     if entry.as_ref() == norm {
                         return true;
                     }
                 }
-            } else if inner.trusted_exact_set.contains(norm) {
-                return true;
             }
         }
         let (scheme, host, port): ParsedOriginParts<'_> = candidate;
@@ -888,24 +909,33 @@ impl StrictOriginCheckEngine {
             return true;
         }
         let normalized: &str = normalize_request_path(raw_path);
-        if (inner.excluded_exact_len_mask & length_mask_bit(normalized.len())) != 0 {
-            if !inner.excluded_exact_small.is_empty() {
+        let nb: &[u8] = normalized.as_bytes();
+        let len: usize = nb.len();
+        if len <= 1 {
+            return inner.excluded_root_exact;
+        }
+        let first_after_slash: u8 = nb[1];
+        if (inner.excluded_exact_len_mask & length_mask_bit(len)) != 0
+            && inner.excluded_exact_mask.contains(first_after_slash)
+        {
+            if let Some(ref set) = inner.excluded_exact_set {
+                if set.contains(normalized) {
+                    return true;
+                }
+            } else {
                 for entry in inner.excluded_exact_small.iter() {
                     if entry.as_ref() == normalized {
                         return true;
                     }
                 }
-            } else if inner.excluded_exact_set.contains(normalized) {
-                return true;
             }
         }
-        if !inner.excluded_prefixes.is_empty() && normalized.len() > 1 {
-            let first_after_slash: u8 = normalized.as_bytes()[1];
-            if inner.excluded_prefix_mask.contains(first_after_slash) {
-                for prefix in inner.excluded_prefixes.iter() {
-                    if path_matches_segment_prefix(normalized, prefix.as_ref()) {
-                        return true;
-                    }
+        if !inner.excluded_prefixes.is_empty()
+            && inner.excluded_prefix_mask.contains(first_after_slash)
+        {
+            for prefix in inner.excluded_prefixes.iter() {
+                if path_matches_segment_prefix(normalized, prefix.as_ref()) {
+                    return true;
                 }
             }
         }
@@ -932,9 +962,7 @@ impl StrictOriginCheckEngine {
             stripe.allowed_disabled.fetch_add(1, Ordering::Relaxed);
             return Some(Status::Continue);
         }
-        if let Some(existing) = read_summary_attr(ctx)
-            && existing.get_bypassed()
-        {
+        if find_summary_ref(ctx).is_some_and(StrictOriginCheckSummary::get_bypassed) {
             return Some(Status::Continue);
         }
         let summary: StrictOriginCheckSummary = self.evaluate(ctx.get_request());
@@ -1032,24 +1060,18 @@ impl StrictOriginCheckEngine {
             vary_changed = true;
             stripe.vary_injected.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(mut summary) = read_summary_attr(ctx) {
-            if inner.emit_action_header {
-                let label: &'static str = summary
-                    .get_decision()
-                    .action_label(summary.get_monitor_only());
-                set_response_header_case_insensitive(
-                    ctx.get_mut_response().get_mut_headers(),
-                    RESP_HDR_ACTION_LOWER,
-                    label,
-                );
-                stripe
-                    .action_headers_written
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            if vary_changed {
-                let _: &mut StrictOriginCheckSummary = summary.set_vary_injected(true);
-                set_summary_attr_reusing_slot(ctx, summary);
-            }
+        if let Some((decision, monitor_only)) = inspect_and_mark_vary_in_place(ctx, vary_changed)
+            && inner.emit_action_header
+        {
+            let label: &'static str = decision.action_label(monitor_only);
+            set_response_header_case_insensitive(
+                ctx.get_mut_response().get_mut_headers(),
+                RESP_HDR_ACTION_LOWER,
+                label,
+            );
+            stripe
+                .action_headers_written
+                .fetch_add(1, Ordering::Relaxed);
         }
         Status::Continue
     }

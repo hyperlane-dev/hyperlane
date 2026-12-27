@@ -96,7 +96,7 @@ pub(crate) const ATTR_REJECT_MAP_KEY: &str = "External(\"strict_origin_check_rej
 pub(crate) const HEADER_LINEAR_SCAN_LIMIT: usize = 16;
 
 /// Linear scan threshold over `Context` attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Maximum exact trusted origins or excluded paths kept in a flat linear slice.
 pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 16;
@@ -184,9 +184,6 @@ pub(crate) const VARY_WILDCARD: &str = "*";
 
 /// Comma-space separator for `Vary` header merging.
 pub(crate) const COMMA_SPACE: &str = ", ";
-
-/// Ordered `Vary` tokens merged when `inject_vary` is enabled.
-pub(crate) const VARY_TOKENS: [&str; 2] = [HEADER_ORIGIN, HEADER_SEC_FETCH_SITE];
 
 /// HTTP/1.1 wire response version prefix.
 pub(crate) const WIRE_HTTP_1_1_PREFIX: &str = "HTTP/1.1 ";

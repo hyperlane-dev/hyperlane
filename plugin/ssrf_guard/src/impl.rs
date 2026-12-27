@@ -676,6 +676,10 @@ impl SsrfGuardEngineInner {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn is_excluded_path(&self, norm_path: &str) -> bool {
         let Self {
+            has_exclusions,
+            has_root_excluded_exact,
+            excluded_exact_len_mask,
+            excluded_exact_byte1_mask,
             excluded_exact,
             excluded_prefixes,
             min_excluded_prefix_len,
@@ -683,23 +687,31 @@ impl SsrfGuardEngineInner {
             has_root_excluded_prefix,
             ..
         } = self;
-        for p in excluded_exact.iter() {
-            if p.as_ref() == norm_path {
-                return true;
+        if !*has_exclusions {
+            return false;
+        }
+        let pb: &[u8] = norm_path.as_bytes();
+        let len: usize = pb.len();
+        if len <= 1 {
+            return *has_root_excluded_exact || *has_root_excluded_prefix;
+        }
+        let b1: u8 = pb[1];
+        if (*excluded_exact_len_mask & length_mask_bit(len)) != 0
+            && mask256_contains(excluded_exact_byte1_mask, b1)
+        {
+            for p in excluded_exact.iter() {
+                if p.as_ref() == norm_path {
+                    return true;
+                }
             }
         }
         if excluded_prefixes.is_empty() {
             return false;
         }
-        if !*has_root_excluded_prefix {
-            let pb: &[u8] = norm_path.as_bytes();
-            if pb.len() < *min_excluded_prefix_len {
-                return false;
-            }
-            let b1: usize = usize::from(pb[1]);
-            if (excluded_prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
-                return false;
-            }
+        if !*has_root_excluded_prefix
+            && (len < *min_excluded_prefix_len || !mask256_contains(excluded_prefix_byte1_mask, b1))
+        {
+            return false;
         }
         for prefix in excluded_prefixes.iter() {
             if matches_segment_prefix(norm_path, prefix.as_ref()) {
@@ -724,6 +736,9 @@ impl SsrfGuardEngineInner {
         let Self {
             has_exact,
             has_prefixes,
+            exact_root_idx,
+            exact_len_mask,
+            exact_byte1_mask,
             exact_map,
             prefix_rules,
             min_prefix_rule_len,
@@ -731,22 +746,23 @@ impl SsrfGuardEngineInner {
             has_root_prefix_rule,
             ..
         } = self;
-        if *has_exact && let Some(&idx) = exact_map.get(norm_path) {
-            return (idx, true);
+        let pb: &[u8] = norm_path.as_bytes();
+        let len: usize = pb.len();
+        if *has_exact {
+            if len <= 1 {
+                if let Some(idx) = *exact_root_idx {
+                    return (idx, true);
+                }
+            } else if (*exact_len_mask & length_mask_bit(len)) != 0
+                && mask256_contains(exact_byte1_mask, pb[1])
+                && let Some(&idx) = exact_map.get(norm_path)
+            {
+                return (idx, true);
+            }
         }
         if *has_prefixes {
-            let mut should_scan: bool = true;
-            if !*has_root_prefix_rule {
-                let pb: &[u8] = norm_path.as_bytes();
-                if pb.len() < *min_prefix_rule_len {
-                    should_scan = false;
-                } else {
-                    let b1: usize = usize::from(pb[1]);
-                    if (prefix_rule_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
-                        should_scan = false;
-                    }
-                }
-            }
+            let should_scan: bool = *has_root_prefix_rule
+                || (len >= *min_prefix_rule_len && mask256_contains(prefix_rule_byte1_mask, pb[1]));
             if should_scan {
                 for rule in prefix_rules.iter() {
                     if matches_segment_prefix(norm_path, rule.prefix.as_ref()) {
@@ -782,10 +798,10 @@ impl SsrfGuardEngineInner {
         let norm_path: &str = normalize_lookup_path(ctx.get_request().get_path().as_str());
         if self.is_excluded_path(norm_path) {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            set_context_attr_reusing_slot(
+            set_context_attr_reusing_slot_ref(
                 ctx,
                 ATTR_MAP_KEY_SUMMARY,
-                Arc::clone(&policies[0].bypass_slot_attr),
+                &policies[0].bypass_slot_attr,
             );
             return Ok(Status::Continue);
         }
@@ -795,11 +811,7 @@ impl SsrfGuardEngineInner {
         let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
         if !policy.enabled || (policy.enforced_methods & method_bit) == 0 {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            set_context_attr_reusing_slot(
-                ctx,
-                ATTR_MAP_KEY_SUMMARY,
-                Arc::clone(&policy.bypass_slot_attr),
-            );
+            set_context_attr_reusing_slot_ref(ctx, ATTR_MAP_KEY_SUMMARY, &policy.bypass_slot_attr);
             return Ok(Status::Continue);
         }
         let (threat_opt, inspected_targets): RequestInspectResult =
@@ -811,21 +823,28 @@ impl SsrfGuardEngineInner {
         }
         let Some(threat) = threat_opt else {
             stripe.allowed.fetch_add(1, Ordering::Relaxed);
-            let slot_attr: ArcAnySendSync = if inspected_targets < policy.allow_target_slots.len() {
-                Arc::clone(&policy.allow_target_slots[inspected_targets])
+            if inspected_targets < policy.allow_target_slots.len() {
+                set_context_attr_reusing_slot_ref(
+                    ctx,
+                    ATTR_MAP_KEY_SUMMARY,
+                    &policy.allow_target_slots[inspected_targets],
+                );
             } else {
-                Arc::new(SsrfGuardContextSlot {
-                    policy_idx,
-                    summary: SsrfGuardSummary {
-                        outcome: SsrfGuardOutcome::Allowed,
-                        threat: None,
-                        inspected_targets,
-                        reject_status: None,
-                        matched_override,
-                    },
-                })
-            };
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, slot_attr);
+                set_context_attr_reusing_slot(
+                    ctx,
+                    ATTR_MAP_KEY_SUMMARY,
+                    Arc::new(SsrfGuardContextSlot {
+                        policy_idx,
+                        summary: SsrfGuardSummary {
+                            outcome: SsrfGuardOutcome::Allowed,
+                            threat: None,
+                            inspected_targets,
+                            reject_status: None,
+                            matched_override,
+                        },
+                    }),
+                );
+            }
             return Ok(Status::Continue);
         };
         record_threat_metric(stripe, threat);
@@ -951,6 +970,9 @@ impl SsrfGuardEngine {
         policies.push(compile_policy(config.get_default_policy(), 0, false)?);
         let mut exact_map: HashMapXxHash3_64<Box<str>, usize> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut exact_root_idx: Option<usize> = None;
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_byte1_mask: [u64; 4] = [0u64; 4];
         let mut prefix_rules: Vec<CompiledPrefixRule> = Vec::new();
         let mut min_prefix_rule_len: usize = usize::MAX;
         let mut prefix_rule_byte1_mask: [u64; 4] = [0u64; 4];
@@ -960,11 +982,22 @@ impl SsrfGuardEngine {
             let policy_idx: usize = policies.len();
             match rule.get_match_kind() {
                 SsrfGuardPathMatch::Exact => {
-                    if exact_map.contains_key(norm.as_ref()) {
-                        return Err(SsrfGuardError::DuplicateRule(norm.into_string()));
+                    if norm.as_ref() == ROOT_PATH {
+                        if exact_root_idx.is_some() {
+                            return Err(SsrfGuardError::DuplicateRule(norm.into_string()));
+                        }
+                        policies.push(compile_policy(rule.get_policy(), policy_idx, true)?);
+                        exact_root_idx = Some(policy_idx);
+                    } else {
+                        if exact_map.contains_key(norm.as_ref()) {
+                            return Err(SsrfGuardError::DuplicateRule(norm.into_string()));
+                        }
+                        policies.push(compile_policy(rule.get_policy(), policy_idx, true)?);
+                        let nb: &[u8] = norm.as_bytes();
+                        exact_len_mask |= length_mask_bit(nb.len());
+                        mask256_set(&mut exact_byte1_mask, nb[1]);
+                        let _: Option<usize> = exact_map.insert(norm, policy_idx);
                     }
-                    policies.push(compile_policy(rule.get_policy(), policy_idx, true)?);
-                    let _: Option<usize> = exact_map.insert(norm, policy_idx);
                 }
                 SsrfGuardPathMatch::Prefix => {
                     if prefix_rules
@@ -981,8 +1014,7 @@ impl SsrfGuardEngine {
                         if nb.len() < min_prefix_rule_len {
                             min_prefix_rule_len = nb.len();
                         }
-                        let b1: usize = usize::from(nb[1]);
-                        prefix_rule_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+                        mask256_set(&mut prefix_rule_byte1_mask, nb[1]);
                     }
                     prefix_rules.push(CompiledPrefixRule {
                         prefix: norm,
@@ -996,8 +1028,19 @@ impl SsrfGuardEngine {
         });
         let mut excluded_exact: Vec<Box<str>> =
             Vec::with_capacity(config.get_excluded_paths().len());
+        let mut has_root_excluded_exact: bool = false;
+        let mut excluded_exact_len_mask: u64 = 0;
+        let mut excluded_exact_byte1_mask: [u64; 4] = [0u64; 4];
         for raw_path in config.get_excluded_paths() {
-            excluded_exact.push(normalize_rule_path(raw_path.as_str())?);
+            let norm: Box<str> = normalize_rule_path(raw_path.as_str())?;
+            let nb: &[u8] = norm.as_bytes();
+            if norm.as_ref() == ROOT_PATH {
+                has_root_excluded_exact = true;
+            } else {
+                excluded_exact_len_mask |= length_mask_bit(nb.len());
+                mask256_set(&mut excluded_exact_byte1_mask, nb[1]);
+                excluded_exact.push(norm);
+            }
         }
         let mut excluded_prefixes: Vec<Box<str>> =
             Vec::with_capacity(config.get_excluded_prefixes().len());
@@ -1013,25 +1056,33 @@ impl SsrfGuardEngine {
                 if nb.len() < min_excluded_prefix_len {
                     min_excluded_prefix_len = nb.len();
                 }
-                let b1: usize = usize::from(nb[1]);
-                excluded_prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+                mask256_set(&mut excluded_prefix_byte1_mask, nb[1]);
             }
             excluded_prefixes.push(norm);
         }
-        let has_exact: bool = !exact_map.is_empty();
+        let has_exact: bool = exact_root_idx.is_some() || !exact_map.is_empty();
         let has_prefixes: bool = !prefix_rules.is_empty();
+        let has_exclusions: bool =
+            has_root_excluded_exact || !excluded_exact.is_empty() || !excluded_prefixes.is_empty();
         let telemetry: Box<[SsrfGuardTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| SsrfGuardTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(SsrfGuardEngineInner {
                 policies: policies.into_boxed_slice(),
                 exact_map,
+                exact_root_idx,
+                exact_len_mask,
+                exact_byte1_mask,
                 prefix_rules: prefix_rules.into_boxed_slice(),
                 has_exact,
                 has_prefixes,
                 min_prefix_rule_len,
                 prefix_rule_byte1_mask,
                 has_root_prefix_rule,
+                has_exclusions,
+                has_root_excluded_exact,
+                excluded_exact_len_mask,
+                excluded_exact_byte1_mask,
                 excluded_exact: excluded_exact.into_boxed_slice(),
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
                 min_excluded_prefix_len,

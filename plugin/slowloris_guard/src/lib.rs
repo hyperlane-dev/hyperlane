@@ -44,7 +44,6 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
-    hash::Hasher,
     net::{AddrParseError, IpAddr, Ipv4Addr, SocketAddr},
     num::ParseIntError,
     str::{FromStr, from_utf8},
@@ -53,14 +52,14 @@ use std::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread_local,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
     hyperlane::{
         ArcAnySendSync, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, Context, HashSetXxHash3_64,
         HttpStatus, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
-        ServerHook, Status, Stream, XxHash3_64, request_middleware, response_middleware,
+        ServerHook, Status, Stream, request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

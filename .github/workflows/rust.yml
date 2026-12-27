@@ -554,6 +554,7 @@ jobs:
             "hyperlane-plugin-metrics"
             "hyperlane-plugin-mime-sniff-guard"
             "hyperlane-plugin-mq"
+            "hyperlane-plugin-mtls-guard"
             "hyperlane-plugin-multipart"
             "hyperlane-plugin-negotiate"
             "hyperlane-plugin-oauth2"

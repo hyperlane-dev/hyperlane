@@ -196,6 +196,14 @@ pub(crate) struct SignedCookiesEngineInner {
     pub(crate) tamper_policy: TamperPolicy,
     /// Cookie selection scope.
     pub(crate) scope: CookieScope,
+    /// 256-bit first-byte mask prefiltering `CookieScope` allow/deny/prefix entries.
+    pub(crate) scope_first_mask: [u64; 4],
+    /// 64-bit length mask prefiltering `CookieScope::AllowList` / `DenyList` entries.
+    pub(crate) scope_len_mask: u64,
+    /// Minimum length across `CookieScope::Prefixes` entries.
+    pub(crate) scope_min_len: usize,
+    /// Optional `XxHash3_64` set for large `AllowList` / `DenyList` scopes (`> LINEAR_FILTER_LIMIT`).
+    pub(crate) scope_set: Option<HashSetXxHash3_64<Box<str>>>,
     /// RFC 6265bis prefix invariant enforcement policy.
     pub(crate) prefix_enforcement: PrefixEnforcement,
     /// Index of the active signing key inside `keys`.
@@ -214,10 +222,20 @@ pub(crate) struct SignedCookiesEngineInner {
     pub(crate) auto_rotate_on_response: bool,
     /// Whether to forward `X-Signed-Cookies-*` headers onto the request.
     pub(crate) forward_headers: bool,
-    /// Default attributes appended to transparently rotated `Set-Cookie` headers.
-    pub(crate) rotation_cookie_attributes: String,
-    /// Exact excluded request paths.
+    /// Precompiled `"; <rotation_cookie_attributes>"` suffix (or empty when none configured).
+    pub(crate) rotation_cookie_attrs_prefixed: Box<str>,
+    /// Fast flag skipping path exclusion checks when no exclusions are configured.
+    pub(crate) has_exclusions: bool,
+    /// Whether `"/"` is an exact excluded path.
+    pub(crate) has_root_exclude_exact: bool,
+    /// 64-bit length mask prefiltering non-root exact excluded paths.
+    pub(crate) exclude_exact_len_mask: u64,
+    /// 256-bit second-byte mask prefiltering non-root exact excluded paths.
+    pub(crate) exclude_exact_byte1_mask: [u64; 4],
+    /// Exact excluded request paths (`<= LINEAR_FILTER_LIMIT`).
     pub(crate) exclude_paths: Box<[String]>,
+    /// Optional `XxHash3_64` set for large exact excluded path lists (`> LINEAR_FILTER_LIMIT`).
+    pub(crate) exclude_paths_set: Option<HashSetXxHash3_64<Box<str>>>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
     /// Minimum byte length across non-root `exclude_prefixes`.

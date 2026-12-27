@@ -11,6 +11,134 @@ pub(crate) fn current_stripe_idx() -> usize {
     THREAD_STRIPE_IDX.with(|idx: &usize| *idx)
 }
 
+/// Computes the 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn length_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
+}
+
+/// Copies `src` into `dst` reusing existing `String` heap capacity whenever possible.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination `String` buffer.
+/// - `&str` - Source string slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn assign_str_reusing(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+/// Copies an optional `&str` into an `Option<String>` reusing existing `String` capacity when present.
+///
+/// # Arguments
+///
+/// - `&mut Option<String>` - Destination optional string buffer.
+/// - `Option<&str>` - Source optional string slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn assign_opt_str_reusing(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst, src) {
+        (Some(buf), Some(val)) => assign_str_reusing(buf, val),
+        (slot, Some(val)) => *slot = Some(val.to_owned()),
+        (slot, None) => *slot = None,
+    }
+}
+
+/// Borrows the [`ResponseDigestSummary`] attribute from `ctx` avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&'a ResponseDigestSummary>` - Borrowed summary reference if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_summary_ref<'a>(ctx: &'a Context) -> Option<&'a ResponseDigestSummary> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &'a ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_MAP_KEY_SUMMARY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)?
+    } else {
+        attrs.get(ATTR_MAP_KEY_SUMMARY)?
+    };
+    slot.downcast_ref::<ResponseDigestSummary>()
+}
+
+/// Updates or inserts [`ResponseDigestSummary`] in `ctx` in place via a non-generic helper to avoid monomorphization bloat.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&mut dyn FnMut(&mut ResponseDigestSummary)` - Mutator callback invoked on the summary slot.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn with_summary_slot_mut_dyn(
+    ctx: &mut Context,
+    update: &mut dyn FnMut(&mut ResponseDigestSummary),
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_MAP_KEY_SUMMARY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_SUMMARY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ResponseDigestSummary>()
+        {
+            update(existing);
+            return;
+        }
+        let mut fresh: ResponseDigestSummary = ResponseDigestSummary::default();
+        update(&mut fresh);
+        *slot = Arc::new(fresh);
+        return;
+    }
+    let mut fresh: ResponseDigestSummary = ResponseDigestSummary::default();
+    update(&mut fresh);
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(fresh));
+}
+
+/// Updates or inserts [`ResponseDigestSummary`] in `ctx` in place, reusing keep-alive `Arc` and `String` buffers.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `F` - Closure mutating the summary slot in place.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn with_summary_slot_mut<F>(ctx: &mut Context, mut update: F)
+where
+    F: FnMut(&mut ResponseDigestSummary),
+{
+    with_summary_slot_mut_dyn(ctx, &mut update);
+}
+
 /// Inserts or updates the [`ResponseDigestSummary`] attribute in `ctx` reusing the keep-alive key slot.
 ///
 /// # Arguments
@@ -20,13 +148,9 @@ pub(crate) fn current_stripe_idx() -> usize {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, summary: ResponseDigestSummary) {
-    let boxed: ArcAnySendSync = Arc::new(summary);
-    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_SUMMARY) {
-        *slot = boxed;
-    } else {
-        let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), boxed);
-    }
+    with_summary_slot_mut(ctx, |slot: &mut ResponseDigestSummary| {
+        *slot = summary.clone();
+    });
 }
 
 /// Reads a cloned [`ResponseDigestSummary`] from `ctx` without allocating a temporary lookup key.
@@ -41,10 +165,7 @@ pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, summary: Response
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn read_summary_attr(ctx: &Context) -> Option<ResponseDigestSummary> {
-    ctx.get_attributes()
-        .get(ATTR_MAP_KEY_SUMMARY)
-        .and_then(|val: &ArcAnySendSync| val.downcast_ref::<ResponseDigestSummary>())
-        .cloned()
+    find_summary_ref(ctx).cloned()
 }
 
 /// Finds the first offset of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR.
@@ -660,7 +781,31 @@ pub(crate) fn parse_want_digest_into(raw: &str, pref: &mut WantDigestPreference)
 pub(crate) fn parse_request_want_headers(headers: &RequestHeaders) -> (ParsedWantPair, bool) {
     let mut want_repr: WantDigestPreference = WantDigestPreference::default();
     let mut want_content: WantDigestPreference = WantDigestPreference::default();
+    if headers.is_empty() {
+        return ((want_repr, want_content), false);
+    }
     let mut saw_any: bool = false;
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (name, values) in headers.iter() {
+            let ns: &str = name.as_str();
+            match ns.len() {
+                16 if ns == HEADER_WANT_REPR_DIGEST => {
+                    for raw in values {
+                        saw_any = true;
+                        parse_want_digest_into(raw.as_str(), &mut want_repr);
+                    }
+                }
+                19 if ns == HEADER_WANT_CONTENT_DIGEST => {
+                    for raw in values {
+                        saw_any = true;
+                        parse_want_digest_into(raw.as_str(), &mut want_content);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return ((want_repr, want_content), saw_any);
+    }
     if let Some(values) = headers.get(HEADER_WANT_REPR_DIGEST) {
         for raw in values {
             saw_any = true;
@@ -872,26 +1017,79 @@ fn media_type_matches(media_type: &str, entry: &str) -> bool {
     }
 }
 
-/// Checks whether the response `Content-Type` satisfies the compiled policy's allowlist and exclusions.
+/// Scans `headers` in a single pass for `Content-Type`, `Repr-Digest`, and `Content-Digest`.
+///
+/// # Arguments
+///
+/// - `&'a ResponseHeaders` - Outgoing response header map.
+///
+/// # Returns
+///
+/// - `ResponseHeaderScan<'a>` - `(content_type, has_repr_digest, has_content_digest, has_mixed_case_digest)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn inspect_response_headers_single_pass<'a>(
+    headers: &'a ResponseHeaders,
+) -> ResponseHeaderScan<'a> {
+    if headers.is_empty() {
+        return (None, false, false, false);
+    }
+    let mut ct: Option<&'a str> = None;
+    let mut has_repr: bool = false;
+    let mut has_content: bool = false;
+    let mut has_mixed_case: bool = false;
+    for (name, vals) in headers.iter() {
+        let ns: &str = name.as_str();
+        match ns.len() {
+            11 if ns.eq_ignore_ascii_case(HEADER_REPR_DIGEST) => {
+                if ns != HEADER_REPR_DIGEST {
+                    has_mixed_case = true;
+                }
+                if vals.back().is_some() {
+                    has_repr = true;
+                }
+            }
+            12 if ns.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                if let Some(val) = vals.back()
+                    && (ct.is_none() || ns == CONTENT_TYPE)
+                {
+                    ct = Some(val.as_str());
+                }
+            }
+            14 if ns.eq_ignore_ascii_case(HEADER_CONTENT_DIGEST) => {
+                if ns != HEADER_CONTENT_DIGEST {
+                    has_mixed_case = true;
+                }
+                if vals.back().is_some() {
+                    has_content = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (ct, has_repr, has_content, has_mixed_case)
+}
+
+/// Checks whether a pre-extracted response `Content-Type` satisfies the compiled policy's allowlist and exclusions.
 ///
 /// # Arguments
 ///
 /// - `&CompiledDigestPolicy` - Active compiled policy.
-/// - `&ResponseHeaders` - Outgoing response headers.
+/// - `Option<&str>` - Pre-extracted response `Content-Type` header value.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the response `Content-Type` is eligible for digest stamping.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn is_content_type_eligible(
+pub(crate) fn is_content_type_str_eligible(
     policy: &CompiledDigestPolicy,
-    headers: &ResponseHeaders,
+    raw_ct_opt: Option<&str>,
 ) -> bool {
     if policy.allowed_content_types.is_empty() && policy.excluded_content_types.is_empty() {
         return true;
     }
-    let raw_ct: &str = find_response_header_value(headers, CONTENT_TYPE).unwrap_or("");
+    let raw_ct: &str = raw_ct_opt.unwrap_or("");
     let raw_bytes: &[u8] = raw_ct.as_bytes();
     let cut: usize = find_byte_simd(raw_bytes, BYTE_SEMICOLON).unwrap_or(raw_bytes.len());
     let media_bytes: &[u8] = trim_ows(&raw_bytes[..cut]);
@@ -924,6 +1122,7 @@ pub(crate) fn is_content_type_eligible(
 /// # Returns
 ///
 /// - `Option<&'a str>` - Latest header value slice if present and non-empty.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_response_header_value<'a>(
@@ -997,34 +1196,47 @@ pub(crate) fn compile_policy(
     })
 }
 
-/// Replaces any existing case-variant of `lowercase_name` in `headers` with `value`.
+/// Replaces any existing case-variant of `lowercase_name` in `headers` with `value` avoiding `retain` on lowercase maps.
 ///
 /// # Arguments
 ///
 /// - `&mut ResponseHeaders` - Outgoing response header map.
 /// - `&str` - Canonical lowercase header name.
 /// - `&str` - Header value to write.
+/// - `bool` - Whether a mixed-case header variant may exist in `headers`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_case_insensitive(
     headers: &mut ResponseHeaders,
     lowercase_name: &str,
     value: &str,
+    check_mixed_case: bool,
 ) {
-    headers.retain(|name: &String, _: &mut VecDeque<String>| {
-        name.as_str() == lowercase_name || !name.eq_ignore_ascii_case(lowercase_name)
-    });
-    if let Some(vals) = headers.get_mut(lowercase_name) {
-        if vals.len() == 1 {
-            vals[0].clear();
-            vals[0].push_str(value);
+    if check_mixed_case {
+        headers.retain(|name: &String, _: &mut VecDeque<String>| {
+            name.as_str() == lowercase_name || !name.eq_ignore_ascii_case(lowercase_name)
+        });
+    }
+    let existing: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == lowercase_name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(lowercase_name)
+    };
+    if let Some(vals) = existing {
+        if let Some(first) = vals.front_mut() {
+            assign_str_reusing(first, value);
+            vals.truncate(1);
         } else {
-            vals.clear();
             vals.push_back(value.to_owned());
         }
-    } else {
-        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-        deque.push_back(value.to_owned());
-        let _: Option<VecDeque<String>> = headers.insert(lowercase_name.to_owned(), deque);
+        return;
     }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lowercase_name.to_owned(), deque);
 }

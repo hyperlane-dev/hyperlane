@@ -62,6 +62,9 @@ pub(crate) const IP_SHARD_MASK: usize = IP_SHARD_COUNT - 1;
 /// Number of tracked per-IP slots inside each shard (`64 * 16 = 1024` concurrent tracked IPs).
 pub(crate) const SHARD_SLOT_COUNT: usize = 16;
 
+/// Bitmask indexing [`SHARD_SLOT_COUNT`] for O(1) direct-mapped home-slot probing.
+pub(crate) const SHARD_SLOT_MASK: usize = SHARD_SLOT_COUNT - 1;
+
 /// Number of cache-line-aligned atomic telemetry stripes (power of two).
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 

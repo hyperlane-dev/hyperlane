@@ -988,4 +988,211 @@ fn edge_branches_full_coverage() {
     );
     assert!(get_resp_header(&ctx_mq, HEADER_REPR_DIGEST).is_none());
     assert!(get_resp_header(&ctx_mq, HEADER_X_RESPONSE_DIGEST_RULE).is_none());
+
+    assert_eq!(length_mask_bit(100), 1u64);
+    let mut ctx_big_rd: Context = make_context("/big", 200, b"payload");
+    for i in 0..24 {
+        let _: Option<ArcAnySendSync> = ctx_big_rd
+            .get_mut_attributes()
+            .insert(format!("k-{i}"), Arc::new(i as usize));
+        let _: Option<VecDeque<String>> = ctx_big_rd
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-rq-{i}"), VecDeque::from(["1".to_owned()]));
+        ctx_big_rd
+            .get_mut_response()
+            .set_header(format!("x-rs-{i}"), "1");
+    }
+    let _: Option<VecDeque<String>> = ctx_big_rd.get_mut_request().get_mut_headers().insert(
+        HEADER_WANT_REPR_DIGEST.to_owned(),
+        VecDeque::from(["sha-256=8".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_big_rd.get_mut_request().get_mut_headers().insert(
+        HEADER_WANT_CONTENT_DIGEST.to_owned(),
+        VecDeque::from(["sha-256=8".to_owned()]),
+    );
+    assert!(find_summary_ref(&ctx_big_rd).is_none());
+    let _: (ParsedWantPair, bool) =
+        parse_request_want_headers(ctx_big_rd.get_request().get_headers());
+    set_summary_attr_reusing_slot(&mut ctx_big_rd, ResponseDigestSummary::default());
+    assert!(find_summary_ref(&ctx_big_rd).is_some());
+    let shared_rd: ArcAnySendSync = Arc::clone(
+        ctx_big_rd
+            .get_attributes()
+            .get(ATTR_MAP_KEY_SUMMARY)
+            .unwrap(),
+    );
+    set_summary_attr_reusing_slot(&mut ctx_big_rd, ResponseDigestSummary::default());
+    drop(shared_rd);
+    let _: Option<ArcAnySendSync> = ctx_big_rd
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(5usize));
+    set_summary_attr_reusing_slot(&mut ctx_big_rd, ResponseDigestSummary::default());
+
+    let mut req_small_rd: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> = req_small_rd.insert(
+        "x-16-char-header".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = req_small_rd.insert(
+        "x-19-char-header-xx".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: (ParsedWantPair, bool) = parse_request_want_headers(&req_small_rd);
+
+    let mut resp_scan_h: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        resp_scan_h.insert("x-11-char-x".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        resp_scan_h.insert("x-12-char-xx".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = resp_scan_h.insert(
+        "x-14-char-xxxx".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> =
+        resp_scan_h.insert(HEADER_REPR_DIGEST.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = resp_scan_h.insert(
+        "Content-Type".to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = resp_scan_h.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["application/json".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = resp_scan_h.insert(
+        "Content-Digest".to_owned(),
+        VecDeque::from(["sha-256=:x:".to_owned()]),
+    );
+    let _: ResponseHeaderScan<'_> = inspect_response_headers_single_pass(&resp_scan_h);
+    let mut resp_scan_h2: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> = resp_scan_h2.insert(CONTENT_TYPE.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> =
+        resp_scan_h2.insert(HEADER_CONTENT_DIGEST.to_owned(), VecDeque::new());
+    let _: ResponseHeaderScan<'_> = inspect_response_headers_single_pass(&resp_scan_h2);
+
+    let mut resp_find_h: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        resp_find_h.insert("Repr-Digest".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(
+        find_response_header_value(&resp_find_h, HEADER_REPR_DIGEST),
+        Some("v")
+    );
+    let _: Option<VecDeque<String>> = resp_find_h.insert(
+        HEADER_REPR_DIGEST.to_owned(),
+        VecDeque::from(["v2".to_owned()]),
+    );
+    assert_eq!(
+        find_response_header_value(&resp_find_h, HEADER_REPR_DIGEST),
+        Some("v2")
+    );
+    let mut resp_set_h: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        resp_set_h.insert(HEADER_REPR_DIGEST.to_owned(), VecDeque::new());
+    set_response_header_case_insensitive(&mut resp_set_h, HEADER_REPR_DIGEST, "val", false);
+    for i in 0..24 {
+        let _: Option<VecDeque<String>> =
+            resp_set_h.insert(format!("x-s-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    set_response_header_case_insensitive(&mut resp_set_h, HEADER_REPR_DIGEST, "val2", false);
+
+    let mut big_rd_cfg: ResponseDigestConfig = ResponseDigestConfig::default();
+    let mut ex_list: Vec<String> = vec!["/".to_owned(), "/dup".to_owned(), "/dup".to_owned()];
+    for i in 0..12 {
+        ex_list.push(format!("/ex{i}"));
+    }
+    big_rd_cfg.set_excluded_paths(ex_list);
+    let mut rules: Vec<ResponseDigestPathRule> = vec![ResponseDigestPathRule::exact(
+        "root",
+        "/",
+        ResponseDigestPolicy::default(),
+    )];
+    for i in 0..12 {
+        rules.push(ResponseDigestPathRule::exact(
+            format!("r{i}"),
+            format!("/rule{i}"),
+            ResponseDigestPolicy::default(),
+        ));
+    }
+    big_rd_cfg.set_path_rules(rules);
+    let big_rd_eng: ResponseDigestEngine = ResponseDigestEngine::compile(&big_rd_cfg).unwrap();
+    let mut c_root: Context = make_context("/", 200, b"abc");
+    assert_eq!(big_rd_eng.process_request(&mut c_root), Status::Continue);
+    let mut c_ex_hit: Context = make_context("/ex3", 200, b"abc");
+    assert_eq!(big_rd_eng.process_request(&mut c_ex_hit), Status::Continue);
+    let mut c_ex_miss: Context = make_context("/exZ", 200, b"abc");
+    assert_eq!(big_rd_eng.process_request(&mut c_ex_miss), Status::Continue);
+    let mut c_r_hit: Context = make_context("/rule3", 200, b"abc");
+    assert_eq!(big_rd_eng.process_request(&mut c_r_hit), Status::Continue);
+    let mut c_r_miss: Context = make_context("/ruleZ", 200, b"abc");
+    assert_eq!(big_rd_eng.process_request(&mut c_r_miss), Status::Continue);
+
+    let mut root_rule_only: ResponseDigestConfig = ResponseDigestConfig::default();
+    root_rule_only.set_excluded_paths(vec!["/ex1".to_owned()]);
+    root_rule_only.set_path_rules(vec![
+        ResponseDigestPathRule::exact("root", "/", ResponseDigestPolicy::default()),
+        ResponseDigestPathRule::exact("r1", "/r1", ResponseDigestPolicy::default()),
+    ]);
+    let rr_eng: ResponseDigestEngine = ResponseDigestEngine::compile(&root_rule_only).unwrap();
+    let mut c_rr_root: Context = make_context("/", 200, b"abc");
+    assert_eq!(rr_eng.process_request(&mut c_rr_root), Status::Continue);
+    let mut c_rr_exm: Context = make_context("/exZ", 200, b"abc");
+    assert_eq!(rr_eng.process_request(&mut c_rr_exm), Status::Continue);
+    let mut c_rr_rm: Context = make_context("/rZ", 200, b"abc");
+    assert_eq!(rr_eng.process_request(&mut c_rr_rm), Status::Continue);
+
+    let mut req_big_empty: RequestHeaders = RequestHeaders::default();
+    for i in 0..24 {
+        let _: Option<VecDeque<String>> =
+            req_big_empty.insert(format!("x-p-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    let _: (ParsedWantPair, bool) = parse_request_want_headers(&req_big_empty);
+
+    let mut resp_ct_dup: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> = resp_ct_dup.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = resp_ct_dup.insert(
+        "Content-Type".to_owned(),
+        VecDeque::from(["text/html".to_owned()]),
+    );
+    let _: ResponseHeaderScan<'_> = inspect_response_headers_single_pass(&resp_ct_dup);
+    let mut resp_ct_dup2: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> = resp_ct_dup2.insert(
+        "Content-Type".to_owned(),
+        VecDeque::from(["text/html".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = resp_ct_dup2.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    let _: ResponseHeaderScan<'_> = inspect_response_headers_single_pass(&resp_ct_dup2);
+    let mut resp_find_miss: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        resp_find_miss.insert("x-other".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(find_response_header_value(&resp_find_miss, HEADER_REPR_DIGEST).is_none());
+
+    let mut cfg_big_noroot: ResponseDigestConfig = ResponseDigestConfig::default();
+    cfg_big_noroot.set_excluded_paths((0..10).map(|i: usize| format!("/nx{i}")).collect());
+    let _: ResponseDigestEngine = ResponseDigestEngine::compile(&cfg_big_noroot).unwrap();
+
+    let mut cfg_root_pref: ResponseDigestConfig = ResponseDigestConfig::default();
+    cfg_root_pref.set_excluded_prefixes(vec!["/".to_owned()]);
+    let eng_rp: ResponseDigestEngine = ResponseDigestEngine::compile(&cfg_root_pref).unwrap();
+    let mut c_rp_root: Context = make_context("/", 200, b"abc");
+    assert_eq!(eng_rp.process_request(&mut c_rp_root), Status::Continue);
+    let mut c_rr_mask_miss: Context = make_context("/z1", 200, b"abc");
+    assert_eq!(
+        rr_eng.process_request(&mut c_rr_mask_miss),
+        Status::Continue
+    );
+
+    let mut opt_s: Option<String> = Some("first".to_owned());
+    assign_opt_str_reusing(&mut opt_s, Some("second"));
+    assert_eq!(opt_s.as_deref(), Some("second"));
+    let mut c_small_miss: Context = Context::default();
+    let _: Option<ArcAnySendSync> = c_small_miss
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    assert!(find_summary_ref(&c_small_miss).is_none());
 }

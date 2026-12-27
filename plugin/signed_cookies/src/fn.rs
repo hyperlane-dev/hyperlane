@@ -510,7 +510,54 @@ pub(crate) fn base64url_encode_32_into<'a>(
         }
         (24, 32)
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let (mut in_idx, mut out_idx): (usize, usize) = unsafe {
+        let m_a: __m128i = _mm_set1_epi32(0x0000_003F);
+        let m_b0: __m128i = _mm_set1_epi32(0x0000_0003);
+        let m_b1: __m128i = _mm_set1_epi32(0x0000_F000u32 as i32);
+        let m_c0: __m128i = _mm_set1_epi32(0x0000_0F00);
+        let m_c1: __m128i = _mm_set1_epi32(0x00C0_0000u32 as i32);
+        let m_d: __m128i = _mm_set1_epi32(0x003F_0000);
+        let v25: __m128i = _mm_set1_epi8(25);
+        let v51: __m128i = _mm_set1_epi8(51);
+        let v62: __m128i = _mm_set1_epi8(62);
+        let v63: __m128i = _mm_set1_epi8(63);
+        let off_base: __m128i = _mm_set1_epi8(65);
+        let off_lo: __m128i = _mm_set1_epi8(6);
+        let off_dig: __m128i = _mm_set1_epi8(-75);
+        let off_dash: __m128i = _mm_set1_epi8(-13);
+        let off_under: __m128i = _mm_set1_epi8(36);
+        let src: *const u8 = tag.as_ptr();
+        let mut chunk: usize = 0;
+        while chunk < 2 {
+            let p: *const u8 = src.add(chunk * 12);
+            let w0: i32 = read_unaligned(p.cast::<i32>());
+            let w1: i32 = read_unaligned(p.add(3).cast::<i32>());
+            let w2: i32 = read_unaligned(p.add(6).cast::<i32>());
+            let w3: i32 = read_unaligned(p.add(9).cast::<i32>());
+            let v: __m128i = _mm_set_epi32(w3, w2, w1, w0);
+            let va: __m128i = _mm_and_si128(_mm_srli_epi32::<2>(v), m_a);
+            let vb: __m128i = _mm_or_si128(
+                _mm_slli_epi32::<12>(_mm_and_si128(v, m_b0)),
+                _mm_srli_epi32::<4>(_mm_and_si128(v, m_b1)),
+            );
+            let vc: __m128i = _mm_or_si128(
+                _mm_slli_epi32::<10>(_mm_and_si128(v, m_c0)),
+                _mm_srli_epi32::<6>(_mm_and_si128(v, m_c1)),
+            );
+            let vd: __m128i = _mm_slli_epi32::<8>(_mm_and_si128(v, m_d));
+            let idx: __m128i = _mm_or_si128(_mm_or_si128(va, vb), _mm_or_si128(vc, vd));
+            let mut ascii: __m128i = _mm_add_epi8(idx, off_base);
+            ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpgt_epi8(idx, v25), off_lo));
+            ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpgt_epi8(idx, v51), off_dig));
+            ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpeq_epi8(idx, v62), off_dash));
+            ascii = _mm_add_epi8(ascii, _mm_and_si128(_mm_cmpeq_epi8(idx, v63), off_under));
+            _mm_storeu_si128(dst.add(chunk * 16).cast::<__m128i>(), ascii);
+            chunk += 1;
+        }
+        (24, 32)
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let (mut in_idx, mut out_idx): (usize, usize) = (0, 0);
     while in_idx < 30 {
         let b0: u32 = u32::from(tag[in_idx]);
@@ -1243,6 +1290,59 @@ pub(crate) fn enforce_prefix_invariants<'a>(
         ));
     }
     Ok(Cow::Borrowed(attrs_tail))
+}
+
+/// Computes the 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - String byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn length_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
+}
+
+/// Inserts or replaces a single lowercase request header value in place avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Target request headers map.
+/// - `&str` - Lowercase header name.
+/// - `String` - New header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_request_header_in_place(
+    headers: &mut RequestHeaders,
+    header_name: &str,
+    value: String,
+) {
+    let existing: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == header_name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(header_name)
+    };
+    if let Some(vals) = existing {
+        vals.truncate(1);
+        if let Some(first) = vals.front_mut() {
+            *first = value;
+        } else {
+            vals.push_back(value);
+        }
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value);
+    let _: Option<VecDeque<String>> = headers.insert(header_name.to_owned(), deque);
 }
 
 /// Borrows the values queue for lowercase `header_name`, avoiding SipHash on compact header maps.

@@ -53,7 +53,7 @@ use std::{
 use std::{
     array::from_fn,
     cmp::Reverse,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem::MaybeUninit,
@@ -71,8 +71,9 @@ use ring::digest::SHA256;
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, Context, RequestHeaders, ResponseHeaders, ServerHook, Status,
-        Stream, request_middleware, response_middleware,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
+        HashSetXxHash3_64, HashSetXxHash3_64Factory, RequestHeaders, ResponseHeaders, ServerHook,
+        Status, Stream, request_middleware, response_middleware,
     },
     lombok_macros::*,
     ring::digest::{Digest, SHA512, digest},

@@ -946,4 +946,146 @@ fn signed_cookies_wave14_simd_prefix_large_maps_and_slot_reuse_coverage() {
         .get_mut_headers()
         .insert("Set-Cookie".to_owned(), sc_mixed);
     assert_eq!(multi_eng.sign_response(&mut ctx_big_mixed), 1);
+
+    assert_eq!(length_mask_bit(100), 1u64);
+    let sec_a: &str = "super-secret-signing-key-32bytes!";
+    let mut empty_req_h: RequestHeaders = RequestHeaders::default();
+    set_request_header_in_place(&mut empty_req_h, "cookie", "a=1".to_owned());
+    empty_req_h.insert("x-empty".to_owned(), VecDeque::new());
+    set_request_header_in_place(&mut empty_req_h, "x-empty", "v".to_owned());
+    for i in 0..24 {
+        empty_req_h.insert(format!("x-p-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    set_request_header_in_place(&mut empty_req_h, "cookie", "a=2".to_owned());
+
+    let no_ex_eng: SignedCookiesEngine =
+        SignedCookiesEngine::new(SignedCookiesConfig::with_active_key("k1", sec_a)).unwrap();
+    assert!(!no_ex_eng.is_path_excluded("/any"));
+    assert!(no_ex_eng.sign_cookie_value("sid", "bad\x01val").is_err());
+
+    let mut big_ex_cfg: SignedCookiesConfig = SignedCookiesConfig::with_active_key("k1", sec_a)
+        .with_exclude_path("/")
+        .with_scope(CookieScope::AllowList(
+            (0..12).map(|i: usize| format!("c{i}")).collect(),
+        ));
+    for i in 0..12 {
+        big_ex_cfg = big_ex_cfg.with_exclude_path(format!("/ex{i}"));
+    }
+    let big_ex_eng: SignedCookiesEngine = SignedCookiesEngine::new(big_ex_cfg).unwrap();
+    assert!(big_ex_eng.is_path_excluded("/"));
+    assert!(big_ex_eng.is_path_excluded("/ex3"));
+    assert!(!big_ex_eng.is_path_excluded("/exZ"));
+    assert!(!big_ex_eng.is_path_excluded("/zzz"));
+    assert!(big_ex_eng.is_cookie_governed("c3"));
+    assert!(!big_ex_eng.is_cookie_governed("cZ"));
+    assert!(!big_ex_eng.is_cookie_governed(""));
+    assert!(!big_ex_eng.is_cookie_governed("zzzzz"));
+    assert!(!big_ex_eng.is_cookie_governed("z1"));
+
+    let deny_big_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", sec_a)
+            .with_exclude_path("/health")
+            .with_scope(CookieScope::DenyList(
+                (0..12).map(|i: usize| format!("d{i}")).collect(),
+            )),
+    )
+    .unwrap();
+    assert!(!deny_big_eng.is_path_excluded("/healtx"));
+    assert!(!deny_big_eng.is_cookie_governed("d3"));
+    assert!(deny_big_eng.is_cookie_governed("dZ"));
+    assert!(deny_big_eng.is_cookie_governed(""));
+    assert!(deny_big_eng.is_cookie_governed("zzzzzz"));
+
+    let pref_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", sec_a).with_scope(CookieScope::Prefixes(vec![
+            "app_".to_owned(),
+            "s_".to_owned(),
+        ])),
+    )
+    .unwrap();
+    assert!(pref_eng.is_cookie_governed("app_1"));
+    assert!(!pref_eng.is_cookie_governed("zzz_1"));
+
+    let pref_empty_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", sec_a)
+            .with_scope(CookieScope::Prefixes(vec!["".to_owned()])),
+    )
+    .unwrap();
+    assert!(pref_empty_eng.is_cookie_governed("any"));
+
+    let mon_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", sec_a)
+            .with_mode(SignedCookiesMode::Monitor)
+            .with_scope(CookieScope::AllowList(vec!["sid".to_owned()])),
+    )
+    .unwrap();
+    let mut ctx_mon_sc: Context = make_ctx("/api", None);
+    let mut sc_mon: VecDeque<String> = VecDeque::new();
+    sc_mon.push_back("noequals".to_owned());
+    sc_mon.push_back("other=1; Path=/".to_owned());
+    sc_mon.push_back("sid=ok; Path=/".to_owned());
+    sc_mon.push_back("sid=bad\x01; Path=/".to_owned());
+    ctx_mon_sc
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(SET_COOKIE.to_owned(), sc_mon);
+    assert_eq!(mon_eng.sign_response(&mut ctx_mon_sc), 0);
+
+    let enf_allow_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", sec_a)
+            .with_mode(SignedCookiesMode::Enforce)
+            .with_scope(CookieScope::AllowList(vec!["sid".to_owned()])),
+    )
+    .unwrap();
+    let mut ctx_enf_sc: Context = make_ctx("/api", None);
+    let mut sc_enf: VecDeque<String> = VecDeque::new();
+    sc_enf.push_back("noequals".to_owned());
+    sc_enf.push_back("other=1; Path=/".to_owned());
+    sc_enf.push_back("sid=bad\x01; Path=/".to_owned());
+    ctx_enf_sc
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(SET_COOKIE.to_owned(), sc_enf);
+    assert_eq!(enf_allow_eng.sign_response(&mut ctx_enf_sc), 0);
+
+    let mut big_noroot_cfg: SignedCookiesConfig = SignedCookiesConfig::with_active_key("k1", sec_a)
+        .with_scope(CookieScope::AllowList(vec![
+            "".to_owned(),
+            "sid".to_owned(),
+        ]));
+    for i in 0..10 {
+        big_noroot_cfg = big_noroot_cfg.with_exclude_path(format!("/nx{i}"));
+    }
+    let _: SignedCookiesEngine = SignedCookiesEngine::new(big_noroot_cfg).unwrap();
+
+    let pref_len_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", sec_a)
+            .with_exclude_prefix("/")
+            .with_scope(CookieScope::Prefixes(vec![
+                "a_".to_owned(),
+                "longer_".to_owned(),
+            ])),
+    )
+    .unwrap();
+    assert!(pref_len_eng.is_path_excluded("/"));
+
+    let mut ctx_mon_mixed: Context = make_ctx("/api", None);
+    ctx_mon_mixed.get_mut_response().get_mut_headers().insert(
+        "Set-Cookie".to_owned(),
+        VecDeque::from(["sid=ok; Path=/".to_owned()]),
+    );
+    assert_eq!(mon_eng.sign_response(&mut ctx_mon_mixed), 0);
+
+    let mut ctx_enf_mixed_bad: Context = make_ctx("/api", None);
+    ctx_enf_mixed_bad
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(
+            "Set-Cookie".to_owned(),
+            VecDeque::from([
+                "sid=bad\x01; Path=/".to_owned(),
+                "other=1; Path=/".to_owned(),
+            ]),
+        );
+    assert_eq!(enf_allow_eng.sign_response(&mut ctx_enf_mixed_bad), 0);
 }

@@ -207,10 +207,18 @@ pub(crate) struct SlowlorisGuardEngineInner {
     pub(crate) trusted_v6: Box<[Ipv6Cidr]>,
     /// Fast flag indicating whether any excluded path or prefix exists.
     pub(crate) has_exclusions: bool,
-    /// Whether a root `"/"` excluded path or prefix exists.
-    pub(crate) has_root_excluded: bool,
-    /// 256-bit first-byte prefilter mask over byte 1 of excluded paths and prefixes.
-    pub(crate) excluded_first_mask: [u64; 4],
+    /// Whether a root `"/"` exact excluded path exists.
+    pub(crate) has_root_excluded_exact: bool,
+    /// Whether a root `"/"` excluded prefix exists.
+    pub(crate) has_root_excluded_prefix: bool,
+    /// 64-bit length mask prefiltering exact excluded path lengths (`len < 64`, bit 0 for `>= 64`).
+    pub(crate) excluded_exact_len_mask: u64,
+    /// 256-bit first-byte prefilter mask over byte 1 of excluded exact paths.
+    pub(crate) excluded_exact_mask: [u64; 4],
+    /// 256-bit first-byte prefilter mask over byte 1 of excluded prefixes.
+    pub(crate) excluded_prefix_mask: [u64; 4],
+    /// Minimum byte length across non-root `excluded_prefixes`.
+    pub(crate) excluded_prefix_min_len: usize,
     /// Flat linear small-set of exact excluded paths (`<= LINEAR_SET_THRESHOLD`).
     pub(crate) excluded_small: Box<[Box<str>]>,
     /// `XxHash3_64` hash set of exact excluded paths (`> LINEAR_SET_THRESHOLD`).
