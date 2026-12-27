@@ -1124,43 +1124,50 @@ impl ClickjackingGuardEngine {
             self.finish_response(ctx, summary);
             return summary;
         }
-        if rule.html_only {
-            let is_html: bool =
-                find_response_header_back(ctx.get_response().get_headers(), CONTENT_TYPE)
-                    .is_some_and(is_html_content_type);
-            if !is_html {
-                stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-                if summary.outcome != ClickjackingOutcome::Monitored {
-                    summary.outcome = ClickjackingOutcome::Bypassed;
-                }
-                self.finish_response(ctx, summary);
-                return summary;
+        let need_xfo: bool = rule.frozen_xfo.is_some();
+        let csp_name_opt: Option<&str> = if rule.frozen_frame_ancestors.is_some() {
+            Some(rule.csp_header_name)
+        } else {
+            None
+        };
+        let scanned_resp: ScannedResponseHeaders<'_> = scan_response_headers_single_pass(
+            ctx.get_response().get_headers(),
+            rule.html_only,
+            need_xfo,
+            csp_name_opt,
+        );
+        if rule.html_only && !scanned_resp.content_type.is_some_and(is_html_content_type) {
+            stripe.bypassed.fetch_add(1, Ordering::Relaxed);
+            if summary.outcome != ClickjackingOutcome::Monitored {
+                summary.outcome = ClickjackingOutcome::Bypassed;
             }
+            self.finish_response(ctx, summary);
+            return summary;
         }
         let mut xfo_applied: bool = false;
-        if let Some(ref xfo_val) = rule.frozen_xfo {
-            let has_xfo: bool =
-                find_response_header_back(ctx.get_response().get_headers(), X_FRAME_OPTIONS)
-                    .is_some();
-            if !has_xfo || rule.overwrite_existing {
-                let _: &mut Response = ctx
-                    .get_mut_response()
-                    .set_header(X_FRAME_OPTIONS, xfo_val.as_ref());
-                xfo_applied = true;
-            }
-        }
         let mut csp_applied: bool = false;
+        let xfo_to_write: Option<&str> = match rule.frozen_xfo.as_deref() {
+            Some(val) if !scanned_resp.has_xfo || rule.overwrite_existing => {
+                xfo_applied = true;
+                Some(val)
+            }
+            _ => None,
+        };
+        let mut csp_stack_buf: [MaybeUninit<u8>; CSP_MERGE_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; CSP_MERGE_STACK_CAP];
+        let mut csp_stack_len: usize = 0;
+        let mut csp_static_write: Option<&str> = None;
+        let mut csp_owned_write: Option<String> = None;
+        let mut csp_header_name: &str = rule.csp_header_name;
         if let Some(ref fa_directive) = rule.frozen_frame_ancestors {
             let csp_full: &str = rule
                 .frozen_csp_full
                 .as_deref()
                 .unwrap_or(fa_directive.as_ref());
-            let csp_name: &'static str = rule.csp_header_name;
-            let existing_opt: Option<&str> =
-                find_response_header_back(ctx.get_response().get_headers(), csp_name);
-            match existing_opt {
+            csp_header_name = rule.csp_header_name;
+            match scanned_resp.existing_csp {
                 None => {
-                    let _: &mut Response = ctx.get_mut_response().set_header(csp_name, csp_full);
+                    csp_static_write = Some(csp_full);
                     csp_applied = true;
                 }
                 Some(existing) => {
@@ -1175,30 +1182,33 @@ impl ClickjackingGuardEngine {
                         } else {
                             fa_directive.as_ref()
                         };
-                        let mut stack_buf: [MaybeUninit<u8>; CSP_MERGE_STACK_CAP] =
-                            [MaybeUninit::uninit(); CSP_MERGE_STACK_CAP];
-                        let merged_owned: Option<String> = if let Some(merged_slice) =
-                            merge_csp_into_stack(existing, insert_str, span_opt, &mut stack_buf)
+                        if let Some(merged_slice) =
+                            merge_csp_into_stack(existing, insert_str, span_opt, &mut csp_stack_buf)
                         {
-                            let len: usize = merged_slice.len();
-                            let ptr: *const u8 = stack_buf.as_ptr().cast::<u8>();
-                            let final_slice: &str =
-                                unsafe { from_utf8_unchecked(from_raw_parts(ptr, len)) };
-                            let _: &mut Response =
-                                ctx.get_mut_response().set_header(csp_name, final_slice);
-                            None
+                            csp_stack_len = merged_slice.len();
                         } else {
-                            Some(merge_csp_heap_fallback(existing, insert_str, span_opt))
-                        };
-                        if let Some(owned) = merged_owned {
-                            let _: &mut Response =
-                                ctx.get_mut_response().set_header(csp_name, owned);
+                            csp_owned_write =
+                                Some(merge_csp_heap_fallback(existing, insert_str, span_opt));
                         }
                         csp_applied = true;
                         stripe.csp_merged.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
+        }
+        if let Some(xfo_val) = xfo_to_write {
+            set_response_header_in_place(ctx.get_mut_response(), X_FRAME_OPTIONS, xfo_val);
+        }
+        if let Some(csp_val) = csp_static_write {
+            set_response_header_in_place(ctx.get_mut_response(), csp_header_name, csp_val);
+        } else if csp_stack_len > 0 {
+            let ptr: *const u8 = csp_stack_buf.as_ptr().cast::<u8>();
+            // SAFETY: `merge_csp_into_stack` wrote `csp_stack_len` valid UTF-8 bytes into `csp_stack_buf`.
+            let final_slice: &str =
+                unsafe { from_utf8_unchecked(from_raw_parts(ptr, csp_stack_len)) };
+            set_response_header_in_place(ctx.get_mut_response(), csp_header_name, final_slice);
+        } else if let Some(owned) = csp_owned_write {
+            set_response_header_in_place(ctx.get_mut_response(), csp_header_name, owned.as_str());
         }
         summary.x_frame_options_applied = xfo_applied;
         summary.csp_applied = csp_applied;
@@ -1223,11 +1233,9 @@ impl ClickjackingGuardEngine {
         let Self { inner } = self;
         if inner.emit_diagnostic_header {
             let mut diag_buf: [MaybeUninit<u8>; DIAG_HEADER_STACK_CAP] =
-                [MaybeUninit::uninit(); DIAG_HEADER_STACK_CAP];
+                [const { MaybeUninit::uninit() }; DIAG_HEADER_STACK_CAP];
             let diag: &str = format_diagnostic_header_stack(&summary, &mut diag_buf);
-            let _: &mut Response = ctx
-                .get_mut_response()
-                .set_header(HEADER_X_CLICKJACKING_GUARD, diag);
+            set_response_header_in_place(ctx.get_mut_response(), HEADER_X_CLICKJACKING_GUARD, diag);
         }
         store_summary(ctx, summary);
     }

@@ -1627,3 +1627,63 @@ fn test_clickjacking_guard_branch_edge_cases() {
         ClickjackingOutcome::Bypassed
     );
 }
+
+#[test]
+fn test_clickjacking_guard_r80_coverage_edges() {
+    let mut small_resp: Response = Response::default();
+    let _: Option<VecDeque<String>> = small_resp
+        .get_mut_headers()
+        .insert(X_FRAME_OPTIONS.to_owned(), VecDeque::new());
+    set_response_header_in_place(&mut small_resp, X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    assert_eq!(
+        find_response_header_back(small_resp.get_headers(), X_FRAME_OPTIONS),
+        Some(X_FRAME_OPTIONS_DENY)
+    );
+    let mut large_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_resp.set_header(format!("x-cj-{i}"), "v");
+    }
+    let scan_none: ScannedResponseHeaders<'_> =
+        scan_response_headers_single_pass(large_resp.get_headers(), false, false, None);
+    assert!(scan_none.content_type.is_none());
+    assert!(!scan_none.has_xfo);
+    assert!(scan_none.existing_csp.is_none());
+    large_resp.set_header(CONTENT_TYPE, "text/html");
+    large_resp.set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    large_resp.set_header(CONTENT_SECURITY_POLICY, "default-src 'self'");
+    let scan_all: ScannedResponseHeaders<'_> = scan_response_headers_single_pass(
+        large_resp.get_headers(),
+        true,
+        true,
+        Some(CONTENT_SECURITY_POLICY),
+    );
+    assert_eq!(scan_all.content_type, Some("text/html"));
+    assert!(scan_all.has_xfo);
+    assert_eq!(scan_all.existing_csp, Some("default-src 'self'"));
+    set_response_header_in_place(&mut large_resp, X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    set_response_header_in_place(&mut large_resp, X_FRAME_OPTIONS, X_FRAME_OPTIONS_SAMEORIGIN);
+    let _: Option<VecDeque<String>> = large_resp
+        .get_mut_headers()
+        .insert(X_FRAME_OPTIONS.to_owned(), VecDeque::new());
+    set_response_header_in_place(&mut large_resp, X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    set_response_header_in_place(&mut large_resp, "x-fresh-large", "val");
+    let mut compact_edge_resp: Response = Response::default();
+    compact_edge_resp.set_header(CONTENT_TYPE, "text/html");
+    compact_edge_resp.set_header("x-twelve-byt", "v");
+    compact_edge_resp.set_header("x-fifteen-bytes", "v");
+    compact_edge_resp.set_header("x-twenty-three-byte-hdr", "v");
+    compact_edge_resp.set_header(CONTENT_SECURITY_POLICY, "default-src 'self'");
+    let scan_no_ct_no_csp: ScannedResponseHeaders<'_> =
+        scan_response_headers_single_pass(compact_edge_resp.get_headers(), false, true, None);
+    assert!(scan_no_ct_no_csp.content_type.is_none());
+    assert!(!scan_no_ct_no_csp.has_xfo);
+    assert!(scan_no_ct_no_csp.existing_csp.is_none());
+    let scan_with_csp: ScannedResponseHeaders<'_> = scan_response_headers_single_pass(
+        compact_edge_resp.get_headers(),
+        true,
+        true,
+        Some(CONTENT_SECURITY_POLICY),
+    );
+    assert_eq!(scan_with_csp.content_type, Some("text/html"));
+    assert_eq!(scan_with_csp.existing_csp, Some("default-src 'self'"));
+}

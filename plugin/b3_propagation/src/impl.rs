@@ -487,6 +487,30 @@ impl B3PropagationEngine {
         for raw in exempt_paths {
             normalized_paths.push(normalize_route_path(&raw)?);
         }
+        let mut exempt_exact_min_len: usize = usize::MAX;
+        let mut exempt_exact_max_len: usize = 0;
+        let mut exempt_exact_has_root: bool = false;
+        for path in &normalized_paths {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() <= 1 {
+                exempt_exact_has_root = true;
+            } else {
+                if pb.len() < exempt_exact_min_len {
+                    exempt_exact_min_len = pb.len();
+                }
+                if pb.len() > exempt_exact_max_len {
+                    exempt_exact_max_len = pb.len();
+                }
+            }
+        }
+        let mut exempt_exact_mask: [u64; 4] = [0u64; 4];
+        for path in &normalized_paths {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() > 1 {
+                let b: usize = path_filter_bit(pb, exempt_exact_min_len);
+                exempt_exact_mask[b >> 6] |= 1u64 << (b & 63);
+            }
+        }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if normalized_paths.len() > EXACT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -502,7 +526,6 @@ impl B3PropagationEngine {
         for raw in exempt_prefixes {
             normalized_prefixes.push(normalize_route_path(&raw)?);
         }
-        let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
         let mut exempt_prefix_min_len: usize = usize::MAX;
         let mut exempt_prefix_has_root: bool = false;
         for prefix in &normalized_prefixes {
@@ -511,10 +534,16 @@ impl B3PropagationEngine {
                 exempt_prefix_has_root = true;
                 continue;
             }
-            let b: usize = usize::from(bytes[1]);
-            exempt_prefix_mask[b >> 6] |= 1u64 << (b & 63);
             if bytes.len() < exempt_prefix_min_len {
                 exempt_prefix_min_len = bytes.len();
+            }
+        }
+        let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
+        for prefix in &normalized_prefixes {
+            let bytes: &[u8] = prefix.as_bytes();
+            if bytes.len() > 1 {
+                let b: usize = path_filter_bit(bytes, exempt_prefix_min_len);
+                exempt_prefix_mask[b >> 6] |= 1u64 << (b & 63);
             }
         }
         let has_exemptions: bool =
@@ -536,6 +565,10 @@ impl B3PropagationEngine {
                 create_child_span,
                 exempt_small,
                 exempt_set,
+                exempt_exact_mask,
+                exempt_exact_min_len,
+                exempt_exact_max_len,
+                exempt_exact_has_root,
                 exempt_prefixes: normalized_prefixes.into_boxed_slice(),
                 exempt_prefix_mask,
                 exempt_prefix_min_len,
@@ -585,14 +618,28 @@ impl B3PropagationEngine {
         if !inner.has_exemptions {
             return false;
         }
-        if let Some(ref set) = inner.exempt_set {
-            if set.contains(path) {
-                return true;
-            }
-        } else {
-            for exact in inner.exempt_small.iter() {
-                if exact.as_str() == path {
-                    return true;
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        if !inner.exempt_small.is_empty() || inner.exempt_set.is_some() {
+            let exact_possible: bool = if len <= 1 {
+                inner.exempt_exact_has_root
+            } else if len < inner.exempt_exact_min_len || len > inner.exempt_exact_max_len {
+                false
+            } else {
+                let b: usize = path_filter_bit(bytes, inner.exempt_exact_min_len);
+                (inner.exempt_exact_mask[b >> 6] & (1u64 << (b & 63))) != 0
+            };
+            if exact_possible {
+                if let Some(ref set) = inner.exempt_set {
+                    if set.contains(path) {
+                        return true;
+                    }
+                } else {
+                    for exact in inner.exempt_small.iter() {
+                        if exact.as_str() == path {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -600,11 +647,10 @@ impl B3PropagationEngine {
             return false;
         }
         if !inner.exempt_prefix_has_root {
-            let bytes: &[u8] = path.as_bytes();
-            if bytes.len() < inner.exempt_prefix_min_len {
+            if len < inner.exempt_prefix_min_len {
                 return false;
             }
-            let b: usize = usize::from(bytes[1]);
+            let b: usize = path_filter_bit(bytes, inner.exempt_prefix_min_len);
             if (inner.exempt_prefix_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
                 return false;
             }
@@ -637,6 +683,64 @@ impl B3PropagationEngine {
             ctx.get_request().get_headers(),
             inner.w3c_traceparent_bridge,
         );
+        if !inner.create_child_span
+            && let Some(raw_single) = extracted.single
+        {
+            let trimmed: &str = raw_single.trim_ascii();
+            let tb: &[u8] = trimmed.as_bytes();
+            if tb.len() == 51 && tb[32] == BYTE_DASH && tb[49] == BYTE_DASH {
+                let tid_arr: &[u8; 32] = unsafe { &*tb.as_ptr().cast::<[u8; 32]>() };
+                let sid_arr: &[u8; 16] = unsafe { &*tb.as_ptr().add(33).cast::<[u8; 16]>() };
+                if let Some(parsed_state) = parse_single_sample_byte(tb[50])
+                    && is_valid_nonzero_lower_hex_32(tid_arr)
+                    && is_valid_nonzero_lower_hex_16(sid_arr)
+                {
+                    let tid_copy: [u8; 32] = *tid_arr;
+                    let sid_copy: [u8; 16] = *sid_arr;
+                    stripe.single_header_parsed.fetch_add(1, Ordering::Relaxed);
+                    let mut final_state: B3SampleState = parsed_state;
+                    if final_state == B3SampleState::Debug && !inner.honor_debug_flag {
+                        final_state = B3SampleState::Accept;
+                    }
+                    if final_state == B3SampleState::Accept {
+                        stripe.sampled_accepted.fetch_add(1, Ordering::Relaxed);
+                    } else if final_state == B3SampleState::Deny {
+                        stripe.sampled_denied.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stripe.debug_flagged.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let trace_str: &str = unsafe { from_utf8_unchecked(&tid_copy) };
+                    let span_str: &str = unsafe { from_utf8_unchecked(&sid_copy) };
+                    put_b3_context_slices(
+                        ctx,
+                        trace_str,
+                        span_str,
+                        None,
+                        final_state,
+                        B3Origin::SingleHeader,
+                    );
+                    if inner.w3c_traceparent_bridge {
+                        let mut tp_buf: [MaybeUninit<u8>; B3_SINGLE_STACK_CAP] =
+                            [const { MaybeUninit::uninit() }; B3_SINGLE_STACK_CAP];
+                        let is_sampled: bool = final_state == B3SampleState::Accept
+                            || final_state == B3SampleState::Debug;
+                        let tp_str: &str = format_w3c_traceparent_stack(
+                            &tid_copy,
+                            &sid_copy,
+                            is_sampled,
+                            &mut tp_buf,
+                        );
+                        set_header_reuse(
+                            ctx.get_mut_request().get_mut_headers(),
+                            HEADER_TRACEPARENT,
+                            tp_str,
+                        );
+                        stripe.w3c_bridged_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+            }
+        }
         let mut short_sample_hint: Option<B3SampleState> = None;
         let mut parsed_opt: Option<ParsedB3Fields> = None;
         let mut saw_invalid_b3: bool = false;
@@ -795,9 +899,9 @@ impl B3PropagationEngine {
             [const { MaybeUninit::uninit() }; B3_SINGLE_STACK_CAP];
         let mut tp_buf: [MaybeUninit<u8>; B3_SINGLE_STACK_CAP] =
             [const { MaybeUninit::uninit() }; B3_SINGLE_STACK_CAP];
-        let mut trace_copy: [u8; 32] = [BYTE_ZERO; 32];
-        let mut span_copy: [u8; 16] = [BYTE_ZERO; 16];
-        let mut parent_copy: [u8; 16] = [BYTE_ZERO; 16];
+        let mut trace_copy: [MaybeUninit<u8>; 32] = [const { MaybeUninit::uninit() }; 32];
+        let mut span_copy: [MaybeUninit<u8>; 16] = [const { MaybeUninit::uninit() }; 16];
+        let mut parent_copy: [MaybeUninit<u8>; 16] = [const { MaybeUninit::uninit() }; 16];
         let (trace_len, has_parent, sample_state, single_len, tp_ready): (
             usize,
             bool,
@@ -811,65 +915,78 @@ impl B3PropagationEngine {
             let tid_bytes: &[u8] = b3.get_trace_id().as_bytes();
             let sid_bytes: &[u8] = b3.get_span_id().as_bytes();
             let tlen: usize = tid_bytes.len();
-            unsafe {
-                copy_nonoverlapping(tid_bytes.as_ptr(), trace_copy.as_mut_ptr(), tlen);
-                copy_nonoverlapping(sid_bytes.as_ptr(), span_copy.as_mut_ptr(), sid_bytes.len());
-            }
-            let parent_bytes: Option<&[u8]> = if let Some(ref p) = b3.parent_span_id {
-                let pb: &[u8] = p.as_bytes();
+            let parent_opt: Option<&[u8]> = b3.parent_span_id.as_deref().map(str::as_bytes);
+            if inner.emit_format != B3HeaderFormat::Single {
                 unsafe {
-                    copy_nonoverlapping(pb.as_ptr(), parent_copy.as_mut_ptr(), pb.len());
+                    copy_nonoverlapping(
+                        tid_bytes.as_ptr(),
+                        trace_copy.as_mut_ptr().cast::<u8>(),
+                        tlen,
+                    );
+                    copy_nonoverlapping(
+                        sid_bytes.as_ptr(),
+                        span_copy.as_mut_ptr().cast::<u8>(),
+                        sid_bytes.len(),
+                    );
+                    if let Some(pb) = parent_opt {
+                        copy_nonoverlapping(
+                            pb.as_ptr(),
+                            parent_copy.as_mut_ptr().cast::<u8>(),
+                            pb.len(),
+                        );
+                    }
                 }
-                Some(&parent_copy[..pb.len()])
-            } else {
-                None
-            };
+            }
             let state: B3SampleState = b3.get_sample_state();
             let slen: usize = if inner.emit_format != B3HeaderFormat::Multi {
-                format_b3_single_stack(
-                    &trace_copy[..tlen],
-                    &span_copy,
-                    state,
-                    parent_bytes,
-                    &mut single_buf,
-                )
-                .len()
+                format_b3_single_stack(tid_bytes, sid_bytes, state, parent_opt, &mut single_buf)
+                    .len()
             } else {
                 0
             };
             let emit_tp: bool = inner.w3c_traceparent_bridge;
             if emit_tp {
                 let _: &str = format_w3c_traceparent_stack(
-                    &trace_copy[..tlen],
-                    &span_copy,
+                    tid_bytes,
+                    sid_bytes,
                     matches!(state, B3SampleState::Accept | B3SampleState::Debug),
                     &mut tp_buf,
                 );
             }
-            (tlen, parent_bytes.is_some(), state, slen, emit_tp)
+            (tlen, parent_opt.is_some(), state, slen, emit_tp)
         };
         let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+        let skip_probe: bool = resp_headers.is_empty();
         if single_len > 0 {
             let single_str: &str = unsafe {
                 from_utf8_unchecked(from_raw_parts(single_buf.as_ptr().cast::<u8>(), single_len))
             };
-            set_header_reuse(resp_headers, B3_WIRE_SINGLE, single_str);
+            set_header_fast(resp_headers, B3_WIRE_SINGLE, single_str, skip_probe);
         }
         if inner.emit_format != B3HeaderFormat::Single {
-            let trace_str: &str = unsafe { from_utf8_unchecked(&trace_copy[..trace_len]) };
-            let span_str: &str = unsafe { from_utf8_unchecked(&span_copy) };
-            set_header_reuse(resp_headers, B3_WIRE_TRACE_ID, trace_str);
-            set_header_reuse(resp_headers, B3_WIRE_SPAN_ID, span_str);
+            let trace_str: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(trace_copy.as_ptr().cast::<u8>(), trace_len))
+            };
+            let span_str: &str =
+                unsafe { from_utf8_unchecked(from_raw_parts(span_copy.as_ptr().cast::<u8>(), 16)) };
+            set_header_fast(resp_headers, B3_WIRE_TRACE_ID, trace_str, skip_probe);
+            set_header_fast(resp_headers, B3_WIRE_SPAN_ID, span_str, skip_probe);
             if has_parent {
-                let parent_str: &str = unsafe { from_utf8_unchecked(&parent_copy) };
-                set_header_reuse(resp_headers, B3_WIRE_PARENT_SPAN_ID, parent_str);
+                let parent_str: &str = unsafe {
+                    from_utf8_unchecked(from_raw_parts(parent_copy.as_ptr().cast::<u8>(), 16))
+                };
+                set_header_fast(resp_headers, B3_WIRE_PARENT_SPAN_ID, parent_str, skip_probe);
             }
             match sample_state {
                 B3SampleState::Accept => {
-                    set_header_reuse(resp_headers, B3_WIRE_SAMPLED, B3_VAL_ONE)
+                    set_header_fast(resp_headers, B3_WIRE_SAMPLED, B3_VAL_ONE, skip_probe)
                 }
-                B3SampleState::Deny => set_header_reuse(resp_headers, B3_WIRE_SAMPLED, B3_VAL_ZERO),
-                B3SampleState::Debug => set_header_reuse(resp_headers, B3_WIRE_FLAGS, B3_VAL_ONE),
+                B3SampleState::Deny => {
+                    set_header_fast(resp_headers, B3_WIRE_SAMPLED, B3_VAL_ZERO, skip_probe)
+                }
+                B3SampleState::Debug => {
+                    set_header_fast(resp_headers, B3_WIRE_FLAGS, B3_VAL_ONE, skip_probe)
+                }
                 B3SampleState::Defer => {}
             }
         }
@@ -881,7 +998,7 @@ impl B3PropagationEngine {
                     TRACEPARENT_LEN,
                 ))
             };
-            set_header_reuse(resp_headers, HEADER_TRACEPARENT, tp_str);
+            set_header_fast(resp_headers, HEADER_TRACEPARENT, tp_str, skip_probe);
             stripe.w3c_bridged_out.fetch_add(1, Ordering::Relaxed);
         }
         stripe

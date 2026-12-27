@@ -629,6 +629,122 @@ pub(crate) fn is_html_content_type(raw_ct: &str) -> bool {
     false
 }
 
+/// Scans `headers` in a single pass for `Content-Type`, `X-Frame-Options`, and the target CSP header.
+///
+/// # Arguments
+///
+/// - `&'a ResponseHeaders` - Outgoing response headers map.
+/// - `bool` - Whether `Content-Type` inspection is required (`html_only`).
+/// - `bool` - Whether `X-Frame-Options` existence check is required.
+/// - `Option<&str>` - Optional lowercase CSP header name (`content-security-policy` or report-only).
+///
+/// # Returns
+///
+/// - `ScannedResponseHeaders<'a>` - Borrowed response headers found in one pass.
+#[inline(always)]
+pub(crate) fn scan_response_headers_single_pass<'a>(
+    headers: &'a ResponseHeaders,
+    need_ct: bool,
+    need_xfo: bool,
+    csp_name_opt: Option<&str>,
+) -> ScannedResponseHeaders<'a> {
+    let mut out: ScannedResponseHeaders<'a> = ScannedResponseHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let csp_len: usize = csp_name_opt.map_or(0, str::len);
+        for (k, vals) in headers.iter() {
+            let klen: usize = k.len();
+            if need_ct && klen == CONTENT_TYPE.len() && k.eq_ignore_ascii_case(CONTENT_TYPE) {
+                out.content_type = vals.back().map(String::as_str);
+            } else if need_xfo
+                && klen == X_FRAME_OPTIONS.len()
+                && k.eq_ignore_ascii_case(X_FRAME_OPTIONS)
+            {
+                out.has_xfo = !vals.is_empty();
+            } else if let Some(csp_name) = csp_name_opt
+                && klen == csp_len
+                && k.eq_ignore_ascii_case(csp_name)
+            {
+                out.existing_csp = vals.back().map(String::as_str);
+            }
+        }
+        return out;
+    }
+    if need_ct {
+        out.content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str);
+    }
+    if need_xfo {
+        out.has_xfo = headers
+            .get(X_FRAME_OPTIONS)
+            .is_some_and(|v: &VecDeque<String>| !v.is_empty());
+    }
+    if let Some(csp_name) = csp_name_opt {
+        out.existing_csp = headers
+            .get(csp_name)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str);
+    }
+    out
+}
+
+/// Inserts or replaces a lowercase response header in place, avoiding SipHash on compact maps and reusing `String` capacity.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase ASCII header name.
+/// - `&str` - Header value to store.
+#[inline(always)]
+pub(crate) fn set_response_header_in_place(response: &mut Response, lower_name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), deque);
+        return;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == lower_name {
+                if let Some(first) = vals.front_mut() {
+                    if first.as_str() != value {
+                        first.clear();
+                        first.push_str(value);
+                    }
+                    vals.truncate(1);
+                    return;
+                }
+                vals.push_back(value.to_owned());
+                return;
+            }
+        }
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), deque);
+        return;
+    }
+    if let Some(vals) = headers.get_mut(lower_name) {
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            vals.truncate(1);
+            return;
+        }
+        vals.push_back(value.to_owned());
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), deque);
+}
+
 /// Borrows the last value of response header `lower_name` without hashing on small response header maps.
 ///
 /// # Arguments
@@ -639,6 +755,7 @@ pub(crate) fn is_html_content_type(raw_ct: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn find_response_header_back<'a>(
     headers: &'a ResponseHeaders,

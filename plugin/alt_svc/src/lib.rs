@@ -14,6 +14,7 @@ mod r#fn;
 mod r#impl;
 mod r#static;
 mod r#struct;
+mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
@@ -21,7 +22,7 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*};
 
-pub(crate) use {r#fn::*, r#static::*};
+pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
@@ -36,9 +37,11 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
+    mem::MaybeUninit,
+    slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
@@ -48,8 +51,10 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, HttpVersion, Method, Request, Response, ResponseError,
-        ResponseHeaders, ServerHook, Status, Stream, request_middleware, response_middleware,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
+        HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, HttpVersion, Method, Request,
+        RequestHeaders, Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream,
+        request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

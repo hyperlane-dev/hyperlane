@@ -600,7 +600,9 @@ impl CompiledAcceptPatchPolicy {
             return Ok(Self {
                 bypass: true,
                 patch_types: Box::from([]),
+                patch_len_mask: 0,
                 post_types: Box::from([]),
+                post_len_mask: 0,
                 accept_patch_header: None,
                 accept_post_header: None,
                 allow_header: None,
@@ -654,11 +656,15 @@ impl CompiledAcceptPatchPolicy {
                 allow_header.as_deref(),
                 config.get_emit_diagnostic_header(),
             );
+        let patch_len_mask: u64 = build_media_type_len_mask(&patch_types);
+        let post_len_mask: u64 = build_media_type_len_mask(&post_types);
         let effective_enforce_post: bool = enforce_post && !post_types.is_empty();
         Ok(Self {
             bypass: false,
             patch_types,
+            patch_len_mask,
             post_types,
+            post_len_mask,
             accept_patch_header,
             accept_post_header,
             allow_header,
@@ -741,6 +747,8 @@ impl AcceptPatchEngine {
                 .cmp(&a.prefix.len())
                 .then_with(|| a.prefix.cmp(&b.prefix))
         });
+        let (exact_rule_mask, exact_rule_min_len, exact_rule_max_len, exact_rule_has_root): ExactFilterMeta =
+            build_exact_filter(exact_staging.keys().map(Box::as_ref));
         let (exact_small, exact_map): ExactPolicyPartition =
             if exact_staging.len() <= EXACT_LINEAR_THRESHOLD {
                 (
@@ -764,6 +772,12 @@ impl AcceptPatchEngine {
         for raw in config.get_excluded_paths() {
             excluded_paths.push(normalize_path_pattern(raw)?);
         }
+        let (
+            exclude_exact_mask,
+            exclude_exact_min_len,
+            exclude_exact_max_len,
+            exclude_exact_has_root,
+        ): ExactFilterMeta = build_exact_filter(excluded_paths.iter().map(Box::as_ref));
         let mut excluded_prefixes: Vec<Box<str>> =
             Vec::with_capacity(config.get_excluded_prefixes().len());
         for raw in config.get_excluded_prefixes() {
@@ -780,6 +794,10 @@ impl AcceptPatchEngine {
                 policies: policies.into_boxed_slice(),
                 exact_small,
                 exact_map,
+                exact_rule_mask,
+                exact_rule_min_len,
+                exact_rule_max_len,
+                exact_rule_has_root,
                 prefix_rules: prefix_rules.into_boxed_slice(),
                 prefix_rule_mask,
                 prefix_rule_min_len,
@@ -791,6 +809,10 @@ impl AcceptPatchEngine {
                 reject_content_type,
                 reject_body,
                 excluded_paths: excluded_paths.into_boxed_slice(),
+                exclude_exact_mask,
+                exclude_exact_min_len,
+                exclude_exact_max_len,
+                exclude_exact_has_root,
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
                 exclude_prefix_mask,
                 exclude_prefix_min_len,
@@ -842,9 +864,19 @@ impl AcceptPatchEngine {
         if !inner.has_exclusions {
             return false;
         }
-        for exact in inner.excluded_paths.iter() {
-            if exact.as_ref() == lookup {
-                return true;
+        if !inner.excluded_paths.is_empty()
+            && matches_exact_filter(
+                &inner.exclude_exact_mask,
+                inner.exclude_exact_min_len,
+                inner.exclude_exact_max_len,
+                inner.exclude_exact_has_root,
+                lookup,
+            )
+        {
+            for exact in inner.excluded_paths.iter() {
+                if exact.as_ref() == lookup {
+                    return true;
+                }
             }
         }
         if !inner.excluded_prefixes.is_empty()
@@ -877,16 +909,24 @@ impl AcceptPatchEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn resolve_policy_normalized(&self, lookup: &str) -> PolicyLookupResult {
         let Self { inner } = self;
-        if !inner.exact_small.is_empty() {
-            for (pattern, idx) in inner.exact_small.iter() {
-                if pattern.as_ref() == lookup {
-                    return (*idx, true);
-                }
-            }
-        } else if !inner.exact_map.is_empty()
-            && let Some(&idx) = inner.exact_map.get(lookup)
+        if (!inner.exact_small.is_empty() || !inner.exact_map.is_empty())
+            && matches_exact_filter(
+                &inner.exact_rule_mask,
+                inner.exact_rule_min_len,
+                inner.exact_rule_max_len,
+                inner.exact_rule_has_root,
+                lookup,
+            )
         {
-            return (idx, true);
+            if !inner.exact_small.is_empty() {
+                for (pattern, idx) in inner.exact_small.iter() {
+                    if pattern.as_ref() == lookup {
+                        return (*idx, true);
+                    }
+                }
+            } else if let Some(&idx) = inner.exact_map.get(lookup) {
+                return (idx, true);
+            }
         }
         if !inner.prefix_rules.is_empty()
             && matches_prefix_filter(
@@ -1017,15 +1057,16 @@ impl AcceptPatchEngine {
         if policy.bypass {
             return true;
         }
-        let allowed_list: &[Box<str>] = if method.is_patch() && policy.enforce_patch {
-            &policy.patch_types
-        } else if method.is_post() && policy.enforce_post {
-            &policy.post_types
-        } else {
-            return true;
-        };
+        let (allowed_list, len_mask): (&[Box<str>], u64) =
+            if method.is_patch() && policy.enforce_patch {
+                (&policy.patch_types, policy.patch_len_mask)
+            } else if method.is_post() && policy.enforce_post {
+                (&policy.post_types, policy.post_len_mask)
+            } else {
+                return true;
+            };
         match content_type {
-            Some(ct) => content_type_matches_allowed(ct, allowed_list),
+            Some(ct) => content_type_matches_allowed_masked(ct, allowed_list, len_mask),
             None => !inner.require_content_type,
         }
     }
@@ -1124,14 +1165,14 @@ impl AcceptPatchEngine {
             );
             return Some(Status::Continue);
         }
-        let allowed_list: &[Box<str>] = if is_patch {
-            &policy.patch_types
+        let (allowed_list, len_mask): (&[Box<str>], u64) = if is_patch {
+            (&policy.patch_types, policy.patch_len_mask)
         } else {
-            &policy.post_types
+            (&policy.post_types, policy.post_len_mask)
         };
         let ct_opt: Option<&str> = find_request_content_type(ctx.get_request().get_headers());
         let valid: bool = match ct_opt {
-            Some(ct) => content_type_matches_allowed(ct, allowed_list),
+            Some(ct) => content_type_matches_allowed_masked(ct, allowed_list, len_mask),
             None => !inner.require_content_type,
         };
         if valid {
@@ -1323,48 +1364,69 @@ impl AcceptPatchEngine {
             }
             AcceptPatchAdvertiseMode::Always => true,
         };
+        let headers_empty: bool = ctx.get_response().get_headers().is_empty();
+        if headers_empty {
+            let advertised_patch: bool = should_advertise && policy.accept_patch_header.is_some();
+            let outcome: AcceptPatchOutcome =
+                update_summary_for_response(ctx, advertised_patch, matched_override);
+            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            let mut advertised_any: bool = false;
+            if should_advertise {
+                if let Some(ap) = policy.accept_patch_header.as_deref() {
+                    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                    deque.push_back(ap.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        headers.insert(HEADER_ACCEPT_PATCH.to_owned(), deque);
+                    advertised_any = true;
+                }
+                if let Some(apost) = policy.accept_post_header.as_deref() {
+                    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                    deque.push_back(apost.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        headers.insert(HEADER_ACCEPT_POST.to_owned(), deque);
+                    advertised_any = true;
+                }
+                if let Some(al) = policy.allow_header.as_deref() {
+                    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                    deque.push_back(al.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        headers.insert(HEADER_ALLOW.to_owned(), deque);
+                    advertised_any = true;
+                }
+            }
+            if inner.emit_diagnostic_header {
+                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                deque.push_back(outcome.as_action_str().to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_X_ACCEPT_PATCH_ACTION.to_owned(), deque);
+            }
+            if advertised_any {
+                self.stripe()
+                    .headers_advertised
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Status::Continue;
+        }
         let mut advertised_any: bool = false;
         let mut advertised_patch: bool = false;
         if should_advertise {
             let overwrite: bool = inner.overwrite_existing;
             let resp: &mut Response = ctx.get_mut_response();
-            if resp.get_headers().is_empty() {
-                let mut batch: [(&str, &str); 3] = [("", ""); 3];
-                let mut batch_len: usize = 0;
-                if let Some(ap) = policy.accept_patch_header.as_deref() {
-                    batch[batch_len] = (HEADER_ACCEPT_PATCH, ap);
-                    batch_len += 1;
-                    advertised_patch = true;
-                }
-                if let Some(apost) = policy.accept_post_header.as_deref() {
-                    batch[batch_len] = (HEADER_ACCEPT_POST, apost);
-                    batch_len += 1;
-                }
-                if let Some(al) = policy.allow_header.as_deref() {
-                    batch[batch_len] = (HEADER_ALLOW, al);
-                    batch_len += 1;
-                }
-                if batch_len > 0 {
-                    let _: &mut Response = resp.set_headers_batch(&batch[..batch_len]);
-                    advertised_any = true;
-                }
-            } else {
-                if let Some(ap) = policy.accept_patch_header.as_deref()
-                    && stamp_response_header_in_place(resp, HEADER_ACCEPT_PATCH, ap, overwrite)
-                {
-                    advertised_patch = true;
-                    advertised_any = true;
-                }
-                if let Some(apost) = policy.accept_post_header.as_deref()
-                    && stamp_response_header_in_place(resp, HEADER_ACCEPT_POST, apost, overwrite)
-                {
-                    advertised_any = true;
-                }
-                if let Some(al) = policy.allow_header.as_deref()
-                    && stamp_response_header_in_place(resp, HEADER_ALLOW, al, overwrite)
-                {
-                    advertised_any = true;
-                }
+            if let Some(ap) = policy.accept_patch_header.as_deref()
+                && stamp_response_header_in_place(resp, HEADER_ACCEPT_PATCH, ap, overwrite)
+            {
+                advertised_patch = true;
+                advertised_any = true;
+            }
+            if let Some(apost) = policy.accept_post_header.as_deref()
+                && stamp_response_header_in_place(resp, HEADER_ACCEPT_POST, apost, overwrite)
+            {
+                advertised_any = true;
+            }
+            if let Some(al) = policy.allow_header.as_deref()
+                && stamp_response_header_in_place(resp, HEADER_ALLOW, al, overwrite)
+            {
+                advertised_any = true;
             }
         }
         if advertised_any {
@@ -1372,29 +1434,8 @@ impl AcceptPatchEngine {
                 .headers_advertised
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let existing_summary: Option<AcceptPatchSummary> = get_summary_slot(ctx);
-        let outcome: AcceptPatchOutcome = existing_summary
-            .map(|s: AcceptPatchSummary| s.get_outcome())
-            .unwrap_or(AcceptPatchOutcome::Allowed);
-        if advertised_patch {
-            let updated: AcceptPatchSummary = match existing_summary {
-                Some(s) => AcceptPatchSummary {
-                    outcome: s.get_outcome(),
-                    matched_override: s.get_matched_override(),
-                    method_enforced: s.get_method_enforced(),
-                    media_type_valid: s.get_media_type_valid(),
-                    advertised_accept_patch: true,
-                },
-                None => AcceptPatchSummary {
-                    outcome: AcceptPatchOutcome::Allowed,
-                    matched_override,
-                    method_enforced: false,
-                    media_type_valid: true,
-                    advertised_accept_patch: true,
-                },
-            };
-            put_summary_slot(ctx, updated);
-        }
+        let outcome: AcceptPatchOutcome =
+            update_summary_for_response(ctx, advertised_patch, matched_override);
         if inner.emit_diagnostic_header {
             let _: bool = stamp_response_header_in_place(
                 ctx.get_mut_response(),

@@ -31,8 +31,20 @@ pub const DEFAULT_REJECT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 /// Default plain-text response body emitted on `Alt-Used` guard rejections.
 pub const DEFAULT_REJECT_BODY: &str = "Misdirected Request: disallowed Alt-Used authority";
 
-/// Internal [`Context`] attribute key noting that `try_handle_sync` staged an `Alt-Used` rejection.
-pub(crate) const ALT_USED_REJECT_MARKER_ATTR: &str = "hyperlane_alt_svc_reject_marker";
+/// Preformatted `Context` attribute map key for [`ALT_SVC_ATTR`].
+pub(crate) const ALT_SVC_ATTR_MAP_KEY: &str = "External(\"hyperlane_alt_svc_context\")";
+
+/// Preformatted `Context` attribute map key for staged `Alt-Used` rejection slot.
+pub(crate) const ALT_USED_REJECT_MAP_KEY: &str = "External(\"hyperlane_alt_svc_reject_marker\")";
+
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
+
+/// Linear small-table threshold above which exact path rules switch to `HashMapXxHash3_64`.
+pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
+
+/// Linear small-set threshold above which allowed `Alt-Used` hosts switch to `HashSetXxHash3_64`.
+pub(crate) const ALLOWED_HOST_LINEAR_THRESHOLD: usize = 8;
 
 /// Lowercase `x-forwarded-proto` request header lookup key used by `only_on_tls`.
 pub(crate) const HEADER_X_FORWARDED_PROTO: &str = "x-forwarded-proto";

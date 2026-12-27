@@ -34,8 +34,45 @@ pub const CACHE_CONTROL_NO_STORE: &str = "no-store";
 /// `Allow` header value permitting only `GET` and `HEAD` on ACME HTTP-01 endpoints.
 pub const ALLOW_GET_HEAD: &str = "GET, HEAD";
 
-/// Internal `Context` attribute key storing a staged ACME challenge response for the async hook.
-pub(crate) const ACME_STAGED_RESPONSE_ATTR: &str = "hyperlane.acme.staged_response";
+/// Preformatted `Context` attribute map key for staged ACME challenge response handoff.
+pub(crate) const ACME_STAGED_RESPONSE_MAP_KEY: &str =
+    "External(\"hyperlane.acme.staged_response\")";
+
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
+
+/// Stack buffer capacity in bytes for decimal `usize` formatting.
+pub(crate) const USIZE_STACK_CAP: usize = 20;
+
+/// Two-digit ASCII decimal lookup table for zero-allocation integer formatting.
+pub(crate) const DEC_PAIR_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// Single-pass 256-entry lookup table marking control, whitespace, DEL, and forbidden URI authority bytes in HTTP `Host`.
+pub(crate) const HOST_BAD_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let b: u8 = idx as u8;
+        table[idx] = b <= ASCII_SPACE_BYTE
+            || b == ASCII_DEL_BYTE
+            || b == b'/'
+            || b == b'\\'
+            || b == b'@'
+            || b == b'?'
+            || b == b'#';
+        idx += 1;
+    }
+    table
+};
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
@@ -105,9 +142,6 @@ pub(crate) const ASCII_ALPHA_SPAN: u8 = ASCII_UPPER_Z - ASCII_UPPER_A;
 /// ASCII bitmask folding uppercase letters into lowercase (`0x20`).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const ASCII_LOWER_BIT: u8 = 0x20;
-
-/// Forbidden URI authority delimiter bytes disallowed inside HTTP `Host` values.
-pub(crate) const FORBIDDEN_HOST_BYTES: [u8; 5] = *b"/\\@?#";
 
 /// Zero content-length value string.
 pub(crate) const ZERO_STR: &str = "0";

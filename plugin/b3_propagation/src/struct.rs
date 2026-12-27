@@ -189,6 +189,14 @@ pub(crate) struct B3PropagationEngineInner {
     pub(crate) exempt_small: Box<[String]>,
     /// `XxHash3_64` hash set of normalized exact exempt paths (`> 4` entries).
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit mixed prefilter mask for exact exempt paths.
+    pub(crate) exempt_exact_mask: [u64; 4],
+    /// Minimum normalized length across non-root exact exempt paths.
+    pub(crate) exempt_exact_min_len: usize,
+    /// Maximum normalized length across non-root exact exempt paths.
+    pub(crate) exempt_exact_max_len: usize,
+    /// Whether exact exempt paths contain `"/"`.
+    pub(crate) exempt_exact_has_root: bool,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
     /// 256-bit second-byte prefilter mask for `exempt_prefixes` (`prefix[1]` after leading `'/'`).

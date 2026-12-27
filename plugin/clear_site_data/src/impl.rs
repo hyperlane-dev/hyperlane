@@ -1103,15 +1103,15 @@ impl CompiledClearRule {
         true
     }
 
-    /// Produces a pre-allocated shared [`MatchedClearDecision`] slot handle for carrying into the response hook.
+    /// Borrows the pre-allocated shared [`MatchedClearDecision`] slot handle for carrying into the response hook.
     ///
     /// # Returns
     ///
-    /// - `ArcAnySendSync` - Pre-allocated shared decision slot handle.
+    /// - `&ArcAnySendSync` - Pre-allocated shared decision slot handle reference.
     #[inline(always)]
-    fn decision_slot(&self) -> ArcAnySendSync {
+    fn decision_slot_ref(&self) -> &ArcAnySendSync {
         let Self { decision_slot, .. } = self;
-        Arc::clone(decision_slot)
+        decision_slot
     }
 }
 
@@ -1131,12 +1131,14 @@ impl ClearSiteDataEngine {
         let default_https: bool = config.get_only_on_https();
         let mut exact_map: HashMap<Box<str>, Vec<CompiledClearRule>> = HashMap::new();
         let mut prefix_map: HashMap<Box<str>, Vec<CompiledClearRule>> = HashMap::new();
+        let mut all_rules_methods_mask: u16 = 0;
         for rule in config.get_path_rules() {
             let (pattern, match_kind, compiled): (
                 Box<str>,
                 ClearSiteDataPathMatch,
                 CompiledClearRule,
             ) = CompiledClearRule::compile(rule, default_success, default_https)?;
+            all_rules_methods_mask |= compiled.methods;
             match match_kind {
                 ClearSiteDataPathMatch::Exact => {
                     exact_map.entry(pattern).or_default().push(compiled);
@@ -1150,6 +1152,8 @@ impl ClearSiteDataEngine {
             .into_iter()
             .map(|(k, v): (Box<str>, Vec<CompiledClearRule>)| (k, v.into_boxed_slice()))
             .collect();
+        let (exact_rule_mask, exact_rule_min_len, exact_rule_max_len, exact_rule_has_root): ExactPathFilter =
+            build_exact_path_filter(exact_rules_map.keys().map(Box::as_ref));
         let (exact_small, exact_rules): ExactRulePartition =
             if exact_rules_map.len() <= EXACT_LINEAR_THRESHOLD {
                 (
@@ -1181,6 +1185,12 @@ impl ClearSiteDataEngine {
         for path in config.get_exclude_paths() {
             exclude_paths.push(normalize_path_pattern(path)?);
         }
+        let (
+            exclude_exact_mask,
+            exclude_exact_min_len,
+            exclude_exact_max_len,
+            exclude_exact_has_root,
+        ): ExactPathFilter = build_exact_path_filter(exclude_paths.iter().map(Box::as_ref));
         let mut exclude_prefixes: Vec<Box<str>> =
             Vec::with_capacity(config.get_exclude_prefixes().len());
         for prefix in config.get_exclude_prefixes() {
@@ -1201,8 +1211,13 @@ impl ClearSiteDataEngine {
             Box::new(from_fn(|_: usize| ClearSiteDataTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(ClearSiteDataEngineInner {
+                all_rules_methods_mask,
                 exact_small,
                 exact_rules,
+                exact_rule_mask,
+                exact_rule_min_len,
+                exact_rule_max_len,
+                exact_rule_has_root,
                 prefix_rules: prefix_vec.into_boxed_slice(),
                 prefix_rule_mask,
                 prefix_rule_min_len,
@@ -1215,6 +1230,10 @@ impl ClearSiteDataEngine {
                 skip_if_present: config.get_skip_if_present(),
                 header_mode: config.get_header_mode(),
                 exclude_paths: exclude_paths.into_boxed_slice(),
+                exclude_exact_mask,
+                exclude_exact_min_len,
+                exclude_exact_max_len,
+                exclude_exact_has_root,
                 exclude_prefixes: exclude_prefixes.into_boxed_slice(),
                 exclude_prefix_mask,
                 exclude_prefix_min_len,
@@ -1251,9 +1270,19 @@ impl ClearSiteDataEngine {
         if !inner.has_exclusions {
             return false;
         }
-        for path in inner.exclude_paths.iter() {
-            if path.as_ref() == lookup {
-                return true;
+        if !inner.exclude_paths.is_empty()
+            && matches_exact_path_filter(
+                &inner.exclude_exact_mask,
+                inner.exclude_exact_min_len,
+                inner.exclude_exact_max_len,
+                inner.exclude_exact_has_root,
+                lookup,
+            )
+        {
+            for path in inner.exclude_paths.iter() {
+                if path.as_ref() == lookup {
+                    return true;
+                }
             }
         }
         if !inner.exclude_prefixes.is_empty()
@@ -1288,34 +1317,51 @@ impl ClearSiteDataEngine {
         if !inner.has_rules {
             return None;
         }
+        let method_bit: u16 = method_to_bit(request.get_method());
+        if (inner.all_rules_methods_mask & method_bit) == 0 {
+            return None;
+        }
         let raw_path: &str = request.get_path();
-        let trimmed: &str = raw_path.trim_end_matches(BYTE_SLASH as char);
-        let lookup: &str = if trimmed.is_empty() {
-            ROOT_PATH
+        let raw_bytes: &[u8] = raw_path.as_bytes();
+        let lookup: &str = if raw_bytes.len() > 1 && raw_bytes[raw_bytes.len() - 1] == BYTE_SLASH {
+            let trimmed: &str = raw_path.trim_end_matches(BYTE_SLASH as char);
+            if trimmed.is_empty() {
+                ROOT_PATH
+            } else {
+                trimmed
+            }
         } else {
-            trimmed
+            raw_path
         };
         if self.is_excluded(lookup) {
             return None;
         }
-        let method_bit: u16 = method_to_bit(request.get_method());
-        if !inner.exact_small.is_empty() {
-            for (pattern, rules) in inner.exact_small.iter() {
-                if pattern.as_ref() == lookup {
-                    for rule in rules.iter() {
-                        if rule.matches_request(request, method_bit) {
-                            return Some(rule);
-                        }
-                    }
-                    break;
-                }
-            }
-        } else if !inner.exact_rules.is_empty()
-            && let Some(rules) = inner.exact_rules.get(lookup)
+        if (!inner.exact_small.is_empty() || !inner.exact_rules.is_empty())
+            && (inner.exact_small.len() == 1
+                || matches_exact_path_filter(
+                    &inner.exact_rule_mask,
+                    inner.exact_rule_min_len,
+                    inner.exact_rule_max_len,
+                    inner.exact_rule_has_root,
+                    lookup,
+                ))
         {
-            for rule in rules.iter() {
-                if rule.matches_request(request, method_bit) {
-                    return Some(rule);
+            if !inner.exact_small.is_empty() {
+                for (pattern, rules) in inner.exact_small.iter() {
+                    if pattern.as_ref() == lookup {
+                        for rule in rules.iter() {
+                            if rule.matches_request(request, method_bit) {
+                                return Some(rule);
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if let Some(rules) = inner.exact_rules.get(lookup) {
+                for rule in rules.iter() {
+                    if rule.matches_request(request, method_bit) {
+                        return Some(rule);
+                    }
                 }
             }
         }
@@ -1357,7 +1403,7 @@ impl ClearSiteDataEngine {
             return Status::Continue;
         };
         stripe.rule_matched.fetch_add(1, Ordering::Relaxed);
-        put_matched_decision_arc(ctx, matched_rule.decision_slot());
+        put_matched_decision_ref(ctx, matched_rule.decision_slot_ref());
         Status::Continue
     }
 
@@ -1406,8 +1452,13 @@ impl ClearSiteDataEngine {
             stripe.skipped_insecure.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         }
-        let existing_ref: Option<&str> =
-            existing_clear_site_data_header_ref(ctx.get_response().get_headers());
+        let need_existing: bool =
+            inner.skip_if_present || inner.header_mode == ClearSiteDataHeaderMode::Append;
+        let existing_ref: Option<&str> = if need_existing {
+            existing_clear_site_data_header_ref(ctx.get_response().get_headers())
+        } else {
+            None
+        };
         if inner.skip_if_present && existing_ref.is_some() {
             stripe.skipped_present.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;

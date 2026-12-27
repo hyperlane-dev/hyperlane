@@ -409,31 +409,52 @@ impl ApiVersionEngineInner {
     #[inline(always)]
     pub(crate) fn is_exempt_path(&self, path: &str) -> bool {
         let Self {
+            has_exemptions,
             exempt_small,
             exempt_set,
+            exempt_exact_mask,
+            exempt_exact_min_len,
+            exempt_exact_max_len,
+            exempt_exact_has_root,
             exempt_prefixes,
             min_exempt_prefix_len,
             exempt_prefix_byte1_mask,
             has_root_exempt_prefix,
             ..
         } = self;
-        if let Some(set) = exempt_set.as_ref() {
-            if set.contains(path) {
-                return true;
+        if !*has_exemptions {
+            return false;
+        }
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if !exempt_small.is_empty() || exempt_set.is_some() {
+            let exact_possible: bool = if plen <= 1 {
+                *exempt_exact_has_root
+            } else if plen < *exempt_exact_min_len || plen > *exempt_exact_max_len {
+                false
+            } else {
+                let b: usize = path_filter_bit(pb, *exempt_exact_min_len);
+                (exempt_exact_mask[b >> 6] & (1u64 << (b & 63))) != 0
+            };
+            if exact_possible {
+                if let Some(set) = exempt_set.as_ref() {
+                    if set.contains(path) {
+                        return true;
+                    }
+                } else if exempt_small.iter().any(|p: &String| p == path) {
+                    return true;
+                }
             }
-        } else if !exempt_small.is_empty() && exempt_small.iter().any(|p: &String| p == path) {
-            return true;
         }
         if exempt_prefixes.is_empty() {
             return false;
         }
         if !*has_root_exempt_prefix {
-            let pb: &[u8] = path.as_bytes();
-            if pb.len() < *min_exempt_prefix_len {
+            if plen < *min_exempt_prefix_len {
                 return false;
             }
-            let b1: usize = usize::from(pb[1]);
-            if (exempt_prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
+            let b: usize = path_filter_bit(pb, *min_exempt_prefix_len);
+            if (exempt_prefix_byte1_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
                 return false;
             }
         }
@@ -455,14 +476,19 @@ impl ApiVersionEngineInner {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn lookup_policy(&self, token: &str) -> Option<usize> {
         let Self {
+            policy_len_mask,
             policy_lookup_small,
             policy_lookup,
             ..
         } = self;
+        let t_bytes: &[u8] = token.as_bytes();
+        let bit: usize = t_bytes.len().min(63);
+        if (*policy_len_mask & (1u64 << bit)) == 0 {
+            return None;
+        }
         if let Some(map) = policy_lookup.as_ref() {
             return map.get(token).copied();
         }
-        let t_bytes: &[u8] = token.as_bytes();
         for (key, idx) in policy_lookup_small.iter() {
             if key.as_bytes() == t_bytes {
                 return Some(*idx);
@@ -471,7 +497,7 @@ impl ApiVersionEngineInner {
         None
     }
 
-    /// Extracts a borrowed candidate `(token, source, optional_path_tail)` from `req` in strategy order.
+    /// Extracts a borrowed candidate from `req` in strategy order, forwarding pre-resolved `PathPrefix` indices.
     ///
     /// # Arguments
     ///
@@ -479,11 +505,8 @@ impl ApiVersionEngineInner {
     ///
     /// # Returns
     ///
-    /// - `Option<(&'a str, VersionSource, Option<&'a str>)>` - Borrowed version candidate if any strategy matched.
-    fn extract_candidate<'a>(
-        &self,
-        req: &'a Request,
-    ) -> Option<(&'a str, VersionSource, Option<&'a str>)> {
+    /// - `Option<ExtractedVersionCandidate<'a>>` - Borrowed version candidate if any strategy matched.
+    fn extract_candidate<'a>(&self, req: &'a Request) -> Option<ExtractedVersionCandidate<'a>> {
         let Self {
             strategies,
             path_prefix_base,
@@ -499,14 +522,19 @@ impl ApiVersionEngineInner {
                 VersionSource::PathPrefix => {
                     if let Some((seg, tail)) =
                         split_path_prefix_segment(req.get_path(), path_prefix_base)
-                        && self.lookup_policy(seg).is_some()
+                        && let Some(idx) = self.lookup_policy(seg)
                     {
                         let next_tail: Option<&'a str> = if *strip_version_prefix {
                             Some(tail)
                         } else {
                             None
                         };
-                        return Some((seg, VersionSource::PathPrefix, next_tail));
+                        return Some(ExtractedVersionCandidate {
+                            token: seg,
+                            resolved_index: Some(idx),
+                            source: VersionSource::PathPrefix,
+                            tail: next_tail,
+                        });
                     }
                 }
                 VersionSource::Header => {
@@ -517,7 +545,12 @@ impl ApiVersionEngineInner {
                         {
                             let trimmed: &'a str = first.trim();
                             if !trimmed.is_empty() {
-                                return Some((trimmed, VersionSource::Header, None));
+                                return Some(ExtractedVersionCandidate {
+                                    token: trimmed,
+                                    resolved_index: None,
+                                    source: VersionSource::Header,
+                                    tail: None,
+                                });
                             }
                         }
                     }
@@ -530,18 +563,27 @@ impl ApiVersionEngineInner {
                                 vendor_prefix.as_deref(),
                                 accept_param_name,
                             ) {
-                                return Some((token, VersionSource::AcceptMediaType, None));
+                                return Some(ExtractedVersionCandidate {
+                                    token,
+                                    resolved_index: None,
+                                    source: VersionSource::AcceptMediaType,
+                                    tail: None,
+                                });
                             }
                         }
                     }
                 }
                 VersionSource::QueryParam => {
-                    if let Some(vals) = req.get_querys().get(query_param_name)
-                        && let Some(first) = vals.front()
+                    if let Some(first) = find_query_param_front(req.get_querys(), query_param_name)
                     {
                         let trimmed: &'a str = first.trim();
                         if !trimmed.is_empty() {
-                            return Some((trimmed, VersionSource::QueryParam, None));
+                            return Some(ExtractedVersionCandidate {
+                                token: trimmed,
+                                resolved_index: None,
+                                source: VersionSource::QueryParam,
+                                tail: None,
+                            });
                         }
                     }
                 }
@@ -584,18 +626,22 @@ impl ApiVersionEngineInner {
             VersionSource,
             Option<String>,
         ) = match self.extract_candidate(ctx.get_request()) {
-            Some((token, src, tail_opt)) => match self.lookup_policy(token) {
+            Some(cand) => match cand
+                .resolved_index
+                .or_else(|| self.lookup_policy(cand.token))
+            {
                 Some(idx) => {
-                    let stripped: Option<String> =
-                        tail_opt.map(|tail: &str| build_stripped_path(path_prefix_base, tail));
-                    (idx, token.to_owned(), src, stripped)
+                    let stripped: Option<String> = cand
+                        .tail
+                        .map(|tail: &str| build_stripped_path(path_prefix_base, tail));
+                    (idx, cand.token.to_owned(), cand.source, stripped)
                 }
                 None => {
                     stripe.unsupported_rejected.fetch_add(1, Ordering::Relaxed);
                     if *mode == ApiVersionMode::Monitor {
                         return ApiVersionDecision::Skipped;
                     }
-                    return ApiVersionDecision::RejectUnsupported(Some(token.to_owned()));
+                    return ApiVersionDecision::RejectUnsupported(Some(cand.token.to_owned()));
                 }
             },
             None => match *default_policy_index {
@@ -648,12 +694,19 @@ impl ApiVersionEngineInner {
                 &policy.canonical_version,
             );
         }
-        let attr_val: ArcAnySendSync = if resolved.matched_token == policy.canonical_version {
-            Arc::clone(&policy.canonical_attrs[version_source_slot(source)])
+        if resolved.matched_token == policy.canonical_version {
+            set_context_attr_ref_reusing_slot(
+                ctx,
+                ATTR_API_VERSION_MAP_KEY,
+                &policy.canonical_attrs[version_source_slot(source)],
+            );
         } else {
-            Arc::new(resolved.clone())
-        };
-        set_context_attr_reusing_slot(ctx, ATTR_API_VERSION_MAP_KEY, attr_val);
+            set_context_attr_reusing_slot(
+                ctx,
+                ATTR_API_VERSION_MAP_KEY,
+                Arc::new(resolved.clone()),
+            );
+        }
         ApiVersionDecision::Allowed(resolved)
     }
 
@@ -695,17 +748,22 @@ impl ApiVersionEngineInner {
             VersionSource,
             Option<String>,
         ) = match self.extract_candidate(ctx.get_request()) {
-            Some((token, src, tail_opt)) => match self.lookup_policy(token) {
+            Some(cand) => match cand
+                .resolved_index
+                .or_else(|| self.lookup_policy(cand.token))
+            {
                 Some(idx) => {
-                    let stripped: Option<String> =
-                        tail_opt.map(|tail: &str| build_stripped_path(path_prefix_base, tail));
-                    let canonical_hit: bool = token == policies[idx].canonical_version.as_str();
+                    let stripped: Option<String> = cand
+                        .tail
+                        .map(|tail: &str| build_stripped_path(path_prefix_base, tail));
+                    let canonical_hit: bool =
+                        cand.token == policies[idx].canonical_version.as_str();
                     let alias: Option<String> = if canonical_hit {
                         None
                     } else {
-                        Some(token.to_owned())
+                        Some(cand.token.to_owned())
                     };
-                    (idx, canonical_hit, alias, src, stripped)
+                    (idx, canonical_hit, alias, cand.source, stripped)
                 }
                 None => {
                     stripe.unsupported_rejected.fetch_add(1, Ordering::Relaxed);
@@ -765,19 +823,23 @@ impl ApiVersionEngineInner {
                 &policy.canonical_version,
             );
         }
-        let attr_val: ArcAnySendSync = if is_canonical {
-            Arc::clone(&policy.canonical_attrs[version_source_slot(source)])
+        if is_canonical {
+            set_context_attr_ref_reusing_slot(
+                ctx,
+                ATTR_API_VERSION_MAP_KEY,
+                &policy.canonical_attrs[version_source_slot(source)],
+            );
         } else {
-            Arc::new(ResolvedApiVersion {
+            let attr_val: ArcAnySendSync = Arc::new(ResolvedApiVersion {
                 canonical_version: policy.canonical_version.clone(),
                 matched_token: alias_token.unwrap_or_default(),
                 source,
                 is_deprecated,
                 is_sunset,
                 policy_index,
-            })
-        };
-        set_context_attr_reusing_slot(ctx, ATTR_API_VERSION_MAP_KEY, attr_val);
+            });
+            set_context_attr_reusing_slot(ctx, ATTR_API_VERSION_MAP_KEY, attr_val);
+        }
         Some(Status::Continue)
     }
 
@@ -806,6 +868,24 @@ impl ApiVersionEngineInner {
         };
         let policy: &CompiledPolicy = &policies[policy_index];
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+        if headers.is_empty() {
+            if let Some(ver_hdr) = response_version_header.as_deref() {
+                insert_fresh_response_header(headers, ver_hdr, &policy.canonical_version);
+            }
+            if let Some(dep) = policy.deprecation_header.as_deref() {
+                insert_fresh_response_header(headers, DEPRECATION_HEADER, dep);
+            }
+            if let Some(sunset) = policy.sunset_header.as_deref() {
+                insert_fresh_response_header(headers, SUNSET_HEADER, sunset);
+            }
+            if let Some(link) = policy.link_header.as_deref() {
+                insert_fresh_response_header(headers, LINK_HEADER, link);
+            }
+            if let Some(joined) = vary_joined.as_deref() {
+                insert_fresh_response_header(headers, VARY, joined);
+            }
+            return true;
+        }
         if let Some(ver_hdr) = response_version_header.as_deref() {
             set_response_header(headers, ver_hdr, &policy.canonical_version);
         }
@@ -1094,8 +1174,31 @@ impl ApiVersionEngine {
         );
         let mut exempt_exact_list: Vec<String> =
             Vec::with_capacity(config.get_exempt_paths().len());
+        let mut exempt_exact_min_len: usize = usize::MAX;
+        let mut exempt_exact_max_len: usize = 0;
+        let mut exempt_exact_has_root: bool = false;
         for path in config.get_exempt_paths() {
-            exempt_exact_list.push(normalize_path(path)?);
+            let norm: String = normalize_path(path)?;
+            let nb: &[u8] = norm.as_bytes();
+            if nb.len() <= 1 {
+                exempt_exact_has_root = true;
+            } else {
+                if nb.len() < exempt_exact_min_len {
+                    exempt_exact_min_len = nb.len();
+                }
+                if nb.len() > exempt_exact_max_len {
+                    exempt_exact_max_len = nb.len();
+                }
+            }
+            exempt_exact_list.push(norm);
+        }
+        let mut exempt_exact_mask: [u64; 4] = [0u64; 4];
+        for path in &exempt_exact_list {
+            let nb: &[u8] = path.as_bytes();
+            if nb.len() > 1 {
+                let b: usize = path_filter_bit(nb, exempt_exact_min_len);
+                exempt_exact_mask[b >> 6] |= 1u64 << (b & 63);
+            }
         }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_exact_list.len() > EXACT_SET_THRESHOLD {
@@ -1111,21 +1214,30 @@ impl ApiVersionEngine {
         let mut exempt_prefixes: Vec<String> =
             Vec::with_capacity(config.get_exempt_prefixes().len());
         let mut min_exempt_prefix_len: usize = usize::MAX;
-        let mut exempt_prefix_byte1_mask: [u64; 4] = [0u64; 4];
         let mut has_root_exempt_prefix: bool = false;
         for prefix in config.get_exempt_prefixes() {
             let norm: String = normalize_path(prefix)?;
             let pb: &[u8] = norm.as_bytes();
             if norm == ROOT_PATH {
                 has_root_exempt_prefix = true;
-            } else {
-                if pb.len() < min_exempt_prefix_len {
-                    min_exempt_prefix_len = pb.len();
-                }
-                let b1: usize = usize::from(pb[1]);
-                exempt_prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            } else if pb.len() < min_exempt_prefix_len {
+                min_exempt_prefix_len = pb.len();
             }
             exempt_prefixes.push(norm);
+        }
+        let mut exempt_prefix_byte1_mask: [u64; 4] = [0u64; 4];
+        for prefix in &exempt_prefixes {
+            let pb: &[u8] = prefix.as_bytes();
+            if pb.len() > 1 {
+                let b: usize = path_filter_bit(pb, min_exempt_prefix_len);
+                exempt_prefix_byte1_mask[b >> 6] |= 1u64 << (b & 63);
+            }
+        }
+        let has_exemptions: bool =
+            !exempt_small.is_empty() || exempt_set.is_some() || !exempt_prefixes.is_empty();
+        let mut policy_len_mask: u64 = 0;
+        for k in policy_lookup.keys() {
+            policy_len_mask |= 1u64 << k.len().min(63);
         }
         let mut policy_lookup_small: Box<[(Box<str>, usize)]> = Box::new([]);
         let mut policy_lookup_opt: Option<HashMapXxHash3_64<String, usize>> = None;
@@ -1145,6 +1257,7 @@ impl ApiVersionEngine {
                 mode: config.get_mode(),
                 strategies: config.get_strategies().clone().into_boxed_slice(),
                 policies: compiled_policies.into_boxed_slice(),
+                policy_len_mask,
                 policy_lookup_small,
                 policy_lookup: policy_lookup_opt,
                 default_policy_index,
@@ -1161,8 +1274,13 @@ impl ApiVersionEngine {
                 resolved_request_header,
                 vary_tokens: vary_tokens.into_boxed_slice(),
                 vary_joined,
+                has_exemptions,
                 exempt_small,
                 exempt_set,
+                exempt_exact_mask,
+                exempt_exact_min_len,
+                exempt_exact_max_len,
+                exempt_exact_has_root,
                 exempt_prefixes: exempt_prefixes.into_boxed_slice(),
                 min_exempt_prefix_len,
                 exempt_prefix_byte1_mask,

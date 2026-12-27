@@ -441,6 +441,29 @@ pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.starts_with(SLASH_STR)
 }
 
+/// Computes a 0..256 prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum non-root prefix length (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_filter_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
 /// Reports whether `status_code` is one of the RFC 9110 heuristically cacheable status codes.
 ///
 /// # Arguments

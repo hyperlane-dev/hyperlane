@@ -6,6 +6,9 @@ pub type AcceptPatchResult<T> = Result<T, AcceptPatchError>;
 /// Internal prefilter metadata `(mask, min_prefix_len, has_root_prefix)` for 256-bit prefix skipping.
 pub(crate) type PrefixFilterMeta = ([u64; 4], usize, bool);
 
+/// Internal exact-path prefilter metadata `(mask, min_len, max_len, has_root)` for 256-bit exact skipping.
+pub(crate) type ExactFilterMeta = ([u64; 4], usize, usize, bool);
+
 /// Internal policy resolution result `(policy_idx, matched_override)`.
 pub(crate) type PolicyLookupResult = (usize, bool);
 

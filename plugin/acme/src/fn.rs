@@ -28,10 +28,10 @@ pub(crate) fn is_base64url_byte(b: u8) -> bool {
 /// - `bool` - `true` when all bytes are valid Base64URL characters.
 #[inline(always)]
 pub(crate) fn is_all_base64url_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let mut idx: usize = 0;
-        let len: usize = bytes.len();
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
@@ -42,7 +42,7 @@ pub(crate) fn is_all_base64url_simd(bytes: &[u8]) -> bool {
             let v_alpha_span: uint8x16_t = vdupq_n_u8(ASCII_ALPHA_SPAN);
             let v_hyphen: uint8x16_t = vdupq_n_u8(ASCII_HYPHEN_BYTE);
             let v_underscore: uint8x16_t = vdupq_n_u8(ASCII_UNDERSCORE_BYTE);
-            while idx + 16 <= len {
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let is_digit: uint8x16_t = vcleq_u8(vsubq_u8(chunk, v_zero), v_digit_span);
                 let folded: uint8x16_t = vorrq_u8(chunk, v_lower_bit);
@@ -53,15 +53,19 @@ pub(crate) fn is_all_base64url_simd(bytes: &[u8]) -> bool {
                 if vminvq_u8(valid) == 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        bytes[idx..].iter().copied().all(is_base64url_byte)
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let mut idx: usize = 0;
-        let len: usize = bytes.len();
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -73,7 +77,7 @@ pub(crate) fn is_all_base64url_simd(bytes: &[u8]) -> bool {
             let v_alpha_span: __m128i = _mm_set1_epi8(ASCII_ALPHA_SPAN as i8);
             let v_hyphen: __m128i = _mm_set1_epi8(ASCII_HYPHEN_BYTE as i8);
             let v_underscore: __m128i = _mm_set1_epi8(ASCII_UNDERSCORE_BYTE as i8);
-            while idx + 16 <= len {
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let d_off: __m128i = _mm_sub_epi8(chunk, v_digit_base);
                 let is_digit: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(d_off, v_digit_span), v_zero);
@@ -88,23 +92,18 @@ pub(crate) fn is_all_base64url_simd(bytes: &[u8]) -> bool {
                 if _mm_movemask_epi8(valid) != 0xFFFF {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
-            }
-        }
-        bytes[idx..].iter().copied().all(is_base64url_byte)
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        for &block in chunks {
-            for b in block {
-                if !is_base64url_byte(b) {
-                    return false;
+                if idx + 16 > len {
+                    idx = len - 16;
                 }
             }
         }
-        tail.iter().copied().all(is_base64url_byte)
     }
+    let _: usize = len;
+    bytes.iter().copied().all(is_base64url_byte)
 }
 
 /// Validates an RFC 8555 §8.3 HTTP-01 challenge token (`43..=128` Base64URL characters).
@@ -196,19 +195,26 @@ pub(crate) fn validate_port_str(port_str: &str) -> Option<u16> {
 #[inline(always)]
 pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
     let bytes: &[u8] = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_HOST_LEN || has_control_or_whitespace_bytes(bytes) {
-        return None;
-    }
-    if bytes.iter().any(|b: &u8| FORBIDDEN_HOST_BYTES.contains(b)) {
+    let len: usize = bytes.len();
+    if len == 0 || len > MAX_HOST_LEN {
         return None;
     }
     if bytes[0] == ASCII_LBRACKET_BYTE {
-        let close: usize = raw.find(']')?;
-        if close <= 1 {
+        let mut close: Option<usize> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if HOST_BAD_LUT[usize::from(b)] {
+                return None;
+            }
+            if close.is_none() && b == b']' {
+                close = Some(i);
+            }
+        }
+        let close_idx: usize = close?;
+        if close_idx <= 1 {
             return None;
         }
-        let host_part: &str = &raw[..=close];
-        let rest: &str = &raw[close + 1..];
+        let host_part: &str = &raw[..=close_idx];
+        let rest: &str = &raw[close_idx + 1..];
         if rest.is_empty() {
             return Some(host_part);
         }
@@ -216,12 +222,24 @@ pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
         validate_port_str(port_str)?;
         return Some(host_part);
     }
-    if let Some((host_part, port_str)) = raw.split_once(':') {
-        if host_part.is_empty() || port_str.contains(':') {
+    let mut colon_idx: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if HOST_BAD_LUT[usize::from(b)] {
             return None;
         }
-        validate_port_str(port_str)?;
-        return Some(host_part);
+        if b == b':' {
+            if colon_idx.is_some() {
+                return None;
+            }
+            colon_idx = Some(i);
+        }
+    }
+    if let Some(cidx) = colon_idx {
+        if cidx == 0 {
+            return None;
+        }
+        validate_port_str(&raw[cidx + 1..])?;
+        return Some(&raw[..cidx]);
     }
     Some(raw)
 }
@@ -310,6 +328,82 @@ pub(crate) fn challenge_shard_index(token: &str) -> usize {
     (hash as usize) & CHALLENGE_SHARD_MASK
 }
 
+/// Formats a decimal `usize` into an uninitialized 20-byte stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Non-negative integer value.
+/// - `&mut [MaybeUninit<u8>; USIZE_STACK_CAP]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Borrowed ASCII decimal byte slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_usize_stack(
+    mut value: usize,
+    buf: &mut [MaybeUninit<u8>; USIZE_STACK_CAP],
+) -> &[u8] {
+    let mut pos: usize = USIZE_STACK_CAP;
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos].write(DEC_PAIR_LUT[pair]);
+        buf[pos + 1].write(DEC_PAIR_LUT[pair + 1]);
+    }
+    if value >= 10 {
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos].write(DEC_PAIR_LUT[pair]);
+        buf[pos + 1].write(DEC_PAIR_LUT[pair + 1]);
+    } else {
+        pos -= 1;
+        buf[pos].write(ASCII_DIGIT_ZERO + (value as u8));
+    }
+    // SAFETY: All bytes in `pos..USIZE_STACK_CAP` were initialized with ASCII digits above.
+    unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), USIZE_STACK_CAP - pos) }
+}
+
+/// Pre-bakes a single frozen HTTP/1.1 `200 OK` GET or HEAD wire frame for stateless thumbprint hits.
+///
+/// # Arguments
+///
+/// - `AcmeContentType` - Configured `Content-Type` header variant.
+/// - `&str` - Validated key authorization payload.
+/// - `bool` - `true` for `HEAD` (headers only), `false` for `GET` (headers + body).
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Frozen HTTP/1.1 wire frame.
+pub(crate) fn bake_h1_challenge_wire_single(
+    content_type: AcmeContentType,
+    key_authorization: &str,
+    is_head: bool,
+) -> Arc<[u8]> {
+    let prefix: &[u8] = match content_type {
+        AcmeContentType::OctetStream => WIRE_H1_200_OCTET_PREFIX,
+        AcmeContentType::TextPlain => WIRE_H1_200_PLAIN_PREFIX,
+    };
+    let body_bytes: &[u8] = key_authorization.as_bytes();
+    let mut len_buf: [MaybeUninit<u8>; USIZE_STACK_CAP] =
+        [const { MaybeUninit::uninit() }; USIZE_STACK_CAP];
+    let len_bytes: &[u8] = format_usize_stack(body_bytes.len(), &mut len_buf);
+    let head_len: usize = prefix.len() + len_bytes.len() + WIRE_H1_CRLF_CRLF.len();
+    let cap: usize = if is_head {
+        head_len
+    } else {
+        head_len + body_bytes.len()
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(cap);
+    buf.extend_from_slice(prefix);
+    buf.extend_from_slice(len_bytes);
+    buf.extend_from_slice(WIRE_H1_CRLF_CRLF);
+    if !is_head {
+        buf.extend_from_slice(body_bytes);
+    }
+    Arc::from(buf)
+}
+
 /// Pre-bakes frozen HTTP/1.1 `200 OK` GET and HEAD wire response buffers for a key authorization.
 ///
 /// # Arguments
@@ -329,16 +423,92 @@ pub(crate) fn bake_h1_challenge_wires(
         AcmeContentType::TextPlain => WIRE_H1_200_PLAIN_PREFIX,
     };
     let body_bytes: &[u8] = key_authorization.as_bytes();
-    let len_str: String = body_bytes.len().to_string();
-    let head_len: usize = prefix.len() + len_str.len() + WIRE_H1_CRLF_CRLF.len();
+    let mut len_buf: [MaybeUninit<u8>; USIZE_STACK_CAP] =
+        [const { MaybeUninit::uninit() }; USIZE_STACK_CAP];
+    let len_bytes: &[u8] = format_usize_stack(body_bytes.len(), &mut len_buf);
+    let head_len: usize = prefix.len() + len_bytes.len() + WIRE_H1_CRLF_CRLF.len();
     let mut head: Vec<u8> = Vec::with_capacity(head_len);
     head.extend_from_slice(prefix);
-    head.extend_from_slice(len_str.as_bytes());
+    head.extend_from_slice(len_bytes);
     head.extend_from_slice(WIRE_H1_CRLF_CRLF);
     let mut get_buf: Vec<u8> = Vec::with_capacity(head_len + body_bytes.len());
     get_buf.extend_from_slice(&head);
     get_buf.extend_from_slice(body_bytes);
     (Arc::from(get_buf), Arc::from(head))
+}
+
+/// Stores a staged ACME response in `ctx`, reusing any uniquely owned keep-alive slot without SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `AcmeStagedResponse` - Staged response ready for async wire emission.
+#[inline(always)]
+pub(crate) fn store_staged_acme_response(ctx: &mut Context, staged: AcmeStagedResponse) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ACME_STAGED_RESPONSE_MAP_KEY
+            })
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
+    } else {
+        attrs.get_mut(ACME_STAGED_RESPONSE_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<StagedAcmeSlot>()
+        {
+            existing.staged = Some(staged);
+            return;
+        }
+        *slot = Arc::new(StagedAcmeSlot {
+            staged: Some(staged),
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ACME_STAGED_RESPONSE_MAP_KEY.to_owned(),
+        Arc::new(StagedAcmeSlot {
+            staged: Some(staged),
+        }),
+    );
+}
+
+/// Consumes any staged ACME response from `ctx` without cloning, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<AcmeStagedResponse>` - Staged response, if present.
+#[inline(always)]
+pub(crate) fn take_staged_acme_response(ctx: &mut Context) -> Option<AcmeStagedResponse> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ACME_STAGED_RESPONSE_MAP_KEY
+            })
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)?
+    } else {
+        attrs.get_mut(ACME_STAGED_RESPONSE_MAP_KEY)?
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<StagedAcmeSlot>()
+    {
+        return existing.staged.take();
+    }
+    None
 }
 
 /// Returns the calling thread's telemetry stripe index (`0..TELEMETRY_STRIPE_COUNT`).

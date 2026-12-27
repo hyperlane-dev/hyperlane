@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-ip-reputation"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise zero-allocation IPv4/IPv6 CIDR threat-intelligence, threat-score, Tor/VPN/proxy/datacenter classification, and IP reputation enforcement middleware for Hyperlane featuring a compiled O(1) DIR-16 IPv4 prefix table and sorted disjoint IPv6 /8 radix CSR lookup, O(1) allowlist bypass, SIMD/SWAR trusted-proxy right-to-left real IP extraction (X-Forwarded-For, RFC 7239 Forwarded, X-Real-IP, RemoteAddr), configurable tiered Allow/TagOnly/Challenge/Block actions with frozen HTTP/1.1 429/403 wire frames (full and HEAD) plus HTTP/2/HTTP/3 fallback, segment-bounded path exclusions with 256-bit prefilter masks, X-IP-Reputation-Score/Categories tagging, optional X-IP-Reputation-Action response echo, monitor-only dry-run mode, 5 enterprise presets, keep-alive Context summary slot reuse, zero-future synchronous hooks (-164 / -2), and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "security", "ip-reputation", "threat-intel", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -440,7 +440,359 @@ pub(crate) fn compile_directive(
     }
 }
 
-/// Checks whether a request arrived over TLS/HTTPS (HTTP/3 or trusted forwarding headers).
+/// Computes a 0..256 prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum non-root length (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn path_filter_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds an [`AltSvcExactFilter`] over normalized exact path patterns.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized exact path strings.
+///
+/// # Returns
+///
+/// - `AltSvcExactFilter` - Precomputed 256-bit mask and length bounds.
+pub(crate) fn build_exact_filter<'a, I>(paths: I) -> AltSvcExactFilter
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut collected: Vec<&'a [u8]> = Vec::new();
+    let mut min_len: usize = usize::MAX;
+    let mut max_len: usize = 0;
+    let mut has_root: bool = false;
+    for path in paths {
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+        if bytes.len() > max_len {
+            max_len = bytes.len();
+        }
+        collected.push(bytes);
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for bytes in collected {
+        let b: usize = path_filter_bit(bytes, min_len);
+        mask[b >> 6] |= 1u64 << (b & 63);
+    }
+    AltSvcExactFilter {
+        mask,
+        min_len,
+        max_len,
+        has_root,
+    }
+}
+
+/// Checks in O(1) whether `lookup` can match any exact path guarded by `filter`.
+///
+/// # Arguments
+///
+/// - `&AltSvcExactFilter` - Compiled exact-path prefilter.
+/// - `&str` - Normalized request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when probing the exact-path table is required.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_exact_filter(filter: &AltSvcExactFilter, lookup: &str) -> bool {
+    let bytes: &[u8] = lookup.as_bytes();
+    let len: usize = bytes.len();
+    if len <= 1 {
+        return filter.has_root;
+    }
+    if len < filter.min_len || len > filter.max_len {
+        return false;
+    }
+    let b: usize = path_filter_bit(bytes, filter.min_len);
+    (filter.mask[b >> 6] & (1u64 << (b & 63))) != 0
+}
+
+/// Builds an [`AltSvcPrefixFilter`] over normalized prefix path patterns.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized prefix strings.
+///
+/// # Returns
+///
+/// - `AltSvcPrefixFilter` - Precomputed 256-bit mask and minimum length.
+pub(crate) fn build_prefix_filter<'a, I>(prefixes: I) -> AltSvcPrefixFilter
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut collected: Vec<&'a [u8]> = Vec::new();
+    let mut min_len: usize = usize::MAX;
+    let mut has_root: bool = false;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+        collected.push(bytes);
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for bytes in collected {
+        let b: usize = path_filter_bit(bytes, min_len);
+        mask[b >> 6] |= 1u64 << (b & 63);
+    }
+    AltSvcPrefixFilter {
+        mask,
+        min_len,
+        has_root,
+    }
+}
+
+/// Checks in O(1) whether `lookup` can match any prefix guarded by `filter`.
+///
+/// # Arguments
+///
+/// - `&AltSvcPrefixFilter` - Compiled prefix prefilter.
+/// - `&str` - Normalized request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when scanning the prefix table is required.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_prefix_filter(filter: &AltSvcPrefixFilter, lookup: &str) -> bool {
+    if filter.has_root {
+        return true;
+    }
+    let bytes: &[u8] = lookup.as_bytes();
+    if bytes.len() < filter.min_len {
+        return false;
+    }
+    let b: usize = path_filter_bit(bytes, filter.min_len);
+    (filter.mask[b >> 6] & (1u64 << (b & 63))) != 0
+}
+
+/// Borrows the first value of a lowercase request header without cloning `VecDeque<String>` or hashing compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercase ASCII header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_front<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let target_len: usize = lower_name.len();
+        for (k, vals) in headers.iter() {
+            if k.len() == target_len && k.eq_ignore_ascii_case(lower_name) {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
+}
+
+/// Borrows the stored [`AltSvcContext`] from `ctx` without cloning or SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<&AltSvcContext>` - Borrowed per-request state, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_alt_svc_ctx_ref(ctx: &Context) -> Option<&AltSvcContext> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ALT_SVC_ATTR_MAP_KEY)
+            .map(|(_, s): (&String, &ArcAnySendSync)| s)?
+    } else {
+        attrs.get(ALT_SVC_ATTR_MAP_KEY)?
+    };
+    slot.downcast_ref::<AltSvcContext>()
+}
+
+/// Mutates or creates the per-request [`AltSvcContext`] slot in place, reusing unique keep-alive `Arc` storage.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&mut dyn FnMut(&mut AltSvcContext)` - Mutation callback applied to the reused or fresh slot.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mutate_alt_svc_ctx_slot(ctx: &mut Context, f: &mut dyn FnMut(&mut AltSvcContext)) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ALT_SVC_ATTR_MAP_KEY)
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
+    } else {
+        attrs.get_mut(ALT_SVC_ATTR_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<AltSvcContext>()
+        {
+            f(existing);
+            return;
+        }
+        let mut next: AltSvcContext = slot
+            .downcast_ref::<AltSvcContext>()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut next);
+        *slot = Arc::new(next);
+        return;
+    }
+    let mut fresh: AltSvcContext = AltSvcContext::default();
+    f(&mut fresh);
+    let _: Option<ArcAnySendSync> = attrs.insert(ALT_SVC_ATTR_MAP_KEY.to_owned(), Arc::new(fresh));
+}
+
+/// Writes an ASCII-lowercased copy of `src` into `dst`, reusing existing heap capacity when present.
+///
+/// # Arguments
+///
+/// - `&mut Option<String>` - Destination optional string slot.
+/// - `&str` - Validated ASCII authority slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_opt_ascii_lower_reuse(dst: &mut Option<String>, src: &str) {
+    if let Some(existing) = dst {
+        existing.clear();
+        existing.reserve(src.len());
+        for b in src.bytes() {
+            existing.push(b.to_ascii_lowercase() as char);
+        }
+        return;
+    }
+    *dst = Some(src.to_ascii_lowercase());
+}
+
+/// Stages a synchronous `Alt-Used` guard rejection in `ctx`, reusing any unique keep-alive slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_alt_used_reject_slot(ctx: &mut Context) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ALT_USED_REJECT_MAP_KEY)
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
+    } else {
+        attrs.get_mut(ALT_USED_REJECT_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<AltUsedRejectSlot>()
+        {
+            existing.rejected = true;
+            return;
+        }
+        *slot = Arc::new(AltUsedRejectSlot { rejected: true });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ALT_USED_REJECT_MAP_KEY.to_owned(),
+        Arc::new(AltUsedRejectSlot { rejected: true }),
+    );
+}
+
+/// Consumes any staged synchronous `Alt-Used` rejection marker from `ctx`, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `try_handle_sync` staged a rejection.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_alt_used_reject_slot(ctx: &mut Context) -> bool {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return false;
+    }
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let Some(found) = attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ALT_USED_REJECT_MAP_KEY)
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
+        else {
+            return false;
+        };
+        found
+    } else {
+        let Some(found) = attrs.get_mut(ALT_USED_REJECT_MAP_KEY) else {
+            return false;
+        };
+        found
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<AltUsedRejectSlot>()
+        && existing.rejected
+    {
+        existing.rejected = false;
+        return true;
+    }
+    false
+}
+
+/// Checks whether a request arrived over TLS/HTTPS (HTTP/3 or trusted forwarding headers) in a single header pass.
 ///
 /// # Arguments
 ///
@@ -454,21 +806,29 @@ pub(crate) fn is_tls_request(ctx: &Context) -> bool {
     if *req.get_version() == HttpVersion::Http3 {
         return true;
     }
-    if let Some(values) = req.try_get_header(HEADER_X_FORWARDED_PROTO)
-        && let Some(first) = values.front()
-    {
-        let token: &str = first.split(',').next().unwrap_or(first).trim();
-        if token.eq_ignore_ascii_case(SCHEME_HTTPS) {
-            return true;
-        }
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
+        return false;
     }
-    if let Some(values) = req.try_get_header(HEADER_FORWARDED)
-        && let Some(first) = values.front()
-    {
-        for part in first.split([';', ',']) {
-            if part.trim().eq_ignore_ascii_case(FORWARDED_PROTO_HTTPS) {
-                return true;
+    for (name, values) in headers.iter() {
+        let Some(first) = values.front() else {
+            continue;
+        };
+        match name.len() {
+            17 if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) => {
+                let token: &str = first.split(',').next().unwrap_or(first).trim();
+                if token.eq_ignore_ascii_case(SCHEME_HTTPS) {
+                    return true;
+                }
             }
+            9 if name.eq_ignore_ascii_case(HEADER_FORWARDED) => {
+                for part in first.split([';', ',']) {
+                    if part.trim().eq_ignore_ascii_case(FORWARDED_PROTO_HTTPS) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -500,7 +860,7 @@ pub(crate) fn response_has_alt_svc(headers: &ResponseHeaders) -> bool {
     false
 }
 
-/// Writes the precompiled `Alt-Svc` header value into `response` in place.
+/// Writes the precompiled `Alt-Svc` header value into `response` in place, reusing existing storage without SipHash on compact maps.
 ///
 /// # Arguments
 ///
@@ -509,35 +869,81 @@ pub(crate) fn response_has_alt_svc(headers: &ResponseHeaders) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn write_alt_svc_header(response: &mut Response, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(ALT_SVC_HEADER_NAME.to_owned(), deque);
+        return;
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == ALT_SVC_HEADER_NAME {
+                if let Some(first) = vals.front_mut() {
+                    if first.as_str() != value {
+                        first.clear();
+                        first.push_str(value);
+                    }
+                    vals.truncate(1);
+                    return;
+                }
+                vals.push_back(value.to_owned());
+                return;
+            }
+        }
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(ALT_SVC_HEADER_NAME.to_owned(), deque);
+        return;
+    }
     response.set_header(ALT_SVC_HEADER_NAME, value);
 }
 
-/// Checks whether `alt_used` matches an entry in `allowed_hosts` without heap allocation for typical lengths.
+/// Checks whether `alt_used` matches a compiled allowlist (linear scan on compact sets, zero-alloc stack lowercase on large `XxHash3_64` sets).
 ///
 /// # Arguments
 ///
 /// - `&str` - Validated inbound `Alt-Used` authority.
-/// - `&HashSet<Box<str>>` - Lowercase allowed authorities set.
+/// - `&[Box<str>]` - Small linear slice of lowercase allowed authorities.
+/// - `Option<&HashSetXxHash3_64<Box<str>>>` - Optional `XxHash3_64` set for large allowlists.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when `alt_used` matches an allowlist entry case-insensitively.
-pub(crate) fn matches_allowed_alt_used(alt_used: &str, allowed_hosts: &HashSet<Box<str>>) -> bool {
-    if allowed_hosts.is_empty() {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_allowed_alt_used_fast(
+    alt_used: &str,
+    small: &[Box<str>],
+    set_opt: Option<&HashSetXxHash3_64<Box<str>>>,
+) -> bool {
+    if !small.is_empty() {
+        let len: usize = alt_used.len();
+        for entry in small {
+            if entry.len() == len && entry.eq_ignore_ascii_case(alt_used) {
+                return true;
+            }
+        }
         return false;
     }
+    let Some(allowed_set) = set_opt else {
+        return false;
+    };
     let bytes: &[u8] = alt_used.as_bytes();
     if bytes.len() <= AUTHORITY_STACK_CAP {
-        let mut stack: [u8; AUTHORITY_STACK_CAP] = [0u8; AUTHORITY_STACK_CAP];
+        let mut stack: [MaybeUninit<u8>; AUTHORITY_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; AUTHORITY_STACK_CAP];
         for (idx, &byte) in bytes.iter().enumerate() {
-            stack[idx] = byte.to_ascii_lowercase();
+            stack[idx].write(byte.to_ascii_lowercase());
         }
         // SAFETY: `alt_used` was validated as pure ASCII by `scan_authority_bytes`.
-        let lower: &str = unsafe { from_utf8_unchecked(&stack[..bytes.len()]) };
-        return allowed_hosts.contains(lower);
+        let lower: &str = unsafe {
+            from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), bytes.len()))
+        };
+        return allowed_set.contains(lower);
     }
     let owned: String = alt_used.to_ascii_lowercase();
-    allowed_hosts.contains(owned.as_str())
+    allowed_set.contains(owned.as_str())
 }
 
 /// Checks whether an inbound `Alt-Used` authority matches the request `Host` header case-insensitively.

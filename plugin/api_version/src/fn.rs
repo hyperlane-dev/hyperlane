@@ -414,6 +414,62 @@ pub(crate) fn find_request_header_values<'a>(
     headers.get(lower_name)
 }
 
+/// Computes a 0..256 prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum non-root length (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_filter_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Borrows the first value of a query parameter from `querys`, avoiding hashing on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestQuerys` - Request query parameter map.
+/// - `&str` - Query parameter name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - First parameter value slice if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_query_param_front<'a>(
+    querys: &'a RequestQuerys,
+    param_name: &str,
+) -> Option<&'a str> {
+    if querys.is_empty() {
+        return None;
+    }
+    if querys.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, vals) in querys.iter() {
+            if k.as_str() == param_name {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    querys
+        .get(param_name)
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
+}
+
 /// Borrows the resolved [`ResolvedApiVersion`] from `ctx`, avoiding SipHash on compact attribute maps.
 ///
 /// # Arguments
@@ -756,6 +812,55 @@ pub(crate) fn extract_accept_version<'a>(
     None
 }
 
+/// Stores a shared pre-allocated `ArcAnySendSync` in `ctx`, skipping refcount writes when the slot already points to the same `Arc`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted attribute map key.
+/// - `&ArcAnySendSync` - Shared attribute value reference.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_ref_reusing_slot(
+    ctx: &mut Context,
+    map_key: &str,
+    value: &ArcAnySendSync,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing_slot {
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
+}
+
+/// Directly inserts a distinct header key/value into a known-empty `ResponseHeaders` without probing.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target response headers map.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn insert_fresh_response_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), vals);
+}
+
 /// Inserts or replaces a single response header entry in `headers`, reusing existing slot capacity.
 ///
 /// # Arguments
@@ -805,7 +910,17 @@ pub(crate) fn append_response_header_unique(
     name: &str,
     value: &str,
 ) {
-    if let Some(existing) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = existing_opt {
         if !existing.iter().any(|v: &String| v == value) {
             existing.push_back(value.to_owned());
         }
@@ -823,7 +938,17 @@ pub(crate) fn append_response_header_unique(
 /// - `&str` - Pre-formatted joined `Vary` header value when no `Vary` header exists yet.
 #[inline(always)]
 pub(crate) fn merge_vary_header(headers: &mut ResponseHeaders, tokens: &[String], joined: &str) {
-    if let Some(existing_vals) = headers.get_mut(VARY)
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    if let Some(existing_vals) = existing_opt
         && let Some(first) = existing_vals.front_mut()
     {
         let trimmed_first: &str = first.trim();

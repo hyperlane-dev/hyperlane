@@ -901,3 +901,19 @@ fn cache_status_w15_simd_prefilter_and_large_map_edges() {
         .set_path("/apx/item".to_owned());
     non_root_eng.apply_response(&mut ctx_loop_miss);
 }
+
+#[test]
+fn test_cache_status_r80_coverage_edges() {
+    assert_eq!(path_filter_bit(b"/a", 2), usize::from(b'a'));
+    let eng: CacheStatusEngine =
+        CacheStatusEngine::compile(CacheStatusConfig::new("edge")).unwrap();
+    let mut ctx_other_attr: Context = Context::default();
+    ctx_other_attr.set_attribute("unrelated", 1usize);
+    assert!(eng.process_request(&mut ctx_other_attr));
+    let mut ctx_unrecorded: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_unrecorded.get_mut_attributes().insert(
+        CACHE_STATUS_ATTR_MAP_KEY.to_owned(),
+        Arc::new(CacheStatusContext::default()),
+    );
+    assert!(eng.process_request(&mut ctx_unrecorded));
+}

@@ -160,9 +160,34 @@ pub struct AltSvcRequestHook;
 #[response_middleware(-31)]
 pub struct AltSvcResponseHook;
 
-/// Zero-sized context marker indicating that `try_handle_sync` staged an `Alt-Used` guard rejection.
+/// Keep-alive reusable context slot indicating that `try_handle_sync` staged an `Alt-Used` guard rejection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AltUsedRejectMarker;
+pub(crate) struct AltUsedRejectSlot {
+    /// `true` when `try_handle_sync` staged a guard rejection pending async wire transmission.
+    pub(crate) rejected: bool,
+}
+
+/// 256-bit prefilter metadata accelerating exact-path rule lookup.
+pub(crate) struct AltSvcExactFilter {
+    /// 256-bit 2-byte mixed prefilter mask across non-root exact paths.
+    pub(crate) mask: [u64; 4],
+    /// Minimum normalized length across non-root exact paths.
+    pub(crate) min_len: usize,
+    /// Maximum normalized length across non-root exact paths.
+    pub(crate) max_len: usize,
+    /// Whether root `"/"` is present.
+    pub(crate) has_root: bool,
+}
+
+/// 256-bit prefilter metadata accelerating segment-bounded prefix rule lookup.
+pub(crate) struct AltSvcPrefixFilter {
+    /// 256-bit 2-byte mixed prefilter mask across non-root prefixes.
+    pub(crate) mask: [u64; 4],
+    /// Minimum normalized length across non-root prefixes.
+    pub(crate) min_len: usize,
+    /// Whether catch-all root `"/"` is present.
+    pub(crate) has_root: bool,
+}
 
 /// Cache-line-aligned atomic telemetry stripe eliminating cross-core false sharing.
 #[repr(align(128))]
@@ -217,10 +242,18 @@ pub(crate) struct CompiledAltSvcPrefixRule {
 pub(crate) struct AltSvcEngineInner {
     /// Frozen default compiled `Alt-Svc` header value, or `None` when disabled.
     pub(crate) default_header: Option<Arc<str>>,
-    /// `O(1)` exact-path directive override table (`None` disables header emission).
-    pub(crate) exact_path_rules: HashMap<Box<str>, Option<Arc<str>>>,
+    /// Linear small-table exact-path directive overrides (`<= EXACT_LINEAR_THRESHOLD`).
+    pub(crate) exact_path_small: Box<[ExactPathEntry]>,
+    /// `O(1)` exact-path directive override table when count `> EXACT_LINEAR_THRESHOLD`.
+    pub(crate) exact_path_map: Option<HashMapXxHash3_64<Box<str>, Option<Arc<str>>>>,
+    /// Total compiled exact-path rule count.
+    pub(crate) exact_path_count: usize,
+    /// 256-bit prefilter metadata for exact-path overrides.
+    pub(crate) exact_filter: AltSvcExactFilter,
     /// Segment-bounded prefix directive overrides ordered longest-prefix first.
     pub(crate) prefix_path_rules: Box<[CompiledAltSvcPrefixRule]>,
+    /// 256-bit prefilter metadata for prefix overrides.
+    pub(crate) prefix_filter: AltSvcPrefixFilter,
     /// Fast flag skipping path lookup when no path rules exist.
     pub(crate) has_path_rules: bool,
     /// Whether existing response `Alt-Svc` headers are preserved.
@@ -233,8 +266,12 @@ pub(crate) struct AltSvcEngineInner {
     pub(crate) only_on_success: bool,
     /// Inbound `Alt-Used` guard enforcement mode.
     pub(crate) alt_used_guard_mode: AltUsedGuardMode,
-    /// Pre-normalized lowercase allowed `Alt-Used` authorities (`host[:port]`).
-    pub(crate) allowed_alt_used_hosts: HashSet<Box<str>>,
+    /// Linear small-set of pre-normalized lowercase allowed `Alt-Used` authorities (`<= ALLOWED_HOST_LINEAR_THRESHOLD`).
+    pub(crate) allowed_alt_used_small: Box<[Box<str>]>,
+    /// `XxHash3_64` set of pre-normalized lowercase allowed `Alt-Used` authorities (`> ALLOWED_HOST_LINEAR_THRESHOLD`).
+    pub(crate) allowed_alt_used_set: Option<HashSetXxHash3_64<Box<str>>>,
+    /// Total compiled allowed `Alt-Used` host count.
+    pub(crate) allowed_alt_used_count: usize,
     /// Whether requests omitting `Alt-Used` are allowed when the guard is active.
     pub(crate) allow_missing_alt_used: bool,
     /// Whether `Alt-Used` matching the request `Host` header is automatically allowed.
