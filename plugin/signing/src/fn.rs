@@ -780,7 +780,192 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
 }
 
-/// Looks up a canonical lowercase header value in `O(1)` time without allocations.
+/// Returns the calling thread's dedicated telemetry stripe index (`0..TELEMETRY_STRIPE_COUNT`).
+///
+/// # Returns
+///
+/// - `usize` - Thread-local stripe slot index.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn current_telemetry_stripe() -> usize {
+    THREAD_TELEMETRY_STRIPE.with(|idx: &usize| *idx)
+}
+
+/// Returns a pre-allocated static [`ArcAnySendSync`] handle for `outcome` with zero allocation.
+///
+/// # Arguments
+///
+/// - `SigningOutcome` - Verification or rejection outcome.
+///
+/// # Returns
+///
+/// - `ArcAnySendSync` - Cloned static marker.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn static_outcome_arc(outcome: SigningOutcome) -> ArcAnySendSync {
+    let slot: &'static OnceLock<ArcAnySendSync> = match outcome {
+        SigningOutcome::Verified => &OUTCOME_VERIFIED,
+        SigningOutcome::RejectedMissing => &OUTCOME_REJECTED_MISSING,
+        SigningOutcome::RejectedUnknownKey => &OUTCOME_REJECTED_UNKNOWN_KEY,
+        SigningOutcome::RejectedExpired => &OUTCOME_REJECTED_EXPIRED,
+        SigningOutcome::RejectedReplay => &OUTCOME_REJECTED_REPLAY,
+        SigningOutcome::RejectedSignature => &OUTCOME_REJECTED_SIGNATURE,
+        SigningOutcome::Bypassed => &OUTCOME_BYPASSED,
+    };
+    Arc::clone(slot.get_or_init(|| Arc::new(outcome)))
+}
+
+/// Borrows a [`Context`] attribute by preformatted map key avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Inserts or updates a [`Context`] attribute slot in place, reusing the key allocation on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `ArcAnySendSync` - Attribute value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k == map_key {
+                *slot = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Stores `outcome` into `ctx` under [`ATTR_SIGNING_OUTCOME_MAP_KEY`] with zero allocation on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `SigningOutcome` - Recorded signing outcome.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_outcome_attr(ctx: &mut Context, outcome: SigningOutcome) {
+    set_attr_reuse(
+        ctx,
+        ATTR_SIGNING_OUTCOME_MAP_KEY,
+        static_outcome_arc(outcome),
+    );
+}
+
+/// Parses a non-empty ASCII decimal `u64` timestamp without `str::parse` error-formatting overhead.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed ASCII decimal timestamp slice.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed timestamp, or `None` when empty, non-digit, or overflowing.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    let bytes: &[u8] = raw.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        let digit: u8 = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    Some(acc)
+}
+
+/// Extracts `(key_id, timestamp, nonce, signature)` headers in a single pass for small request header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercased key ID header name.
+/// - `&str` - Lowercased timestamp header name.
+/// - `&str` - Lowercased nonce header name.
+/// - `&str` - Lowercased signature header name.
+///
+/// # Returns
+///
+/// - `ExtractedSigningHeaders<'a>` - Extracted `(key_id, timestamp, nonce, signature)` header values.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_signing_headers<'a>(
+    headers: &'a RequestHeaders,
+    key_id_header: &str,
+    timestamp_header: &str,
+    nonce_header: &str,
+    signature_header: &str,
+) -> ExtractedSigningHeaders<'a> {
+    if headers.is_empty() {
+        return (None, None, None, None);
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut kid: Option<&'a str> = None;
+        let mut ts: Option<&'a str> = None;
+        let mut nonce: Option<&'a str> = None;
+        let mut sig: Option<&'a str> = None;
+        for (k, vals) in headers.iter() {
+            let key: &str = k.as_str();
+            if key == key_id_header {
+                kid = vals.back().map(String::as_str);
+            } else if key == timestamp_header {
+                ts = vals.back().map(String::as_str);
+            } else if key == nonce_header {
+                nonce = vals.back().map(String::as_str);
+            } else if key == signature_header {
+                sig = vals.back().map(String::as_str);
+            }
+        }
+        return (kid, ts, nonce, sig);
+    }
+    (
+        find_header_back_ref(headers, key_id_header),
+        find_header_back_ref(headers, timestamp_header),
+        find_header_back_ref(headers, nonce_header),
+        find_header_back_ref(headers, signature_header),
+    )
+}
+
+/// Looks up a canonical lowercase header value in `O(1)` time without allocations or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -790,12 +975,18 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Last value slice if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_back_ref<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
-    if headers.is_empty() {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == lower_name {
+                return vals.back().map(String::as_str);
+            }
+        }
         return None;
     }
     headers

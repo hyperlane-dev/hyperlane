@@ -658,7 +658,7 @@ impl HstsEngine {
                 .fetch_add(1, Ordering::Relaxed);
             return HstsDecision::MonitoredPlaintext;
         }
-        ctx.set_attribute(HSTS_REDIRECT_TARGET_ATTR, location);
+        set_attr_reuse(ctx, HSTS_REDIRECT_TARGET_MAP_KEY, Arc::new(location));
         inner.stripe().redirected.fetch_add(1, Ordering::Relaxed);
         HstsDecision::Redirected
     }
@@ -698,6 +698,22 @@ impl HstsEngine {
         if inner.mode == HstsMode::Monitor {
             inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
             return false;
+        }
+        if ctx.get_response().get_headers().is_empty() {
+            let response: &mut Response = ctx.get_mut_response();
+            let stripe: &HstsTelemetryStripe = inner.stripe();
+            if let Some(alt_svc) = inner.alt_svc_header.as_deref() {
+                response.set_headers_batch(&[
+                    (HSTS_HEADER, inner.hsts_header.as_str()),
+                    (ALT_SVC_HEADER, alt_svc),
+                ]);
+                stripe.hsts_applied.fetch_add(1, Ordering::Relaxed);
+                stripe.alt_svc_applied.fetch_add(1, Ordering::Relaxed);
+            } else {
+                response.set_header(HSTS_HEADER, inner.hsts_header.as_str());
+                stripe.hsts_applied.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
         }
         if inner.skip_if_present
             && response_has_header_ci(ctx.get_response().get_headers(), HSTS_HEADER)
@@ -847,7 +863,10 @@ impl ServerHook for HstsRequestHook {
         let Some(engine) = GLOBAL_HSTS_ENGINE.get() else {
             return Status::Continue;
         };
-        let Some(location) = ctx.try_get_attribute::<String, _>(HSTS_REDIRECT_TARGET_ATTR) else {
+        let Some(location) = find_attr_ref(ctx.get_attributes(), HSTS_REDIRECT_TARGET_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+            .cloned()
+        else {
             return Status::Continue;
         };
         send_redirect_response(engine.redirect_status(), &location, stream, ctx).await;

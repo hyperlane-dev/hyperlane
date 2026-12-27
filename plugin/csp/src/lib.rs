@@ -29,11 +29,13 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::{
     array::from_fn,
     cell::{RefCell, RefMut},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
-    mem::take,
-    str::from_utf8,
+    mem::{MaybeUninit, take},
+    ptr::copy_nonoverlapping,
+    slice::from_raw_parts,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -42,9 +44,10 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_LENGTH, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
-        HttpStatus, HttpVersion, Method, Response, ResponseError, ResponseHeaders, ServerHook,
-        Status, Stream, request_middleware, response_middleware,
+        ArcAnySendSync, CONTENT_LENGTH, CONTENT_TYPE, Context, HashSetXxHash3_64,
+        HashSetXxHash3_64Factory, HttpStatus, HttpVersion, Method, RequestHeaders, Response,
+        ResponseError, ResponseHeaders, ServerHook, Status, Stream, request_middleware,
+        response_middleware,
     },
     lombok_macros::*,
     ring::{

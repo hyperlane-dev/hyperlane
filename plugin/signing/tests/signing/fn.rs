@@ -874,3 +874,44 @@ fn simd_hex_sha256_dispatch_method_bytes_and_single_query_paths() {
     feed_request_query_sorted(&req_multi_val, &mut hasher_multi);
     assert_eq!(hasher_multi.finalize(), sha256_bytes(b"k=a&k=b"));
 }
+
+#[test]
+fn large_maps_and_ascii_u64_parser_coverage() {
+    assert_eq!(parse_ascii_u64(""), None);
+    assert_eq!(parse_ascii_u64("abc"), None);
+    assert_eq!(parse_ascii_u64("99999999999999999999999999999999"), None);
+    assert_eq!(parse_ascii_u64("18446744073709551619"), None);
+    assert_eq!(parse_ascii_u64("1700000000"), Some(1_700_000_000));
+
+    let mut small_other: Context = Context::default();
+    small_other.set_attribute("other", 1u8);
+    assert!(SigningPlugin::get_outcome(&small_other).is_none());
+
+    let mut ctx: Context = Context::default();
+    for i in 0..20usize {
+        set_req_header(ctx.get_mut_request(), &format!("x-extra-{i}"), "v");
+        ctx.set_attribute(format!("attr-{i}"), i);
+    }
+    assert!(find_header_back_ref(ctx.get_request().get_headers(), "x-missing").is_none());
+    set_req_header(ctx.get_mut_request(), DEFAULT_KEY_ID_HEADER, "k1");
+    let (kid, ts, nonce, sig): (Option<&str>, Option<&str>, Option<&str>, Option<&str>) =
+        extract_signing_headers(
+            ctx.get_request().get_headers(),
+            DEFAULT_KEY_ID_HEADER,
+            DEFAULT_TIMESTAMP_HEADER,
+            DEFAULT_NONCE_HEADER,
+            DEFAULT_SIGNATURE_HEADER,
+        );
+    assert_eq!(kid, Some("k1"));
+    assert_eq!(ts, None);
+    assert_eq!(nonce, None);
+    assert_eq!(sig, None);
+
+    assert!(SigningPlugin::get_outcome(&ctx).is_none());
+    store_outcome_attr(&mut ctx, SigningOutcome::Verified);
+    store_outcome_attr(&mut ctx, SigningOutcome::Bypassed);
+    assert_eq!(
+        SigningPlugin::get_outcome(&ctx),
+        Some(SigningOutcome::Bypassed)
+    );
+}

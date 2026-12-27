@@ -1004,15 +1004,26 @@ impl PermissionsPolicyEngineInner {
             store_decision(ctx, PermissionsPolicyDecision::Skipped);
             return;
         }
-        let mut stamped: usize = 0;
         let response: &mut Response = ctx.get_mut_response();
-        for (name, val) in bundle.headers.iter() {
-            if *skip_if_already_set && response_has_header(response.get_headers(), name) {
-                continue;
+        let stamped: usize = if response.get_headers().is_empty() {
+            let mut batch: [(&str, &str); 6] = [("", ""); 6];
+            let count: usize = bundle.headers.len();
+            for (idx, (name, val)) in bundle.headers.iter().enumerate() {
+                batch[idx] = (*name, val.as_ref());
             }
-            response.set_header(*name, val.as_ref());
-            stamped += 1;
-        }
+            response.set_headers_batch(&batch[..count]);
+            count
+        } else {
+            let mut count: usize = 0;
+            for (name, val) in bundle.headers.iter() {
+                if *skip_if_already_set && response_has_header(response.get_headers(), name) {
+                    continue;
+                }
+                response.set_header(*name, val.as_ref());
+                count += 1;
+            }
+            count
+        };
         if stamped == 0 {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             store_decision(ctx, PermissionsPolicyDecision::Skipped);
@@ -1316,10 +1327,7 @@ impl PermissionsPolicyPlugin {
     /// - `Option<PermissionsPolicyDecision>` - Recorded policy decision.
     #[inline(always)]
     pub fn decision(ctx: &Context) -> Option<PermissionsPolicyDecision> {
-        ctx.get_attributes()
-            .get(ATTR_DECISION_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<PermissionsPolicyDecision>())
-            .copied()
+        read_decision(ctx)
     }
 
     /// Returns an aggregated [`PermissionsPolicyMetricsSnapshot`] from the global engine, if initialized.

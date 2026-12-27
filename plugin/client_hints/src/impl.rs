@@ -752,120 +752,126 @@ impl ClientHintsEngine {
         }
         let mut snapshot: ClientHintsSnapshot = ClientHintsSnapshot::default();
         let mut count: usize = 0;
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA) {
-            let trimmed: &str = val.trim_ascii();
-            if !trimmed.is_empty() {
-                snapshot.ua = Some(trimmed.to_owned());
-                count += 1;
+        for (name, values) in headers.iter() {
+            let val: &str = values.back().map_or("", String::as_str);
+            match name.as_str() {
+                REQ_SEC_CH_UA => {
+                    let trimmed: &str = val.trim_ascii();
+                    if !trimmed.is_empty() {
+                        snapshot.ua = Some(trimmed.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_MOBILE => {
+                    if let Some(is_mobile) = parse_sf_bool(val) {
+                        snapshot.mobile = Some(is_mobile);
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_PLATFORM => {
+                    let unquoted: &str = unquote_sf_string(val);
+                    if !unquoted.is_empty() {
+                        snapshot.platform = Some(unquoted.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_PLATFORM_VERSION => {
+                    let unquoted: &str = unquote_sf_string(val);
+                    if !unquoted.is_empty() {
+                        snapshot.platform_version = Some(unquoted.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_ARCH => {
+                    let unquoted: &str = unquote_sf_string(val);
+                    if !unquoted.is_empty() {
+                        snapshot.arch = Some(unquoted.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_BITNESS => {
+                    let unquoted: &str = unquote_sf_string(val);
+                    if !unquoted.is_empty() {
+                        snapshot.bitness = Some(unquoted.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_MODEL => {
+                    let unquoted: &str = unquote_sf_string(val);
+                    if !unquoted.is_empty() {
+                        snapshot.model = Some(unquoted.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_UA_FULL_VERSION_LIST => {
+                    let trimmed: &str = val.trim_ascii();
+                    if !trimmed.is_empty() {
+                        snapshot.full_version_list = Some(trimmed.to_owned());
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_PREFERS_COLOR_SCHEME => {
+                    if let Some(scheme) = parse_color_scheme(val) {
+                        snapshot.prefers_color_scheme = Some(scheme);
+                        count += 1;
+                    }
+                }
+                REQ_SEC_CH_PREFERS_REDUCED_MOTION => {
+                    if let Some(motion) = parse_reduced_motion(val) {
+                        snapshot.prefers_reduced_motion = Some(motion);
+                        count += 1;
+                    }
+                }
+                REQ_DPR => {
+                    if let Some(dpr) = parse_f32_ascii(val) {
+                        snapshot.dpr = Some(dpr);
+                        count += 1;
+                    }
+                }
+                REQ_WIDTH => {
+                    if let Some(width) = parse_u32_ascii(val) {
+                        snapshot.width = Some(width);
+                        count += 1;
+                    }
+                }
+                REQ_VIEWPORT_WIDTH => {
+                    if let Some(vw) = parse_u32_ascii(val) {
+                        snapshot.viewport_width = Some(vw);
+                        count += 1;
+                    }
+                }
+                REQ_DEVICE_MEMORY => {
+                    if let Some(mem) = parse_f32_ascii(val) {
+                        snapshot.device_memory_gb = Some(mem);
+                        count += 1;
+                    }
+                }
+                REQ_SAVE_DATA => {
+                    if val.trim_ascii().eq_ignore_ascii_case(VALUE_ON) {
+                        snapshot.save_data = true;
+                        count += 1;
+                    }
+                }
+                REQ_RTT => {
+                    if let Some(rtt) = parse_u32_ascii(val) {
+                        snapshot.rtt_ms = Some(rtt);
+                        count += 1;
+                    }
+                }
+                REQ_DOWNLINK => {
+                    if let Some(dl) = parse_f32_ascii(val) {
+                        snapshot.downlink_mbps = Some(dl);
+                        count += 1;
+                    }
+                }
+                REQ_ECT => {
+                    if let Some(ect) = EffectiveConnectionType::parse(val) {
+                        snapshot.ect = Some(ect);
+                        count += 1;
+                    }
+                }
+                _ => {}
             }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_MOBILE)
-            && let Some(is_mobile) = parse_sf_bool(val)
-        {
-            snapshot.mobile = Some(is_mobile);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_PLATFORM) {
-            let unquoted: &str = unquote_sf_string(val);
-            if !unquoted.is_empty() {
-                snapshot.platform = Some(unquoted.to_owned());
-                count += 1;
-            }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_PLATFORM_VERSION) {
-            let unquoted: &str = unquote_sf_string(val);
-            if !unquoted.is_empty() {
-                snapshot.platform_version = Some(unquoted.to_owned());
-                count += 1;
-            }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_ARCH) {
-            let unquoted: &str = unquote_sf_string(val);
-            if !unquoted.is_empty() {
-                snapshot.arch = Some(unquoted.to_owned());
-                count += 1;
-            }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_BITNESS) {
-            let unquoted: &str = unquote_sf_string(val);
-            if !unquoted.is_empty() {
-                snapshot.bitness = Some(unquoted.to_owned());
-                count += 1;
-            }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_MODEL) {
-            let unquoted: &str = unquote_sf_string(val);
-            if !unquoted.is_empty() {
-                snapshot.model = Some(unquoted.to_owned());
-                count += 1;
-            }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_UA_FULL_VERSION_LIST) {
-            let trimmed: &str = val.trim_ascii();
-            if !trimmed.is_empty() {
-                snapshot.full_version_list = Some(trimmed.to_owned());
-                count += 1;
-            }
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_PREFERS_COLOR_SCHEME)
-            && let Some(scheme) = parse_color_scheme(val)
-        {
-            snapshot.prefers_color_scheme = Some(scheme);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_SEC_CH_PREFERS_REDUCED_MOTION)
-            && let Some(motion) = parse_reduced_motion(val)
-        {
-            snapshot.prefers_reduced_motion = Some(motion);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_DPR)
-            && let Some(dpr) = parse_f32_ascii(val)
-        {
-            snapshot.dpr = Some(dpr);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_WIDTH)
-            && let Some(width) = parse_u32_ascii(val)
-        {
-            snapshot.width = Some(width);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_VIEWPORT_WIDTH)
-            && let Some(vw) = parse_u32_ascii(val)
-        {
-            snapshot.viewport_width = Some(vw);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_DEVICE_MEMORY)
-            && let Some(mem) = parse_f32_ascii(val)
-        {
-            snapshot.device_memory_gb = Some(mem);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_SAVE_DATA)
-            && val.trim_ascii().eq_ignore_ascii_case(VALUE_ON)
-        {
-            snapshot.save_data = true;
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_RTT)
-            && let Some(rtt) = parse_u32_ascii(val)
-        {
-            snapshot.rtt_ms = Some(rtt);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_DOWNLINK)
-            && let Some(dl) = parse_f32_ascii(val)
-        {
-            snapshot.downlink_mbps = Some(dl);
-            count += 1;
-        }
-        if let Some(val) = request_header_back(headers, REQ_ECT)
-            && let Some(ect) = EffectiveConnectionType::parse(val)
-        {
-            snapshot.ect = Some(ect);
-            count += 1;
         }
         snapshot.hint_count = count;
         snapshot
@@ -928,6 +934,35 @@ impl ClientHintsEngine {
             return;
         }
         let response: &mut Response = ctx.get_mut_response();
+        if response.get_headers().is_empty() {
+            let mut batch: [(&str, &str); 4] = [("", ""); 4];
+            let mut batch_len: usize = 0;
+            if let Some(ref accept_ch) = policy.accept_ch_header {
+                batch[batch_len] = (HEADER_ACCEPT_CH, accept_ch.as_ref());
+                batch_len += 1;
+                stripe.accept_ch_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(ref critical_ch) = policy.critical_ch_header {
+                batch[batch_len] = (HEADER_CRITICAL_CH, critical_ch.as_ref());
+                batch_len += 1;
+                stripe.critical_ch_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(ref lifetime) = policy.lifetime_header {
+                batch[batch_len] = (HEADER_ACCEPT_CH_LIFETIME, lifetime.as_ref());
+                batch_len += 1;
+            }
+            if inner.merge_vary
+                && let Some(ref vary_joined) = policy.vary_joined
+            {
+                batch[batch_len] = (VARY, vary_joined.as_ref());
+                batch_len += 1;
+                stripe.vary_merged.fetch_add(1, Ordering::Relaxed);
+            }
+            if batch_len > 0 {
+                response.set_headers_batch(&batch[..batch_len]);
+            }
+            return;
+        }
         if inner.skip_if_present && response.get_headers().contains_key(HEADER_ACCEPT_CH) {
             return;
         }

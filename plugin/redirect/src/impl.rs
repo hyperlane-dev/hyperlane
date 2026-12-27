@@ -998,7 +998,7 @@ impl RedirectEngine {
     pub fn evaluate(&self, ctx: &mut Context) -> RedirectDecision {
         let (decision, _): (RedirectDecision, Option<PendingRedirect>) =
             self.evaluate_internal(ctx.get_request());
-        ctx.set_attribute(ATTR_REDIRECT_DECISION, decision.clone());
+        store_decision_attr(ctx, decision.clone());
         decision
     }
 
@@ -1058,7 +1058,7 @@ impl RedirectEngine {
     pub async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let (decision, pending_opt): (RedirectDecision, Option<PendingRedirect>) =
             self.evaluate_internal(ctx.get_request());
-        ctx.set_attribute(ATTR_REDIRECT_DECISION, decision);
+        store_decision_attr(ctx, decision);
         if let Some(pending) = pending_opt {
             self.send_pending(stream, ctx, pending).await;
             return Status::Reject;
@@ -1165,7 +1165,9 @@ impl RedirectPlugin {
     /// - `Option<RedirectDecision>` - Stored decision, if evaluated.
     #[inline]
     pub fn get_decision(ctx: &Context) -> Option<RedirectDecision> {
-        ctx.try_get_attribute(ATTR_REDIRECT_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_REDIRECT_DECISION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RedirectDecision>())
+            .cloned()
     }
 }
 
@@ -1188,9 +1190,9 @@ impl ServerHook for RedirectRequestHook {
         };
         let (decision, pending_opt): (RedirectDecision, Option<PendingRedirect>) =
             engine.evaluate_internal(ctx.get_request());
-        ctx.set_attribute(ATTR_REDIRECT_DECISION, decision);
+        store_decision_attr(ctx, decision);
         if let Some(pending) = pending_opt {
-            ctx.set_attribute(ATTR_PENDING_REDIRECT, pending);
+            set_attr_reuse(ctx, ATTR_PENDING_REDIRECT_MAP_KEY, Arc::new(pending));
             return None;
         }
         Some(Status::Continue)
@@ -1225,9 +1227,11 @@ impl ServerHook for RedirectRequestHook {
         let Some(engine) = GLOBAL_REDIRECT.get() else {
             return Status::Continue;
         };
-        if let Some(pending) = ctx.try_get_attribute::<PendingRedirect, &str>(ATTR_PENDING_REDIRECT)
+        if let Some(pending) = ctx
+            .get_mut_attributes()
+            .remove(ATTR_PENDING_REDIRECT_MAP_KEY)
+            .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<PendingRedirect>().cloned())
         {
-            ctx.remove_attribute(ATTR_PENDING_REDIRECT);
             engine.send_pending(stream, ctx, pending).await;
             return Status::Reject;
         }

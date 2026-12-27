@@ -901,3 +901,93 @@ async fn end_to_end_plugin_lifecycle_hooks_and_protocol_responses() {
     assert_eq!(seen_violations.load(Ordering::Relaxed), 1);
     assert!(CspPlugin::metrics().get_violations_received() >= 1);
 }
+
+#[test]
+fn large_maps_and_heap_nonce_policy_coverage() {
+    let mut ctx: Context = Context::default();
+    for i in 0..20usize {
+        set_req_header(&mut ctx, &format!("x-req-{i}"), "v");
+        ctx.set_attribute(format!("attr-{i}"), i);
+        ctx.get_mut_response()
+            .set_header(format!("x-resp-{i}"), "v");
+    }
+    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
+    set_req_header(&mut ctx, CONTENT_TYPE, MIME_JSON);
+    assert_eq!(
+        request_header_back(ctx.get_request().get_headers(), CONTENT_TYPE),
+        Some(MIME_JSON)
+    );
+    assert!(find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY).is_none());
+    set_attr_reuse(
+        &mut ctx,
+        CSP_NONCE_ATTR_MAP_KEY,
+        Arc::new(CspNonce::generate()),
+    );
+    set_attr_reuse(
+        &mut ctx,
+        CSP_NONCE_ATTR_MAP_KEY,
+        Arc::new(CspNonce::generate()),
+    );
+    assert!(find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY).is_some());
+
+    assert!(find_header_ignore_ascii_case(ctx.get_response().get_headers(), CSP_HEADER).is_none());
+    ctx.get_mut_response()
+        .set_header("Content-Security-Policy", "default-src 'none'");
+    assert!(find_header_ignore_ascii_case(ctx.get_response().get_headers(), CSP_HEADER).is_some());
+    ctx.get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML);
+    assert!(
+        find_header_ignore_ascii_case(ctx.get_response().get_headers(), CONTENT_TYPE).is_some()
+    );
+
+    let mut small_attr_ctx: Context = Context::default();
+    small_attr_ctx.set_attribute("other", 1u8);
+    set_req_header(&mut small_attr_ctx, "x-other", "v");
+    assert!(
+        request_header_back(small_attr_ctx.get_request().get_headers(), CONTENT_TYPE).is_none()
+    );
+    set_attr_reuse(
+        &mut small_attr_ctx,
+        CSP_NONCE_ATTR_MAP_KEY,
+        Arc::new(CspNonce::generate()),
+    );
+    set_attr_reuse(
+        &mut small_attr_ctx,
+        CSP_NONCE_ATTR_MAP_KEY,
+        Arc::new(CspNonce::generate()),
+    );
+    assert!(
+        find_attr_ref(
+            small_attr_ctx.get_attributes(),
+            CSP_VIOLATION_STATUS_MAP_KEY
+        )
+        .is_none()
+    );
+    ctx.get_mut_response()
+        .set_header("x-012345678901234567890", "v");
+    assert!(
+        find_header_ignore_ascii_case(ctx.get_response().get_headers(), "x-aaaaaaaaaaaaaaaaaaaaa")
+            .is_none()
+    );
+
+    let long_src: String = format!("'self' {}", "https:cdn.example.com ".repeat(30));
+    let mut long_policy: CspPolicy = CspPolicy::strict_dynamic_nonce().with_default_src(long_src);
+    long_policy.set_nonce_in_style_src(true);
+    let long_engine: CspEngine =
+        CspEngine::compile(CspConfig::default().with_policy(long_policy)).unwrap();
+    let mut long_ctx: Context = Context::default();
+    set_req_path(&mut long_ctx, "/big");
+    long_ctx
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML);
+    let _: CspDecision = long_engine.evaluate_request(&mut long_ctx);
+    assert!(long_engine.apply_response(&mut long_ctx));
+    assert!(
+        long_ctx
+            .get_response()
+            .try_get_header_back(CSP_HEADER)
+            .unwrap()
+            .len()
+            > CSP_RENDER_STACK_CAP
+    );
+}

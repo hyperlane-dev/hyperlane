@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/hello/hyperlane
 
 ## Workspace Architecture
 
-All 97 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
+All 99 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
@@ -155,7 +155,7 @@ All 97 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (88)
+### Opt-In Plugin Ecosystem (90)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -234,6 +234,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-rpc`](./plugin/rpc/README.md)                                       | `plugin/rpc/`                    | JSON-RPC 2.0 `XxHash3_64` router with concurrent batch/notification dispatch and payload caps                                      |
 | [`hyperlane-plugin-scheduler`](./plugin/scheduler/README.md)                           | `plugin/scheduler/`              | Background async interval & 5-field UTC cron job scheduler with overlap guard, panic isolation & atomic metrics                    |
 | [`hyperlane-plugin-security`](./plugin/security/README.md)                             | `plugin/security/`               | Prebuilt HSTS/CSP/COOP/COEP/CORP headers, stateless HMAC-SHA256 CSRF, host/URI/traversal guards                                    |
+| [`hyperlane-plugin-server-timing`](./plugin/server_timing/README.md)                   | `plugin/server_timing/`          | Zero-alloc W3C `Server-Timing` & `Timing-Allow-Origin`, fixed-point stack formatter, SIMD token/desc scan & 32-stripe telemetry    |
 | [`hyperlane-plugin-session`](./plugin/session/README.md)                               | `plugin/session/`                | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                                         |
 | [`hyperlane-plugin-shadow`](./plugin/shadow/README.md)                                 | `plugin/shadow/`                 | Zero-alloc traffic shadowing & dark-launch mirroring, `XxHash3_64`/`xoroshiro128++` bps sampling & lock-free bounded queue         |
 | [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)                             | `plugin/shutdown/`               | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                                    |
@@ -262,7 +263,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 89 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 90 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

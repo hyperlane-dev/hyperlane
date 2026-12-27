@@ -518,11 +518,11 @@ impl SigningEngineInner {
     /// # Returns
     ///
     /// - `&SigningTelemetryStripe` - Borrowed telemetry stripe.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn stripe(&self) -> &SigningTelemetryStripe {
         let Self { telemetry, .. } = self;
-        let idx: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & TELEMETRY_STRIPE_MASK;
-        &telemetry[idx]
+        &telemetry[current_telemetry_stripe()]
     }
 
     /// Increments the telemetry counter corresponding to `outcome`.
@@ -667,8 +667,15 @@ impl SigningEngineInner {
     ) -> [u8; 32] {
         let Self { signed_headers, .. } = self;
         let headers: &RequestHeaders = request.get_headers();
-        let body_digest: [u8; 32] = sha256_bytes(request.get_body().as_slice());
-        let body_hex: [u8; 64] = encode_hex_32(&body_digest);
+        let body: &[u8] = request.get_body().as_slice();
+        let body_hex_buf: [u8; 64];
+        let body_hex: &[u8; 64] = if body.is_empty() {
+            EMPTY_BODY_SHA256_HEX
+        } else {
+            let body_digest: [u8; 32] = sha256_bytes(body);
+            body_hex_buf = encode_hex_32(&body_digest);
+            &body_hex_buf
+        };
         let mut inner: Sha256State = Sha256State::from_midstate(key.ipad_state, 64);
         inner.update(method_as_bytes(request.get_method()));
         inner.update(BYTE_LF);
@@ -688,7 +695,7 @@ impl SigningEngineInner {
             }
             inner.update(BYTE_LF);
         }
-        inner.update(&body_hex);
+        inner.update(body_hex);
         let inner_digest: [u8; 32] = inner.finalize();
         hmac_finish_outer(key.opad_state, &inner_digest)
     }
@@ -717,79 +724,89 @@ impl SigningEngineInner {
         let req: &Request = ctx.get_request();
         if !self.should_verify(req) {
             self.record_outcome(SigningOutcome::Bypassed);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::Bypassed);
+            store_outcome_attr(ctx, SigningOutcome::Bypassed);
             return SigningOutcome::Bypassed;
         }
         let headers: &RequestHeaders = req.get_headers();
-        let Some(key_id_raw) = find_header_back_ref(headers, key_id_header) else {
+        let (key_id_opt, ts_opt, nonce_opt, sig_opt): (
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+        ) = extract_signing_headers(
+            headers,
+            key_id_header,
+            timestamp_header,
+            nonce_header,
+            signature_header,
+        );
+        let Some(key_id_raw) = key_id_opt else {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         };
         let key_id: &str = key_id_raw.trim();
-        let Some(ts_raw) = find_header_back_ref(headers, timestamp_header) else {
+        let Some(ts_raw) = ts_opt else {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         };
         let ts_trimmed: &str = ts_raw.trim();
-        let Ok(timestamp) = ts_trimmed.parse::<u64>() else {
+        let Some(timestamp) = parse_ascii_u64(ts_trimmed) else {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         };
-        let nonce_trimmed: &str = find_header_back_ref(headers, nonce_header)
-            .map(str::trim)
-            .unwrap_or_default();
+        let nonce_trimmed: &str = nonce_opt.map(str::trim).unwrap_or_default();
         if *require_nonce && nonce_trimmed.is_empty() {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         }
-        let Some(sig_raw) = find_header_back_ref(headers, signature_header) else {
+        let Some(sig_raw) = sig_opt else {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         };
         let Some(provided_mac) = decode_signature_hex(sig_raw) else {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         };
         if key_id.is_empty() {
             self.record_outcome(SigningOutcome::RejectedMissing);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedMissing);
+            store_outcome_attr(ctx, SigningOutcome::RejectedMissing);
             return SigningOutcome::RejectedMissing;
         }
         let Some(compiled_key) = keys.get(key_id) else {
             self.record_outcome(SigningOutcome::RejectedUnknownKey);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedUnknownKey);
+            store_outcome_attr(ctx, SigningOutcome::RejectedUnknownKey);
             return SigningOutcome::RejectedUnknownKey;
         };
         if let Some(exp) = compiled_key.expires_at
             && now_secs >= exp
         {
             self.record_outcome(SigningOutcome::RejectedExpired);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedExpired);
+            store_outcome_attr(ctx, SigningOutcome::RejectedExpired);
             return SigningOutcome::RejectedExpired;
         }
         if timestamp.abs_diff(now_secs) > *max_skew_secs {
             self.record_outcome(SigningOutcome::RejectedExpired);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedExpired);
+            store_outcome_attr(ctx, SigningOutcome::RejectedExpired);
             return SigningOutcome::RejectedExpired;
         }
         let expected_mac: [u8; 32] =
             self.compute_request_mac(compiled_key, req, ts_trimmed, nonce_trimmed);
         if !constant_time_eq_bytes(&expected_mac, &provided_mac) {
             self.record_outcome(SigningOutcome::RejectedSignature);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedSignature);
+            store_outcome_attr(ctx, SigningOutcome::RejectedSignature);
             return SigningOutcome::RejectedSignature;
         }
         if !nonce_trimmed.is_empty()
             && !self.check_and_record_nonce(key_id, nonce_trimmed, now_secs)
         {
             self.record_outcome(SigningOutcome::RejectedReplay);
-            ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::RejectedReplay);
+            store_outcome_attr(ctx, SigningOutcome::RejectedReplay);
             return SigningOutcome::RejectedReplay;
         }
         let identity: SigningIdentity = SigningIdentity {
@@ -797,8 +814,8 @@ impl SigningEngineInner {
             timestamp,
             nonce: nonce_trimmed.to_owned(),
         };
-        ctx.set_attribute(ATTR_SIGNING_IDENTITY, identity);
-        ctx.set_attribute(ATTR_SIGNING_OUTCOME, SigningOutcome::Verified);
+        set_attr_reuse(ctx, ATTR_SIGNING_IDENTITY_MAP_KEY, Arc::new(identity));
+        store_outcome_attr(ctx, SigningOutcome::Verified);
         self.record_outcome(SigningOutcome::Verified);
         SigningOutcome::Verified
     }
@@ -948,7 +965,11 @@ impl SigningEngine {
         if allowed {
             return true;
         }
-        ctx.set_attribute(ATTR_SIGNING_REJECT, outcome);
+        set_attr_reuse(
+            ctx,
+            ATTR_SIGNING_REJECT_MAP_KEY,
+            static_outcome_arc(outcome),
+        );
         false
     }
 
@@ -1130,7 +1151,9 @@ impl SigningPlugin {
     /// - `Option<SigningIdentity>` - Verified identity when present.
     #[inline]
     pub fn get_identity(ctx: &Context) -> Option<SigningIdentity> {
-        ctx.try_get_attribute::<SigningIdentity, &str>(ATTR_SIGNING_IDENTITY)
+        find_attr_ref(ctx.get_attributes(), ATTR_SIGNING_IDENTITY_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SigningIdentity>())
+            .cloned()
     }
 
     /// Reads the [`SigningOutcome`] recorded on `ctx`, if evaluated.
@@ -1144,7 +1167,9 @@ impl SigningPlugin {
     /// - `Option<SigningOutcome>` - Recorded signing outcome when present.
     #[inline]
     pub fn get_outcome(ctx: &Context) -> Option<SigningOutcome> {
-        ctx.try_get_attribute::<SigningOutcome, &str>(ATTR_SIGNING_OUTCOME)
+        find_attr_ref(ctx.get_attributes(), ATTR_SIGNING_OUTCOME_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SigningOutcome>())
+            .copied()
     }
 
     /// Computes the FIPS 180-4 SHA-256 digest of `input`.
@@ -1217,8 +1242,15 @@ impl SigningPlugin {
     /// - `String` - 64-character lowercase hexadecimal HMAC-SHA256 signature.
     pub fn sign_request(secret: &[u8], input: &SigningInput<'_>) -> String {
         let compiled: CompiledKey = compile_hmac_key(secret, None);
-        let body_digest: [u8; 32] = sha256_bytes(input.get_body());
-        let body_hex: [u8; 64] = encode_hex_32(&body_digest);
+        let body: &[u8] = input.get_body();
+        let body_hex_buf: [u8; 64];
+        let body_hex: &[u8; 64] = if body.is_empty() {
+            EMPTY_BODY_SHA256_HEX
+        } else {
+            let body_digest: [u8; 32] = sha256_bytes(body);
+            body_hex_buf = encode_hex_32(&body_digest);
+            &body_hex_buf
+        };
         let mut inner: Sha256State = Sha256State::from_midstate(compiled.ipad_state, 64);
         inner.update(input.get_method().as_bytes());
         inner.update(BYTE_LF);
@@ -1255,7 +1287,7 @@ impl SigningPlugin {
             inner.update(val.trim().as_bytes());
             inner.update(BYTE_LF);
         }
-        inner.update(&body_hex);
+        inner.update(body_hex);
         let inner_digest: [u8; 32] = inner.finalize();
         let mac: [u8; 32] = hmac_finish_outer(compiled.opad_state, &inner_digest);
         let mac_hex: [u8; 64] = encode_hex_32(&mac);
@@ -1316,16 +1348,21 @@ impl ServerHook for SigningRequestHook {
         let Some(engine) = SigningPlugin::get() else {
             return Status::Continue;
         };
-        if let Some(outcome) = ctx.try_get_attribute::<SigningOutcome, &str>(ATTR_SIGNING_REJECT) {
+        if let Some(outcome) = find_attr_ref(ctx.get_attributes(), ATTR_SIGNING_REJECT_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SigningOutcome>())
+            .copied()
+        {
             engine.send_rejection(stream, ctx, outcome).await;
             return Status::Reject;
         }
         if engine.try_enforce_sync(ctx) {
             return Status::Continue;
         }
-        let outcome: SigningOutcome = ctx
-            .try_get_attribute::<SigningOutcome, &str>(ATTR_SIGNING_REJECT)
-            .unwrap_or(SigningOutcome::RejectedSignature);
+        let outcome: SigningOutcome =
+            find_attr_ref(ctx.get_attributes(), ATTR_SIGNING_REJECT_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SigningOutcome>())
+                .copied()
+                .unwrap_or(SigningOutcome::RejectedSignature);
         engine.send_rejection(stream, ctx, outcome).await;
         Status::Reject
     }

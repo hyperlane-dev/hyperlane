@@ -187,11 +187,20 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(
     headers: &'a RequestHeaders,
     lower_key: &str,
 ) -> Option<&'a str> {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
     headers
         .get(lower_key)
         .and_then(|vals: &VecDeque<String>| vals.back())
@@ -470,7 +479,16 @@ pub(crate) fn merge_vary_tokens(
     vary_joined: &str,
     vary_tokens: &[Box<str>],
 ) -> bool {
-    let Some(values) = response.get_mut_headers().get_mut(VARY) else {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    let Some(values) = existing_opt else {
         response.set_header(VARY, vary_joined);
         return true;
     };
@@ -640,9 +658,19 @@ pub(crate) fn compile_hint_policy(
 ///
 /// - `&mut Context` - Active request context.
 /// - `ClientHintsSnapshot` - Parsed incoming client hints snapshot.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn put_snapshot_attr(ctx: &mut Context, snapshot: ClientHintsSnapshot) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_SNAPSHOT_MAP_KEY) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_SNAPSHOT_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_SNAPSHOT_MAP_KEY)
+    };
+    if let Some(slot) = existing_opt {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<ClientHintsSnapshot>()
         {
@@ -652,12 +680,11 @@ pub(crate) fn put_snapshot_attr(ctx: &mut Context, snapshot: ClientHintsSnapshot
         *slot = Arc::new(snapshot);
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), Arc::new(snapshot));
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), Arc::new(snapshot));
 }
 
-/// Reads a cloned [`ClientHintsSnapshot`] from `ctx` attributes without mutating the map.
+/// Reads a cloned [`ClientHintsSnapshot`] from `ctx` attributes without mutating the map or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -666,9 +693,22 @@ pub(crate) fn put_snapshot_attr(ctx: &mut Context, snapshot: ClientHintsSnapshot
 /// # Returns
 ///
 /// - `Option<ClientHintsSnapshot>` - Cloned snapshot if stored on this request.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn get_snapshot_attr(ctx: &Context) -> Option<ClientHintsSnapshot> {
-    ctx.get_attributes()
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, raw) in attrs.iter() {
+            if k == ATTR_SNAPSHOT_MAP_KEY {
+                return raw.downcast_ref::<ClientHintsSnapshot>().cloned();
+            }
+        }
+        return None;
+    }
+    attrs
         .get(ATTR_SNAPSHOT_MAP_KEY)
         .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<ClientHintsSnapshot>())
         .cloned()

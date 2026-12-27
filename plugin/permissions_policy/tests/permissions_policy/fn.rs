@@ -900,3 +900,44 @@ async fn test_uninitialized_hooks_and_end_to_end_server() {
     assert!(metrics.get_fetch_metadata_blocked() >= 2);
     control.shutdown().await;
 }
+
+#[test]
+fn test_permissions_policy_large_maps_coverage() {
+    let mut ctx: Context = make_ctx(Method::Get, "/app", HttpVersion::Http1_1);
+    for i in 0..20usize {
+        set_req_header(&mut ctx, &format!("x-extra-{i}"), "v");
+        ctx.set_attribute(format!("attr-{i}"), i);
+        ctx.get_mut_response()
+            .set_header(format!("x-resp-{i}"), "v");
+    }
+    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
+    set_req_header(&mut ctx, HEADER_SEC_FETCH_SITE, "same-origin");
+    assert_eq!(
+        request_header_back(ctx.get_request().get_headers(), HEADER_SEC_FETCH_SITE),
+        Some("same-origin")
+    );
+    assert!(!response_has_header(
+        ctx.get_response().get_headers(),
+        HEADER_PERMISSIONS_POLICY
+    ));
+    ctx.get_mut_response()
+        .set_header(HEADER_PERMISSIONS_POLICY, "camera=()");
+    assert!(response_has_header(
+        ctx.get_response().get_headers(),
+        HEADER_PERMISSIONS_POLICY
+    ));
+    assert!(read_decision(&ctx).is_none());
+    store_decision(&mut ctx, PermissionsPolicyDecision::Applied);
+    store_decision(&mut ctx, PermissionsPolicyDecision::Overridden);
+    assert_eq!(
+        read_decision(&ctx),
+        Some(PermissionsPolicyDecision::Overridden)
+    );
+    stash_pending_reject(&mut ctx);
+    stash_pending_reject(&mut ctx);
+    assert!(take_pending_reject(&mut ctx));
+
+    let mut small_other: Context = make_ctx(Method::Get, "/app", HttpVersion::Http1_1);
+    small_other.set_attribute("other", 1u8);
+    assert!(read_decision(&small_other).is_none());
+}

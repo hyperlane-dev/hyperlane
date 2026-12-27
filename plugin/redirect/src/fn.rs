@@ -1,13 +1,14 @@
 use super::*;
 
-/// Selects a cache-line-isolated telemetry stripe index in `0..TELEMETRY_STRIPE_COUNT`.
+/// Selects the calling thread's cache-line-isolated telemetry stripe index in `0..TELEMETRY_STRIPE_COUNT`.
 ///
 /// # Returns
 ///
 /// - `usize` - Stripe index.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn select_telemetry_stripe() -> usize {
-    NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (TELEMETRY_STRIPE_COUNT - 1)
+    THREAD_TELEMETRY_STRIPE.with(|idx: &usize| *idx)
 }
 
 /// Checks whether `bytes` contains any ASCII control byte (`< 0x20` or `0x7F`) using 16-byte SIMD/SWAR.
@@ -19,59 +20,67 @@ pub(crate) fn select_telemetry_stripe() -> usize {
 /// # Returns
 ///
 /// - `bool` - `true` when any C0 control byte (`\r`, `\n`, NUL, etc.) or `DEL` is present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn contains_ctl_simd(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
         let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            unsafe {
+                let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
+                let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
+                let mut idx: usize = 0;
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let bad: uint8x16_t = vorrq_u8(vcltq_u8(tail, vspace), vceqq_u8(tail, vdel));
+                return vmaxvq_u8(bad) != 0;
             }
         }
-        for &byte in &bytes[idx..] {
-            if byte < ASCII_SPACE || byte == ASCII_DEL {
-                return true;
-            }
-        }
-        false
+        bytes
+            .iter()
+            .any(|&byte: &u8| byte < ASCII_SPACE || byte == ASCII_DEL)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
         let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vzero: __m128i = _mm_set1_epi8(0);
-            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
-            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let is_low_ctl: __m128i =
-                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
-                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                let bad: i32 = _mm_movemask_epi8(_mm_or_si128(is_low_ctl, is_del));
-                if bad != 0 {
-                    return true;
+        if len >= 16 {
+            unsafe {
+                let vzero: __m128i = _mm_set1_epi8(0);
+                let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
+                let mut idx: usize = 0;
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let is_low_ctl: __m128i = _mm_andnot_si128(
+                        _mm_cmplt_epi8(chunk, vzero),
+                        _mm_cmplt_epi8(chunk, vspace),
+                    );
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(_mm_or_si128(is_low_ctl, is_del)) != 0 {
+                        return true;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let is_low_ctl: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(tail, vzero), _mm_cmplt_epi8(tail, vspace));
+                let is_del: __m128i = _mm_cmpeq_epi8(tail, vdel);
+                return _mm_movemask_epi8(_mm_or_si128(is_low_ctl, is_del)) != 0;
             }
         }
-        for &byte in &bytes[idx..] {
-            if byte < ASCII_SPACE || byte == ASCII_DEL {
-                return true;
-            }
-        }
-        false
+        bytes
+            .iter()
+            .any(|&byte: &u8| byte < ASCII_SPACE || byte == ASCII_DEL)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
@@ -85,12 +94,8 @@ pub(crate) fn contains_ctl_simd(bytes: &[u8]) -> bool {
                 return true;
             }
         }
-        for &byte in tail {
-            if byte < ASCII_SPACE || byte == ASCII_DEL {
-                return true;
-            }
-        }
-        false
+        tail.iter()
+            .any(|&byte: &u8| byte < ASCII_SPACE || byte == ASCII_DEL)
     }
 }
 
@@ -493,7 +498,98 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
 }
 
-/// Borrows the last value of a lowercased request header without heap allocation.
+/// Borrows a [`Context`] attribute by preformatted map key avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Inserts or updates a [`Context`] attribute in place, reusing the existing key on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `ArcAnySendSync` - Attribute value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k == map_key {
+                *slot = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Stores `decision` in `ctx` under [`ATTR_REDIRECT_DECISION_MAP_KEY`], using zero-allocation static markers for non-redirect outcomes.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `RedirectDecision` - Evaluated redirect decision.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_decision_attr(ctx: &mut Context, decision: RedirectDecision) {
+    let arc: ArcAnySendSync = match decision.reason {
+        RedirectReason::None => {
+            Arc::clone(DECISION_NONE_MARKER.get_or_init(|| Arc::new(RedirectDecision::default())))
+        }
+        RedirectReason::Skipped => Arc::clone(DECISION_SKIPPED_MARKER.get_or_init(|| {
+            Arc::new(RedirectDecision {
+                reason: RedirectReason::Skipped,
+                status: None,
+                location: None,
+                enforced: false,
+            })
+        })),
+        RedirectReason::LoopPrevented => {
+            Arc::clone(DECISION_LOOP_PREVENTED_MARKER.get_or_init(|| {
+                Arc::new(RedirectDecision {
+                    reason: RedirectReason::LoopPrevented,
+                    status: None,
+                    location: None,
+                    enforced: false,
+                })
+            }))
+        }
+        _ => Arc::new(decision),
+    };
+    set_attr_reuse(ctx, ATTR_REDIRECT_DECISION_MAP_KEY, arc);
+}
+
+/// Borrows the last value of a lowercased request header without heap allocation or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -503,9 +599,18 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn header_back_ref<'a>(headers: &'a RequestHeaders, key: &str) -> Option<&'a str> {
     if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == key {
+                return vals.back().map(String::as_str);
+            }
+        }
         return None;
     }
     headers
@@ -566,7 +671,25 @@ pub(crate) fn parse_redirect_hops(headers: &RequestHeaders) -> usize {
     let Some(raw) = header_back_ref(headers, HEADER_REDIRECT_HOPS) else {
         return 0;
     };
-    raw.trim().parse::<usize>().unwrap_or(0)
+    let bytes: &[u8] = raw.trim().as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut acc: usize = 0;
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(b'0');
+        if d > 9 {
+            return 0;
+        }
+        let Some(next) = acc
+            .checked_mul(10)
+            .and_then(|v: usize| v.checked_add(usize::from(d)))
+        else {
+            return 0;
+        };
+        acc = next;
+    }
+    acc
 }
 
 /// Checks whether a host string is an IPv4/IPv6 literal or `localhost` (exempt from `ForceWww`).

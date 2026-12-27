@@ -52,8 +52,21 @@ pub const ATTR_SIGNING_IDENTITY: &str = "hyperlane.signing.identity";
 /// Context attribute key storing the last [`SigningOutcome`].
 pub const ATTR_SIGNING_OUTCOME: &str = "hyperlane.signing.outcome";
 
-/// Internal context attribute stashing a synchronous rejection outcome for async `401` emission.
-pub(crate) const ATTR_SIGNING_REJECT: &str = "hyperlane.signing.reject";
+/// Preformatted `Context` attribute map key for [`ATTR_SIGNING_IDENTITY`].
+pub(crate) const ATTR_SIGNING_IDENTITY_MAP_KEY: &str = "External(\"hyperlane.signing.identity\")";
+
+/// Preformatted `Context` attribute map key for [`ATTR_SIGNING_OUTCOME`].
+pub(crate) const ATTR_SIGNING_OUTCOME_MAP_KEY: &str = "External(\"hyperlane.signing.outcome\")";
+
+/// Preformatted `Context` attribute map key stashing a synchronous rejection outcome for async `401` emission.
+pub(crate) const ATTR_SIGNING_REJECT_MAP_KEY: &str = "External(\"hyperlane.signing.reject\")";
+
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Precomputed lowercase hex SHA-256 digest of an empty HTTP request body (`b""`).
+pub(crate) const EMPTY_BODY_SHA256_HEX: &[u8; 64] =
+    b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Number of cache-line-aligned replay guard shards (power of two).
 pub(crate) const NONCE_SHARD_COUNT: usize = 64;

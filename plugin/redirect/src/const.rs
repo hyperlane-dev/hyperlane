@@ -7,8 +7,14 @@ pub const HEADER_REDIRECT_HOPS: &str = "x-redirect-hops";
 /// Default maximum redirect chain depth permitted during compilation and runtime hop checking.
 pub const DEFAULT_MAX_REDIRECT_CHAIN: usize = 8;
 
-/// Internal context attribute key stashing a pending redirect between `try_handle_sync` and `handle`.
-pub(crate) const ATTR_PENDING_REDIRECT: &str = "redirect.pending";
+/// Preformatted `Context` attribute map key for [`ATTR_REDIRECT_DECISION`].
+pub(crate) const ATTR_REDIRECT_DECISION_MAP_KEY: &str = "External(\"redirect.decision\")";
+
+/// Preformatted `Context` attribute map key stashing a pending redirect between `try_handle_sync` and `handle`.
+pub(crate) const ATTR_PENDING_REDIRECT_MAP_KEY: &str = "External(\"redirect.pending\")";
+
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

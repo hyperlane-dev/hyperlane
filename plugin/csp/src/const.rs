@@ -16,8 +16,18 @@ pub const CSP_NONCE_LEN: usize = 24;
 /// Default maximum byte size accepted by the built-in CSP violation report collector (`16 KiB`).
 pub const DEFAULT_MAX_REPORT_BYTES: usize = 16 * 1024;
 
-/// Internal `Context` attribute key passing violation response status to the async request hook.
-pub(crate) const CSP_VIOLATION_STATUS_ATTR: &str = "hyperlane.csp.violation_status";
+/// Preformatted `Context` attribute map key for [`CSP_NONCE_CONTEXT_ATTR`].
+pub(crate) const CSP_NONCE_ATTR_MAP_KEY: &str = "External(\"csp_nonce\")";
+
+/// Preformatted `Context` attribute map key passing violation response status to the async request hook.
+pub(crate) const CSP_VIOLATION_STATUS_MAP_KEY: &str =
+    "External(\"hyperlane.csp.violation_status\")";
+
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack buffer capacity in bytes for zero-allocation nonce-spliced CSP header formatting.
+pub(crate) const CSP_RENDER_STACK_CAP: usize = 512;
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

@@ -52,6 +52,9 @@ pub(crate) const EXCLUDE_HASH_THRESHOLD: usize = 8;
 /// Stack byte buffer capacity for zero-allocation prefixed ID generation.
 pub(crate) const STACK_ID_BUF_LEN: usize = 128;
 
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Exact byte length of a canonical hyphenated RFC 9562 UUIDv7 string.
 pub(crate) const UUID_V7_STR_LEN: usize = 36;
 

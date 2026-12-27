@@ -1091,7 +1091,7 @@ impl CspEngine {
             .is_some_and(|ro: &CompiledCspPolicy| ro.requires_nonce);
         if effective_policy.requires_nonce || ro_needs_nonce {
             let nonce: CspNonce = CspNonce::generate();
-            ctx.set_attribute(CSP_NONCE_CONTEXT_ATTR, nonce);
+            set_attr_reuse(ctx, CSP_NONCE_ATTR_MAP_KEY, Arc::new(nonce));
             inner
                 .stripe()
                 .nonces_generated
@@ -1116,8 +1116,9 @@ impl CspEngine {
         if body.len() > inner.max_report_bytes {
             return CspViolationStatus::PayloadTooLarge;
         }
-        let raw_ct: Option<String> = ctx.get_request().try_get_header_back(CONTENT_TYPE);
-        if !is_accepted_report_content_type(raw_ct.as_deref()) {
+        let raw_ct: Option<&str> =
+            request_header_back(ctx.get_request().get_headers(), CONTENT_TYPE);
+        if !is_accepted_report_content_type(raw_ct) {
             return CspViolationStatus::UnsupportedMediaType;
         }
         let Some(reports) = parse_csp_violation_reports(body) else {
@@ -1180,7 +1181,9 @@ impl CspEngine {
         let effective_policy: &CompiledCspPolicy = matched_rule
             .and_then(|rule: &CompiledRouteOverride| rule.policy.as_ref())
             .unwrap_or(&inner.policy);
-        let nonce: Option<CspNonce> = ctx.try_get_attribute::<CspNonce, _>(CSP_NONCE_CONTEXT_ATTR);
+        let nonce: Option<CspNonce> = find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CspNonce>())
+            .copied();
         let mut emitted: bool = false;
         if effective_mode == CspMode::Enforce {
             let already_set: bool = inner.skip_if_present
@@ -1189,8 +1192,12 @@ impl CspEngine {
             if already_set {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
             } else {
-                let header_val: String = render_compiled_policy(effective_policy, nonce);
-                ctx.get_mut_response().set_header(CSP_HEADER, header_val);
+                set_compiled_policy_header(
+                    ctx.get_mut_response(),
+                    CSP_HEADER,
+                    effective_policy,
+                    nonce,
+                );
                 stripe.applied.fetch_add(1, Ordering::Relaxed);
                 emitted = true;
             }
@@ -1202,9 +1209,12 @@ impl CspEngine {
                     )
                     .is_some();
                 if !ro_already_set {
-                    let ro_val: String = render_compiled_policy(ro_policy, nonce);
-                    ctx.get_mut_response()
-                        .set_header(CSP_REPORT_ONLY_HEADER, ro_val);
+                    set_compiled_policy_header(
+                        ctx.get_mut_response(),
+                        CSP_REPORT_ONLY_HEADER,
+                        ro_policy,
+                        nonce,
+                    );
                     stripe.report_only_applied.fetch_add(1, Ordering::Relaxed);
                     emitted = true;
                 }
@@ -1219,9 +1229,12 @@ impl CspEngine {
             if already_set {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
             } else {
-                let header_val: String = render_compiled_policy(effective_policy, nonce);
-                ctx.get_mut_response()
-                    .set_header(CSP_REPORT_ONLY_HEADER, header_val);
+                set_compiled_policy_header(
+                    ctx.get_mut_response(),
+                    CSP_REPORT_ONLY_HEADER,
+                    effective_policy,
+                    nonce,
+                );
                 stripe.report_only_applied.fetch_add(1, Ordering::Relaxed);
                 emitted = true;
             }
@@ -1329,7 +1342,9 @@ impl CspPlugin {
     /// - `Option<CspNonce>` - Stack-allocated 24-byte Base64URL nonce, if generated for this request.
     #[inline(always)]
     pub fn nonce(ctx: &Context) -> Option<CspNonce> {
-        ctx.try_get_attribute::<CspNonce, _>(CSP_NONCE_CONTEXT_ATTR)
+        find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CspNonce>())
+            .copied()
     }
 
     /// Returns a point-in-time telemetry snapshot from the global [`CspEngine`], or zeros if uninitialized.
@@ -1381,7 +1396,7 @@ impl ServerHook for CspRequestHook {
                 Some(Status::Continue)
             }
             CspDecision::ViolationHandled(status) => {
-                ctx.set_attribute(CSP_VIOLATION_STATUS_ATTR, status);
+                set_attr_reuse(ctx, CSP_VIOLATION_STATUS_MAP_KEY, Arc::new(status));
                 None
             }
         }
@@ -1398,8 +1413,9 @@ impl ServerHook for CspRequestHook {
     ///
     /// - `Status` - `Status::Reject` after answering a violation report, or `Status::Continue` when transparent.
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(status) =
-            ctx.try_get_attribute::<CspViolationStatus, _>(CSP_VIOLATION_STATUS_ATTR)
+        let Some(status) = find_attr_ref(ctx.get_attributes(), CSP_VIOLATION_STATUS_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CspViolationStatus>())
+            .copied()
         else {
             return Status::Continue;
         };

@@ -479,13 +479,13 @@ impl RequestIdEngineInner {
     /// # Returns
     ///
     /// - `Option<&'a str>` - Borrowed request ID string stored under `attribute_map_key`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn get_request_id_ref<'a>(&self, ctx: &'a Context) -> Option<&'a str> {
         let Self {
             attribute_map_key, ..
         } = self;
-        ctx.get_attributes()
-            .get(attribute_map_key)
+        find_attr_ref(ctx.get_attributes(), attribute_map_key)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
             .map(String::as_str)
     }
@@ -594,16 +594,13 @@ impl RequestIdEngineInner {
                 }
             };
         if needs_req_header_write {
-            let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
-            vals.push_back(active_id.clone());
-            let _: Option<VecDeque<String>> = ctx
-                .get_mut_request()
-                .get_mut_headers()
-                .insert(header_name_lower.clone(), vals);
+            set_req_header_reuse(
+                ctx.get_mut_request().get_mut_headers(),
+                header_name_lower,
+                &active_id,
+            );
         }
-        let _: Option<ArcAnySendSync> = ctx
-            .get_mut_attributes()
-            .insert(attribute_map_key.clone(), Arc::new(active_id));
+        set_attr_reuse(ctx, attribute_map_key, Arc::new(active_id));
         store_decision(ctx, decision);
         Some(Status::Continue)
     }
@@ -624,11 +621,38 @@ impl RequestIdEngineInner {
         if !*echo_response_header {
             return;
         }
-        let Some(id_val) = self.get_request_id_ref(ctx).map(str::to_owned) else {
-            return;
-        };
-        ctx.get_mut_response()
-            .set_header(response_header_lower, id_val);
+        let mut stack_buf: [MaybeUninit<u8>; STACK_ID_BUF_LEN] =
+            [MaybeUninit::uninit(); STACK_ID_BUF_LEN];
+        let mut stack_len: usize = 0;
+        let mut heap_id: Option<String> = None;
+        match self.get_request_id_ref(ctx) {
+            Some(id_ref) => {
+                let bytes: &[u8] = id_ref.as_bytes();
+                if bytes.len() <= STACK_ID_BUF_LEN {
+                    unsafe {
+                        copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            stack_buf.as_mut_ptr().cast::<u8>(),
+                            bytes.len(),
+                        );
+                    }
+                    stack_len = bytes.len();
+                } else {
+                    heap_id = Some(id_ref.to_owned());
+                }
+            }
+            None => return,
+        }
+        if let Some(owned) = heap_id {
+            ctx.get_mut_response()
+                .set_header(response_header_lower, owned);
+        } else {
+            let id_str: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len))
+            };
+            ctx.get_mut_response()
+                .set_header(response_header_lower, id_str);
+        }
         telemetry[current_telemetry_stripe()]
             .echoed
             .fetch_add(1, Ordering::Relaxed);
@@ -941,8 +965,7 @@ impl RequestIdPlugin {
         if let Some(engine) = Self::get() {
             return engine.get_request_id(ctx);
         }
-        ctx.get_attributes()
-            .get(DEFAULT_ATTR_MAP_KEY)
+        find_attr_ref(ctx.get_attributes(), DEFAULT_ATTR_MAP_KEY)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
             .map(String::as_str)
     }
@@ -958,8 +981,7 @@ impl RequestIdPlugin {
     /// - `Option<RequestIdDecision>` - Recorded request ID decision.
     #[inline(always)]
     pub fn get_decision(ctx: &Context) -> Option<RequestIdDecision> {
-        ctx.get_attributes()
-            .get(DECISION_ATTR_MAP_KEY)
+        find_attr_ref(ctx.get_attributes(), DECISION_ATTR_MAP_KEY)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RequestIdDecision>())
             .copied()
     }

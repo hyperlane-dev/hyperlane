@@ -693,3 +693,74 @@ async fn test_early_data_hooks_wire_h2_telemetry_and_singleton() {
     assert_eq!(snap.get_malformed_header(), 1);
     assert!(snap.get_vary_injected() >= 2);
 }
+
+#[test]
+fn test_early_data_large_maps_and_vary_ows_coverage() {
+    let mut ctx: Context = Context::default();
+    for i in 0..20usize {
+        set_req_header(ctx.get_mut_request(), &format!("x-extra-{i}"), "v");
+        ctx.set_attribute(format!("attr-{i}"), i);
+        ctx.get_mut_response()
+            .set_header(format!("x-resp-{i}"), "v");
+    }
+    assert_eq!(
+        inspect_early_data_headers(ctx.get_request()),
+        EarlyDataHeaderState::Absent
+    );
+    set_req_header(ctx.get_mut_request(), HEADER_EARLY_DATA, "1");
+    assert_eq!(
+        inspect_early_data_headers(ctx.get_request()),
+        EarlyDataHeaderState::ValidOne
+    );
+
+    assert!(get_decision_attr(&ctx).is_none());
+    set_decision_attr(&mut ctx, EarlyDataDecision::AllowedSafe);
+    set_decision_attr(&mut ctx, EarlyDataDecision::Bypassed);
+    assert_eq!(get_decision_attr(&ctx), Some(EarlyDataDecision::Bypassed));
+    mark_pending_reject(&mut ctx);
+    mark_pending_reject(&mut ctx);
+    assert!(take_pending_reject(&mut ctx));
+
+    ctx.get_mut_response()
+        .set_header(VARY, "  Accept-Encoding  ");
+    assert!(inject_vary_early_data(ctx.get_mut_response()));
+    assert_eq!(
+        ctx.get_response().try_get_header_back(VARY).as_deref(),
+        Some("Accept-Encoding, Early-Data")
+    );
+
+    let mut ws_resp: Response = Response::default();
+    ws_resp.set_header(VARY, "   \t  ");
+    assert!(inject_vary_early_data(&mut ws_resp));
+    assert_eq!(
+        ws_resp.try_get_header_back(VARY).as_deref(),
+        Some(HEADER_EARLY_DATA_VARY_TOKEN)
+    );
+
+    let mut trail_resp: Response = Response::default();
+    trail_resp.set_header(VARY, "Host   ");
+    assert!(inject_vary_early_data(&mut trail_resp));
+    assert_eq!(
+        trail_resp.try_get_header_back(VARY).as_deref(),
+        Some("Host, Early-Data")
+    );
+
+    let mut empty_dq_resp: Response = Response::default();
+    let _: Option<VecDeque<String>> = empty_dq_resp
+        .get_mut_headers()
+        .insert(VARY.to_owned(), VecDeque::new());
+    assert!(inject_vary_early_data(&mut empty_dq_resp));
+    assert_eq!(
+        empty_dq_resp.try_get_header_back(VARY).as_deref(),
+        Some(HEADER_EARLY_DATA_VARY_TOKEN)
+    );
+
+    let mut small_other: Context = Context::default();
+    small_other.set_attribute("other", 1u8);
+    assert!(get_decision_attr(&small_other).is_none());
+    set_decision_attr(&mut small_other, EarlyDataDecision::AllowedSafe);
+    assert_eq!(
+        get_decision_attr(&small_other),
+        Some(EarlyDataDecision::AllowedSafe)
+    );
+}

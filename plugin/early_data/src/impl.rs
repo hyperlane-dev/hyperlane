@@ -566,6 +566,29 @@ impl EarlyDataEngine {
             return EarlyDataDecision::Bypassed;
         }
         let header_state: EarlyDataHeaderState = inspect_early_data_headers(request);
+        self.evaluate_parsed(request, path_action, header_state)
+    }
+
+    /// Evaluates an incoming HTTP [`Request`] given a pre-inspected `Early-Data` header state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    /// - `Option<EarlyDataPathAction>` - Optional matched path action.
+    /// - `EarlyDataHeaderState` - Pre-inspected `Early-Data` header state.
+    ///
+    /// # Returns
+    ///
+    /// - `EarlyDataDecision` - RFC 8470 admission or rejection decision.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn evaluate_parsed(
+        &self,
+        request: &Request,
+        path_action: Option<EarlyDataPathAction>,
+        header_state: EarlyDataHeaderState,
+    ) -> EarlyDataDecision {
+        let Self { inner } = self;
         match header_state {
             EarlyDataHeaderState::Absent => EarlyDataDecision::NotEarlyData,
             EarlyDataHeaderState::Malformed => {
@@ -619,18 +642,21 @@ impl EarlyDataEngine {
     /// # Returns
     ///
     /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` to send `425`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
         let Self { inner } = self;
         let stripe: &EarlyDataTelemetryStripe = self.stripe();
         let _: u64 = stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         let req: &Request = ctx.get_request();
-        if !inner.path_rules.has_rules
-            && inspect_early_data_headers(req) == EarlyDataHeaderState::Absent
-        {
-            return Some(Status::Continue);
-        }
-        let decision: EarlyDataDecision = self.evaluate(req);
+        let path_action: Option<EarlyDataPathAction> =
+            inner.path_rules.match_path(req.get_path().as_str());
+        let decision: EarlyDataDecision = if path_action == Some(EarlyDataPathAction::Bypass) {
+            EarlyDataDecision::Bypassed
+        } else {
+            let header_state: EarlyDataHeaderState = inspect_early_data_headers(req);
+            self.evaluate_parsed(req, path_action, header_state)
+        };
         match decision {
             EarlyDataDecision::NotEarlyData => Some(Status::Continue),
             EarlyDataDecision::Bypassed => {
