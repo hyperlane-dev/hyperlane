@@ -298,7 +298,6 @@ impl HpackFieldAcc<'_, '_> {
             reuse_headers,
             touched_mask,
             new_stack,
-            new_len,
             new_overflow,
             header_seen_mask,
             first_req_error,
@@ -493,7 +492,6 @@ impl HpackFieldAcc<'_, '_> {
             ) {
                 stage_new_protocol_header(
                     new_stack,
-                    new_len,
                     new_overflow,
                     local_pool,
                     name_slice,

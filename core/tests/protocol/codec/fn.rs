@@ -486,7 +486,7 @@ async fn response_and_pump_codec_helpers_full_coverage() {
     assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\n\rx\n\r\n"), Some(22));
     assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\na\n\r\n"), Some(21));
     assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\nX: 1\r\n"), None);
-    let mut digits_buf: [u8; B_20] = [0; B_20];
+    let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
     assert_eq!(format_usize_digits(0, &mut digits_buf), b"0");
     assert_eq!(format_usize_digits(123_456, &mut digits_buf), b"123456");
     assert!(parse_response_head(b"HTTP/1.1 abc\r\n\r\n").is_err());

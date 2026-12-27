@@ -208,36 +208,47 @@ pub(crate) fn find_line_end(bytes: &[u8]) -> Option<usize> {
     find_lf_offset(bytes).map(|index: usize| index + 1)
 }
 
-/// Formats an unsigned integer into ASCII decimal bytes inside a stack buffer using a 2-digit LUT.
+/// Formats an unsigned integer into ASCII decimal bytes inside an uninitialized stack buffer using a 2-digit LUT.
+///
+/// Values below 100 slice directly into [`PROTOCOL_DIGITS_200`] without touching stack storage.
 ///
 /// # Arguments
 ///
 /// - `usize` - The unsigned integer to format.
-/// - `&mut [u8; B_20]` - Destination scratch buffer.
+/// - `&mut [MaybeUninit<u8>; B_20]` - Uninitialized destination scratch buffer.
 ///
 /// # Returns
 ///
-/// - `&[u8]` - Subslice of `buf` containing the ASCII decimal digits.
+/// - `&[u8]` - ASCII decimal digits slice.
 #[inline(always)]
-pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [u8; B_20]) -> &[u8] {
+pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [MaybeUninit<u8>; B_20]) -> &[u8] {
+    if value < 10 {
+        let idx: usize = value * 2 + 1;
+        return &PROTOCOL_DIGITS_200[idx..idx + 1];
+    }
+    if value < 100 {
+        let pair: usize = value * 2;
+        return &PROTOCOL_DIGITS_200[pair..pair + 2];
+    }
     let mut pos: usize = B_20;
     while value >= 100 {
         let pair: usize = (value % 100) * 2;
         value /= 100;
         pos -= 2;
-        buf[pos] = PROTOCOL_DIGITS_200[pair];
-        buf[pos + 1] = PROTOCOL_DIGITS_200[pair + 1];
+        buf[pos].write(PROTOCOL_DIGITS_200[pair]);
+        buf[pos + 1].write(PROTOCOL_DIGITS_200[pair + 1]);
     }
     if value < 10 {
         pos -= 1;
-        buf[pos] = ZERO_STR_U8 + (value as u8);
+        buf[pos].write(ZERO_STR_U8 + (value as u8));
     } else {
         let pair: usize = value * 2;
         pos -= 2;
-        buf[pos] = PROTOCOL_DIGITS_200[pair];
-        buf[pos + 1] = PROTOCOL_DIGITS_200[pair + 1];
+        buf[pos].write(PROTOCOL_DIGITS_200[pair]);
+        buf[pos + 1].write(PROTOCOL_DIGITS_200[pair + 1]);
     }
-    &buf[pos..]
+    // SAFETY: Every element in `buf[pos..B_20]` was initialized with ASCII digits above.
+    unsafe { RawCast::uninit_slice_assume_init(&buf[pos..], B_20 - pos) }
 }
 
 /// Parses a serialized response head into a status code and protocol headers.

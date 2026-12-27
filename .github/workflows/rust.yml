@@ -581,6 +581,7 @@ jobs:
             "hyperlane-plugin-ssrf-guard"
             "hyperlane-plugin-stale-while-revalidate"
             "hyperlane-plugin-static-files"
+            "hyperlane-plugin-strict-origin-check"
             "hyperlane-plugin-surrogate-control"
             "hyperlane-plugin-tenant"
             "hyperlane-plugin-timeout"

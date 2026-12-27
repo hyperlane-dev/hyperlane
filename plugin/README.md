@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**110 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**111 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (110)
+## Official Plugins (111)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-strict-origin-check`](./strict_origin_check/README.md)       | `plugin/strict_origin_check`    | `-155` / `-11`          | Zero-alloc modern browser CSRF/origin guard (`Sec-Fetch-Site`/`Origin`/`Referer`/proxy `Host`), SIMD parser, wildcard allowlist, frozen `403` wire, `Vary` & 32-stripe telemetry   |
 | [`hyperlane-plugin-mime-sniff-guard`](./mime_sniff_guard/README.md)             | `plugin/mime_sniff_guard`       | `-154` / `-12`          | Zero-alloc `X-Content-Type-Options: nosniff` & SIMD/SWAR magic-byte polyglot/executable defense, segment path rules, frozen `415` wire, keep-alive slot reuse & 32-stripe metrics  |
 | [`hyperlane-plugin-url-normalize`](./url_normalize/README.md)                   | `plugin/url_normalize`          | `-153` / `-13`          | Zero-alloc RFC 3986 URL normalizer & canonicalizer, 16B SIMD/SWAR canonical scan, slash/dot/percent/case/query rules, frozen `3xx`/`400` wire, 256-bit prefilter & telemetry       |
 | [`hyperlane-plugin-response-digest`](./response_digest/README.md)               | `plugin/response_digest`        | `-152` / `-14`          | Zero-alloc RFC 9530 `Repr-Digest`/`Content-Digest` & `Want-*-Digest` response integrity stamper, hardware SHA-256/SHA-512, stack Base64, path/MIME/status rules & 32-stripe stats  |

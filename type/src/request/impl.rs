@@ -425,8 +425,7 @@ impl Request {
     ///
     /// # Arguments
     ///
-    /// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline stack staging slots.
-    /// - `&mut usize` - Active count of staged inline slots.
+    /// - `&mut StackBuf<(String, VecDeque<String>), 4>` - Inline stack staging buffer.
     /// - `&mut Option<Vec<(String, VecDeque<String>)>>` - Overflow staging vector beyond four new headers.
     /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
     /// - `&str` - Incoming header name.
@@ -434,8 +433,7 @@ impl Request {
     /// - `&str` - Incoming header value.
     #[inline(always)]
     fn stage_new_reused_header(
-        new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
-        new_len: &mut usize,
+        new_stack: &mut StackBuf<(String, VecDeque<String>), 4>,
         new_overflow: &mut Option<Vec<(String, VecDeque<String>)>>,
         local_pool: &mut Vec<(String, VecDeque<String>)>,
         key: &str,
@@ -475,13 +473,8 @@ impl Request {
             }
         }
         Self::write_pooled_header_value(&mut values, value);
-        if *new_len < new_stack.len() {
-            new_stack[*new_len] = Some((name, values));
-            *new_len += 1;
-        } else {
-            new_overflow
-                .get_or_insert_with(Vec::new)
-                .push((name, values));
+        if let Err(entry) = new_stack.try_push((name, values)) {
+            new_overflow.get_or_insert_with(Vec::new).push(entry);
         }
     }
 
@@ -518,8 +511,7 @@ impl Request {
     /// - `&mut RequestHeaders` - Reused header map.
     /// - `u32` - Bitmask of previous entries matched in the current request.
     /// - `usize` - Entry count before parsing the current request.
-    /// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline staged new entries.
-    /// - `usize` - Number of inline staged new entries.
+    /// - `&mut StackBuf<(String, VecDeque<String>), 4>` - Inline staged new entries.
     /// - `Option<Vec<(String, VecDeque<String>)>>` - Overflow staged new entries.
     /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
     #[inline(always)]
@@ -527,8 +519,7 @@ impl Request {
         headers: &mut RequestHeaders,
         touched_mask: u32,
         prev_len: usize,
-        new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
-        new_len: usize,
+        new_stack: &mut StackBuf<(String, VecDeque<String>), 4>,
         new_overflow: Option<Vec<(String, VecDeque<String>)>>,
         local_pool: &mut Vec<(String, VecDeque<String>)>,
     ) {
@@ -543,8 +534,11 @@ impl Request {
                 Self::push_entry_to_local_pool(local_pool, stale);
             }
         }
-        for (name, values) in new_stack.iter_mut().take(new_len).filter_map(Option::take) {
-            Self::insert_staged_reused_header(headers, name, values, local_pool);
+        if !new_stack.is_empty() {
+            for slot in new_stack.as_mut_slice() {
+                let (name, values): (String, VecDeque<String>) = mem::take(slot);
+                Self::insert_staged_reused_header(headers, name, values, local_pool);
+            }
         }
         if let Some(extra) = new_overflow {
             for (name, values) in extra {
@@ -1292,8 +1286,7 @@ impl Request {
         let prev_len: usize = headers.len();
         let reuse_headers: bool = prev_len > 0 && prev_len <= MAX_REUSED_HEADERS;
         let mut touched_mask: u32 = 0;
-        let mut new_stack: [Option<(String, VecDeque<String>)>; 4] = [None, None, None, None];
-        let mut new_len: usize = 0;
+        let mut new_stack: StackBuf<(String, VecDeque<String>), 4> = StackBuf::new();
         let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
         let mut lower_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
             [const { MaybeUninit::uninit() }; STACK_HEADER_KEY_LIMIT];
@@ -1465,7 +1458,6 @@ impl Request {
                     {
                         Self::stage_new_reused_header(
                             &mut new_stack,
-                            &mut new_len,
                             &mut new_overflow,
                             local_pool,
                             lower_key,
@@ -1494,7 +1486,6 @@ impl Request {
                     }
                     Self::stage_new_reused_header(
                         &mut new_stack,
-                        &mut new_len,
                         &mut new_overflow,
                         local_pool,
                         key,
@@ -1522,7 +1513,6 @@ impl Request {
                 touched_mask,
                 prev_len,
                 &mut new_stack,
-                new_len,
                 new_overflow,
                 local_pool,
             );
@@ -1703,7 +1693,7 @@ impl Request {
     /// Replaces wire chunk framing with the decoded content length.
     #[cold]
     pub(crate) fn normalize_chunked_headers(&mut self) {
-        let mut digits: [u8; B_20] = [0; B_20];
+        let mut digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
         let length: &str = render_length(self.get_body().len(), &mut digits);
         let headers: &mut RequestHeaders = self.get_mut_headers();
         headers.remove(HTTP_HEADER_TRANSFER_ENCODING);

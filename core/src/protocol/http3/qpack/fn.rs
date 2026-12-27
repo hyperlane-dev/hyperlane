@@ -352,27 +352,42 @@ pub(crate) fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 
 /// Encodes a QUIC variable-length integer (RFC 9000 §16) into a stack array.
 ///
+/// Encodes a QUIC variable-length integer (RFC 9000 §16) into an uninitialized stack array.
+///
 /// # Arguments
 ///
 /// - `u64` - The integer value (must be `< 2^62`).
-/// - `&mut [u8; 8]` - Destination stack byte array.
+/// - `&mut [MaybeUninit<u8>; 8]` - Uninitialized destination stack byte array.
 ///
 /// # Returns
 ///
-/// - `usize` - Number of encoded bytes written into `out` (`1`, `2`, `4`, or `8`).
+/// - `usize` - Number of encoded bytes initialized in `out` (`1`, `2`, `4`, or `8`).
 #[inline(always)]
-pub(crate) fn encode_varint_stack(val: u64, out: &mut [u8; 8]) -> usize {
+pub(crate) fn encode_varint_stack(val: u64, out: &mut [MaybeUninit<u8>; 8]) -> usize {
+    let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
     if val < 64 {
-        out[0] = val as u8;
+        out[0].write(val as u8);
         1
     } else if val < 16_384 {
-        out[..2].copy_from_slice(&((val as u16) | 0x4000).to_be_bytes());
+        let bytes: [u8; 2] = ((val as u16) | 0x4000).to_be_bytes();
+        // SAFETY: `out` has 8 bytes and `bytes` is 2 non-overlapping bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 2);
+        }
         2
     } else if val < 1_073_741_824 {
-        out[..4].copy_from_slice(&((val as u32) | 0x8000_0000).to_be_bytes());
+        let bytes: [u8; 4] = ((val as u32) | 0x8000_0000).to_be_bytes();
+        // SAFETY: `out` has 8 bytes and `bytes` is 4 non-overlapping bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4);
+        }
         4
     } else {
-        out.copy_from_slice(&(val | 0xC000_0000_0000_0000).to_be_bytes());
+        let bytes: [u8; 8] = (val | 0xC000_0000_0000_0000).to_be_bytes();
+        // SAFETY: `out` has 8 bytes and `bytes` is 8 non-overlapping bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8);
+        }
         8
     }
 }
@@ -386,9 +401,11 @@ pub(crate) fn encode_varint_stack(val: u64, out: &mut [u8; 8]) -> usize {
 #[cfg(test)]
 #[inline(always)]
 pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) {
-    let mut buf: [u8; 8] = [0; 8];
+    let mut buf: [MaybeUninit<u8>; 8] = [const { MaybeUninit::uninit() }; 8];
     let len: usize = encode_varint_stack(val, &mut buf);
-    out.extend_from_slice(&buf[..len]);
+    // SAFETY: `encode_varint_stack` initialized `0..len` bytes.
+    let slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&buf, len) };
+    out.extend_from_slice(slice);
 }
 
 /// Decodes a QPACK/HPACK prefix integer (RFC 7541 §5.1).
@@ -1045,8 +1062,7 @@ pub(crate) fn decode_qpack_request_cached_full(
     let prev_len: usize = request.get_headers().len();
     let reuse_headers: bool = prev_len > 0;
     let mut touched_mask: u32 = 0;
-    let mut new_stack: [Option<(String, VecDeque<String>)>; 4] = [None, None, None, None];
-    let mut new_len: usize = 0;
+    let mut new_stack: StackBuf<(String, VecDeque<String>), 4> = StackBuf::new();
     let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
     let mut header_seen_mask: u64 = 0;
     let cached_authority: &str = last_valid_authority.as_str();
@@ -1366,7 +1382,6 @@ pub(crate) fn decode_qpack_request_cached_full(
                 ) {
                     stage_new_protocol_header(
                         &mut new_stack,
-                        &mut new_len,
                         &mut new_overflow,
                         local_pool,
                         name_slice,
@@ -1395,7 +1410,6 @@ pub(crate) fn decode_qpack_request_cached_full(
             touched_mask,
             prev_len,
             &mut new_stack,
-            new_len,
             new_overflow,
             local_pool,
         );
@@ -1956,13 +1970,15 @@ fn patch_h3_frame_len(out: &mut Vec<u8>, frame_start: usize, payload_start: usiz
         out[frame_start + 1] = block_len as u8;
         return;
     }
-    let mut len_buf: [u8; 8] = [0; 8];
+    let mut len_buf: [MaybeUninit<u8>; 8] = [const { MaybeUninit::uninit() }; 8];
     let varint_len: usize = encode_varint_stack(block_len as u64, &mut len_buf);
+    // SAFETY: `encode_varint_stack` initialized `0..varint_len` bytes.
+    let len_slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&len_buf, varint_len) };
     let extra: usize = varint_len - 1;
     let old_len: usize = out.len();
     out.resize(old_len + extra, 0);
     out.copy_within(payload_start..old_len, payload_start + extra);
-    out[frame_start + 1..frame_start + 1 + varint_len].copy_from_slice(&len_buf[..varint_len]);
+    out[frame_start + 1..frame_start + 1 + varint_len].copy_from_slice(len_slice);
 }
 
 /// Encodes an HTTP/3 `HEADERS` frame directly from a framework [`Response`] without HTTP/1.1 serialization.
@@ -2000,7 +2016,7 @@ pub(crate) fn encode_h3_response_direct(
     let body_len: usize = response.get_body().len();
     let resp_headers: &ResponseHeaders = response.get_headers();
     if resp_headers.is_empty() && status_code == HttpStatus::Ok.code() && !is_head_call {
-        let mut digits_buf: [u8; B_20] = [0; B_20];
+        let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
         let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
         let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
         let total: usize = 2 + block_len;
@@ -2144,7 +2160,7 @@ pub(crate) fn encode_h3_response_direct(
         if len == 0 {
             out.push(0xC0 | 4);
         } else {
-            let mut digits_buf: [u8; B_20] = [0; B_20];
+            let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             let digits: &[u8] = format_usize_digits(len, &mut digits_buf);
             out.push(0x50 | 4);
             out.push(digits.len() as u8);
@@ -2201,11 +2217,9 @@ pub(crate) fn encode_h3_response_head(
     validate_status_code(status_code)?;
     let hide_length: bool = hides_entity_length(status_code);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
-    let mut parsed_lines: [(&str, &str); 32] = [("", ""); 32];
-    let mut parsed_count: usize = 0;
+    let mut parsed_lines: StackBuf<(&str, &str), 32> = StackBuf::new();
     let mut overflow_lines: Vec<(&str, &str)> = Vec::new();
-    let mut nominated: [&str; 8] = [""; 8];
-    let mut nominated_count: usize = 0;
+    let mut nominated: StackBuf<&str, 8> = StackBuf::new();
     let mut overflow_nominated: Vec<&str> = Vec::new();
     let mut announced_len: Option<usize> = None;
     for line in lines {
@@ -2233,13 +2247,9 @@ pub(crate) fn encode_h3_response_head(
                 if !token.is_empty()
                     && !token.eq_ignore_ascii_case(KEEP_ALIVE)
                     && !token.eq_ignore_ascii_case(CLOSE)
+                    && let Err(extra) = nominated.try_push(token)
                 {
-                    if nominated_count < nominated.len() {
-                        nominated[nominated_count] = token;
-                        nominated_count += 1;
-                    } else {
-                        overflow_nominated.push(token);
-                    }
+                    overflow_nominated.push(extra);
                 }
             }
             continue;
@@ -2258,11 +2268,8 @@ pub(crate) fn encode_h3_response_head(
                 continue;
             }
         }
-        if parsed_count < parsed_lines.len() {
-            parsed_lines[parsed_count] = (trimmed_name, trimmed_value);
-            parsed_count += 1;
-        } else {
-            overflow_lines.push((trimmed_name, trimmed_value));
+        if let Err(pair) = parsed_lines.try_push((trimmed_name, trimmed_value)) {
+            overflow_lines.push(pair);
         }
     }
     let frame_start: usize = out.len();
@@ -2272,11 +2279,8 @@ pub(crate) fn encode_h3_response_head(
     out.extend_from_slice(&[0, 0]);
     encode_qpack_status(status_code, out);
     let mut lower_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
-    let nom_slice: &[&str] = &nominated[..nominated_count];
-    for &(name, value) in parsed_lines[..parsed_count]
-        .iter()
-        .chain(overflow_lines.iter())
-    {
+    let nom_slice: &[&str] = nominated.as_slice();
+    for &(name, value) in parsed_lines.as_slice().iter().chain(overflow_lines.iter()) {
         if is_hop_by_hop_h3_header(name)
             || nom_slice
                 .iter()

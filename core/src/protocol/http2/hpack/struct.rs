@@ -100,10 +100,8 @@ pub(super) struct HpackFieldAcc<'a, 'b> {
     pub(super) reuse_headers: bool,
     /// Bitmask of reused previous headers touched by this request.
     pub(super) touched_mask: u32,
-    /// Inline staging slots for new headers when reusing previous header map.
-    pub(super) new_stack: [Option<(String, VecDeque<String>)>; 4],
-    /// Count of populated slots in `new_stack`.
-    pub(super) new_len: usize,
+    /// Inline staging buffer for new headers when reusing previous header map.
+    pub(super) new_stack: StackBuf<(String, VecDeque<String>), 4>,
     /// Overflow staging vector beyond four new headers.
     pub(super) new_overflow: Option<Vec<(String, VecDeque<String>)>>,
     /// Per-map bloom mask for fresh header insertions.
