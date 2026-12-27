@@ -141,23 +141,25 @@ pub(crate) fn decode_huffman_with_tables(
     let mut pos: usize = 0;
     let mut table_idx: usize = 0;
     loop {
-        if avail <= 32 && pos + 4 <= input_len {
+        if avail == 0 && pos + 8 <= input_len {
+            bits = u64::from_be_bytes([
+                input[pos],
+                input[pos + 1],
+                input[pos + 2],
+                input[pos + 3],
+                input[pos + 4],
+                input[pos + 5],
+                input[pos + 6],
+                input[pos + 7],
+            ]);
+            avail = 64;
+            pos += 8;
+        } else if avail <= 32 && pos + 4 <= input_len {
             let word: u32 =
                 u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
             bits |= u64::from(word) << (32 - avail);
             avail += 32;
             pos += 4;
-            if avail <= 32 && pos + 4 <= input_len {
-                let word2: u32 = u32::from_be_bytes([
-                    input[pos],
-                    input[pos + 1],
-                    input[pos + 2],
-                    input[pos + 3],
-                ]);
-                bits |= u64::from(word2) << (32 - avail);
-                avail += 32;
-                pos += 4;
-            }
         } else {
             while avail <= 56 && pos < input_len {
                 bits |= (input[pos] as u64) << (56 - avail);
@@ -191,6 +193,20 @@ pub(crate) fn decode_huffman_with_tables(
                 out_len += 1;
                 bits <<= c1;
                 avail -= c1;
+            }
+            while avail >= 8 {
+                let e0: u16 = root[(bits >> 56) as usize];
+                if (e0 & HUFFMAN_BRANCH_FLAG) != 0 {
+                    break;
+                }
+                let c0: u32 = (e0 >> 8) as u32;
+                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < max_out <= out.capacity()`.
+                unsafe {
+                    ptr::write(dst.add(out_len), e0 as u8);
+                }
+                out_len += 1;
+                bits <<= c0;
+                avail -= c0;
             }
             if avail < 16 && pos < input_len {
                 continue;

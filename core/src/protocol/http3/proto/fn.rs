@@ -106,6 +106,43 @@ pub(crate) fn new_h3_tx_queue() -> Mutex<H3TxQueueState> {
     })
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// Transmits up to `cnt` datagrams on socket `s` in one XNU `sendmsg_x(2)` syscall.
+    ///
+    /// # Arguments
+    ///
+    /// - `c_int` - Raw UDP socket file descriptor.
+    /// - `*const H3MsghdrX` - Pointer to initialized `msghdr_x` array.
+    /// - `c_uint` - Number of messages to transmit.
+    /// - `c_int` - Socket transmission flags.
+    ///
+    /// # Returns
+    ///
+    /// - `isize` - Number of messages transmitted, or `-1` on OS error.
+    fn sendmsg_x(s: c_int, msgp: *const H3MsghdrX, cnt: c_uint, flags: c_int) -> isize;
+}
+
+/// Returns whether `transmit` can bypass `quinn-udp` ancillary `cmsg` encoding on `udp`.
+///
+/// # Arguments
+///
+/// - `&H3SharedUdp` - Shared UDP socket and socket-level default ECN state.
+/// - `&Transmit` - Protocol transmit descriptor.
+///
+/// # Returns
+///
+/// - `bool` - `true` when single-segment, matching socket ECN, and matching bound local IP.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn is_zero_cmsg_fast_tx(udp: &H3SharedUdp, transmit: &Transmit) -> bool {
+    let src_matches_bound: bool = match transmit.src_ip {
+        None => true,
+        Some(ip) => !udp.local_addr.ip().is_unspecified() && ip == udp.local_addr.ip(),
+    };
+    transmit.segment_size.is_none() && transmit.ecn == udp.default_ecn && src_matches_bound
+}
+
 /// Attempts a direct non-blocking OS UDP transmit without Tokio readiness contention.
 ///
 /// Uses a zero-`cmsg` raw `sendto` fast path for single-segment datagrams whenever `ecn`
@@ -129,11 +166,7 @@ pub(super) fn try_send_udp(
     transmit: &Transmit,
     payload: &[u8],
 ) -> io::Result<()> {
-    let src_matches_bound: bool = match transmit.src_ip {
-        None => true,
-        Some(ip) => !udp.local_addr.ip().is_unspecified() && ip == udp.local_addr.ip(),
-    };
-    if transmit.segment_size.is_none() && transmit.ecn == udp.default_ecn && src_matches_bound {
+    if is_zero_cmsg_fast_tx(udp, transmit) {
         let sock_ref: SockRef<'_> = SockRef::from(&udp.socket);
         return sock_ref
             .send_to(payload, &transmit.destination.into())
@@ -141,6 +174,206 @@ pub(super) fn try_send_udp(
     }
     let udp_tx: quinn_udp::Transmit<'_> = build_udp_transmit(transmit, payload);
     udp.udp_state.send((&udp.socket).into(), &udp_tx)
+}
+
+/// Sends a batch of zero-`cmsg` UDP datagrams in a single macOS `sendmsg_x` syscall,
+/// falling back to [`try_send_udp`] for single items or non-default-ECN/GSO transmits.
+///
+/// # Arguments
+///
+/// - `&H3SharedUdp` - Shared UDP socket and platform GSO/ECN state.
+/// - `&[H3TxQueued]` - Ordered transmit descriptors referencing slices in `payloads`.
+/// - `&[u8]` - Contiguous backing byte buffer for all payloads in `items`.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - `Ok(())` when every datagram in `items` was handed to the kernel.
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn try_send_udp_batch(
+    udp: &H3SharedUdp,
+    items: &[H3TxQueued],
+    payloads: &[u8],
+) -> io::Result<()> {
+    if items.len() == 1 {
+        let item: &H3TxQueued = &items[0];
+        let end: usize = item.offset + item.transmit.size;
+        return try_send_udp(udp, &item.transmit, &payloads[item.offset..end]);
+    }
+    let fd: c_int = udp.socket.as_raw_fd();
+    let mut addrs: [MaybeUninit<SockAddr>; H3_UDP_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut hdrs: [MaybeUninit<H3MsghdrX>; H3_UDP_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut idx: usize = 0;
+    while idx < items.len() {
+        let first: &H3TxQueued = &items[idx];
+        if !is_zero_cmsg_fast_tx(udp, &first.transmit) {
+            let end: usize = first.offset + first.transmit.size;
+            try_send_udp(udp, &first.transmit, &payloads[first.offset..end])?;
+            idx += 1;
+            continue;
+        }
+        let mut cnt: usize = 0;
+        while idx + cnt < items.len() && cnt < H3_UDP_BATCH_SIZE {
+            let item: &H3TxQueued = &items[idx + cnt];
+            if !is_zero_cmsg_fast_tx(udp, &item.transmit) {
+                break;
+            }
+            let addr_ref: &SockAddr = addrs[cnt].write(SockAddr::from(item.transmit.destination));
+            let slice: &[u8] = &payloads[item.offset..item.offset + item.transmit.size];
+            let iov_ref: &mut iovec = iovs[cnt].write(iovec {
+                iov_base: slice.as_ptr() as *mut c_void,
+                iov_len: slice.len(),
+            });
+            hdrs[cnt].write(H3MsghdrX {
+                msg_name: addr_ref.as_ptr() as *mut c_void,
+                msg_namelen: addr_ref.len(),
+                msg_iov: ptr::from_mut(iov_ref),
+                msg_iovlen: 1,
+                msg_control: ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+                msg_datalen: slice.len(),
+            });
+            cnt += 1;
+        }
+        let mut sent: usize = 0;
+        while sent < cnt {
+            // SAFETY: Entries `0..cnt` of `hdrs`, `iovs`, and `addrs` are initialized and
+            // remain pinned on the stack for the duration of the synchronous `sendmsg_x` call.
+            let n: isize = unsafe {
+                sendmsg_x(
+                    fd,
+                    hdrs.as_ptr().cast::<H3MsghdrX>().add(sent),
+                    (cnt - sent) as c_uint,
+                    0,
+                )
+            };
+            if n <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            sent += n as usize;
+        }
+        idx += cnt;
+    }
+    Ok(())
+}
+
+/// Sends a batch of zero-`cmsg` UDP datagrams in a single Linux `sendmmsg` syscall,
+/// falling back to [`try_send_udp`] for single items or non-default-ECN/GSO transmits.
+///
+/// # Arguments
+///
+/// - `&H3SharedUdp` - Shared UDP socket and platform GSO/ECN state.
+/// - `&[H3TxQueued]` - Ordered transmit descriptors referencing slices in `payloads`.
+/// - `&[u8]` - Contiguous backing byte buffer for all payloads in `items`.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - `Ok(())` when every datagram in `items` was handed to the kernel.
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn try_send_udp_batch(
+    udp: &H3SharedUdp,
+    items: &[H3TxQueued],
+    payloads: &[u8],
+) -> io::Result<()> {
+    if items.len() == 1 {
+        let item: &H3TxQueued = &items[0];
+        let end: usize = item.offset + item.transmit.size;
+        return try_send_udp(udp, &item.transmit, &payloads[item.offset..end]);
+    }
+    let fd: c_int = udp.socket.as_raw_fd();
+    let mut addrs: [MaybeUninit<SockAddr>; H3_UDP_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut hdrs: [MaybeUninit<mmsghdr>; H3_UDP_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+    let mut idx: usize = 0;
+    while idx < items.len() {
+        let first: &H3TxQueued = &items[idx];
+        if !is_zero_cmsg_fast_tx(udp, &first.transmit) {
+            let end: usize = first.offset + first.transmit.size;
+            try_send_udp(udp, &first.transmit, &payloads[first.offset..end])?;
+            idx += 1;
+            continue;
+        }
+        let mut cnt: usize = 0;
+        while idx + cnt < items.len() && cnt < H3_UDP_BATCH_SIZE {
+            let item: &H3TxQueued = &items[idx + cnt];
+            if !is_zero_cmsg_fast_tx(udp, &item.transmit) {
+                break;
+            }
+            let addr_ref: &SockAddr = addrs[cnt].write(SockAddr::from(item.transmit.destination));
+            let slice: &[u8] = &payloads[item.offset..item.offset + item.transmit.size];
+            let iov_ref: &mut iovec = iovs[cnt].write(iovec {
+                iov_base: slice.as_ptr() as *mut c_void,
+                iov_len: slice.len(),
+            });
+            // SAFETY: Zeroed `msghdr` is valid on Linux before populating address and iov fields.
+            let mut msg_hdr: msghdr = unsafe { mem::zeroed() };
+            msg_hdr.msg_name = addr_ref.as_ptr() as *mut c_void;
+            msg_hdr.msg_namelen = addr_ref.len();
+            msg_hdr.msg_iov = ptr::from_mut(iov_ref);
+            msg_hdr.msg_iovlen = 1;
+            hdrs[cnt].write(mmsghdr {
+                msg_hdr,
+                msg_len: 0,
+            });
+            cnt += 1;
+        }
+        let mut sent: usize = 0;
+        while sent < cnt {
+            // SAFETY: Entries `0..cnt` of `hdrs`, `iovs`, and `addrs` are initialized and
+            // remain pinned on the stack for the duration of the synchronous `sendmmsg` call.
+            let n: c_int = unsafe {
+                sendmmsg(
+                    fd,
+                    hdrs.as_mut_ptr().cast::<mmsghdr>().add(sent),
+                    (cnt - sent) as c_uint,
+                    0,
+                )
+            };
+            if n <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            sent += n as usize;
+        }
+        idx += cnt;
+    }
+    Ok(())
+}
+
+/// Sends a batch of UDP datagrams sequentially on platforms without `sendmsg_x`/`sendmmsg`.
+///
+/// # Arguments
+///
+/// - `&H3SharedUdp` - Shared UDP socket and platform GSO/ECN state.
+/// - `&[H3TxQueued]` - Ordered transmit descriptors referencing slices in `payloads`.
+/// - `&[u8]` - Contiguous backing byte buffer for all payloads in `items`.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - `Ok(())` when every datagram in `items` was handed to the kernel.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn try_send_udp_batch(
+    udp: &H3SharedUdp,
+    items: &[H3TxQueued],
+    payloads: &[u8],
+) -> io::Result<()> {
+    for item in items {
+        let end: usize = item.offset + item.transmit.size;
+        try_send_udp(udp, &item.transmit, &payloads[item.offset..end])?;
+    }
+    Ok(())
 }
 
 /// Sends an optional `quinn-proto` response datagram when present.
@@ -424,22 +657,16 @@ pub(super) fn wake_slot_if_external(slot: &mut Option<Waker>, current: &Waker) {
 
 /// Flushes a staged batch of `ConnectionEvent`s into a connection's reusable inbox under one lock.
 ///
-/// Swaps the backing vector in O(1) when the inbox queue is empty to avoid element copies.
+/// Swaps the backing vector in O(1) when the inbox queue is empty and notifies the persistent
+/// task waker via `wake_by_ref` at most once per drain cycle without cloning or dropping `Waker`.
 ///
 /// # Arguments
 ///
 /// - `&H3ConnInbox` - Target connection inbox.
 /// - `&mut Vec<ConnectionEvent>` - Endpoint-private staged batch to transfer.
-///
-/// # Returns
-///
-/// - `Option<Waker>` - Parked connection task waker to notify after unlocking.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(super) fn enqueue_conn_event_batch(
-    inbox: &H3ConnInbox,
-    staged: &mut Vec<ConnectionEvent>,
-) -> Option<Waker> {
+pub(super) fn enqueue_conn_event_batch(inbox: &H3ConnInbox, staged: &mut Vec<ConnectionEvent>) {
     let mut guard: MutexGuard<'_, H3ConnInboxState> =
         inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.events.is_empty() {
@@ -447,7 +674,12 @@ pub(super) fn enqueue_conn_event_batch(
     } else {
         guard.events.append(staged);
     }
-    guard.waker.take()
+    if !guard.notified {
+        guard.notified = true;
+        if let Some(waker) = guard.waker.as_ref() {
+            waker.wake_by_ref();
+        }
+    }
 }
 
 /// Registers an endpoint routing slot at dense index `ch.0`.
@@ -539,46 +771,20 @@ pub(super) fn stage_conn_event(
 ///
 /// - `&mut [Option<H3EndpointConn>]` - Dense endpoint connection routing table.
 /// - `&mut Vec<usize>` - Indices of connections with staged events.
-/// - `&mut Vec<Waker>` - Reusable waker collection drained after all locks are released.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(super) fn flush_staged_conn_events(
     connections: &mut [Option<H3EndpointConn>],
     dirty: &mut Vec<usize>,
-    pending_wakers: &mut Vec<Waker>,
 ) {
     for idx in dirty.drain(..) {
-        if let Some(slot) = connections.get_mut(idx).and_then(Option::as_mut)
-            && let Some(waker) = enqueue_conn_event_batch(&slot.inbox, &mut slot.staged)
-        {
-            pending_wakers.push(waker);
+        if let Some(slot) = connections.get_mut(idx).and_then(Option::as_mut) {
+            enqueue_conn_event_batch(&slot.inbox, &mut slot.staged);
         }
     }
-    for waker in pending_wakers.drain(..) {
-        waker.wake();
-    }
 }
 
-/// Pushes one `ConnectionEvent` into a connection's reusable inbox, returning its waker if waiting.
-///
-/// # Arguments
-///
-/// - `&H3ConnInbox` - Target connection inbox.
-/// - `ConnectionEvent` - Incoming protocol event.
-///
-/// # Returns
-///
-/// - `Option<Waker>` - Parked connection task waker to notify after the receive batch completes.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(super) fn enqueue_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) -> Option<Waker> {
-    let mut guard: MutexGuard<'_, H3ConnInboxState> =
-        inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.events.push(event);
-    guard.waker.take()
-}
-
-/// Pushes one `ConnectionEvent` into a connection's reusable inbox and wakes its task immediately.
+/// Pushes one `ConnectionEvent` into a connection's reusable inbox and notifies its persistent waker.
 ///
 /// # Arguments
 ///
@@ -587,8 +793,14 @@ pub(super) fn enqueue_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) ->
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(super) fn push_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) {
-    if let Some(waker) = enqueue_conn_event(inbox, event) {
-        waker.wake();
+    let mut guard: MutexGuard<'_, H3ConnInboxState> =
+        inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.events.push(event);
+    if !guard.notified {
+        guard.notified = true;
+        if let Some(waker) = guard.waker.as_ref() {
+            waker.wake_by_ref();
+        }
     }
 }
 
@@ -600,14 +812,12 @@ pub(super) fn push_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(super) fn signal_conn_close(inbox: &H3ConnInbox) {
-    let waker: Option<Waker> = {
-        let mut guard: MutexGuard<'_, H3ConnInboxState> =
-            inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.force_close = true;
-        guard.waker.take()
-    };
-    if let Some(waker) = waker {
-        waker.wake();
+    let mut guard: MutexGuard<'_, H3ConnInboxState> =
+        inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.force_close = true;
+    guard.notified = true;
+    if let Some(waker) = guard.waker.as_ref() {
+        waker.wake_by_ref();
     }
 }
 
@@ -659,12 +869,7 @@ pub(super) fn drain_tx_queue(udp: &H3SharedUdp) {
             guard.payloads = mem::take(&mut guard.spare_payloads);
             (metas, payloads)
         };
-        for item in &batch_metas {
-            let end: usize = item.offset + item.transmit.size;
-            if try_send_udp(udp, &item.transmit, &batch_payloads[item.offset..end]).is_err() {
-                break;
-            }
-        }
+        let _: io::Result<()> = try_send_udp_batch(udp, &batch_metas, &batch_payloads);
         batch_metas.clear();
         batch_payloads.clear();
         let mut guard: MutexGuard<'_, H3TxQueueState> =
@@ -674,59 +879,67 @@ pub(super) fn drain_tx_queue(udp: &H3SharedUdp) {
     }
 }
 
-/// Flushes queued `quinn-proto` transmits for one connection through the single-flusher TX path.
+/// Flushes queued `quinn-proto` transmits for one connection through the batched single-flusher TX path.
+///
+/// Collects all ready datagrams for this connection turn under one mutex acquisition, appending them
+/// in a single slice copy when another worker holds the flusher role or transmitting the entire
+/// batch and draining sibling queues via `sendmsg_x` (macOS) / `sendmmsg` (Linux) when elected.
 ///
 /// # Arguments
 ///
 /// - `&mut Connection` - Active QUIC protocol connection.
 /// - `time::Instant` - Current monotonic timestamp.
 /// - `&H3SharedUdp` - Shared UDP socket and flat-combining TX queue.
-/// - `&mut Vec<u8>` - Reusable outbound datagram scratch buffer.
+/// - `&mut H3ConnTxScratch` - Reusable per-connection transmit scratch buffers.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(super) fn flush_conn_transmits(
     proto: &mut Connection,
     now: time::Instant,
     udp: &H3SharedUdp,
-    send_buf: &mut Vec<u8>,
+    scratch: &mut H3ConnTxScratch,
 ) {
+    scratch.metas.clear();
+    scratch.payloads.clear();
     let mut sent_datagrams: usize = 0;
-    let mut is_flusher: bool = false;
     while sent_datagrams < H3_MAX_TRANSMIT_DATAGRAMS {
-        send_buf.clear();
-        send_buf.reserve(usize::from(proto.current_mtu()));
-        let Some(transmit) = proto.poll_transmit(now, udp.max_gso, send_buf) else {
+        scratch.send_buf.clear();
+        scratch.send_buf.reserve(usize::from(proto.current_mtu()));
+        let Some(transmit) = proto.poll_transmit(now, udp.max_gso, &mut scratch.send_buf) else {
             break;
         };
-        let datagrams: usize = transmit_datagram_count(&transmit);
-        let to_send: Option<Transmit> = if is_flusher {
-            Some(transmit)
-        } else {
-            let mut guard: MutexGuard<'_, H3TxQueueState> =
-                udp.tx_queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if !guard.flushing {
-                guard.flushing = true;
-                is_flusher = true;
-                Some(transmit)
-            } else {
-                if guard.metas.len() < H3_TX_QUEUE_MAX_PACKETS {
-                    let offset: usize = guard.payloads.len();
-                    guard.payloads.extend_from_slice(&send_buf[..transmit.size]);
-                    guard.metas.push(H3TxQueued { transmit, offset });
-                }
-                None
-            }
-        };
-        let Some(tx) = to_send else {
-            sent_datagrams += datagrams;
-            continue;
-        };
-        if try_send_udp(udp, &tx, &send_buf[..tx.size]).is_err() {
-            break;
-        }
-        sent_datagrams += datagrams;
+        sent_datagrams += transmit_datagram_count(&transmit);
+        let offset: usize = scratch.payloads.len();
+        scratch
+            .payloads
+            .extend_from_slice(&scratch.send_buf[..transmit.size]);
+        scratch.metas.push(H3TxQueued { transmit, offset });
     }
-    if is_flusher {
+    if scratch.metas.is_empty() {
+        return;
+    }
+    let became_flusher: bool = {
+        let mut guard: MutexGuard<'_, H3TxQueueState> =
+            udp.tx_queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.flushing {
+            guard.flushing = true;
+            true
+        } else {
+            if guard.metas.len() + scratch.metas.len() <= H3_TX_QUEUE_MAX_PACKETS {
+                let base_offset: usize = guard.payloads.len();
+                guard.payloads.extend_from_slice(&scratch.payloads);
+                for item in scratch.metas.drain(..) {
+                    guard.metas.push(H3TxQueued {
+                        transmit: item.transmit,
+                        offset: base_offset + item.offset,
+                    });
+                }
+            }
+            false
+        }
+    };
+    if became_flusher {
+        let _: io::Result<()> = try_send_udp_batch(udp, &scratch.metas, &scratch.payloads);
         drain_tx_queue(udp);
     }
 }
@@ -752,7 +965,11 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
     } = args;
     let cell: Arc<H3ConnCell> = Arc::new(H3ConnCell::new(proto));
     let mut local_events: Vec<ConnectionEvent> = Vec::with_capacity(16);
-    let mut send_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut tx_scratch: H3ConnTxScratch = H3ConnTxScratch {
+        send_buf: Vec::with_capacity(4096),
+        metas: Vec::with_capacity(16),
+        payloads: Vec::with_capacity(16 * 1024),
+    };
     let handshake_timeout_ms: u64 = env.shared.request_config.get_read_timeout_ms();
     let mut handshake_deadline: Option<time::Instant> = if handshake_timeout_ms == NO_TIMEOUT_MS {
         None
@@ -769,6 +986,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
             let mut guard: MutexGuard<'_, H3ConnInboxState> =
                 inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
             mem::swap(&mut local_events, &mut guard.events);
+            guard.notified = false;
             store_waker(&mut guard.waker, cx.waker());
             guard.force_close
         };
@@ -881,7 +1099,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                 push_endpoint_event(&ep_inbox, handle, ep_ev);
             }
             inner.dirty_transmit = false;
-            flush_conn_transmits(&mut inner.proto, now, &udp, &mut send_buf);
+            flush_conn_transmits(&mut inner.proto, now, &udp, &mut tx_scratch);
             next_timeout = inner.proto.poll_timeout();
         }
         drop(owner);
@@ -932,7 +1150,6 @@ pub(crate) async fn drive_h3_proto_endpoint(
     });
     let mut local_ep_events: Vec<(ConnectionHandle, EndpointEvent)> = Vec::with_capacity(16);
     let mut dirty_conns: Vec<usize> = Vec::with_capacity(H3_UDP_BATCH_SIZE);
-    let mut pending_wakers: Vec<Waker> = Vec::with_capacity(H3_UDP_BATCH_SIZE);
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut metas: [RecvMeta; H3_UDP_BATCH_SIZE] = [RecvMeta::default(); H3_UDP_BATCH_SIZE];
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
@@ -1009,6 +1226,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                                         state: Mutex::new(H3ConnInboxState {
                                             events: Vec::with_capacity(16),
                                             force_close: false,
+                                            notified: false,
                                             waker: None,
                                         }),
                                     });
@@ -1043,7 +1261,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                     }
                 }
             }
-            flush_staged_conn_events(&mut connections, &mut dirty_conns, &mut pending_wakers);
+            flush_staged_conn_events(&mut connections, &mut dirty_conns);
         }
         if total_msgs >= H3_RECV_MAX_DATAGRAMS {
             cx.waker().wake_by_ref();

@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-baggage"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path W3C Baggage distributed context propagation middleware plugin for Hyperlane with 16-byte NEON/SSE2 (+ 8-byte SWAR) token and percent-encoding validation, 512-byte stack MaybeUninit serializer, pre-baked frozen H1.1 400 rejection fast path with H2/H3 fallback, allowlist/denylist filtering, keep-alive slot reuse, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "baggage", "w3c", "tracing", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

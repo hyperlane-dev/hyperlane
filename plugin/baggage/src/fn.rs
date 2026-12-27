@@ -1,0 +1,592 @@
+use super::*;
+
+/// Returns the calling thread's cached telemetry stripe index in `0..TELEMETRY_STRIPE_COUNT`.
+///
+/// # Returns
+///
+/// - `usize` - Stripe index for lock-free atomic telemetry updates.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn current_telemetry_stripe_index() -> usize {
+    THREAD_TELEMETRY_STRIPE.with(|stripe: &usize| *stripe)
+}
+
+/// Trims leading and trailing HTTP optional whitespace (`SP` and `HTAB`) from `bytes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw header segment byte slice.
+///
+/// # Returns
+///
+/// - `&[u8]` - Trimmed byte slice without leading or trailing OWS.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    let mut end: usize = bytes.len();
+    while start < end && (bytes[start] == ASCII_SPACE_BYTE || bytes[start] == ASCII_TAB_BYTE) {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == ASCII_SPACE_BYTE || bytes[end - 1] == ASCII_TAB_BYTE) {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+/// Reports whether `bytes` contains any control, whitespace, or non-ASCII byte (`<= 0x20` or `>= 0x7F`)
+/// using 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII token byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any byte outside `0x21..=0x7E` is present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_non_vchar_bytes(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace_plus: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE + 1);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let low: uint8x16_t = vcltq_u8(chunk, vspace_plus);
+                let high: uint8x16_t = vcltq_u8(vdel, chunk);
+                let eq_del: uint8x16_t = vceqq_u8(chunk, vdel);
+                let bad: uint8x16_t = vorrq_u8(low, vorrq_u8(high, eq_del));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        bytes[idx..]
+            .iter()
+            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+            let vzero: __m128i = _mm_setzero_si128();
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(chunk) != 0
+                    || _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0
+                {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        bytes[idx..]
+            .iter()
+            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let hi: u64 = word & SWAR_HI_BITS;
+            let low: u64 = word.wrapping_sub(SWAR_LOW_BOUND) & !word & SWAR_HI_BITS;
+            let del_xored: u64 = word ^ SWAR_DEL_MASK;
+            let del: u64 = del_xored.wrapping_sub(SWAR_LO_ONES) & !del_xored & SWAR_HI_BITS;
+            let mask: u64 = hi | low;
+            if (mask | del) != 0 {
+                return true;
+            }
+        }
+        tail.iter()
+            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
+    }
+}
+
+/// Validates a non-empty RFC 7230 HTTP token (`1*tchar`) with SIMD pre-rejection and table lookup.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate baggage key, property key, or header name bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `bytes` is non-empty and every byte is a valid `tchar`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_valid_baggage_token(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || has_non_vchar_bytes(bytes) {
+        return false;
+    }
+    bytes.iter().all(|&b: &u8| TCHAR_TABLE[usize::from(b)])
+}
+
+/// Scans `bytes` with 16-byte NEON/SSE2 SIMD (or 8-byte SWAR) for forbidden `baggage-octet` bytes
+/// (`<= 0x20`, `>= 0x7F`, `"`, `,`, `;`, `\`) and tracks whether any `%` byte requires hex validation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate baggage value or property value bytes.
+///
+/// # Returns
+///
+/// - `Option<bool>` - `None` if an invalid octet was found; `Some(has_percent)` if every octet is legal.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_baggage_octets(bytes: &[u8]) -> Option<bool> {
+    let mut has_percent: bool = false;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace_plus: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE + 1);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+            let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE_BYTE);
+            let vcomma: uint8x16_t = vdupq_n_u8(ASCII_COMMA_BYTE);
+            let vsemi: uint8x16_t = vdupq_n_u8(ASCII_SEMI_BYTE);
+            let vslash: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH_BYTE);
+            let vpct: uint8x16_t = vdupq_n_u8(ASCII_PERCENT_BYTE);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad_range: uint8x16_t = vorrq_u8(
+                    vcltq_u8(chunk, vspace_plus),
+                    vorrq_u8(vcltq_u8(vdel, chunk), vceqq_u8(chunk, vdel)),
+                );
+                let bad_punct: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vcomma)),
+                    vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, vslash)),
+                );
+                if vmaxvq_u8(vorrq_u8(bad_range, bad_punct)) != 0 {
+                    return None;
+                }
+                if vmaxvq_u8(vceqq_u8(chunk, vpct)) != 0 {
+                    has_percent = true;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if !BAGGAGE_OCTET_TABLE[usize::from(b)] {
+                return None;
+            }
+            if b == ASCII_PERCENT_BYTE {
+                has_percent = true;
+            }
+        }
+        Some(has_percent)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+            let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
+            let vcomma: __m128i = _mm_set1_epi8(ASCII_COMMA_BYTE as i8);
+            let vsemi: __m128i = _mm_set1_epi8(ASCII_SEMI_BYTE as i8);
+            let vslash: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
+            let vpct: __m128i = _mm_set1_epi8(ASCII_PERCENT_BYTE as i8);
+            let vzero: __m128i = _mm_setzero_si128();
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                let bad_punct: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vcomma)),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, vslash)),
+                );
+                let bad: __m128i = _mm_or_si128(_mm_or_si128(le_space, is_del), bad_punct);
+                if _mm_movemask_epi8(chunk) != 0 || _mm_movemask_epi8(bad) != 0 {
+                    return None;
+                }
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vpct)) != 0 {
+                    has_percent = true;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if !BAGGAGE_OCTET_TABLE[usize::from(b)] {
+                return None;
+            }
+            if b == ASCII_PERCENT_BYTE {
+                has_percent = true;
+            }
+        }
+        Some(has_percent)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let hi: u64 = word & SWAR_HI_BITS;
+            let low: u64 = word.wrapping_sub(SWAR_LOW_BOUND) & !word & SWAR_HI_BITS;
+            let del_x: u64 = word ^ SWAR_DEL_MASK;
+            let del: u64 = del_x.wrapping_sub(SWAR_LO_ONES) & !del_x & SWAR_HI_BITS;
+            let q_x: u64 = word ^ SWAR_QUOTE_MASK;
+            let q: u64 = q_x.wrapping_sub(SWAR_LO_ONES) & !q_x & SWAR_HI_BITS;
+            let c_x: u64 = word ^ SWAR_COMMA_MASK;
+            let c: u64 = c_x.wrapping_sub(SWAR_LO_ONES) & !c_x & SWAR_HI_BITS;
+            let s_x: u64 = word ^ SWAR_SEMI_MASK;
+            let s: u64 = s_x.wrapping_sub(SWAR_LO_ONES) & !s_x & SWAR_HI_BITS;
+            let b_x: u64 = word ^ SWAR_BACKSLASH_MASK;
+            let b: u64 = b_x.wrapping_sub(SWAR_LO_ONES) & !b_x & SWAR_HI_BITS;
+            let m0: u64 = hi | low;
+            let m1: u64 = del | q;
+            let m2: u64 = c | s;
+            let m3: u64 = m0 | m1;
+            let m4: u64 = m2 | b;
+            if (m3 | m4) != 0 {
+                return None;
+            }
+            let p_x: u64 = word ^ SWAR_PERCENT_MASK;
+            let p: u64 = p_x.wrapping_sub(SWAR_LO_ONES) & !p_x & SWAR_HI_BITS;
+            if p != 0 {
+                has_percent = true;
+            }
+        }
+        for &b in tail {
+            if !BAGGAGE_OCTET_TABLE[usize::from(b)] {
+                return None;
+            }
+            if b == ASCII_PERCENT_BYTE {
+                has_percent = true;
+            }
+        }
+        Some(has_percent)
+    }
+}
+
+/// Validates a W3C Baggage value (`*baggage-octet`) including strict `%HH` percent-encoding validation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate baggage value or property value bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all octets are valid and every `%` precedes two ASCII hex digits.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_valid_baggage_value(bytes: &[u8]) -> bool {
+    let Some(has_percent) = scan_baggage_octets(bytes) else {
+        return false;
+    };
+    if !has_percent {
+        return true;
+    }
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    while idx < len {
+        if bytes[idx] == ASCII_PERCENT_BYTE {
+            if idx + 2 >= len
+                || !bytes[idx + 1].is_ascii_hexdigit()
+                || !bytes[idx + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            idx += 3;
+        } else {
+            idx += 1;
+        }
+    }
+    true
+}
+
+/// Builds pre-baked frozen HTTP/1.1 `400 Bad Request` wire bytes for zero-alloc `Enforce` rejection.
+///
+/// # Arguments
+///
+/// - `&str` - Plain-text rejection body.
+///
+/// # Returns
+///
+/// - `Box<[u8]>` - Immutable pre-serialized HTTP/1.1 response wire buffer.
+pub(crate) fn build_reject_wire(body: &str) -> Box<[u8]> {
+    let len_str: String = body.len().to_string();
+    let total: usize =
+        REJECT_H1_PREFIX.len() + len_str.len() + REJECT_H1_HEAD_END.len() + body.len();
+    let mut wire: Vec<u8> = Vec::with_capacity(total);
+    wire.extend_from_slice(REJECT_H1_PREFIX.as_bytes());
+    wire.extend_from_slice(len_str.as_bytes());
+    wire.extend_from_slice(REJECT_H1_HEAD_END.as_bytes());
+    wire.extend_from_slice(body.as_bytes());
+    wire.into_boxed_slice()
+}
+
+/// Serializes `entries` into a W3C Baggage header string via a 512-byte stack `MaybeUninit` buffer.
+///
+/// # Arguments
+///
+/// - `&[BaggageEntry]` - Ordered baggage entries to serialize.
+///
+/// # Returns
+///
+/// - `String` - Canonical comma-separated W3C Baggage header value.
+pub(crate) fn serialize_baggage_entries(entries: &[BaggageEntry]) -> String {
+    let mut stack: StackBaggageBuf = StackBaggageBuf::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            stack.push_byte(ASCII_COMMA_BYTE);
+        }
+        stack.push_str(entry.get_key().as_str());
+        stack.push_byte(ASCII_EQUALS_BYTE);
+        stack.push_str(entry.get_value().as_str());
+        for prop in entry.get_properties() {
+            stack.push_byte(ASCII_SEMI_BYTE);
+            stack.push_str(prop.get_key().as_str());
+            if let Some(val) = prop.try_get_value() {
+                stack.push_byte(ASCII_EQUALS_BYTE);
+                stack.push_str(val.as_str());
+            }
+        }
+    }
+    stack.into_string()
+}
+
+/// Validates a single [`BaggageEntry`] against configured key/value length and W3C syntax constraints.
+///
+/// # Arguments
+///
+/// - `&BaggageEntry` - Candidate entry to validate.
+/// - `usize` - Maximum permitted key length in bytes.
+/// - `usize` - Maximum permitted value length in bytes.
+///
+/// # Returns
+///
+/// - `Result<(), BaggageError>` - `Ok(())` when valid, or the specific validation error.
+pub(crate) fn validate_baggage_entry(
+    entry: &BaggageEntry,
+    max_key_len: usize,
+    max_value_len: usize,
+) -> Result<(), BaggageError> {
+    let key: &[u8] = entry.get_key().as_bytes();
+    if key.len() > max_key_len || !is_valid_baggage_token(key) {
+        return Err(BaggageError::InvalidKey);
+    }
+    let val: &[u8] = entry.get_value().as_bytes();
+    if val.len() > max_value_len || !is_valid_baggage_value(val) {
+        return Err(BaggageError::InvalidValue);
+    }
+    for prop in entry.get_properties() {
+        if !is_valid_baggage_token(prop.get_key().as_bytes()) {
+            return Err(BaggageError::InvalidPropertyKey);
+        }
+        if let Some(pval) = prop.try_get_value()
+            && !is_valid_baggage_value(pval.as_bytes())
+        {
+            return Err(BaggageError::InvalidPropertyValue);
+        }
+    }
+    Ok(())
+}
+
+/// Inserts or updates a [`BaggageEntry`] inside `entries` with last-write-wins key deduplication.
+///
+/// # Arguments
+///
+/// - `&mut Vec<BaggageEntry>` - Destination entry list.
+/// - `BaggageEntry` - Entry to insert or update in place.
+///
+/// # Returns
+///
+/// - `bool` - `true` when an existing entry with the same key was updated in place.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_baggage_entry(entries: &mut Vec<BaggageEntry>, entry: BaggageEntry) -> bool {
+    let key: &str = entry.get_key().as_str();
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|item: &&mut BaggageEntry| item.get_key().as_str() == key)
+    {
+        *existing = entry;
+        true
+    } else {
+        entries.push(entry);
+        false
+    }
+}
+
+/// Reports whether `key` is permitted by the compiled `allowlist` and `denylist` filters.
+///
+/// `denylist` takes precedence over `allowlist`. An empty `allowlist` permits all non-denied keys.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate baggage key.
+/// - `&[String]` - Configured allowlist.
+/// - `&[String]` - Configured denylist.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the key passes policy filtering.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_key_allowed(key: &str, allowlist: &[String], denylist: &[String]) -> bool {
+    if denylist.iter().any(|item: &String| item.as_str() == key) {
+        return false;
+    }
+    allowlist.is_empty() || allowlist.iter().any(|item: &String| item.as_str() == key)
+}
+
+/// Parses one comma-separated W3C Baggage list-member slice into a validated [`BaggageEntry`].
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw member byte slice (`key=value[;prop[=pval]]*`).
+/// - `&BaggageEngineInner` - Compiled validation and property-stripping rules.
+///
+/// # Returns
+///
+/// - `Result<BaggageEntry, BaggageError>` - Parsed entry, or a syntax/limit error.
+pub(crate) fn parse_single_member(
+    raw_member: &[u8],
+    inner: &BaggageEngineInner,
+) -> Result<BaggageEntry, BaggageError> {
+    let member: &[u8] = trim_ows(raw_member);
+    if member.is_empty() {
+        return Err(BaggageError::MalformedHeader);
+    }
+    let (head, rest_props): (&[u8], Option<&[u8]>) =
+        match member.iter().position(|b: &u8| *b == ASCII_SEMI_BYTE) {
+            Some(semi_pos) => (&member[..semi_pos], Some(&member[semi_pos + 1..])),
+            None => (member, None),
+        };
+    let Some(eq_pos) = head.iter().position(|b: &u8| *b == ASCII_EQUALS_BYTE) else {
+        return Err(BaggageError::MalformedHeader);
+    };
+    let key_bytes: &[u8] = trim_ows(&head[..eq_pos]);
+    let val_bytes: &[u8] = trim_ows(&head[eq_pos + 1..]);
+    if !is_valid_baggage_token(key_bytes) {
+        return Err(BaggageError::MalformedHeader);
+    }
+    if key_bytes.len() > inner.max_key_len {
+        return Err(BaggageError::LimitsExceeded);
+    }
+    if !is_valid_baggage_value(val_bytes) {
+        return Err(BaggageError::MalformedHeader);
+    }
+    if val_bytes.len() > inner.max_value_len {
+        return Err(BaggageError::LimitsExceeded);
+    }
+    let mut properties: Vec<BaggageProperty> = Vec::new();
+    if let Some(prop_slice) = rest_props {
+        for raw_prop in prop_slice.split(|b: &u8| *b == ASCII_SEMI_BYTE) {
+            let prop: &[u8] = trim_ows(raw_prop);
+            if prop.is_empty() {
+                return Err(BaggageError::MalformedHeader);
+            }
+            if let Some(prop_eq) = prop.iter().position(|b: &u8| *b == ASCII_EQUALS_BYTE) {
+                let pkey_bytes: &[u8] = trim_ows(&prop[..prop_eq]);
+                let pval_bytes: &[u8] = trim_ows(&prop[prop_eq + 1..]);
+                if !is_valid_baggage_token(pkey_bytes) || !is_valid_baggage_value(pval_bytes) {
+                    return Err(BaggageError::MalformedHeader);
+                }
+                if !inner.strip_properties {
+                    // SAFETY: `pkey_bytes` and `pval_bytes` were validated as pure ASCII.
+                    let pkey_str: &str = unsafe { from_utf8_unchecked(pkey_bytes) };
+                    // SAFETY: `pval_bytes` passed `is_valid_baggage_value` (strict ASCII `0x21..=0x7E`).
+                    let pval_str: &str = unsafe { from_utf8_unchecked(pval_bytes) };
+                    properties.push(BaggageProperty {
+                        key: pkey_str.to_owned(),
+                        value: Some(pval_str.to_owned()),
+                    });
+                }
+            } else {
+                if !is_valid_baggage_token(prop) {
+                    return Err(BaggageError::MalformedHeader);
+                }
+                if !inner.strip_properties {
+                    // SAFETY: `prop` passed `is_valid_baggage_token` (strict ASCII `tchar`).
+                    let pkey_str: &str = unsafe { from_utf8_unchecked(prop) };
+                    properties.push(BaggageProperty {
+                        key: pkey_str.to_owned(),
+                        value: None,
+                    });
+                }
+            }
+        }
+    }
+    // SAFETY: `key_bytes` passed `is_valid_baggage_token` (strict ASCII).
+    let key_str: &str = unsafe { from_utf8_unchecked(key_bytes) };
+    // SAFETY: `val_bytes` passed `is_valid_baggage_value` (strict ASCII).
+    let val_str: &str = unsafe { from_utf8_unchecked(val_bytes) };
+    Ok(BaggageEntry {
+        key: key_str.to_owned(),
+        value: val_str.to_owned(),
+        properties,
+    })
+}
+
+/// Checks whether a response already carries `header_name` (case-insensitive).
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Response header map.
+/// - `&str` - Lowercase target header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one non-empty value exists for `header_name`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn response_has_header(headers: &ResponseHeaders, header_name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(name, values): (&String, &VecDeque<String>)| {
+            name.eq_ignore_ascii_case(header_name) && !values.is_empty()
+        })
+}
+
+/// Marks `ctx` with a zero-sized rejection marker staged by [`BaggageRequestHook::try_handle_sync`].
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stage_reject_marker(ctx: &mut Context) {
+    let _: &mut Context = ctx.set_attribute(ATTR_BAGGAGE_REJECT_MARKER, BaggageRejectMarker);
+}
+
+/// Consumes and reports whether [`BaggageRequestHook::try_handle_sync`] staged a rejection on `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when a staged rejection marker was present and removed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_reject_marker(ctx: &mut Context) -> bool {
+    let staged: bool = ctx
+        .try_get_attribute_ref::<BaggageRejectMarker, _>(ATTR_BAGGAGE_REJECT_MARKER)
+        .is_some();
+    if staged {
+        let _: &mut Context = ctx.remove_attribute(ATTR_BAGGAGE_REJECT_MARKER);
+    }
+    staged
+}

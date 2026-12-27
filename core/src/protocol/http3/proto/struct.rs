@@ -82,6 +82,38 @@ pub(crate) struct H3TxQueued {
     pub(crate) offset: usize,
 }
 
+/// Reusable per-connection scratch buffers for polling and batching `quinn-proto` UDP transmits.
+pub(crate) struct H3ConnTxScratch {
+    /// Temporary single-transmit output buffer passed to `Connection::poll_transmit`.
+    pub(crate) send_buf: Vec<u8>,
+    /// Staged transmit descriptors collected during one connection turn.
+    pub(crate) metas: Vec<H3TxQueued>,
+    /// Contiguous staged payload bytes for [`H3ConnTxScratch::metas`].
+    pub(crate) payloads: Vec<u8>,
+}
+
+/// XNU `msghdr_x` layout matching Apple's `sendmsg_x(2)` kernel ABI.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+pub(super) struct H3MsghdrX {
+    /// Destination socket address pointer.
+    pub(super) msg_name: *mut c_void,
+    /// Length of the destination socket address in bytes.
+    pub(super) msg_namelen: socklen_t,
+    /// Scatter-gather I/O vector pointer.
+    pub(super) msg_iov: *mut iovec,
+    /// Number of I/O vectors.
+    pub(super) msg_iovlen: c_int,
+    /// Optional ancillary control data pointer (null on the zero-cmsg fast path).
+    pub(super) msg_control: *mut c_void,
+    /// Length of ancillary control data in bytes.
+    pub(super) msg_controllen: socklen_t,
+    /// Message flags.
+    pub(super) msg_flags: c_int,
+    /// Total datagram byte length for this message.
+    pub(super) msg_datalen: usize,
+}
+
 /// Flat-combining single-flusher TX batch state eliminating concurrent kernel UDP socket lock contention.
 pub(crate) struct H3TxQueueState {
     /// Whether one worker thread is currently executing UDP transmit syscalls on this socket.
@@ -126,7 +158,9 @@ pub(crate) struct H3ConnInboxState {
     pub(crate) events: Vec<ConnectionEvent>,
     /// Whether the endpoint requested immediate graceful close of this connection.
     pub(crate) force_close: bool,
-    /// Connection task waker notified when new events or close signals arrive.
+    /// Whether the parked task waker has already been notified since the last drain.
+    pub(crate) notified: bool,
+    /// Persistent connection task waker notified via `wake_by_ref` without per-wakeup clones.
     pub(crate) waker: Option<Waker>,
 }
 

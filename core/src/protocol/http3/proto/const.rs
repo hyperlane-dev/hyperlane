@@ -20,7 +20,7 @@ pub(crate) const H3_TX_QUEUE_PAYLOAD_CAP: usize = 64 * 1024;
 pub(crate) const H3_SOCKET_ECT0_TOS: u32 = 0x02;
 
 /// Maximum total UDP datagrams processed in one endpoint turn before yielding to Tokio.
-pub(crate) const H3_RECV_MAX_DATAGRAMS: usize = 128;
+pub(crate) const H3_RECV_MAX_DATAGRAMS: usize = 256;
 
 /// Advertised QUIC maximum UDP payload size keeping per-batch receive buffers L2-cache resident.
 pub(crate) const H3_ENDPOINT_MAX_UDP_PAYLOAD: u16 = 4096;

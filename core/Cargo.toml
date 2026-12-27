@@ -41,6 +41,8 @@ tokio-rustls = { workspace = true }
 [lib]
 path = "src/lib.rs"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { workspace = true }
