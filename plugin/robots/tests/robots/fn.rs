@@ -767,4 +767,25 @@ fn test_robots_remaining_policy_and_response_edges() {
         no_serve_engine.apply_response_headers(&mut ctx_robots_path),
         1
     );
+    let mut big_cfg: RobotsConfig = RobotsConfig::default();
+    for idx in 0..66 {
+        big_cfg = big_cfg.with_group(
+            RobotsGroup::new([format!("CustomBot{idx}")]).with_disallow(format!("/b{idx}")),
+        );
+    }
+    big_cfg = big_cfg.with_group(RobotsGroup::new(["CustomBot65"]).with_allow("/b65/ok"));
+    let big_engine: RobotsEngine = RobotsEngine::compile(big_cfg).unwrap();
+    let ev_big: RobotsEvaluation = big_engine.evaluate_crawler("CustomBot65", "/b65/ok", None);
+    assert!(ev_big.get_allowed());
+    let long_host: String = format!("{}.EXAMPLE.COM", "A".repeat(260));
+    let override_engine: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default().with_host_override(
+            RobotsHostPolicy::new("api.example.com")
+                .with_group(RobotsGroup::new(["*"]).with_disallow("/")),
+        ),
+    )
+    .unwrap();
+    let ev_long_host: RobotsEvaluation =
+        override_engine.evaluate_crawler("TestBot", "/ok", Some(&long_host));
+    assert!(ev_long_host.get_allowed());
 }

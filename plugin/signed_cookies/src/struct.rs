@@ -152,6 +152,8 @@ pub(crate) struct Sha256State {
 pub(crate) struct CompiledSigningKey {
     /// Key identifier (`kid`).
     pub(crate) kid: String,
+    /// Pre-formatted ASCII prefix `"v1.<kid>."` used as the leading MAC input bytes.
+    pub(crate) prefix_bytes: Box<[u8]>,
     /// Precomputed SHA-256 state after absorbing `key XOR 0x36`.
     pub(crate) ipad_state: [u32; 8],
     /// Precomputed SHA-256 state after absorbing `key XOR 0x5c`.

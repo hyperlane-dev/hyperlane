@@ -670,10 +670,67 @@ pub(crate) fn parse_mcp_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
     Some((val, i))
 }
 
-/// Fast single-pass parser for flat unescaped ASCII MCP JSON-RPC 2.0 envelopes without `params`.
+/// Skips a syntactically valid plain-ASCII JSON value (object, string, number, bool, null) up to depth 4.
 ///
-/// Returns `None` on `params`, escapes, non-ASCII text, unknown keys, duplicate keys, non-u64/str
-/// ids, or malformed JSON so the caller falls back seamlessly to `serde_json::from_slice`.
+/// Returns `None` on escapes, non-ASCII, arrays, deep nesting, or syntax errors so the caller falls back to `serde_json`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON bytes.
+/// - `usize` - Starting byte offset.
+/// - `u8` - Remaining nesting budget.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset immediately after the JSON value, or `None` to trigger `serde_json` fallback.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn skip_mcp_plain_json_value(bytes: &[u8], pos: usize, depth: u8) -> Option<usize> {
+    let first: u8 = *bytes.get(pos)?;
+    if first == ASCII_QUOTE {
+        let (_, next): (&str, usize) = parse_mcp_plain_ascii(bytes, pos)?;
+        return Some(next);
+    }
+    if first == ASCII_LBRACE {
+        if depth == 0 {
+            return None;
+        }
+        let mut p: usize = skip_mcp_ws(bytes, pos + 1);
+        if *bytes.get(p)? == ASCII_RBRACE {
+            return Some(p + 1);
+        }
+        loop {
+            let (_, after_key): (&str, usize) = parse_mcp_plain_ascii(bytes, p)?;
+            p = skip_mcp_ws(bytes, after_key);
+            if *bytes.get(p)? != ASCII_COLON {
+                return None;
+            }
+            p = skip_mcp_ws(bytes, p + 1);
+            p = skip_mcp_plain_json_value(bytes, p, depth - 1)?;
+            p = skip_mcp_ws(bytes, p);
+            let delim: u8 = *bytes.get(p)?;
+            if delim == ASCII_COMMA {
+                p = skip_mcp_ws(bytes, p + 1);
+            } else if delim == ASCII_RBRACE {
+                return Some(p + 1);
+            } else {
+                return None;
+            }
+        }
+    }
+    if first.is_ascii_digit() {
+        let (_, next): (u64, usize) = parse_mcp_u64(bytes, pos)?;
+        return Some(next);
+    }
+    None
+}
+
+/// Fast single-pass parser for common flat unescaped ASCII MCP JSON-RPC 2.0 envelopes.
+///
+/// Handles envelopes without `params`, `resources/read` with `{"uri":"..."}`, `tools/call` and
+/// `prompts/get` with `{"name":"..."}` or `{"name":"...","arguments":{}}`, and `initialize` /
+/// `ping` / list requests with flat plain-ASCII `params`. Falls back seamlessly to `serde_json`
+/// on anything else.
 ///
 /// # Arguments
 ///
@@ -696,6 +753,7 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
     let mut jsonrpc: Option<Cow<'_, str>> = None;
     let mut method: Option<Cow<'_, str>> = None;
     let mut id: Option<McpRpcId<'_>> = None;
+    let mut params: McpParsedParams<'_> = McpParsedParams::None;
     loop {
         let (key, after_key): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
         pos = skip_mcp_ws(raw, after_key);
@@ -738,6 +796,94 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                     pos = next;
                 }
             }
+            KEY_BYTES_PARAMS => {
+                if (seen & MCP_SEEN_PARAMS) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_PARAMS;
+                let method_name: &str = method.as_deref()?;
+                if method_name == METHOD_RESOURCES_READ {
+                    if *raw.get(pos)? != ASCII_LBRACE {
+                        return None;
+                    }
+                    let mut p: usize = skip_mcp_ws(raw, pos + 1);
+                    if *raw.get(p)? != ASCII_RBRACE {
+                        let (pk, after_pk): (&str, usize) = parse_mcp_plain_ascii(raw, p)?;
+                        if pk.as_bytes() != KEY_BYTES_URI {
+                            return None;
+                        }
+                        p = skip_mcp_ws(raw, after_pk);
+                        if *raw.get(p)? != ASCII_COLON {
+                            return None;
+                        }
+                        p = skip_mcp_ws(raw, p + 1);
+                        let (uri_val, after_uri): (&str, usize) = parse_mcp_plain_ascii(raw, p)?;
+                        p = skip_mcp_ws(raw, after_uri);
+                        if *raw.get(p)? != ASCII_RBRACE {
+                            return None;
+                        }
+                        params = McpParsedParams::Uri {
+                            uri: Some(uri_val.to_owned()),
+                        };
+                    }
+                    pos = p + 1;
+                } else if method_name == METHOD_TOOLS_CALL || method_name == METHOD_PROMPTS_GET {
+                    if *raw.get(pos)? != ASCII_LBRACE {
+                        return None;
+                    }
+                    let mut p: usize = skip_mcp_ws(raw, pos + 1);
+                    let mut named: Option<Cow<'_, str>> = None;
+                    let mut has_empty_args: bool = false;
+                    if *raw.get(p)? != ASCII_RBRACE {
+                        loop {
+                            let (pk, after_pk): (&str, usize) = parse_mcp_plain_ascii(raw, p)?;
+                            p = skip_mcp_ws(raw, after_pk);
+                            if *raw.get(p)? != ASCII_COLON {
+                                return None;
+                            }
+                            p = skip_mcp_ws(raw, p + 1);
+                            if pk.as_bytes() == KEY_BYTES_NAME && named.is_none() {
+                                let (name_val, after_name): (&str, usize) =
+                                    parse_mcp_plain_ascii(raw, p)?;
+                                named = Some(Cow::Borrowed(name_val));
+                                p = after_name;
+                            } else if pk.as_bytes() == KEY_BYTES_ARGUMENTS && !has_empty_args {
+                                if *raw.get(p)? != ASCII_LBRACE {
+                                    return None;
+                                }
+                                p = skip_mcp_ws(raw, p + 1);
+                                if *raw.get(p)? != ASCII_RBRACE {
+                                    return None;
+                                }
+                                has_empty_args = true;
+                                p += 1;
+                            } else {
+                                return None;
+                            }
+                            p = skip_mcp_ws(raw, p);
+                            let delim: u8 = *raw.get(p)?;
+                            if delim == ASCII_COMMA {
+                                p = skip_mcp_ws(raw, p + 1);
+                            } else if delim == ASCII_RBRACE {
+                                break;
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                    params = McpParsedParams::Named {
+                        name: named,
+                        arguments: if has_empty_args {
+                            Some(Value::Object(Map::new()))
+                        } else {
+                            None
+                        },
+                    };
+                    pos = p + 1;
+                } else {
+                    pos = skip_mcp_plain_json_value(raw, pos, 4)?;
+                }
+            }
             _ => return None,
         }
         pos = skip_mcp_ws(raw, pos);
@@ -758,6 +904,6 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
         jsonrpc,
         method,
         id,
-        params: McpParsedParams::None,
+        params,
     })
 }

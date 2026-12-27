@@ -60,9 +60,6 @@ pub(crate) const MIME_EXT_STACK_CAP: usize = 24;
 /// Stack buffer capacity in bytes for formatting file ETags (`"<hex>-<hex>"`).
 pub(crate) const ETAG_STACK_CAP: usize = 40;
 
-/// Weak ETag prefix stripped during weak comparison.
-pub(crate) const WEAK_ETAG_PREFIX: &str = "W/";
-
 /// Wildcard `If-None-Match` token.
 pub(crate) const ETAG_WILDCARD: &str = "*";
 
@@ -227,6 +224,18 @@ pub(crate) const EXT_WOFF_U32: u32 = u32::from_ne_bytes(*b"woff");
 
 /// Four-byte native-endian packed lowercase extension key for `webm`.
 pub(crate) const EXT_WEBM_U32: u32 = u32::from_ne_bytes(*b"webm");
+
+/// Common browser `Accept-Encoding` literal supporting both Brotli and Gzip.
+pub(crate) const AE_COMMON_GZIP_DEFLATE_BR: &str = "gzip, deflate, br";
+
+/// Common browser `Accept-Encoding` literal supporting Brotli, Gzip, and Zstd.
+pub(crate) const AE_COMMON_GZIP_DEFLATE_BR_ZSTD: &str = "gzip, deflate, br, zstd";
+
+/// ASCII comma delimiter byte.
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// ASCII `'W'` byte starting weak ETag prefix `W/`.
+pub(crate) const BYTE_UPPER_W: u8 = b'W';
 
 /// Lowercase `content-length` header name checked for conflict before splicing prebuilt wire bytes.
 pub(crate) const CONTENT_LENGTH_LOWER: &str = "content-length";

@@ -298,7 +298,7 @@ pub(crate) fn has_invalid_header_ctl(bytes: &[u8]) -> bool {
     false
 }
 
-/// Validates and normalizes an incoming forwarding protocol scheme (`http`, `https`, `ws`, `wss`, or RFC 3986 scheme token).
+/// Validates and normalizes an incoming forwarding protocol scheme without allocating for standard schemes.
 ///
 /// # Arguments
 ///
@@ -306,23 +306,26 @@ pub(crate) fn has_invalid_header_ctl(bytes: &[u8]) -> bool {
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Lowercased valid scheme string, or `None` when empty or invalid.
-pub(crate) fn normalize_forwarded_proto(raw: &str) -> Option<String> {
+/// - `Option<Cow<'static, str>>` - Canonical lowercase scheme string, or `None` when empty or invalid.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn normalize_forwarded_proto_cow(raw: &str) -> Option<Cow<'static, str>> {
     let trimmed: &str = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_PROTO_BYTES {
+    let len: usize = trimmed.len();
+    if len == 0 || len > MAX_PROTO_BYTES {
         return None;
     }
-    if trimmed.eq_ignore_ascii_case(SCHEME_HTTPS) {
-        return Some(SCHEME_HTTPS.to_owned());
+    if len == 5 && trimmed.eq_ignore_ascii_case(SCHEME_HTTPS) {
+        return Some(Cow::Borrowed(SCHEME_HTTPS));
     }
-    if trimmed.eq_ignore_ascii_case(SCHEME_HTTP) {
-        return Some(SCHEME_HTTP.to_owned());
+    if len == 4 && trimmed.eq_ignore_ascii_case(SCHEME_HTTP) {
+        return Some(Cow::Borrowed(SCHEME_HTTP));
     }
-    if trimmed.eq_ignore_ascii_case(SCHEME_WSS) {
-        return Some(SCHEME_WSS.to_owned());
+    if len == 3 && trimmed.eq_ignore_ascii_case(SCHEME_WSS) {
+        return Some(Cow::Borrowed(SCHEME_WSS));
     }
-    if trimmed.eq_ignore_ascii_case(SCHEME_WS) {
-        return Some(SCHEME_WS.to_owned());
+    if len == 2 && trimmed.eq_ignore_ascii_case(SCHEME_WS) {
+        return Some(Cow::Borrowed(SCHEME_WS));
     }
     let bytes: &[u8] = trimmed.as_bytes();
     if !bytes[0].is_ascii_alphabetic() {
@@ -333,7 +336,20 @@ pub(crate) fn normalize_forwarded_proto(raw: &str) -> Option<String> {
     }) {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    Some(Cow::Owned(trimmed.to_ascii_lowercase()))
+}
+
+/// Validates and normalizes an incoming forwarding protocol scheme (`http`, `https`, `ws`, `wss`, or RFC 3986 scheme token).
+///
+/// # Arguments
+///
+/// - `&str` - Raw scheme token from `Forwarded` (`proto=`) or `X-Forwarded-Proto`.
+///
+/// # Returns
+///
+/// - `Option<String>` - Lowercased valid scheme string, or `None` when empty or invalid.
+pub(crate) fn normalize_forwarded_proto(raw: &str) -> Option<String> {
+    normalize_forwarded_proto_cow(raw).map(Cow::into_owned)
 }
 
 /// Validates a forwarded `host` (`reg-name` or bracketed IPv6 literal with optional `:port`).
@@ -371,6 +387,9 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
     } else {
         let mut colon_pos: Option<usize> = None;
         for (idx, &byte) in bytes.iter().enumerate() {
+            if HOST_REGNAME_LUT[byte as usize] != 0 {
+                continue;
+            }
             if byte == BYTE_COLON {
                 if idx == 0 {
                     return false;
@@ -378,13 +397,7 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
                 colon_pos = Some(idx);
                 break;
             }
-            if !(byte.is_ascii_alphanumeric()
-                || byte == BYTE_DASH
-                || byte == BYTE_DOT
-                || byte == BYTE_UNDERSCORE)
-            {
-                return false;
-            }
+            return false;
         }
         colon_pos.map(|idx: usize| &bytes[idx + 1..])
     };
@@ -394,16 +407,74 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
         }
         let mut acc: u32 = 0;
         for &byte in port_bytes {
-            if !byte.is_ascii_digit() {
+            let d: u8 = byte.wrapping_sub(BYTE_DIGIT_ZERO);
+            if d > 9 {
                 return false;
             }
-            acc = acc * 10 + u32::from(byte - BYTE_DIGIT_ZERO);
+            acc = acc * 10 + u32::from(d);
         }
         if acc == 0 || acc > u32::from(u16::MAX) {
             return false;
         }
     }
     true
+}
+
+/// Parses an IPv4 address (`a.b.c.d`) with optional RFC 7239 `:port` suffix in a single byte scan.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed input bytes without leading `[` or `_`.
+///
+/// # Returns
+///
+/// - `Option<Ipv4Addr>` - Parsed IPv4 address when syntactically valid.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_ipv4_with_opt_port(bytes: &[u8]) -> Option<Ipv4Addr> {
+    let len: usize = bytes.len();
+    let mut octets: [u8; 4] = [0u8; 4];
+    let mut pos: usize = 0;
+    let mut octet_idx: usize = 0;
+    while octet_idx < 4 {
+        let start: usize = pos;
+        let mut val: u16 = 0;
+        while pos < len {
+            let d: u8 = bytes[pos].wrapping_sub(BYTE_DIGIT_ZERO);
+            if d > 9 {
+                break;
+            }
+            if pos > start && val == 0 {
+                return None;
+            }
+            val = val * 10 + u16::from(d);
+            if val > 255 {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+        octets[octet_idx] = val as u8;
+        octet_idx += 1;
+        if octet_idx < 4 {
+            if pos >= len || bytes[pos] != BYTE_DOT {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    if pos == len {
+        return Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]));
+    }
+    if bytes[pos] == BYTE_COLON {
+        let port_str: &str = unsafe { from_utf8_unchecked(&bytes[pos + 1..]) };
+        if is_valid_node_port(port_str) {
+            return Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]));
+        }
+    }
+    None
 }
 
 /// Parses an RFC 7239 `for` node value into a canonical [`IpAddr`].
@@ -420,11 +491,12 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
 /// - `Option<IpAddr>` - Canonical IP address, or `None`.
 pub(crate) fn parse_forwarded_for_ip(raw: &str) -> Option<IpAddr> {
     let trimmed: &str = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('_') || trimmed.eq_ignore_ascii_case(TOKEN_UNKNOWN)
-    {
+    let bytes: &[u8] = trimmed.as_bytes();
+    if bytes.is_empty() || bytes[0] == BYTE_UNDERSCORE {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix('[') {
+    if bytes[0] == BYTE_LBRACKET {
+        let rest: &str = &trimmed[1..];
         let close: usize = rest.find(']')?;
         let ipv6_str: &str = &rest[..close];
         let tail: &str = &rest[close + 1..];
@@ -437,14 +509,15 @@ pub(crate) fn parse_forwarded_for_ip(raw: &str) -> Option<IpAddr> {
         let v6: Ipv6Addr = ipv6_str.parse::<Ipv6Addr>().ok()?;
         return Some(canonicalize_ip(IpAddr::V6(v6)));
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(canonicalize_ip(ip));
-    }
-    if let Some((host_part, port_part)) = trimmed.rsplit_once(':')
-        && is_valid_node_port(port_part)
-        && let Ok(v4) = host_part.parse::<Ipv4Addr>()
+    if bytes[0].is_ascii_digit()
+        && let Some(v4) = parse_ipv4_with_opt_port(bytes)
     {
         return Some(IpAddr::V4(v4));
+    }
+    if bytes.contains(&BYTE_COLON)
+        && let Ok(v6) = trimmed.parse::<Ipv6Addr>()
+    {
+        return Some(canonicalize_ip(IpAddr::V6(v6)));
     }
     None
 }
@@ -460,16 +533,26 @@ pub(crate) fn parse_forwarded_for_ip(raw: &str) -> Option<IpAddr> {
 /// - `bool` - `true` when the port suffix is valid.
 #[inline(always)]
 fn is_valid_node_port(port: &str) -> bool {
-    if port.is_empty() {
+    let bytes: &[u8] = port.as_bytes();
+    if bytes.is_empty() {
         return false;
     }
-    if let Some(obf) = port.strip_prefix('_') {
-        return !obf.is_empty()
-            && obf.bytes().all(|b: u8| {
-                b.is_ascii_alphanumeric() || b == BYTE_DOT || b == BYTE_UNDERSCORE || b == BYTE_DASH
-            });
+    if bytes[0] == BYTE_UNDERSCORE {
+        let obf: &[u8] = &bytes[1..];
+        return !obf.is_empty() && obf.iter().all(|b: &u8| HOST_REGNAME_LUT[*b as usize] != 0);
     }
-    port.parse::<u16>().is_ok()
+    if bytes.len() > 5 {
+        return false;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(BYTE_DIGIT_ZERO);
+        if d > 9 {
+            return false;
+        }
+        acc = acc * 10 + u32::from(d);
+    }
+    acc <= u32::from(u16::MAX)
 }
 
 /// Parses a single `X-Forwarded-For` or `X-Real-IP` entry into a canonical [`IpAddr`].
@@ -483,11 +566,7 @@ fn is_valid_node_port(port: &str) -> bool {
 /// - `Option<IpAddr>` - Canonical IP address, or `None` when invalid.
 #[inline(always)]
 pub(crate) fn parse_xff_ip(token: &str) -> Option<IpAddr> {
-    let trimmed: &str = token.trim();
-    if trimmed.is_empty() || trimmed.starts_with('_') {
-        return None;
-    }
-    parse_forwarded_for_ip(trimmed)
+    parse_forwarded_for_ip(token)
 }
 
 /// Advances `pos` past optional HTTP whitespace (`SP` or `HTAB`).
@@ -504,22 +583,69 @@ fn skip_ows(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-/// Parses one RFC 7239 `Forwarded` header line into `out`, rejecting CTL/CRLF injection and malformed syntax.
+/// Formats an [`IpAddr`] into a `String`, using a zero-overhead stack formatter for IPv4.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw `Forwarded` header value.
-/// - `&mut Vec<ForwardedElement>` - Output vector appended with parsed elements in wire order.
+/// - `IpAddr` - Canonical IP address.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when the header line is syntactically valid (and yielded at least one element).
-pub(crate) fn parse_rfc7239_header_into(raw: &str, out: &mut Vec<ForwardedElement>) -> bool {
+/// - `String` - Formatted IP string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn format_ip_fast(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets: [u8; 4] = v4.octets();
+            let mut buf: [u8; 15] = [0u8; 15];
+            let mut pos: usize = 0;
+            for (idx, &oct) in octets.iter().enumerate() {
+                if idx > 0 {
+                    buf[pos] = BYTE_DOT;
+                    pos += 1;
+                }
+                if oct >= 100 {
+                    buf[pos] = BYTE_DIGIT_ZERO + (oct / 100);
+                    buf[pos + 1] = BYTE_DIGIT_ZERO + ((oct / 10) % 10);
+                    buf[pos + 2] = BYTE_DIGIT_ZERO + (oct % 10);
+                    pos += 3;
+                } else if oct >= 10 {
+                    buf[pos] = BYTE_DIGIT_ZERO + (oct / 10);
+                    buf[pos + 1] = BYTE_DIGIT_ZERO + (oct % 10);
+                    pos += 2;
+                } else {
+                    buf[pos] = BYTE_DIGIT_ZERO + oct;
+                    pos += 1;
+                }
+            }
+            unsafe { from_utf8_unchecked(&buf[..pos]) }.to_owned()
+        }
+        IpAddr::V6(v6) => v6.to_string(),
+    }
+}
+
+/// Streams parsed zero-allocation [`ForwardedElementRef`] values from one RFC 7239 `Forwarded` header line.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw `Forwarded` header value.
+/// - `bool` - When `true`, captures `for_node` and `by_node` slices; when `false`, skips unused node fields.
+/// - `&mut dyn FnMut(ForwardedElementRef<'a>)` - Callback invoked once per valid parsed element in wire order.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header line is syntactically valid and yielded at least one element.
+pub(crate) fn parse_rfc7239_stream<'a>(
+    raw: &'a str,
+    capture_nodes: bool,
+    on_elem: &mut dyn FnMut(ForwardedElementRef<'a>),
+) -> bool {
     let bytes: &[u8] = raw.as_bytes();
     if bytes.is_empty() || has_invalid_header_ctl(bytes) {
         return false;
     }
-    let start_len: usize = out.len();
+    let mut yielded: usize = 0;
     let len: usize = bytes.len();
     let mut pos: usize = 0;
     while pos < len {
@@ -531,7 +657,7 @@ pub(crate) fn parse_rfc7239_header_into(raw: &str, out: &mut Vec<ForwardedElemen
             pos += 1;
             continue;
         }
-        let mut elem: ForwardedElement = ForwardedElement::default();
+        let mut elem: ForwardedElementRef<'a> = ForwardedElementRef::default();
         let mut elem_has_param: bool = false;
         loop {
             skip_ows(bytes, &mut pos);
@@ -551,68 +677,82 @@ pub(crate) fn parse_rfc7239_header_into(raw: &str, out: &mut Vec<ForwardedElemen
                 pos += 1;
             }
             if pos >= len || bytes[pos] != BYTE_EQUALS {
-                out.truncate(start_len);
                 return false;
             }
             let key: &str = raw[key_start..pos].trim();
             if key.is_empty() {
-                out.truncate(start_len);
                 return false;
             }
             pos += 1;
             skip_ows(bytes, &mut pos);
-            let val: String = if pos < len && bytes[pos] == BYTE_QUOTE {
+            let val: Cow<'a, str> = if pos < len && bytes[pos] == BYTE_QUOTE {
                 pos += 1;
-                let mut unescaped: String = String::new();
+                let quote_start: usize = pos;
+                let mut has_escape: bool = false;
                 let mut closed: bool = false;
                 while pos < len {
                     let b: u8 = bytes[pos];
                     if b == BYTE_BACKSLASH {
                         if pos + 1 >= len {
-                            out.truncate(start_len);
                             return false;
                         }
-                        unescaped.push(bytes[pos + 1] as char);
+                        has_escape = true;
                         pos += 2;
                     } else if b == BYTE_QUOTE {
-                        pos += 1;
                         closed = true;
                         break;
                     } else {
-                        unescaped.push(b as char);
                         pos += 1;
                     }
                 }
                 if !closed {
-                    out.truncate(start_len);
                     return false;
                 }
-                unescaped
+                let quote_end: usize = pos;
+                pos += 1;
+                if !has_escape {
+                    Cow::Borrowed(&raw[quote_start..quote_end])
+                } else {
+                    let mut unescaped: String = String::with_capacity(quote_end - quote_start);
+                    let mut scan: usize = quote_start;
+                    while scan < quote_end {
+                        let b: u8 = bytes[scan];
+                        if b == BYTE_BACKSLASH {
+                            unescaped.push(bytes[scan + 1] as char);
+                            scan += 2;
+                        } else {
+                            unescaped.push(b as char);
+                            scan += 1;
+                        }
+                    }
+                    Cow::Owned(unescaped)
+                }
             } else {
                 let val_start: usize = pos;
                 if let Some(rel) = find_forwarded_delim(&bytes[pos..]) {
                     let stop: usize = pos + rel;
                     if bytes[stop] == BYTE_QUOTE {
-                        out.truncate(start_len);
                         return false;
                     }
                     pos = stop;
                 } else {
                     pos = len;
                 }
-                raw[val_start..pos].trim().to_owned()
+                Cow::Borrowed(raw[val_start..pos].trim())
             };
             elem_has_param = true;
             if key.eq_ignore_ascii_case(PARAM_FOR) {
-                elem.for_ip = parse_forwarded_for_ip(&val);
-                elem.for_node = Some(val);
+                elem.for_ip = parse_forwarded_for_ip(val.as_ref());
+                if capture_nodes {
+                    elem.for_node = Some(val);
+                }
             } else if key.eq_ignore_ascii_case(PARAM_PROTO) {
-                elem.proto = normalize_forwarded_proto(&val);
+                elem.proto = normalize_forwarded_proto_cow(val.as_ref());
             } else if key.eq_ignore_ascii_case(PARAM_HOST) {
-                if is_valid_forwarded_host(&val) {
+                if is_valid_forwarded_host(val.as_ref()) {
                     elem.host = Some(val);
                 }
-            } else if key.eq_ignore_ascii_case(PARAM_BY) {
+            } else if capture_nodes && key.eq_ignore_ascii_case(PARAM_BY) {
                 elem.by_node = Some(val);
             }
             skip_ows(bytes, &mut pos);
@@ -625,15 +765,42 @@ pub(crate) fn parse_rfc7239_header_into(raw: &str, out: &mut Vec<ForwardedElemen
                 break;
             }
             if pos < len {
-                out.truncate(start_len);
                 return false;
             }
         }
         if elem_has_param {
-            out.push(elem);
+            on_elem(elem);
+            yielded += 1;
         }
     }
-    out.len() > start_len
+    yielded > 0
+}
+
+/// Parses one RFC 7239 `Forwarded` header line into `out`, rejecting CTL/CRLF injection and malformed syntax.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Forwarded` header value.
+/// - `&mut Vec<ForwardedElement>` - Output vector appended with parsed elements in wire order.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header line is syntactically valid (and yielded at least one element).
+pub(crate) fn parse_rfc7239_header_into(raw: &str, out: &mut Vec<ForwardedElement>) -> bool {
+    let start_len: usize = out.len();
+    let ok: bool = parse_rfc7239_stream(raw, true, &mut |elem: ForwardedElementRef<'_>| {
+        out.push(ForwardedElement {
+            for_node: elem.for_node.map(Cow::into_owned),
+            for_ip: elem.for_ip,
+            proto: elem.proto.map(Cow::into_owned),
+            host: elem.host.map(Cow::into_owned),
+            by_node: elem.by_node.map(Cow::into_owned),
+        });
+    });
+    if !ok {
+        out.truncate(start_len);
+    }
+    ok
 }
 
 /// Maps an HTTP [`Method`] to its bitmask position for `O(1)` exclusion checks.

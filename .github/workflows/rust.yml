@@ -504,6 +504,7 @@ jobs:
             "hyperlane-plugin-concurrency"
             "hyperlane-plugin-content-negotiation"
             "hyperlane-plugin-cors"
+            "hyperlane-plugin-cross-origin-isolation"
             "hyperlane-plugin-csp"
             "hyperlane-plugin-csrf"
             "hyperlane-plugin-decompression"

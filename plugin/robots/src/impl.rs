@@ -606,11 +606,22 @@ impl RobotsEngineInner {
             return None;
         }
         let bare: &str = strip_host_port(host_header?);
-        if bare.is_empty() {
+        let bytes: &[u8] = bare.as_bytes();
+        if bytes.is_empty() {
             return None;
         }
-        if !bare.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+        if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
             return host_index.get(bare).copied();
+        }
+        if bytes.len() <= 256 {
+            let mut stack_buf: [MaybeUninit<u8>; 256] = [const { MaybeUninit::uninit() }; 256];
+            for (dst, &src) in stack_buf.iter_mut().zip(bytes.iter()) {
+                dst.write(src.to_ascii_lowercase());
+            }
+            let lowered: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), bytes.len()))
+            };
+            return host_index.get(lowered).copied();
         }
         let lower: String = bare.to_ascii_lowercase();
         host_index.get(&lower).copied()
@@ -1097,11 +1108,16 @@ impl RobotsEngine {
         if inner.is_excluded(req.get_method(), path) {
             return 0;
         }
+        let normalized: &str = if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
         let mut matched_indices: [usize; 16] = [0; 16];
         let mut matched_len: usize = 0;
         let mut extra_indices: Vec<usize> = Vec::new();
         for (idx, rule) in inner.tag_rules.iter().enumerate() {
-            if matches_tag_rule(rule, path) {
+            if matches_tag_rule(rule, path, normalized) {
                 if matched_len < matched_indices.len() {
                     matched_indices[matched_len] = idx;
                     matched_len += 1;

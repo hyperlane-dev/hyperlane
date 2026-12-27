@@ -1112,6 +1112,8 @@ fn test_file_extension_parse_case_and_lengths() {
         FileExtension::parse("unknown_ext_xyz"),
         FileExtension::Unknown
     );
+    assert_eq!(FileExtension::parse("_non_alnum"), FileExtension::Unknown);
+    assert_eq!(FileExtension::parse(""), FileExtension::Unknown);
     assert_eq!(
         FileExtension::parse(FILE_EXTENSION_123),
         FileExtension::FileExtension123

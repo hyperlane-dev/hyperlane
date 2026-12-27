@@ -53,9 +53,6 @@ pub(crate) const PARAM_HOST: &str = "host";
 /// RFC 7239 `by` parameter token.
 pub(crate) const PARAM_BY: &str = "by";
 
-/// RFC 7239 unknown node identifier token.
-pub(crate) const TOKEN_UNKNOWN: &str = "unknown";
-
 /// Canonical lowercase HTTP scheme token.
 pub(crate) const SCHEME_HTTP: &str = "http";
 
@@ -186,6 +183,27 @@ pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 /// SWAR high-bit lane constant for 8-byte byte-equality checks on non-SIMD targets.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// Stack capacity for zero-allocation RFC 7239 element resolution before spilling to heap.
+pub(crate) const FORWARDED_STACK_ELEMS: usize = 8;
+
+/// Stack capacity for zero-allocation `X-Forwarded-For` IP resolution before spilling to heap.
+pub(crate) const XFF_STACK_IPS: usize = 16;
+
+/// 256-entry lookup table marking valid unbracketed RFC 3986 host `reg-name` bytes (`[A-Za-z0-9._-]`).
+pub(crate) const HOST_REGNAME_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0u8; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let ch: u8 = b as u8;
+        if ch.is_ascii_alphanumeric() || ch == BYTE_DASH || ch == BYTE_DOT || ch == BYTE_UNDERSCORE
+        {
+            lut[b] = 1;
+        }
+        b += 1;
+    }
+    lut
+};
 
 /// Bit index for excluded `GET` method.
 pub(crate) const METHOD_BIT_GET: u16 = 1 << 0;

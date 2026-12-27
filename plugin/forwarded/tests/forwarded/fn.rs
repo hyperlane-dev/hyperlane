@@ -678,5 +678,46 @@ fn test_global_plugin_and_server_hook_end_to_end() {
         let snap: ForwardedMetricsSnapshot = ForwardedPlugin::snapshot();
         assert!(snap.get_resolved_rfc7239() >= 1);
         assert!(snap.get_resolved_x_forwarded() >= 1);
+        assert_eq!(normalize_forwarded_proto("abcde").as_deref(), Some("abcde"));
+        assert_eq!(normalize_forwarded_proto("abcd").as_deref(), Some("abcd"));
+        assert_eq!(normalize_forwarded_proto("abc").as_deref(), Some("abc"));
+        assert_eq!(normalize_forwarded_proto("ab").as_deref(), Some("ab"));
+        assert_eq!(parse_forwarded_for_ip("01.2.3.4"), None);
+        assert_eq!(parse_forwarded_for_ip("300.1.2.3"), None);
+        assert_eq!(parse_forwarded_for_ip("1..2.3"), None);
+        assert_eq!(parse_forwarded_for_ip("1.2.3"), None);
+        assert_eq!(parse_forwarded_for_ip("1.2.3.4x"), None);
+        assert_eq!(parse_forwarded_for_ip("1.2.3.4:123456"), None);
+        assert_eq!(parse_forwarded_for_ip("1.2.3.4:99999"), None);
+        assert_eq!(parse_forwarded_for_ip("1.2.3.4:8080"), Some(v4(1, 2, 3, 4)));
+        assert_eq!(parse_forwarded_for_ip("1.2x3.4"), None);
+        assert!(parse_forwarded_for_ip("2001:db8::1").is_some());
+        assert_eq!(format_ip_fast(v4(1, 23, 145, 9)), "1.23.145.9");
+        assert!(format_ip_fast(IpAddr::V6(Ipv6Addr::LOCALHOST)).contains("::1"));
+        let spill_eng: ForwardedEngine = ForwardedEngine::compile(
+            ForwardedConfig::default()
+                .with_trusted_preset(TrustedProxyPreset::PrivateRfc1918)
+                .with_max_trusted_hops(32),
+        )
+        .unwrap();
+        let mut rfc_many: String = String::from("for=198.51.100.9;proto=https;host=\"a\\b.com\"");
+        for i in 0..10 {
+            rfc_many.push_str(&format!(", for=10.0.0.{};by=10.0.1.{}", i + 2, i + 2));
+        }
+        let mut rfc_hdrs: RequestHeaders = RequestHeaders::default();
+        rfc_hdrs.insert(HEADER_FORWARDED.to_owned(), VecDeque::from([rfc_many]));
+        let rfc_info: ForwardedInfo = spill_eng.resolve(Some(v4(10, 0, 0, 1)), &rfc_hdrs);
+        assert_eq!(rfc_info.get_client_ip(), Some(v4(198, 51, 100, 9)));
+        let mut xff_many: String = String::from("198.51.100.10");
+        for i in 0..18 {
+            xff_many.push_str(&format!(", 10.0.0.{}", i + 2));
+        }
+        let mut xff_hdrs: RequestHeaders = RequestHeaders::default();
+        xff_hdrs.insert(
+            HEADER_X_FORWARDED_FOR.to_owned(),
+            VecDeque::from([xff_many]),
+        );
+        let xff_info: ForwardedInfo = spill_eng.resolve(Some(v4(10, 0, 0, 1)), &xff_hdrs);
+        assert_eq!(xff_info.get_client_ip(), Some(v4(198, 51, 100, 10)));
     });
 }

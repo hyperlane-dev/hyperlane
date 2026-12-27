@@ -134,8 +134,19 @@ impl Sha256State {
     /// # Returns
     ///
     /// - `[u8; 32]` - Final 256-bit SHA-256 digest.
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        sha256_state_to_bytes(&self.finalize_words())
+    }
+
+    /// Appends FIPS 180-4 padding and bit length, returning the 8 big-endian state words.
+    ///
+    /// # Returns
+    ///
+    /// - `[u32; 8]` - Final 256-bit SHA-256 state words.
+    #[inline]
+    pub(crate) fn finalize_words(mut self) -> [u32; 8] {
         let Self {
             state,
             buf,
@@ -154,7 +165,7 @@ impl Sha256State {
         }
         buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(state, buf);
-        sha256_state_to_bytes(state)
+        *state
     }
 }
 
@@ -176,22 +187,59 @@ impl CompiledSigningKey {
     #[inline]
     pub(crate) fn compute_cookie_mac(&self, ts_str: &str, name: &str, value: &str) -> [u8; 32] {
         let Self {
-            kid,
+            prefix_bytes,
             ipad_state,
             opad_state,
             ..
         } = self;
+        let pfx: &[u8] = prefix_bytes.as_ref();
+        let ts_b: &[u8] = ts_str.as_bytes();
+        let name_b: &[u8] = name.as_bytes();
+        let val_b: &[u8] = value.as_bytes();
+        let msg_len: usize = pfx.len() + ts_b.len() + 1 + name_b.len() + 1 + val_b.len();
+        if msg_len <= STACK_HMAC_MAX_MSG_LEN {
+            let mut buf: [u8; 128] = [0u8; 128];
+            let mut pos: usize = 0;
+            unsafe {
+                let dst: *mut u8 = buf.as_mut_ptr();
+                copy_nonoverlapping(pfx.as_ptr(), dst, pfx.len());
+                pos += pfx.len();
+                copy_nonoverlapping(ts_b.as_ptr(), dst.add(pos), ts_b.len());
+                pos += ts_b.len();
+                *dst.add(pos) = b'.';
+                pos += 1;
+                copy_nonoverlapping(name_b.as_ptr(), dst.add(pos), name_b.len());
+                pos += name_b.len();
+                *dst.add(pos) = b'=';
+                pos += 1;
+                copy_nonoverlapping(val_b.as_ptr(), dst.add(pos), val_b.len());
+                pos += val_b.len();
+                *dst.add(pos) = 0x80;
+            }
+            let bit_len: [u8; 8] = ((64u64 + msg_len as u64) * 8).to_be_bytes();
+            let mut state: [u32; 8] = *ipad_state;
+            if msg_len <= 55 {
+                buf[56..64].copy_from_slice(&bit_len);
+                let block0: &[u8; 64] = unsafe { &*buf.as_ptr().cast::<[u8; 64]>() };
+                sha256_compress(&mut state, block0);
+            } else {
+                buf[120..128].copy_from_slice(&bit_len);
+                let block0: &[u8; 64] = unsafe { &*buf.as_ptr().cast::<[u8; 64]>() };
+                let block1: &[u8; 64] = unsafe { &*buf.as_ptr().add(64).cast::<[u8; 64]>() };
+                sha256_compress(&mut state, block0);
+                sha256_compress(&mut state, block1);
+            }
+            return hmac_outer_finalize_words(*opad_state, &state);
+        }
         let mut inner: Sha256State = Sha256State::from_midstate(*ipad_state, 64);
-        inner.update(ENVELOPE_V1_DOT.as_bytes());
-        inner.update(kid.as_bytes());
+        inner.update(pfx);
+        inner.update(ts_b);
         inner.update(b".");
-        inner.update(ts_str.as_bytes());
-        inner.update(b".");
-        inner.update(name.as_bytes());
+        inner.update(name_b);
         inner.update(b"=");
-        inner.update(value.as_bytes());
-        let inner_digest: [u8; 32] = inner.finalize();
-        hmac_outer_finalize(*opad_state, &inner_digest)
+        inner.update(val_b);
+        let inner_words: [u32; 8] = inner.finalize_words();
+        hmac_outer_finalize_words(*opad_state, &inner_words)
     }
 }
 
@@ -794,6 +842,34 @@ impl SignedCookiesEngine {
         signed_value: &str,
         now_unix: u64,
     ) -> CookieVerifyResult {
+        let (kid, plain_value, issued_at, rotation_needed): (&str, &str, u64, bool) =
+            self.verify_cookie_slice_at(name, signed_value, now_unix)?;
+        Ok(VerifiedCookie {
+            name: name.to_owned(),
+            value: plain_value.to_owned(),
+            kid: kid.to_owned(),
+            issued_at,
+            rotation_needed,
+        })
+    }
+
+    /// Verifies a signed cookie `(name, signed_value)` at an explicit Unix timestamp, returning borrowed slices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cookie name.
+    /// - `&'a str` - Signed cookie envelope `v1.<kid>.<ts>.<value>.<sig>`.
+    /// - `u64` - Reference Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(&'a str, &'a str, u64, bool), CookieVerifyStatus>` - `(kid, plain_value, issued_at, rotation_needed)` or failure status.
+    fn verify_cookie_slice_at<'a>(
+        &self,
+        name: &str,
+        signed_value: &'a str,
+        now_unix: u64,
+    ) -> Result<(&'a str, &'a str, u64, bool), CookieVerifyStatus> {
         let Some((kid, ts_str, issued_at, plain_value, sig_b64url)) =
             parse_signed_envelope(signed_value)
         else {
@@ -821,13 +897,7 @@ impl SignedCookiesEngine {
             }
         }
         let rotation_needed: bool = key_idx != inner.active_index;
-        Ok(VerifiedCookie {
-            name: name.to_owned(),
-            value: plain_value.to_owned(),
-            kid: kid.to_owned(),
-            issued_at,
-            rotation_needed,
-        })
+        Ok((kid, plain_value, issued_at, rotation_needed))
     }
 
     /// Signs a raw `Set-Cookie` header value with the active key, enforcing RFC 6265bis prefix invariants.
@@ -920,100 +990,136 @@ impl SignedCookiesEngine {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        let raw_cookies: Vec<String> = match ctx.get_request().get_headers().get(COOKIE) {
-            Some(values) if !values.is_empty() => values.iter().cloned().collect(),
-            _ => {
-                stripe.skipped.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-        };
         let now_unix: u64 = current_unix_secs();
+        let can_mutate: bool = inner.mode == SignedCookiesMode::Enforce
+            && (inner.unwrap_verified_cookies
+                || inner.tamper_policy == TamperPolicy::StripTampered);
         let mut verified: Vec<VerifiedCookie> = Vec::new();
         let mut rejected: Vec<RejectedCookie> = Vec::new();
-        let mut kept_pairs: Vec<(String, String)> = Vec::new();
         let mut has_rotation_needed: bool = false;
         let mut parsed_count: usize = 0;
         let mut header_mutated: bool = false;
         let mut verified_inc: u64 = 0;
         let mut tampered_inc: u64 = 0;
         let mut expired_inc: u64 = 0;
-        for header_val in &raw_cookies {
-            let scan_limit: usize =
-                header_val.floor_char_boundary(header_val.len().min(MAX_COOKIE_HEADER_BYTES));
-            let bounded: &str = &header_val[..scan_limit];
-            let bounded_bytes: &[u8] = bounded.as_bytes();
-            let mut pos: usize = 0;
-            while pos < scan_limit && parsed_count < MAX_COOKIES_PER_REQUEST {
-                let (eq_opt, pair_end): (Option<usize>, usize) =
-                    match find_semi_or_eq(&bounded_bytes[pos..]) {
-                        Some((rel, BYTE_EQUAL)) => {
-                            let eq_pos: usize = pos + rel;
-                            let end: usize = match find_semicolon(&bounded_bytes[eq_pos + 1..]) {
-                                Some(semi_rel) => eq_pos + 1 + semi_rel,
-                                None => scan_limit,
-                            };
-                            (Some(eq_pos), end)
-                        }
-                        Some((rel, _)) => (None, pos + rel),
-                        None => (None, scan_limit),
+        let rebuilt_cookie: Option<String> = {
+            let Some(raw_cookies) = ctx.get_request().get_headers().get(COOKIE) else {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                return true;
+            };
+            if raw_cookies.is_empty() {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            let mut kept_pairs: Vec<(&str, &str)> = Vec::new();
+            for header_val in raw_cookies {
+                let scan_limit: usize =
+                    header_val.floor_char_boundary(header_val.len().min(MAX_COOKIE_HEADER_BYTES));
+                let bounded: &str = &header_val[..scan_limit];
+                let bounded_bytes: &[u8] = bounded.as_bytes();
+                let mut pos: usize = 0;
+                while pos < scan_limit && parsed_count < MAX_COOKIES_PER_REQUEST {
+                    let (eq_opt, pair_end): (Option<usize>, usize) =
+                        match find_semi_or_eq(&bounded_bytes[pos..]) {
+                            Some((rel, BYTE_EQUAL)) => {
+                                let eq_pos: usize = pos + rel;
+                                let end: usize = match find_semicolon(&bounded_bytes[eq_pos + 1..])
+                                {
+                                    Some(semi_rel) => eq_pos + 1 + semi_rel,
+                                    None => scan_limit,
+                                };
+                                (Some(eq_pos), end)
+                            }
+                            Some((rel, _)) => (None, pos + rel),
+                            None => (None, scan_limit),
+                        };
+                    let next_pos: usize = if pair_end < scan_limit {
+                        pair_end + 1
+                    } else {
+                        scan_limit
                     };
-                let next_pos: usize = if pair_end < scan_limit {
-                    pair_end + 1
-                } else {
-                    scan_limit
-                };
-                if let Some(eq_pos) = eq_opt {
-                    let name: &str = bounded[pos..eq_pos].trim();
-                    let raw_val: &str = bounded[eq_pos + 1..pair_end].trim();
-                    if is_valid_cookie_name(name) {
-                        parsed_count += 1;
-                        if !self.is_cookie_governed(name) {
-                            kept_pairs.push((name.to_owned(), raw_val.to_owned()));
-                        } else {
-                            match self.verify_cookie_value_at(name, raw_val, now_unix) {
-                                Ok(item) => {
-                                    verified_inc += 1;
-                                    if item.get_rotation_needed() {
-                                        has_rotation_needed = true;
-                                    }
-                                    if inner.unwrap_verified_cookies
-                                        && inner.mode == SignedCookiesMode::Enforce
-                                    {
-                                        kept_pairs.push((
-                                            item.get_name().clone(),
-                                            item.get_value().clone(),
-                                        ));
-                                        header_mutated = true;
-                                    } else {
-                                        kept_pairs.push((name.to_owned(), raw_val.to_owned()));
-                                    }
-                                    verified.push(item);
+                    if let Some(eq_pos) = eq_opt {
+                        let name: &str = bounded[pos..eq_pos].trim();
+                        let raw_val: &str = bounded[eq_pos + 1..pair_end].trim();
+                        if is_valid_cookie_name(name) {
+                            parsed_count += 1;
+                            if !self.is_cookie_governed(name) {
+                                if can_mutate {
+                                    kept_pairs.push((name, raw_val));
                                 }
-                                Err(status) => {
-                                    if status == CookieVerifyStatus::Expired {
-                                        expired_inc += 1;
-                                    } else {
-                                        tampered_inc += 1;
+                            } else {
+                                match self.verify_cookie_slice_at(name, raw_val, now_unix) {
+                                    Ok((kid, plain_slice, issued_at, rotation_needed)) => {
+                                        verified_inc += 1;
+                                        if rotation_needed {
+                                            has_rotation_needed = true;
+                                        }
+                                        if inner.unwrap_verified_cookies
+                                            && inner.mode == SignedCookiesMode::Enforce
+                                        {
+                                            kept_pairs.push((name, plain_slice));
+                                            header_mutated = true;
+                                        } else if can_mutate {
+                                            kept_pairs.push((name, raw_val));
+                                        }
+                                        verified.push(VerifiedCookie {
+                                            name: name.to_owned(),
+                                            value: plain_slice.to_owned(),
+                                            kid: kid.to_owned(),
+                                            issued_at,
+                                            rotation_needed,
+                                        });
                                     }
-                                    rejected.push(RejectedCookie {
-                                        name: name.to_owned(),
-                                        status,
-                                    });
-                                    if inner.mode == SignedCookiesMode::Enforce
-                                        && inner.tamper_policy == TamperPolicy::StripTampered
-                                    {
-                                        header_mutated = true;
-                                    } else {
-                                        kept_pairs.push((name.to_owned(), raw_val.to_owned()));
+                                    Err(status) => {
+                                        if status == CookieVerifyStatus::Expired {
+                                            expired_inc += 1;
+                                        } else {
+                                            tampered_inc += 1;
+                                        }
+                                        rejected.push(RejectedCookie {
+                                            name: name.to_owned(),
+                                            status,
+                                        });
+                                        if inner.mode == SignedCookiesMode::Enforce
+                                            && inner.tamper_policy == TamperPolicy::StripTampered
+                                        {
+                                            header_mutated = true;
+                                        } else if can_mutate {
+                                            kept_pairs.push((name, raw_val));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    pos = next_pos;
                 }
-                pos = next_pos;
             }
-        }
+            let will_reject: bool = !rejected.is_empty()
+                && inner.mode == SignedCookiesMode::Enforce
+                && inner.tamper_policy == TamperPolicy::Reject400;
+            if header_mutated && !will_reject && !kept_pairs.is_empty() {
+                let mut total_bytes: usize = 0;
+                for (idx, (k, v)) in kept_pairs.iter().enumerate() {
+                    if idx > 0 {
+                        total_bytes += COOKIE_PAIR_SEP.len();
+                    }
+                    total_bytes += k.len() + 1 + v.len();
+                }
+                let mut rebuilt: String = String::with_capacity(total_bytes);
+                for (idx, (k, v)) in kept_pairs.iter().enumerate() {
+                    if idx > 0 {
+                        rebuilt.push_str(COOKIE_PAIR_SEP);
+                    }
+                    rebuilt.push_str(k);
+                    rebuilt.push('=');
+                    rebuilt.push_str(v);
+                }
+                Some(rebuilt)
+            } else {
+                None
+            }
+        };
         if verified_inc > 0 {
             stripe.verified.fetch_add(verified_inc, Ordering::Relaxed);
         }
@@ -1028,21 +1134,12 @@ impl SignedCookiesEngine {
             && inner.tamper_policy == TamperPolicy::Reject400;
         if header_mutated && !should_reject {
             let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
-            if kept_pairs.is_empty() {
-                headers.remove(COOKIE);
-            } else {
-                let mut rebuilt: String = String::new();
-                for (idx, (k, v)) in kept_pairs.iter().enumerate() {
-                    if idx > 0 {
-                        rebuilt.push_str(COOKIE_PAIR_SEP);
-                    }
-                    rebuilt.push_str(k.as_str());
-                    rebuilt.push('=');
-                    rebuilt.push_str(v.as_str());
-                }
+            if let Some(rebuilt) = rebuilt_cookie {
                 let mut values: VecDeque<String> = VecDeque::with_capacity(1);
                 values.push_back(rebuilt);
                 headers.insert(COOKIE.to_owned(), values);
+            } else {
+                headers.remove(COOKIE);
             }
         }
         if inner.forward_headers && !verified.is_empty() {

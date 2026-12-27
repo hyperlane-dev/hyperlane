@@ -501,6 +501,30 @@ pub(crate) fn format_unsatisfiable_range_stack(
     unsafe { from_utf8_unchecked(&buf[..pos]) }
 }
 
+/// Reports whether an RFC 9110 `qvalue` byte slice equals zero (`0`, `0.`, `0.0`, `0.00`, `0.000`) without float parsing.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed `q=` parameter value bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the q-value is a valid zero weight.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn is_qvalue_zero(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw[0] != BYTE_ZERO {
+        return false;
+    }
+    if raw.len() == 1 {
+        return true;
+    }
+    if raw[1] != BYTE_DOT {
+        return false;
+    }
+    raw[2..].iter().all(|b: &u8| *b == BYTE_ZERO)
+}
+
 /// Parses `Accept-Encoding` into a two-bit sidecar acceptance mask (`ENCODING_MASK_BR | ENCODING_MASK_GZIP`) in one pass.
 ///
 /// # Arguments
@@ -512,10 +536,17 @@ pub(crate) fn format_unsatisfiable_range_stack(
 /// - `u8` - Bitmask of accepted precompressed sidecar encodings.
 #[inline]
 pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
+    if accept_encoding == AE_COMMON_GZIP_DEFLATE_BR
+        || accept_encoding == AE_COMMON_GZIP_DEFLATE_BR_ZSTD
+    {
+        return ENCODING_MASK_BR | ENCODING_MASK_GZIP;
+    }
     let mut mask: u8 = 0;
     for part in accept_encoding.split(',') {
         let trimmed_part: &str = part.trim();
-        if !trimmed_part.as_bytes().contains(&BYTE_SEMICOLON) {
+        let part_bytes: &[u8] = trimmed_part.as_bytes();
+        let semi_opt: Option<usize> = part_bytes.iter().position(|b: &u8| *b == BYTE_SEMICOLON);
+        let Some(semi_pos) = semi_opt else {
             if trimmed_part.eq_ignore_ascii_case(ENCODING_BR) {
                 mask |= ENCODING_MASK_BR;
             } else if trimmed_part.eq_ignore_ascii_case(ENCODING_GZIP) {
@@ -525,9 +556,8 @@ pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
                 break;
             }
             continue;
-        }
-        let mut segments: Split<'_, char> = trimmed_part.split(';');
-        let coding: &str = segments.next().unwrap_or_default().trim();
+        };
+        let coding: &str = trimmed_part[..semi_pos].trim();
         let bit: u8 = if coding.eq_ignore_ascii_case(ENCODING_BR) {
             ENCODING_MASK_BR
         } else if coding.eq_ignore_ascii_case(ENCODING_GZIP) {
@@ -536,12 +566,12 @@ pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
             continue;
         };
         let mut rejected: bool = false;
-        for param in segments {
+        for param in trimmed_part[semi_pos + 1..].split(';') {
             let trimmed: &str = param.trim();
             if let Some(qval) = trimmed
                 .strip_prefix(QUALITY_PREFIX_LOWER)
                 .or_else(|| trimmed.strip_prefix(QUALITY_PREFIX_UPPER))
-                && qval.trim().parse::<f32>().ok() == Some(0.0)
+                && is_qvalue_zero(qval.trim().as_bytes())
             {
                 rejected = true;
             }

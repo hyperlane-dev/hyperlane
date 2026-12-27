@@ -690,44 +690,58 @@ impl ForwardedEngine {
         if values.is_empty() {
             return None;
         }
-        let mut elements: Vec<ForwardedElement> = Vec::with_capacity(values.len() * 2);
+        let mut stack_elems: [ForwardedElementRef<'_>; FORWARDED_STACK_ELEMS] =
+            from_fn(|_: usize| ForwardedElementRef::default());
+        let mut stack_len: usize = 0;
+        let mut spill: Vec<ForwardedElementRef<'_>> = Vec::new();
         for raw_line in values {
-            if !parse_rfc7239_header_into(raw_line, &mut elements) {
+            if !parse_rfc7239_stream(raw_line, false, &mut |elem: ForwardedElementRef<'_>| {
+                if stack_len < FORWARDED_STACK_ELEMS {
+                    stack_elems[stack_len] = elem;
+                    stack_len += 1;
+                } else {
+                    spill.push(elem);
+                }
+            }) {
                 *malformed = true;
                 return None;
             }
         }
         let mut client_ip: Option<IpAddr> = None;
-        let mut proto: Option<String> = None;
-        let mut host: Option<String> = None;
+        let mut proto: Option<Cow<'_, str>> = None;
+        let mut host: Option<Cow<'_, str>> = None;
         let mut hop_count: usize = 0;
         let mut trusted_chain_len: usize = 1;
-        for elem in elements.iter().rev() {
-            if hop_count >= inner.max_trusted_hops {
-                break;
-            }
-            hop_count += 1;
-            if let Some(ref p) = elem.proto {
-                proto = Some(p.clone());
-            }
-            if let Some(ref h) = elem.host {
-                host = Some(h.clone());
-            }
-            if let Some(ip) = elem.for_ip {
-                client_ip = Some(ip);
-                if inner.trusted.is_trusted(ip) {
-                    trusted_chain_len += 1;
-                    continue;
+        let mut slices: [&mut [ForwardedElementRef<'_>]; 2] =
+            [spill.as_mut_slice(), &mut stack_elems[..stack_len]];
+        'walk: for slice in &mut slices {
+            for elem in slice.iter_mut().rev() {
+                if hop_count >= inner.max_trusted_hops {
+                    break 'walk;
                 }
-                break;
+                hop_count += 1;
+                if elem.proto.is_some() {
+                    proto = elem.proto.take();
+                }
+                if elem.host.is_some() {
+                    host = elem.host.take();
+                }
+                if let Some(ip) = elem.for_ip {
+                    client_ip = Some(ip);
+                    if inner.trusted.is_trusted(ip) {
+                        trusted_chain_len += 1;
+                        continue;
+                    }
+                    break 'walk;
+                }
+                break 'walk;
             }
-            break;
         }
         Some(ForwardedInfo {
             client_ip: client_ip.or(Some(peer)),
             peer_ip: Some(peer),
-            proto,
-            host,
+            proto: proto.map(Cow::into_owned),
+            host: host.map(Cow::into_owned),
             source: ForwardedSource::Rfc7239,
             hop_count,
             trusted_chain_len,
@@ -758,7 +772,9 @@ impl ForwardedEngine {
         if let Some(xff_values) = headers.get(HEADER_X_FORWARDED_FOR)
             && !xff_values.is_empty()
         {
-            let mut ips: Vec<IpAddr> = Vec::with_capacity(xff_values.len() * 2);
+            let mut stack_ips: [IpAddr; XFF_STACK_IPS] = [peer; XFF_STACK_IPS];
+            let mut stack_len: usize = 0;
+            let mut spill_ips: Vec<IpAddr> = Vec::new();
             for raw_line in xff_values {
                 if has_invalid_header_ctl(raw_line.as_bytes()) {
                     *malformed = true;
@@ -773,24 +789,32 @@ impl ForwardedEngine {
                         *malformed = true;
                         return None;
                     };
-                    ips.push(ip);
+                    if stack_len < XFF_STACK_IPS {
+                        stack_ips[stack_len] = ip;
+                        stack_len += 1;
+                    } else {
+                        spill_ips.push(ip);
+                    }
                 }
             }
-            if !ips.is_empty() {
+            if stack_len > 0 {
                 let mut client_ip: IpAddr = peer;
                 let mut hop_count: usize = 0;
                 let mut trusted_chain_len: usize = 1;
-                for &ip in ips.iter().rev() {
-                    if hop_count >= inner.max_trusted_hops {
-                        break;
+                let slices: [&[IpAddr]; 2] = [&spill_ips, &stack_ips[..stack_len]];
+                'walk_xff: for slice in slices {
+                    for &ip in slice.iter().rev() {
+                        if hop_count >= inner.max_trusted_hops {
+                            break 'walk_xff;
+                        }
+                        hop_count += 1;
+                        client_ip = ip;
+                        if inner.trusted.is_trusted(ip) {
+                            trusted_chain_len += 1;
+                            continue;
+                        }
+                        break 'walk_xff;
                     }
-                    hop_count += 1;
-                    client_ip = ip;
-                    if inner.trusted.is_trusted(ip) {
-                        trusted_chain_len += 1;
-                        continue;
-                    }
-                    break;
                 }
                 return Some(ForwardedInfo {
                     client_ip: Some(client_ip),
@@ -901,7 +925,7 @@ impl ForwardedEngine {
     /// - `&ForwardedInfo` - Resolved proxy-chain attribution metadata.
     fn store_context_attributes(ctx: &mut Context, info: &ForwardedInfo) {
         if let Some(ip) = info.get_client_ip() {
-            let _: &mut Context = ctx.set_attribute(ATTR_CLIENT_IP, ip.to_string());
+            let _: &mut Context = ctx.set_attribute(ATTR_CLIENT_IP, format_ip_fast(ip));
         }
         if let Some(proto) = info.try_get_proto() {
             let _: &mut Context = ctx.set_attribute(ATTR_CLIENT_PROTO, proto.clone());

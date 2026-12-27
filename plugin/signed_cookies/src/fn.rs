@@ -1,5 +1,146 @@
 use super::*;
 
+/// Executes 16 ARMv8 `sha2` compression rounds and schedules the next 16 message words.
+///
+/// # Arguments
+///
+/// - `&mut uint32x4_t` - Working state vector `(a, b, c, d)`.
+/// - `&mut uint32x4_t` - Working state vector `(e, f, g, h)`.
+/// - `&mut [uint32x4_t; 4]` - Rolling 16-word message schedule vectors `(m0, m1, m2, m3)`.
+/// - `*const u32` - Pointer to the 16 round constants for this quarter.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn sha256_aarch64_rounds_16(
+    abcd: &mut uint32x4_t,
+    efgh: &mut uint32x4_t,
+    msg: &mut [uint32x4_t; 4],
+    k: *const u32,
+) {
+    unsafe {
+        let t0: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k));
+        let prev0: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t0);
+        *efgh = vsha256h2q_u32(*efgh, prev0, t0);
+        msg[0] = vsha256su1q_u32(vsha256su0q_u32(msg[0], msg[1]), msg[2], msg[3]);
+        let t1: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(4)));
+        let prev1: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t1);
+        *efgh = vsha256h2q_u32(*efgh, prev1, t1);
+        msg[1] = vsha256su1q_u32(vsha256su0q_u32(msg[1], msg[2]), msg[3], msg[0]);
+        let t2: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(8)));
+        let prev2: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t2);
+        *efgh = vsha256h2q_u32(*efgh, prev2, t2);
+        msg[2] = vsha256su1q_u32(vsha256su0q_u32(msg[2], msg[3]), msg[0], msg[1]);
+        let t3: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(12)));
+        let prev3: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t3);
+        *efgh = vsha256h2q_u32(*efgh, prev3, t3);
+        msg[3] = vsha256su1q_u32(vsha256su0q_u32(msg[3], msg[0]), msg[1], msg[2]);
+    }
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using ARMv8 `sha2` instructions.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+#[inline]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut msg: [uint32x4_t; 4] = [
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
+        ];
+        let k: *const u32 = SHA256_K.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Finalizes the single-block outer HMAC-SHA256 compression directly from 8 inner state words using ARMv8 `sha2`.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
+/// - `&[u32; 8]` - 8 big-endian SHA-256 state words of the inner digest.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn hmac_outer_finalize_words(
+    mut opad_state: [u32; 8],
+    inner_words: &[u32; 8],
+) -> [u8; 32] {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(opad_state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(opad_state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let mut msg: [uint32x4_t; 4] = [
+            vld1q_u32(inner_words.as_ptr()),
+            vld1q_u32(inner_words.as_ptr().add(4)),
+            vld1q_u32(OUTER_HMAC_PAD_WORDS.as_ptr()),
+            vld1q_u32(OUTER_HMAC_TAIL_WORDS.as_ptr()),
+        ];
+        let k: *const u32 = SHA256_K.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(opad_state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(opad_state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+    sha256_state_to_bytes(&opad_state)
+}
+
 /// Executes one register-rotating scalar SHA-256 compression round.
 ///
 /// # Arguments
@@ -8,6 +149,7 @@ use super::*;
 /// - `(u32, u32, u32, &mut u32)` - Working registers `(e, f, g, &mut h)`.
 /// - `u32` - Message schedule word `w[i]`.
 /// - `u32` - Round constant `k[i]`.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline(always)]
 pub(crate) fn sha256_step(
     abcd: (u32, u32, u32, &mut u32),
@@ -42,6 +184,7 @@ pub(crate) fn sha256_step(
 /// # Returns
 ///
 /// - `u32` - Expanded schedule word `w[t]`.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline(always)]
 pub(crate) fn sha256_w_next(w0: u32, w1: u32, w9: u32, w14: u32) -> u32 {
     let s0: u32 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
@@ -54,6 +197,7 @@ pub(crate) fn sha256_w_next(w0: u32, w1: u32, w9: u32, w14: u32) -> u32 {
 /// # Arguments
 ///
 /// - `&mut [u32; 16]` - Rolling 16-word message schedule window.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline(always)]
 pub(crate) fn sha256_expand_16(w: &mut [u32; 16]) {
     w[0] = sha256_w_next(w[0], w[1], w[9], w[14]);
@@ -81,6 +225,7 @@ pub(crate) fn sha256_expand_16(w: &mut [u32; 16]) {
 /// - `&mut [u32; 8]` - Working registers `[a, b, c, d, e, f, g, h]`.
 /// - `&[u32; 16]` - Current 16-word message schedule window.
 /// - `&[u32; 16]` - 16 round constants for this quarter.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline(always)]
 pub(crate) fn sha256_rounds_16(regs: &mut [u32; 8], w: &[u32; 16], k: &[u32; 16]) {
     let mut a: u32 = regs[0];
@@ -123,6 +268,7 @@ pub(crate) fn sha256_rounds_16(regs: &mut [u32; 8], w: &[u32; 16], k: &[u32; 16]
 ///
 /// - `&mut [u32; 8]` - Running SHA-256 hash state.
 /// - `&[u8; 64]` - 512-bit input block.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w: [u32; 16] = [
@@ -161,6 +307,60 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(regs[7]);
 }
 
+/// Finalizes the single-block outer HMAC-SHA256 compression directly from 8 inner state words.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
+/// - `&[u32; 8]` - 8 big-endian SHA-256 state words of the inner digest.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn hmac_outer_finalize_words(
+    mut opad_state: [u32; 8],
+    inner_words: &[u32; 8],
+) -> [u8; 32] {
+    let mut w: [u32; 16] = [
+        inner_words[0],
+        inner_words[1],
+        inner_words[2],
+        inner_words[3],
+        inner_words[4],
+        inner_words[5],
+        inner_words[6],
+        inner_words[7],
+        0x8000_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        96 * 8,
+    ];
+    let mut regs: [u32; 8] = opad_state;
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[0]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[1]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[2]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[3]);
+    opad_state[0] = opad_state[0].wrapping_add(regs[0]);
+    opad_state[1] = opad_state[1].wrapping_add(regs[1]);
+    opad_state[2] = opad_state[2].wrapping_add(regs[2]);
+    opad_state[3] = opad_state[3].wrapping_add(regs[3]);
+    opad_state[4] = opad_state[4].wrapping_add(regs[4]);
+    opad_state[5] = opad_state[5].wrapping_add(regs[5]);
+    opad_state[6] = opad_state[6].wrapping_add(regs[6]);
+    opad_state[7] = opad_state[7].wrapping_add(regs[7]);
+    sha256_state_to_bytes(&opad_state)
+}
+
 /// Converts eight big-endian SHA-256 state words into a 32-byte digest.
 ///
 /// # Arguments
@@ -197,7 +397,7 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
 pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher: Sha256State = Sha256State::new();
     hasher.update(data);
-    hasher.finalize()
+    sha256_state_to_bytes(&hasher.finalize_words())
 }
 
 /// Precomputes ipad and opad SHA-256 midstates for an HMAC-SHA256 signing key.
@@ -235,32 +435,17 @@ pub(crate) fn compile_signing_key(
     let mut opad_state: [u32; 8] = SHA256_INIT;
     sha256_compress(&mut ipad_state, &ipad);
     sha256_compress(&mut opad_state, &opad);
+    let mut prefix_vec: Vec<u8> = Vec::with_capacity(ENVELOPE_V1_DOT.len() + kid.len() + 1);
+    prefix_vec.extend_from_slice(ENVELOPE_V1_DOT.as_bytes());
+    prefix_vec.extend_from_slice(kid.as_bytes());
+    prefix_vec.push(b'.');
     CompiledSigningKey {
         kid,
+        prefix_bytes: prefix_vec.into_boxed_slice(),
         ipad_state,
         opad_state,
         max_age_secs,
     }
-}
-
-/// Finalizes the single-block outer HMAC-SHA256 compression from `opad_state` and `inner_digest`.
-///
-/// # Arguments
-///
-/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
-/// - `&[u8; 32]` - 32-byte inner SHA-256 digest.
-///
-/// # Returns
-///
-/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
-#[inline(always)]
-pub(crate) fn hmac_outer_finalize(mut opad_state: [u32; 8], inner_digest: &[u8; 32]) -> [u8; 32] {
-    let mut outer_block: [u8; 64] = [0u8; 64];
-    outer_block[..32].copy_from_slice(inner_digest);
-    outer_block[32] = 0x80;
-    outer_block[56..64].copy_from_slice(&(96u64 * 8).to_be_bytes());
-    sha256_compress(&mut opad_state, &outer_block);
-    sha256_state_to_bytes(&opad_state)
 }
 
 /// Computes the standard RFC 4231 HMAC-SHA256 tag for `message` using `key`.
@@ -278,8 +463,8 @@ pub(crate) fn hmac_sha256_raw(key: &[u8], message: &[u8]) -> [u8; 32] {
     let compiled: CompiledSigningKey = compile_signing_key(String::new(), key, None);
     let mut inner: Sha256State = Sha256State::from_midstate(compiled.ipad_state, 64);
     inner.update(message);
-    let inner_digest: [u8; 32] = inner.finalize();
-    hmac_outer_finalize(compiled.opad_state, &inner_digest)
+    let inner_words: [u32; 8] = inner.finalize_words();
+    hmac_outer_finalize_words(compiled.opad_state, &inner_words)
 }
 
 /// Encodes a 32-byte HMAC-SHA256 digest into 43 unpadded Base64URL ASCII bytes inside a `MaybeUninit` stack buffer.
@@ -341,13 +526,17 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut diff: u8 = 0;
-    let mut idx: usize = 0;
-    while idx < left.len() {
-        diff |= left[idx] ^ right[idx];
-        idx += 1;
+    let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
+    let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
+    let mut diff64: u64 = 0;
+    for (lc, rc) in l_chunks.iter().zip(r_chunks.iter()) {
+        diff64 |= u64::from_ne_bytes(*lc) ^ u64::from_ne_bytes(*rc);
     }
-    diff == 0
+    let mut diff8: u8 = 0;
+    for (&lb, &rb) in l_rem.iter().zip(r_rem.iter()) {
+        diff8 |= lb ^ rb;
+    }
+    diff64 == 0 && diff8 == 0
 }
 
 /// Returns the current Unix epoch timestamp in seconds using a process-wide monotonic anchor.

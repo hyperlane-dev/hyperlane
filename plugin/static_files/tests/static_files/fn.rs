@@ -1331,4 +1331,30 @@ async fn test_static_files_plugin_and_hook_lifecycle() {
     let _: usize = client.read(&mut buf).await.unwrap();
     drop(stream);
     drop(client);
+    assert_eq!(
+        accept_encoding_mask("gzip, deflate, br"),
+        ENCODING_MASK_BR | ENCODING_MASK_GZIP
+    );
+    assert_eq!(
+        accept_encoding_mask("gzip, deflate, br, zstd"),
+        ENCODING_MASK_BR | ENCODING_MASK_GZIP
+    );
+    assert_eq!(
+        accept_encoding_mask("gzip;q=, br;q=0x"),
+        ENCODING_MASK_BR | ENCODING_MASK_GZIP
+    );
+    assert_eq!(accept_encoding_mask("gzip;q=0, br;q=0.0"), 0);
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "  \"1-2\"  ",
+        "\"1-2\""
+    ));
+    assert!(!StaticFilesPlugin::if_none_match_matches("", "\"1-2\""));
+    assert!(!StaticFilesPlugin::if_none_match_matches(
+        "  ,  WX\"1-2\" , XX\"1-2\"  ",
+        "\"1-2\""
+    ));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "  ,  W/\"1-2\"  ",
+        "\"1-2\""
+    ));
 }

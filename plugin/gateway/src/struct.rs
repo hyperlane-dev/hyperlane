@@ -114,6 +114,8 @@ pub(crate) struct CompiledRoute {
     pub(crate) route: GatewayRoute,
     /// Normalized prefix (without trailing slash except `"/"`).
     pub(crate) normalized_prefix: String,
+    /// `true` when `normalized_prefix` is a single non-root segment (`"/<seg>"`) so first-segment map hit suffices.
+    pub(crate) is_single_segment: bool,
     /// Pre-trimmed optional `Host` matcher stored for zero-allocation matching.
     pub(crate) normalized_host: Option<String>,
     /// Contiguous inline live upstream runtime nodes (no per-upstream `Arc` indirection).

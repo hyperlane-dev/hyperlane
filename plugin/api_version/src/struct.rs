@@ -144,8 +144,10 @@ pub(crate) struct ApiVersionEngineInner {
     pub(crate) strategies: Box<[VersionSource]>,
     /// Pre-compiled version policies indexed by `policy_index`.
     pub(crate) policies: Box<[CompiledPolicy]>,
-    /// `XxHash3_64` lookup mapping canonical version names and aliases to `policy_index`.
-    pub(crate) policy_lookup: HashMapXxHash3_64<String, usize>,
+    /// Linear small-table lookup when entry count `<= EXACT_SET_THRESHOLD` (avoids hashing).
+    pub(crate) policy_lookup_small: Box<[(Box<str>, usize)]>,
+    /// `XxHash3_64` lookup mapping canonical version names and aliases when count `> EXACT_SET_THRESHOLD`.
+    pub(crate) policy_lookup: Option<HashMapXxHash3_64<String, usize>>,
     /// Optional fallback policy index when no request strategy extracts a version.
     pub(crate) default_policy_index: Option<usize>,
     /// HTTP status code used for unsupported/missing rejections (`400` or `406`).
