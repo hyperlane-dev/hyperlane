@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-priority-hints"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9218 HTTP Priority Hints middleware for Hyperlane supporting typed HttpPriority (u=0..=7, i), zero-alloc Structured Fields Dictionary parsing with 16-byte NEON/SSE2 and 8-byte SWAR validation, pre-baked O(1) static canonical Priority header lookup across all 16 (u, i) states, PriorityClass mapping, longest-prefix segment-bounded path rules, Content-Type and file-extension auto-classification, ClientPreferred/ServerOverride/ClampUrgency merge policies, keep-alive Context slot reuse, deduplicated SIMD Vary merging, zero-future synchronous hooks, and 32-stripe cache-line-aligned atomic telemetry with per-urgency counters."""
+keywords = ["http", "priority", "rfc9218", "http2", "http3"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

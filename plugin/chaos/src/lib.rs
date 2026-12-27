@@ -28,8 +28,10 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::{
     array::from_fn,
     cell::Cell,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
+    mem::replace,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -39,20 +41,21 @@ use std::{
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8, vorrq_u8,
+    uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vminvq_u8,
+    vorrq_u8, vst1q_u8,
 };
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
-    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128, _mm_xor_si128,
 };
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method,
-        Request, RequestHeaders, Response, ResponseError, ServerHook, Status, Stream,
-        request_middleware, response_middleware, tokio::time::sleep,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
+        HttpStatus, Method, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
+        ServerHook, Status, Stream, request_middleware, response_middleware, tokio::time::sleep,
     },
     lombok_macros::*,
     twox_hash::XxHash3_64,

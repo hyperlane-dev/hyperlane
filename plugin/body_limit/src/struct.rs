@@ -51,6 +51,8 @@ pub struct BodyLimitPlugin {
     pub(crate) default_max_bytes: usize,
     /// Cached flag indicating whether `Content-Length` is checked.
     pub(crate) check_content_length: bool,
+    /// Cached flag indicating whether any prefix or MIME limit overrides exist.
+    pub(crate) has_overrides: bool,
     /// Normalized prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[(String, usize)]>,
     /// Lowercased MIME prefix rules sorted longest-prefix first.

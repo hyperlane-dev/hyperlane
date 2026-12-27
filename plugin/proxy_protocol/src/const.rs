@@ -123,6 +123,23 @@ pub(crate) const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
+/// Precomputed slice-by-8 Castagnoli CRC32C lookup tables (`8 x 256` entries) for 8-byte pipelined updates.
+pub(crate) const CRC32C_TABLES: [[u32; 256]; 8] = {
+    let mut tables: [[u32; 256]; 8] = [[0u32; 256]; 8];
+    tables[0] = CRC32C_TABLE;
+    let mut t: usize = 1;
+    while t < 8 {
+        let mut j: usize = 0;
+        while j < 256 {
+            let prev: u32 = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ CRC32C_TABLE[(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
 /// Sentinel byte in [`HEX_DECODE_LUT`] marking non-hexadecimal inputs.
 pub(crate) const HEX_INVALID: u8 = 0xFF;
 

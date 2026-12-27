@@ -519,7 +519,7 @@ impl ShadowEngine {
                     decision: ShadowDecision::Monitored,
                     sample_bps: inner.sample_bps,
                 };
-                ctx.set_attribute(ATTR_SHADOW_DECISION, record);
+                put_shadow_decision(ctx, record);
                 ShadowDecision::Monitored
             }
             ShadowMode::Active => {

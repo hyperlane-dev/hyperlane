@@ -19,6 +19,9 @@ thread_local! {
     /// Per-thread free list of unique `Arc<ConcurrencyPermitInner>` allocations.
     pub(crate) static PERMIT_INNER_POOL: RefCell<Vec<Arc<ConcurrencyPermitInner>>> =
         const { RefCell::new(Vec::new()) };
+    /// Single-slot lock-free thread-local cache for the most recently recycled `(map_key, Arc<ConcurrencyPermit>)`.
+    pub(crate) static PERMIT_ATTR_FAST: Cell<Option<(String, Arc<ConcurrencyPermit>)>> =
+        const { Cell::new(None) };
     /// Per-thread free list of `(map_key, Arc<ConcurrencyPermit>)` entries for zero-alloc hooks.
     pub(crate) static PERMIT_ATTR_POOL: RefCell<Vec<(String, Arc<ConcurrencyPermit>)>> =
         const { RefCell::new(Vec::new()) };

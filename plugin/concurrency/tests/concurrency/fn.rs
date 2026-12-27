@@ -690,3 +690,31 @@ fn bench_concurrency_lock_free_acquire_release() {
         ops_per_sec / 1e6
     );
 }
+
+#[test]
+fn test_concurrency_wave10_shed_slot_and_fast_recycle() {
+    let mut ctx: Context = Context::default();
+    ctx.set_attribute("other", "1".to_owned());
+    stash_concurrency_shed(&mut ctx);
+    stash_concurrency_shed(&mut ctx);
+    assert!(
+        ctx.get_mut_attributes()
+            .remove(ATTR_CONCURRENCY_SHED_MAP_KEY)
+            .is_some()
+    );
+
+    let mut multi_ctx: Context = Context::default();
+    multi_ctx.set_attribute("other", "1".to_owned());
+    insert_hook_permit(&mut multi_ctx, LimiterRef::Empty, None, 0, NO_PREFIX_SLOT);
+    release_and_recycle_hook_permit(&mut multi_ctx);
+    let mut single_ctx1: Context = Context::default();
+    let mut single_ctx2: Context = Context::default();
+    insert_hook_permit(&mut single_ctx1, LimiterRef::Empty, None, 0, NO_PREFIX_SLOT);
+    insert_hook_permit(&mut single_ctx2, LimiterRef::Empty, None, 0, NO_PREFIX_SLOT);
+    let _: Result<(), AccessError> =
+        PERMIT_ATTR_POOL.try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+            let _borrowed: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>> = cell.borrow_mut();
+            release_and_recycle_hook_permit(&mut single_ctx1);
+            release_and_recycle_hook_permit(&mut single_ctx2);
+        });
+}

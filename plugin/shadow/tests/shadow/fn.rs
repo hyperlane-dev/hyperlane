@@ -507,3 +507,32 @@ fn plugin_lifecycle_hook_sync_and_async_paths() {
         assert_eq!(engine.drain_batch(4).len(), 1);
     });
 }
+
+#[test]
+fn test_shadow_wave10_simd_tail_and_slot_reuse() {
+    assert!(is_valid_header_name_simd("x-long-valid-header-name-24"));
+    assert!(!is_valid_header_name_simd("x-long-invalid-header-name "));
+    assert!(!matches_segment_prefix("/ax", "/ab"));
+
+    let mut ctx: Context = Context::default();
+    let rec: ShadowDecisionRecord = ShadowDecisionRecord {
+        decision: ShadowDecision::Monitored,
+        sample_bps: 500,
+    };
+    put_shadow_decision(&mut ctx, rec);
+    put_shadow_decision(&mut ctx, rec);
+    let shared: ArcAnySendSync = Arc::new(rec);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_SHADOW_DECISION_MAP_KEY.to_owned(), Arc::clone(&shared));
+    put_shadow_decision(&mut ctx, rec);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_SHADOW_DECISION_MAP_KEY.to_owned(), Arc::new(1u32));
+    put_shadow_decision(&mut ctx, rec);
+    drop(shared);
+    ctx.set_attribute("k1", "1".to_owned());
+    ctx.set_attribute("k2", "2".to_owned());
+    ctx.set_attribute("k3", "3".to_owned());
+    put_shadow_decision(&mut ctx, rec);
+}

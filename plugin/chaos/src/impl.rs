@@ -272,10 +272,10 @@ impl ChaosEngineInner {
             ..
         } = self;
         if !diagnostic_header.is_empty() {
-            response.set_header(diagnostic_header.as_str(), label);
+            set_response_header_in_place(response, diagnostic_header.as_str(), label);
         }
         for (name, value) in inject_headers.iter() {
-            response.set_header(name.as_str(), value.as_str());
+            set_response_header_in_place(response, name.as_str(), value.as_str());
         }
     }
 }
@@ -511,7 +511,7 @@ impl ChaosEngine {
                     decision: ChaosDecision::Monitored,
                     fault_bps: inner.fault_bps,
                 };
-                ctx.set_attribute(ATTR_CHAOS_DECISION, record);
+                put_chaos_decision(ctx, record);
                 ChaosDecision::Monitored
             }
             ChaosMode::Active => match inner.fault {
@@ -528,23 +528,20 @@ impl ChaosEngine {
                     let decision: ChaosDecision = ChaosDecision::InjectedDelay(delay_ms);
                     inner.notify_observer(decision, request);
                     if !inner.diagnostic_header.is_empty() || !inner.inject_headers.is_empty() {
-                        ctx.set_attribute(
-                            ATTR_CHAOS_PENDING_RESP,
-                            ChaosPendingResponse::HeadersOnly,
-                        );
+                        put_pending_resp(ctx, ChaosPendingResponse::HeadersOnly);
                     }
                     decision
                 }
                 ChaosFault::CorruptBody(kind) => {
                     let decision: ChaosDecision = ChaosDecision::InjectedCorrupt(kind);
                     inner.notify_observer(decision, request);
-                    ctx.set_attribute(ATTR_CHAOS_PENDING_RESP, ChaosPendingResponse::Corrupt(kind));
+                    put_pending_resp(ctx, ChaosPendingResponse::Corrupt(kind));
                     decision
                 }
                 ChaosFault::InjectHeaders => {
                     let decision: ChaosDecision = ChaosDecision::InjectedHeaders;
                     inner.notify_observer(decision, request);
-                    ctx.set_attribute(ATTR_CHAOS_PENDING_RESP, ChaosPendingResponse::HeadersOnly);
+                    put_pending_resp(ctx, ChaosPendingResponse::HeadersOnly);
                     decision
                 }
             },
@@ -596,15 +593,11 @@ impl ChaosEngine {
         if !inner.enabled.load(Ordering::Acquire) {
             return false;
         }
-        let Some(action) =
-            ctx.try_get_attribute::<ChaosPendingResponse, _>(ATTR_CHAOS_PENDING_RESP)
-        else {
-            return false;
-        };
-        ctx.remove_attribute(ATTR_CHAOS_PENDING_RESP);
-        let stripe: &ChaosTelemetryStripe = inner.stripe();
+        let action: ChaosPendingResponse = take_pending_resp(ctx);
         match action {
+            ChaosPendingResponse::Idle => false,
             ChaosPendingResponse::Corrupt(kind) => {
+                let stripe: &ChaosTelemetryStripe = inner.stripe();
                 stripe.injected_corrupt.fetch_add(1, Ordering::Relaxed);
                 let resp: &mut Response = ctx.get_mut_response();
                 apply_body_corruption(resp.get_mut_body(), kind);
@@ -612,6 +605,7 @@ impl ChaosEngine {
                 true
             }
             ChaosPendingResponse::HeadersOnly => {
+                let stripe: &ChaosTelemetryStripe = inner.stripe();
                 let label: &str = match inner.fault {
                     ChaosFault::Delay { .. } => CHAOS_LABEL_DELAY,
                     _ => {
@@ -638,11 +632,11 @@ impl ChaosEngine {
     pub(crate) fn try_handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
         match self.evaluate_request(ctx) {
             ChaosDecision::InjectedAbort(_) => {
-                ctx.set_attribute(ATTR_CHAOS_PENDING_REQ, ChaosPendingRequest::Abort);
+                put_pending_req(ctx, ChaosPendingRequest::Abort);
                 None
             }
             ChaosDecision::InjectedDelay(delay_ms) => {
-                ctx.set_attribute(ATTR_CHAOS_PENDING_REQ, ChaosPendingRequest::Delay(delay_ms));
+                put_pending_req(ctx, ChaosPendingRequest::Delay(delay_ms));
                 None
             }
             _ => Some(Status::Continue),
@@ -664,30 +658,25 @@ impl ChaosEngine {
         stream: &mut Stream,
         ctx: &mut Context,
     ) -> Status {
-        let pending: Option<ChaosPendingRequest> =
-            ctx.try_get_attribute::<ChaosPendingRequest, _>(ATTR_CHAOS_PENDING_REQ);
-        let action: Option<ChaosPendingRequest> = if pending.is_some() {
-            ctx.remove_attribute(ATTR_CHAOS_PENDING_REQ);
-            pending
-        } else {
-            match self.evaluate_request(ctx) {
-                ChaosDecision::InjectedAbort(_) => Some(ChaosPendingRequest::Abort),
-                ChaosDecision::InjectedDelay(delay_ms) => {
-                    Some(ChaosPendingRequest::Delay(delay_ms))
-                }
-                _ => None,
-            }
+        let pending: ChaosPendingRequest = take_pending_req(ctx);
+        let action: ChaosPendingRequest = match pending {
+            ChaosPendingRequest::Idle => match self.evaluate_request(ctx) {
+                ChaosDecision::InjectedAbort(_) => ChaosPendingRequest::Abort,
+                ChaosDecision::InjectedDelay(delay_ms) => ChaosPendingRequest::Delay(delay_ms),
+                _ => ChaosPendingRequest::Idle,
+            },
+            active => active,
         };
         match action {
-            Some(ChaosPendingRequest::Abort) => {
+            ChaosPendingRequest::Abort => {
                 self.write_abort_response(stream, ctx).await;
                 Status::Reject
             }
-            Some(ChaosPendingRequest::Delay(delay_ms)) => {
+            ChaosPendingRequest::Delay(delay_ms) => {
                 sleep(Duration::from_millis(delay_ms)).await;
                 Status::Continue
             }
-            None => Status::Continue,
+            ChaosPendingRequest::Idle => Status::Continue,
         }
     }
 

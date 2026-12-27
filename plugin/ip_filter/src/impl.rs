@@ -194,7 +194,8 @@ impl ClientIp {
     ///
     /// - `Option<Self>` - Resolved client IP metadata when present.
     pub fn from_context(ctx: &Context) -> Option<Self> {
-        ctx.try_get_attribute::<Self, _>(ATTR_CLIENT_IP)
+        find_attr_ref(ctx.get_attributes(), ATTR_CLIENT_IP_MAP_KEY)
+            .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<Self>().copied())
     }
 }
 
@@ -966,7 +967,8 @@ impl CompiledIpFilter {
     /// - `ClientIp` - Resolved client IP metadata.
     #[inline(always)]
     pub(crate) fn put_client_ip(ctx: &mut Context, resolved: ClientIp) {
-        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_CLIENT_IP_MAP_KEY) {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_CLIENT_IP_MAP_KEY) {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<ClientIp>()
             {
@@ -976,8 +978,7 @@ impl CompiledIpFilter {
             *slot = Arc::new(resolved);
             return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTR_CLIENT_IP_MAP_KEY.to_owned(), Arc::new(resolved));
+        attrs.insert(ATTR_CLIENT_IP_MAP_KEY.to_owned(), Arc::new(resolved));
     }
 
     /// Records a synchronous IP rejection decision in `ctx` so async `handle` skips re-evaluation.
@@ -989,8 +990,12 @@ impl CompiledIpFilter {
     pub(crate) fn mark_rejected(ctx: &mut Context) {
         let marker: ArcAnySendSync =
             Arc::clone(IP_FILTER_REJECTED_MARKER.get_or_init(|| Arc::new(true)));
-        ctx.get_mut_attributes()
-            .insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), marker);
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_IP_FILTER_REJECT_MAP_KEY) {
+            *slot = marker;
+            return;
+        }
+        attrs.insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), marker);
     }
 
     /// Pops a previously recorded synchronous IP rejection marker from `ctx`, if present.

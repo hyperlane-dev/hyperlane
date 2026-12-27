@@ -52,11 +52,15 @@ pub const METHOD_MASK_SAFE: u16 = METHOD_BIT_GET + METHOD_BIT_HEAD + METHOD_BIT_
 /// HTTP method bitmask matching all HTTP methods.
 pub const METHOD_MASK_ALL: u16 = 0x03ff;
 
-/// Internal [`Context`](hyperlane::Context) attribute key passing a pending request action from `try_handle_sync` to `handle`.
-pub(crate) const ATTR_CHAOS_PENDING_REQ: &str = "hyperlane.chaos.pending_req";
+/// Preformatted internal [`Context`](hyperlane::Context) map key for zero-allocation reuse of [`ChaosDecisionRecord`](crate::ChaosDecisionRecord).
+pub(crate) const ATTR_CHAOS_DECISION_MAP_KEY: &str = "External(\"hyperlane.chaos.decision\")";
 
-/// Internal [`Context`](hyperlane::Context) attribute key passing a scheduled response mutation to [`ChaosResponseHook`](crate::ChaosResponseHook).
-pub(crate) const ATTR_CHAOS_PENDING_RESP: &str = "hyperlane.chaos.pending_resp";
+/// Preformatted internal [`Context`](hyperlane::Context) map key for zero-allocation reuse of pending request actions.
+pub(crate) const ATTR_CHAOS_PENDING_REQ_MAP_KEY: &str = "External(\"hyperlane.chaos.pending_req\")";
+
+/// Preformatted internal [`Context`](hyperlane::Context) map key for zero-allocation reuse of pending response actions.
+pub(crate) const ATTR_CHAOS_PENDING_RESP_MAP_KEY: &str =
+    "External(\"hyperlane.chaos.pending_resp\")";
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

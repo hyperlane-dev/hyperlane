@@ -55,15 +55,27 @@ pub(crate) fn hash_bytes_xxh3(bytes: &[u8]) -> u64 {
 /// # Returns
 ///
 /// - `String` - 16-character lowercase hex string.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_hex_u64(value: u64) -> String {
-    let mut buf: [u8; 16] = [0u8; 16];
-    let mut i: usize = 0;
-    while i < 16 {
-        let nibble: usize = ((value >> ((15 - i) * 4)) & 0x0f) as usize;
-        buf[i] = HEX_LOWER[nibble];
-        i += 1;
-    }
+    let buf: [u8; 16] = [
+        HEX_LOWER[((value >> 60) & 0x0f) as usize],
+        HEX_LOWER[((value >> 56) & 0x0f) as usize],
+        HEX_LOWER[((value >> 52) & 0x0f) as usize],
+        HEX_LOWER[((value >> 48) & 0x0f) as usize],
+        HEX_LOWER[((value >> 44) & 0x0f) as usize],
+        HEX_LOWER[((value >> 40) & 0x0f) as usize],
+        HEX_LOWER[((value >> 36) & 0x0f) as usize],
+        HEX_LOWER[((value >> 32) & 0x0f) as usize],
+        HEX_LOWER[((value >> 28) & 0x0f) as usize],
+        HEX_LOWER[((value >> 24) & 0x0f) as usize],
+        HEX_LOWER[((value >> 20) & 0x0f) as usize],
+        HEX_LOWER[((value >> 16) & 0x0f) as usize],
+        HEX_LOWER[((value >> 12) & 0x0f) as usize],
+        HEX_LOWER[((value >> 8) & 0x0f) as usize],
+        HEX_LOWER[((value >> 4) & 0x0f) as usize],
+        HEX_LOWER[(value & 0x0f) as usize],
+    ];
     // SAFETY: Every byte in `buf` comes from ASCII `HEX_LOWER`.
     let text: &str = unsafe { from_utf8_unchecked(&buf) };
     text.to_owned()
@@ -113,6 +125,18 @@ pub(crate) fn is_valid_header_name_simd(name: &str) -> bool {
                 }
                 pos += 16;
             }
+            if pos >= 16 && pos < len {
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(tail, vla), vcleq_u8(tail, vlz));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(tail, vua), vcleq_u8(tail, vuz));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(tail, v0), vcleq_u8(tail, v9));
+                let is_punct: uint8x16_t = vorrq_u8(vceqq_u8(tail, vdash), vceqq_u8(tail, vunder));
+                let ok: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
+                if vminvq_u8(ok) != 0 {
+                    return true;
+                }
+            }
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -146,6 +170,24 @@ pub(crate) fn is_valid_header_name_simd(name: &str) -> bool {
                     break;
                 }
                 pos += 16;
+            }
+            if pos >= 16 && pos < len {
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(tail, vla), _mm_cmplt_epi8(tail, vlz));
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(tail, vua), _mm_cmplt_epi8(tail, vuz));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(tail, v0), _mm_cmplt_epi8(tail, v9));
+                let is_punct: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(tail, vdash), _mm_cmpeq_epi8(tail, vunder));
+                let ok: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_lower, is_upper),
+                    _mm_or_si128(is_digit, is_punct),
+                );
+                if _mm_movemask_epi8(ok) == 0xFFFF {
+                    return true;
+                }
             }
         }
     }
@@ -312,16 +354,25 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when `path` equals `prefix` or starts with `prefix/` (or `prefix == "/"`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
+    let pref_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = pref_bytes.len();
+    if plen == 1 {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        rest.is_empty() || rest.starts_with('/')
-    } else {
-        false
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
+        return false;
     }
+    if path_bytes.len() > plen && path_bytes[plen] != b'/' {
+        return false;
+    }
+    if path_bytes[plen - 1] != pref_bytes[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == pref_bytes
 }
 
 /// Maps an HTTP [`Method`] to its bit flag in `allowed_methods`.
@@ -398,6 +449,9 @@ pub(crate) fn compile_prefixes(prefixes: &[String]) -> Result<Box<[String]>, Sha
 
 /// Returns the first value of a request header matched case-insensitively without allocating.
 ///
+/// Uses an `O(1)` direct lookup on normalized lowercase keys before falling back to a
+/// case-insensitive scan for manually constructed mixed-case headers.
+///
 /// # Arguments
 ///
 /// - `&'a RequestHeaders` - Request header map.
@@ -406,17 +460,60 @@ pub(crate) fn compile_prefixes(prefixes: &[String]) -> Result<Box<[String]>, Sha
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed first header value when present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_value_ci<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if let Some(values) = headers.get(lower_name) {
+        return values.front().map(String::as_str);
+    }
     for (name, values) in headers {
         if name.eq_ignore_ascii_case(lower_name) {
             return values.front().map(String::as_str);
         }
     }
     None
+}
+
+/// Stores [`ShadowDecisionRecord`] in `ctx`, reusing any unique existing `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `ShadowDecisionRecord` - Decision metadata to store under [`ATTR_SHADOW_DECISION`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_shadow_decision(ctx: &mut Context, record: ShadowDecisionRecord) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= 2 {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_SHADOW_DECISION_MAP_KEY
+            })
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_SHADOW_DECISION_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ShadowDecisionRecord>()
+        {
+            *existing = record;
+            return;
+        }
+        *slot = Arc::new(record);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_SHADOW_DECISION_MAP_KEY.to_owned(), Arc::new(record));
 }
 
 /// Serializes request query parameters into a canonical `k=v&...` string without leading `?`.
@@ -432,14 +529,22 @@ pub(crate) fn serialize_query(querys: &RequestQuerys) -> String {
     if querys.is_empty() {
         return String::new();
     }
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(querys.len());
+    let mut total_len: usize = 0;
     for (key, values) in querys {
         for value in values {
+            if total_len > 0 {
+                total_len += 1;
+            }
+            total_len += key.len();
+            if !value.is_empty() {
+                total_len += 1 + value.len();
+            }
             pairs.push((key.as_str(), value.as_str()));
         }
     }
     pairs.sort_unstable();
-    let mut out: String = String::new();
+    let mut out: String = String::with_capacity(total_len);
     for (idx, (key, value)) in pairs.iter().enumerate() {
         if idx > 0 {
             out.push('&');

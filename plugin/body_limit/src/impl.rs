@@ -185,10 +185,12 @@ impl BodyLimitPlugin {
         let prebuilt_reject_wire: Vec<u8> = resp.build();
         let default_max_bytes: usize = config.get_default_max_bytes();
         let check_content_length: bool = config.get_check_content_length();
+        let has_overrides: bool = !prefix_rules.is_empty() || !mime_rules.is_empty();
         Self {
             config,
             default_max_bytes,
             check_content_length,
+            has_overrides,
             prefix_rules: prefix_rules.into_boxed_slice(),
             mime_rules: mime_rules.into_boxed_slice(),
             prebuilt_reject_wire,
@@ -258,10 +260,14 @@ impl BodyLimitPlugin {
     pub fn effective_limit(&self, request: &Request) -> usize {
         let Self {
             default_max_bytes,
+            has_overrides,
             prefix_rules,
             mime_rules,
             ..
         } = self;
+        if !*has_overrides {
+            return *default_max_bytes;
+        }
         if !prefix_rules.is_empty() {
             let path: &str = request.get_path();
             for (prefix, limit) in prefix_rules.iter() {
@@ -362,10 +368,7 @@ impl ServerHook for BodyLimitHook {
         match plugin.evaluate(ctx.get_request()) {
             BodyLimitDecision::Allow { .. } => Some(Status::Continue),
             BodyLimitDecision::Reject { .. } => {
-                ctx.get_mut_attributes().insert(
-                    ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(),
-                    body_limit_reject_token(),
-                );
+                stash_body_limit_reject(ctx);
                 None
             }
         }

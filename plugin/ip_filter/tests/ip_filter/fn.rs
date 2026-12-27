@@ -848,3 +848,22 @@ fn bench_ip_filter_radix_lookup_throughput() {
         ops_per_sec / 1e6
     );
 }
+
+#[test]
+fn test_ip_filter_wave10_slot_reuse_and_large_attrs() {
+    let mut ctx: Context = Context::default();
+    ctx.set_attribute("k1", "1".to_owned());
+    ctx.set_attribute("k2", "2".to_owned());
+    ctx.set_attribute("k3", "3".to_owned());
+    let cip: ClientIp = ClientIp {
+        ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        peer_ip: None,
+        via_proxy: false,
+    };
+    CompiledIpFilter::put_client_ip(&mut ctx, cip);
+    CompiledIpFilter::put_client_ip(&mut ctx, cip);
+    assert_eq!(ClientIp::from_context(&ctx), Some(cip));
+    CompiledIpFilter::mark_rejected(&mut ctx);
+    CompiledIpFilter::mark_rejected(&mut ctx);
+    assert!(CompiledIpFilter::take_rejected(&mut ctx));
+}

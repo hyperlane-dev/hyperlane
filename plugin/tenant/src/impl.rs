@@ -182,7 +182,7 @@ impl TenantPlugin {
         if bytes.is_empty() || bytes.len() > MAX_TENANT_ID_LEN {
             return false;
         }
-        bytes.iter().all(|&b: &u8| TENANT_ID_LUT[b as usize])
+        is_valid_tenant_id_simd(bytes)
     }
 
     /// Compiles a standalone [`TenantPlugin`] from `config` and an optional custom [`TenantResolver`].
@@ -649,7 +649,7 @@ impl ServerHook for TenantHook {
         match plugin.resolve(ctx.get_request()) {
             TenantResolution::Exempt => Status::Continue,
             TenantResolution::Resolved(tenant_ctx) => {
-                ctx.set_attribute(ATTR_TENANT_CONTEXT, tenant_ctx);
+                TenantPlugin::put_tenant_dynamic(ctx, tenant_ctx);
                 Status::Continue
             }
             TenantResolution::Missing => {

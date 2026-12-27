@@ -112,6 +112,8 @@ pub enum ChaosError {
 /// Internal pending request-phase action passed from `try_handle_sync` to `handle`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChaosPendingRequest {
+    /// No pending request action (keeps reusable keep-alive slot warm).
+    Idle,
     /// Send the frozen abort response and reject the request pipeline.
     Abort,
     /// Sleep for the selected duration in milliseconds before continuing.
@@ -121,6 +123,8 @@ pub(crate) enum ChaosPendingRequest {
 /// Internal scheduled response-phase action read by [`ChaosResponseHook`](crate::ChaosResponseHook).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChaosPendingResponse {
+    /// No pending response action (keeps reusable keep-alive slot warm).
+    Idle,
     /// Corrupt the response body and stamp configured response headers.
     Corrupt(ChaosCorruptKind),
     /// Stamp configured response headers only.

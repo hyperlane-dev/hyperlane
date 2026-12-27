@@ -347,11 +347,15 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
 /// # Returns
 ///
 /// - `Option<&'a str>` - First matching header value if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_value_ci<'a>(
     headers: &'a RequestHeaders,
     target_lower: &str,
 ) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
     if let Some(values) = headers.get(target_lower)
         && let Some(first) = values.front()
     {
@@ -365,6 +369,195 @@ pub(crate) fn find_header_value_ci<'a>(
         }
     }
     None
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 {
+        return attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Stores [`ChaosDecisionRecord`] in `ctx`, reusing any unique existing `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `ChaosDecisionRecord` - Monitor decision metadata.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_chaos_decision(ctx: &mut Context, record: ChaosDecisionRecord) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_CHAOS_DECISION_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ChaosDecisionRecord>()
+        {
+            *existing = record;
+            return;
+        }
+        *slot = Arc::new(record);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_CHAOS_DECISION_MAP_KEY.to_owned(), Arc::new(record));
+}
+
+/// Stores a pending response action in `ctx`, reusing any unique existing `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `ChaosPendingResponse` - Scheduled response mutation.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_pending_resp(ctx: &mut Context, pending: ChaosPendingResponse) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_CHAOS_PENDING_RESP_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ChaosPendingResponse>()
+        {
+            *existing = pending;
+            return;
+        }
+        *slot = Arc::new(pending);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_CHAOS_PENDING_RESP_MAP_KEY.to_owned(),
+        Arc::new(pending),
+    );
+}
+
+/// Takes any scheduled response action from `ctx`, retaining the unique `Arc` slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `ChaosPendingResponse` - Active pending response action, or [`ChaosPendingResponse::Idle`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_pending_resp(ctx: &mut Context) -> ChaosPendingResponse {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let Some(slot) = find_attr_slot_mut(attrs, ATTR_CHAOS_PENDING_RESP_MAP_KEY) else {
+        return ChaosPendingResponse::Idle;
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<ChaosPendingResponse>()
+    {
+        return replace(existing, ChaosPendingResponse::Idle);
+    }
+    let val: ChaosPendingResponse = slot
+        .downcast_ref::<ChaosPendingResponse>()
+        .copied()
+        .unwrap_or(ChaosPendingResponse::Idle);
+    let _: Option<ArcAnySendSync> = attrs.remove(ATTR_CHAOS_PENDING_RESP_MAP_KEY);
+    val
+}
+
+/// Stores a pending request action in `ctx`, reusing any unique existing `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `ChaosPendingRequest` - Pending async request action.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_pending_req(ctx: &mut Context, pending: ChaosPendingRequest) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_CHAOS_PENDING_REQ_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ChaosPendingRequest>()
+        {
+            *existing = pending;
+            return;
+        }
+        *slot = Arc::new(pending);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_CHAOS_PENDING_REQ_MAP_KEY.to_owned(), Arc::new(pending));
+}
+
+/// Takes any pending request action from `ctx`, retaining the unique `Arc` slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `ChaosPendingRequest` - Active pending request action, or [`ChaosPendingRequest::Idle`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_pending_req(ctx: &mut Context) -> ChaosPendingRequest {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let Some(slot) = find_attr_slot_mut(attrs, ATTR_CHAOS_PENDING_REQ_MAP_KEY) else {
+        return ChaosPendingRequest::Idle;
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<ChaosPendingRequest>()
+    {
+        return replace(existing, ChaosPendingRequest::Idle);
+    }
+    let val: ChaosPendingRequest = slot
+        .downcast_ref::<ChaosPendingRequest>()
+        .copied()
+        .unwrap_or(ChaosPendingRequest::Idle);
+    let _: Option<ArcAnySendSync> = attrs.remove(ATTR_CHAOS_PENDING_REQ_MAP_KEY);
+    val
+}
+
+/// Sets a single-value response header in place, reusing any existing `VecDeque<String>` slot.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Header name.
+/// - `&str` - Header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if let Some(values) = headers.get_mut(name) {
+        if values.len() == 1 {
+            let first: &mut String = &mut values[0];
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            return;
+        }
+        values.clear();
+        values.push_back(value.to_owned());
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
 }
 
 /// Validates and compiles a list of segment-bounded path prefixes.
@@ -528,7 +721,8 @@ pub(crate) fn next_thread_random_u64() -> u64 {
 ///
 /// - `&mut Vec<u8>` - Mutable response body bytes.
 /// - `ChaosCorruptKind` - Truncation or XOR corruption mode.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn apply_body_corruption(body: &mut Vec<u8>, kind: ChaosCorruptKind) {
     match kind {
         ChaosCorruptKind::Truncate(max_bytes) => {
@@ -538,8 +732,70 @@ pub(crate) fn apply_body_corruption(body: &mut Vec<u8>, kind: ChaosCorruptKind) 
         }
         ChaosCorruptKind::XorMask(mask) => {
             let effective: u8 = if mask == 0 { 0xff } else { mask };
-            for byte in body.iter_mut() {
-                *byte ^= effective;
+            let len: usize = body.len();
+            let mut pos: usize = 0;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let ptr: *mut u8 = body.as_mut_ptr();
+                // SAFETY: NEON is mandatory on `aarch64`; every load/store stays within `0..len`.
+                unsafe {
+                    let vmask: uint8x16_t = vdupq_n_u8(effective);
+                    while pos + 64 <= len {
+                        let c0: uint8x16_t = veorq_u8(vld1q_u8(ptr.add(pos)), vmask);
+                        let c1: uint8x16_t = veorq_u8(vld1q_u8(ptr.add(pos + 16)), vmask);
+                        let c2: uint8x16_t = veorq_u8(vld1q_u8(ptr.add(pos + 32)), vmask);
+                        let c3: uint8x16_t = veorq_u8(vld1q_u8(ptr.add(pos + 48)), vmask);
+                        vst1q_u8(ptr.add(pos), c0);
+                        vst1q_u8(ptr.add(pos + 16), c1);
+                        vst1q_u8(ptr.add(pos + 32), c2);
+                        vst1q_u8(ptr.add(pos + 48), c3);
+                        pos += 64;
+                    }
+                    while pos + 16 <= len {
+                        let c: uint8x16_t = veorq_u8(vld1q_u8(ptr.add(pos)), vmask);
+                        vst1q_u8(ptr.add(pos), c);
+                        pos += 16;
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let ptr: *mut u8 = body.as_mut_ptr();
+                // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned load/store stays within `0..len`.
+                unsafe {
+                    let vmask: __m128i = _mm_set1_epi8(effective as i8);
+                    while pos + 64 <= len {
+                        let c0: __m128i =
+                            _mm_xor_si128(_mm_loadu_si128(ptr.add(pos).cast::<__m128i>()), vmask);
+                        let c1: __m128i = _mm_xor_si128(
+                            _mm_loadu_si128(ptr.add(pos + 16).cast::<__m128i>()),
+                            vmask,
+                        );
+                        let c2: __m128i = _mm_xor_si128(
+                            _mm_loadu_si128(ptr.add(pos + 32).cast::<__m128i>()),
+                            vmask,
+                        );
+                        let c3: __m128i = _mm_xor_si128(
+                            _mm_loadu_si128(ptr.add(pos + 48).cast::<__m128i>()),
+                            vmask,
+                        );
+                        _mm_storeu_si128(ptr.add(pos).cast::<__m128i>(), c0);
+                        _mm_storeu_si128(ptr.add(pos + 16).cast::<__m128i>(), c1);
+                        _mm_storeu_si128(ptr.add(pos + 32).cast::<__m128i>(), c2);
+                        _mm_storeu_si128(ptr.add(pos + 48).cast::<__m128i>(), c3);
+                        pos += 64;
+                    }
+                    while pos + 16 <= len {
+                        let c: __m128i =
+                            _mm_xor_si128(_mm_loadu_si128(ptr.add(pos).cast::<__m128i>()), vmask);
+                        _mm_storeu_si128(ptr.add(pos).cast::<__m128i>(), c);
+                        pos += 16;
+                    }
+                }
+            }
+            while pos < len {
+                body[pos] ^= effective;
+                pos += 1;
             }
         }
     }

@@ -61,6 +61,55 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     &path_bytes[..plen] == p_bytes
 }
 
+/// Borrows the last value of lowercased request header `name`, avoiding hashing on single-header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+/// - `&str` - Lowercase target header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_header_back<'a>(headers: &'a RequestHeaders, name: &str) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() <= 2 {
+        for (key, vals) in headers.iter() {
+            if key.as_str() == name {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(name)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
+/// Stashes the synchronous rejection marker in `ctx`, reusing any existing map slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_body_limit_reject(ctx: &mut Context) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let token: ArcAnySendSync = body_limit_reject_token();
+    if !attrs.is_empty()
+        && let Some(slot) = attrs.get_mut(ATTR_BODY_LIMIT_REJECT_MAP_KEY)
+    {
+        *slot = token;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(), token);
+}
+
 /// Parses an ASCII base-10 `Content-Length` header value without allocating.
 ///
 /// # Arguments
@@ -70,24 +119,32 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<usize>` - Parsed declared length, if present and valid.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
-    if request.get_headers().is_empty() {
-        return None;
-    }
-    let values: &VecDeque<String> = request.get_headers().get(CONTENT_LENGTH)?;
-    let bytes: &[u8] = values.back()?.trim_ascii().as_bytes();
+    let raw: &str = find_header_back(request.get_headers(), CONTENT_LENGTH)?;
+    let bytes: &[u8] = raw.trim_ascii().as_bytes();
     if bytes.is_empty() {
         return None;
     }
+    if bytes.len() <= 18 {
+        let mut acc: usize = 0;
+        for &b in bytes {
+            let digit: u8 = b.wrapping_sub(ASCII_ZERO);
+            if digit > 9 {
+                return None;
+            }
+            acc = acc * 10 + usize::from(digit);
+        }
+        return Some(acc);
+    }
     let mut acc: usize = 0;
     for &b in bytes {
-        if !b.is_ascii_digit() {
+        let digit: u8 = b.wrapping_sub(ASCII_ZERO);
+        if digit > 9 {
             return None;
         }
-        acc = acc
-            .checked_mul(10)?
-            .checked_add((b - ASCII_ZERO) as usize)?;
+        acc = acc.checked_mul(10)?.checked_add(usize::from(digit))?;
     }
     Some(acc)
 }
@@ -101,15 +158,12 @@ pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<&str>` - Lower/raw trimmed media type slice, if `Content-Type` is present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn extract_content_type_media(request: &Request) -> Option<&str> {
-    if request.get_headers().is_empty() {
-        return None;
-    }
-    let values: &VecDeque<String> = request.get_headers().get(CONTENT_TYPE)?;
-    let raw: &str = values.back()?.trim_ascii();
-    let media: &str = match raw.split_once(';') {
-        Some((head, _)) => head.trim_ascii(),
+    let raw: &str = find_header_back(request.get_headers(), CONTENT_TYPE)?.trim_ascii();
+    let media: &str = match raw.as_bytes().iter().position(|&b: &u8| b == b';') {
+        Some(idx) => raw[..idx].trim_ascii(),
         None => raw,
     };
     if media.is_empty() { None } else { Some(media) }

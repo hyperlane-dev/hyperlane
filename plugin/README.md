@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**83 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**84 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,12 +29,13 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (83)
+## Official Plugins (84)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                     |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-tracing`](./tracing/README.md)                         | `plugin/tracing`             | `-130` / `90`           | Lock-free 128-bit W3C `traceparent`/`tracestate`, `X-Request-Id`, `Server-Timing`, pluggable `SpanExporter`                                                                      |
 | [`hyperlane-plugin-proxy-protocol`](./proxy_protocol/README.md)           | `plugin/proxy_protocol`      | `-128` / —              | Zero-alloc HAProxy PROXY Protocol v1/v2 binary & ASCII parser, CRC32C TLV validator, CIDR prefix-mask table, trusted `Forwarded`/`XFF` attribution                               |
+| [`hyperlane-plugin-priority-hints`](./priority_hints/README.md)           | `plugin/priority_hints`      | `-126` / `-38`          | Zero-alloc RFC 9218 `Priority` (`u=0..=7`, `i`) SIMD/SWAR parser, `O(1)` 16-entry canonical table, path/MIME/ext rules, merge policies, `Vary` merge & 32-stripe telemetry       |
 | [`hyperlane-plugin-ip-filter`](./ip_filter/README.md)                     | `plugin/ip_filter`           | `-125` / —              | Anti-spoofing right-to-left proxy peeling (`XFF`/`Forwarded`/`X-Real-IP`), `ClientIp` `Context` attr, `/8` radix IPv4/IPv6 CIDR filter, prebuilt `403`                           |
 | [`hyperlane-plugin-geoip`](./geoip/README.md)                             | `plugin/geoip`               | `-124` / —              | Zero-alloc DIR-16 IPv4 & `/8` CSR IPv6 GeoIP/ASN policy & enrichment engine, 88-byte L1 country bitset, trusted-proxy peeling, SIMD validation, frozen `451`/`403`               |
 | [`hyperlane-plugin-bot-guard`](./bot_guard/README.md)                     | `plugin/bot_guard`           | `-123` / —              | Zero-alloc case-insensitive Aho-Corasick `User-Agent` DFA, `O(1)` bitmask header/browser fingerprint scoring, 64-shard rate-anomaly tracker, frozen `403`/`429`                  |
