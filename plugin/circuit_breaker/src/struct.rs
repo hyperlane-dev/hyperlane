@@ -80,6 +80,10 @@ pub(crate) struct BreakerRejectStripe {
 pub(crate) struct AlignedBreakerCounters {
     /// Monotonic timestamp (ms since `epoch`) when the breaker last opened.
     pub(crate) opened_at_ms: AtomicU64,
+    /// Bitmask of sliding-window stripes touched since compilation or last reset.
+    pub(crate) active_window_stripes: AtomicU64,
+    /// Bitmask of rejection counter stripes touched since compilation.
+    pub(crate) active_reject_stripes: AtomicU64,
     /// Currently active in-flight probe requests in `HalfOpen`.
     pub(crate) half_open_in_flight: AtomicU32,
     /// Consecutive successful probe completions in `HalfOpen`.
@@ -100,6 +104,8 @@ pub(crate) struct CompiledBreaker {
     pub(crate) is_one_sec_bucket: bool,
     /// Number of time-slice buckets per stripe (`>= 1`).
     pub(crate) bucket_count: usize,
+    /// Bitmask `bucket_count - 1` when `bucket_count` is a power of two, or `usize::MAX` otherwise.
+    pub(crate) bucket_mask: usize,
     /// Power-of-two bitmask (`stripe_count - 1`) mapping thread IDs into sharded window stripes.
     pub(crate) stripe_mask: usize,
     /// Precomputed fast divider for `now_ms / bucket_ms`.
@@ -189,6 +195,8 @@ pub struct CircuitBreakerEngine {
     pub(crate) breakers: Arc<[CompiledBreaker]>,
     /// Compact SoA non-root prefix matching table avoiding 512B struct strides during route lookup.
     pub(crate) prefix_entries: Arc<[CompactPrefixEntry]>,
+    /// Optional 256-bucket CSR boundary offsets partitioning `prefix_entries` by `prefix[1]`.
+    pub(crate) prefix_csr_offsets: Option<Arc<[u16; PREFIX_CSR_OFFSETS_LEN]>>,
     /// Engine-wide active `HalfOpen` probe count eliminating per-response loops over all breakers.
     pub(crate) active_probes: Arc<PaddedHalfOpenProbes>,
     /// Fast flag set when the engine contains a single `"/"` catch-all breaker at slot `0`.

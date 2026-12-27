@@ -708,11 +708,34 @@ async fn hooks_wire_rejection_h1_h2_head_and_e2e_server() {
 
 #[test]
 fn load_shed_wave15_large_maps_and_mask_edges() {
-    assert!(!prefix_matches("", "/"));
-    assert!(!prefix_matches("abc", "/"));
-    assert!(!prefix_matches("/a", "/payments"));
-    assert!(!prefix_matches("/paymentx", "/payments"));
-    assert!(prefix_matches("/payments/1", "/payments"));
+    let root_rule: FlatRouteRule = FlatRouteRule {
+        tail8: 0,
+        offset: 0,
+        len: 1,
+        priority: LoadPriority::Low,
+    };
+    assert!(!flat_rule_matches(b"", &root_rule, b"/"));
+    assert!(!flat_rule_matches(b"abc", &root_rule, b"/"));
+    assert!(flat_rule_matches(b"/a", &root_rule, b"/"));
+    let pay_bytes: &[u8] = b"/payments";
+    let pay_rule: FlatRouteRule = FlatRouteRule {
+        tail8: read_u64_unaligned_at(pay_bytes, 1),
+        offset: 0,
+        len: pay_bytes.len() as u16,
+        priority: LoadPriority::Critical,
+    };
+    assert!(!flat_rule_matches(b"/a", &pay_rule, pay_bytes));
+    assert!(!flat_rule_matches(b"/paymentx", &pay_rule, pay_bytes));
+    assert!(!flat_rule_matches(b"/xayments", &pay_rule, pay_bytes));
+    assert!(flat_rule_matches(b"/payments/1", &pay_rule, pay_bytes));
+    let short_rule: FlatRouteRule = FlatRouteRule {
+        tail8: 0,
+        offset: 0,
+        len: 4,
+        priority: LoadPriority::High,
+    };
+    assert!(flat_rule_matches(b"/api/v1", &short_rule, b"/api"));
+    assert!(!flat_rule_matches(b"/apx/v1", &short_rule, b"/api"));
 
     let fd_pow2: FastDiv64 = FastDiv64::new(64);
     assert_eq!(fd_pow2.div(640), 10);
@@ -805,4 +828,51 @@ fn load_shed_wave15_large_maps_and_mask_edges() {
     assert!(!take_load_shed_rejected(&mut big_ctx));
     mark_load_shed_rejected(&mut big_ctx, &eng.inner);
     assert!(take_load_shed_rejected(&mut big_ctx));
+
+    let eng_ex_same: LoadShedEngine = LoadShedEngine::new(
+        LoadShedConfig::default()
+            .with_exempt_path("/alpha")
+            .with_exempt_path("/al_longer")
+            .with_exempt_path("/alzzz"),
+    );
+    assert!(!eng_ex_same.is_exempt("/albbb"));
+    assert!(eng_ex_same.is_exempt("/alzzz"));
+
+    let mut resp_up_s: Response = Response::default();
+    let _: Option<VecDeque<String>> = resp_up_s
+        .get_mut_headers()
+        .insert(HEADER_X_LOAD_PRIORITY.to_owned(), VecDeque::new());
+    upsert_response_header_fast(&mut resp_up_s, HEADER_X_LOAD_PRIORITY, "high");
+    upsert_response_header_fast(&mut resp_up_s, HEADER_X_LOAD_PRIORITY, "high");
+    upsert_response_header_fast(&mut resp_up_s, HEADER_X_LOAD_PRIORITY, "low");
+    upsert_response_header_fast(&mut resp_up_s, HEADER_X_LOAD_SHED_STATE, "normal");
+
+    let mut resp_ls_s: Response = Response::default();
+    resp_ls_s.set_header("x-unrelated", "1");
+    upsert_load_shed_headers_fast(&mut resp_ls_s, "high", "normal");
+    upsert_load_shed_headers_fast(&mut resp_ls_s, "high", "dropping");
+    let mut resp_ls_p_only: Response = Response::default();
+    resp_ls_p_only.set_header(HEADER_X_LOAD_PRIORITY, "low");
+    upsert_load_shed_headers_fast(&mut resp_ls_p_only, "high", "normal");
+    let mut resp_ls_st_only: Response = Response::default();
+    resp_ls_st_only.set_header(HEADER_X_LOAD_SHED_STATE, "normal");
+    upsert_load_shed_headers_fast(&mut resp_ls_st_only, "low", "dropping");
+    let mut resp_ls_empty_vd: Response = Response::default();
+    let _: Option<VecDeque<String>> = resp_ls_empty_vd
+        .get_mut_headers()
+        .insert(HEADER_X_LOAD_PRIORITY.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = resp_ls_empty_vd
+        .get_mut_headers()
+        .insert(HEADER_X_LOAD_SHED_STATE.to_owned(), VecDeque::new());
+    upsert_load_shed_headers_fast(&mut resp_ls_empty_vd, "high", "normal");
+    let mut resp_ls_big: Response = Response::default();
+    for i in 0..24usize {
+        resp_ls_big.set_header(format!("x-big-{i}"), "1");
+    }
+    upsert_load_shed_headers_fast(&mut resp_ls_big, "normal", "normal");
+    upsert_load_shed_headers_fast(&mut resp_ls_big, "high", "dropping");
+    assert_eq!(
+        resp_ls_big.try_get_header_front(HEADER_X_LOAD_PRIORITY),
+        Some("high".to_owned())
+    );
 }

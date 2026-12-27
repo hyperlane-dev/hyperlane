@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-canary-header"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise canary traffic tagging, multi-cohort consistent-hash bucketing, header and cookie override routing, and upstream hint middleware for Hyperlane featuring deterministic XxHash3_64 Lemire fast-range bucketing (0..10000 bps), multi-variant weighted cohorts, SIMD/SWAR header and cookie token validation, 256-bit mixed path include/exclude prefilters, upstream cohort and bucket header injection, Vary header merging, debug X-Canary-Trace echo, precompiled zero-alloc sticky Set-Cookie emission, monitor-only dry-run mode, 5 enterprise presets, keep-alive Context summary slot reuse, zero-future synchronous hooks (-159 / -7), and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "canary", "routing", "traffic", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

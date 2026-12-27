@@ -601,12 +601,19 @@ fn test_etag_wave15_large_maps_upsert_and_mask_edges() {
         Some("\"second\"")
     );
 
-    let (root_mask, has_root): ([u64; 4], bool) = build_exempt_mask(&["/".to_owned()]);
+    let (root_mask, root_min_len, has_root): ([u64; 4], usize, bool) =
+        build_exempt_mask(&["/".to_owned()]);
     assert!(has_root);
-    assert!(exempt_mask_may_match("/any", &root_mask, has_root));
-    let (mask, no_root): ([u64; 4], bool) = build_exempt_mask(&["/healthz".to_owned()]);
+    assert!(exempt_mask_may_match(
+        "/any",
+        &root_mask,
+        root_min_len,
+        has_root
+    ));
+    let (mask, min_len, no_root): ([u64; 4], usize, bool) =
+        build_exempt_mask(&["/healthz".to_owned()]);
     assert!(!no_root);
-    assert!(!exempt_mask_may_match("/", &mask, no_root));
+    assert!(!exempt_mask_may_match("/", &mask, min_len, no_root));
 
     let plugin: EtagPlugin = EtagPlugin::new(
         EtagConfig::default().with_exempt_prefixes(["/healthz"]),
@@ -651,4 +658,135 @@ fn test_etag_wave15_large_maps_upsert_and_mask_edges() {
             .get_attributes()
             .contains_key(ATTR_MAP_KEY_IF_MATCH_REJECT)
     );
+}
+
+#[test]
+fn test_etag_wave19_fast_paths_and_slots() {
+    assert_eq!(
+        parse_entity_tag_opaque(b"\"0123456789abcdef\" rest"),
+        Some((b"\"0123456789abcdef\"".as_slice(), b" rest".as_slice()))
+    );
+    assert_eq!(
+        parse_entity_tag_opaque(b"\"0123456789abcde\"x"),
+        Some((b"\"0123456789abcde\"".as_slice(), b"x".as_slice()))
+    );
+    assert_eq!(parse_entity_tag_opaque(b"\"01234567\x019abcdef\""), None);
+
+    let mut req_ws: Request = Request::default();
+    put_req_header(
+        &mut req_ws,
+        IF_NONE_MATCH,
+        "\"0123456789abcdef\", \"fedcba9876543210\"   ",
+    );
+    assert!(matches_if_none_match_opaque(
+        &req_ws,
+        b"\"fedcba9876543210\""
+    ));
+    let mut req_bad: Request = Request::default();
+    put_req_header(&mut req_bad, IF_NONE_MATCH, "\"aaa\" \"bbb\"");
+    assert!(!matches_if_none_match_opaque(&req_bad, b"\"aaa\""));
+    let mut req_nospace: Request = Request::default();
+    put_req_header(&mut req_nospace, IF_NONE_MATCH, "\"aaa\",\"bbb\"");
+    assert!(matches_if_none_match_opaque(&req_nospace, b"\"bbb\""));
+
+    let (m_short, min_short, has_root_short): ([u64; 4], usize, bool) =
+        build_exempt_mask(&["/a".to_owned()]);
+    assert!(!has_root_short);
+    assert_eq!(min_short, 2);
+    assert!(exempt_mask_may_match(
+        "/a/1",
+        &m_short,
+        min_short,
+        has_root_short
+    ));
+
+    let mut resp_s: Response = Response::default();
+    let _: Option<VecDeque<String>> = resp_s
+        .get_mut_headers()
+        .insert(ETAG.to_owned(), VecDeque::new());
+    upsert_etag_header_fast(&mut resp_s, "\"t1\"");
+    upsert_etag_header_fast(&mut resp_s, "\"t1\"");
+    upsert_etag_header_fast(&mut resp_s, "\"t2\"");
+    assert_eq!(resp_s.try_get_header_front(ETAG), Some("\"t2\"".to_owned()));
+
+    let mut resp_l: Response = Response::default();
+    for i in 0..24usize {
+        resp_l.set_header(format!("x-e-{i}"), "1");
+    }
+    upsert_etag_header_fast(&mut resp_l, "\"l1\"");
+    upsert_etag_header_fast(&mut resp_l, "\"l1\"");
+    upsert_etag_header_fast(&mut resp_l, "\"l2\"");
+    let _: Option<VecDeque<String>> = resp_l
+        .get_mut_headers()
+        .insert(ETAG.to_owned(), VecDeque::new());
+    upsert_etag_header_fast(&mut resp_l, "\"l3\"");
+    assert_eq!(resp_l.try_get_header_front(ETAG), Some("\"l3\"".to_owned()));
+
+    let mut ctx_r: Context = Context::default();
+    assert!(!take_if_match_reject(&mut ctx_r));
+    ctx_r.set_attribute("other", 1u8);
+    assert!(!take_if_match_reject(&mut ctx_r));
+    stash_if_match_reject(&mut ctx_r);
+    let cloned_r: ArcAnySendSync = ctx_r
+        .get_attributes()
+        .get(ATTR_MAP_KEY_IF_MATCH_REJECT)
+        .unwrap()
+        .clone();
+    assert!(!take_if_match_reject(&mut ctx_r));
+    stash_if_match_reject(&mut ctx_r);
+    drop(cloned_r);
+    assert!(take_if_match_reject(&mut ctx_r));
+    assert!(!take_if_match_reject(&mut ctx_r));
+    let _: Option<ArcAnySendSync> = ctx_r
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_IF_MATCH_REJECT.to_owned(), Arc::new(7u32));
+    assert!(!take_if_match_reject(&mut ctx_r));
+    stash_if_match_reject(&mut ctx_r);
+    assert!(take_if_match_reject(&mut ctx_r));
+
+    let mut ctx_big: Context = Context::default();
+    for i in 0..24usize {
+        ctx_big.set_attribute(format!("k{i}"), i);
+    }
+    assert!(!take_if_match_reject(&mut ctx_big));
+    stash_if_match_reject(&mut ctx_big);
+    assert!(take_if_match_reject(&mut ctx_big));
+
+    let plugin_non_match: EtagPlugin = EtagPlugin::new(
+        EtagConfig::default().with_exempt_prefixes(["/healthz"]),
+        Some(Arc::new(FixedValidator {
+            tag: "\"abc\"".to_owned(),
+        })),
+    );
+    let mut put_h: Request = Request::default();
+    put_h.set_method(Method::Put);
+    put_h.set_path("/healthz/live".to_owned());
+    put_req_header(&mut put_h, IF_MATCH, "\"other\"");
+    assert!(plugin_non_match.check_if_match(&put_h));
+    let mut put_miss: Request = Request::default();
+    put_miss.set_method(Method::Put);
+    put_miss.set_path("/he_miss".to_owned());
+    put_req_header(&mut put_miss, IF_MATCH, "\"abc\"");
+    assert!(plugin_non_match.check_if_match(&put_miss));
+
+    let mut get_exempt: Context = Context::default();
+    get_exempt.get_mut_request().set_method(Method::Get);
+    get_exempt
+        .get_mut_request()
+        .set_path("/healthz/live".to_owned());
+    get_exempt
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"hello");
+    assert!(!plugin_non_match.apply_response(&mut get_exempt));
+    let mut get_he_miss: Context = Context::default();
+    get_he_miss.get_mut_request().set_method(Method::Get);
+    get_he_miss
+        .get_mut_request()
+        .set_path("/he_miss".to_owned());
+    get_he_miss
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"hello");
+    assert!(!plugin_non_match.apply_response(&mut get_he_miss));
 }

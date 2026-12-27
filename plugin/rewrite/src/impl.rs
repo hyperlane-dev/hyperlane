@@ -391,14 +391,22 @@ impl CompiledRewrite {
         let mut prebuilt_exact_wires: Vec<Vec<u8>> = Vec::new();
         let mut exact_min_len: usize = usize::MAX;
         let mut exact_max_len: usize = 0;
+        let mut exact_non_root_min_len: usize = usize::MAX;
+        let mut has_short_exact: bool = false;
         for rule in config.get_exact_rules() {
             let to_str: &str = rule.get_to();
             if has_unsafe_header_chars(to_str) {
                 return Err(RewriteError::UnsafeLocation(to_str.to_owned()));
             }
-            let from_len: usize = rule.get_from().len();
+            let from_bytes: &[u8] = rule.get_from().as_bytes();
+            let from_len: usize = from_bytes.len();
             exact_min_len = exact_min_len.min(from_len);
             exact_max_len = exact_max_len.max(from_len);
+            if from_len < 2 {
+                has_short_exact = true;
+            } else {
+                exact_non_root_min_len = exact_non_root_min_len.min(from_len);
+            }
             let prebuilt_wire_idx: usize = match rule.get_action() {
                 RewriteAction::Redirect(status) => {
                     match build_exact_redirect_wire(status, to_str) {
@@ -423,9 +431,19 @@ impl CompiledRewrite {
                 },
             );
         }
+        let mut exact_mix_mask: [u64; 4] = [0u64; 4];
+        for key in exact_map.keys() {
+            let kb: &[u8] = key.as_bytes();
+            if kb.len() >= 2 {
+                let bit: usize = path_mix_bit(kb, exact_non_root_min_len);
+                exact_mix_mask[bit >> 6] |= 1u64 << (bit & 63);
+            }
+        }
         let mut prefix_rules: Vec<CompiledPrefixRule> =
             Vec::with_capacity(config.get_prefix_rules().len());
         let mut prefix_min_len: usize = usize::MAX;
+        let mut prefix_non_root_min_len: usize = usize::MAX;
+        let mut has_short_prefix: bool = false;
         for rule in config.get_prefix_rules() {
             let raw_to: &str = rule.get_to();
             if has_unsafe_header_chars(raw_to) {
@@ -437,8 +455,10 @@ impl CompiledRewrite {
             }
             prefix_min_len = prefix_min_len.min(norm_from.len());
             let first_byte: u8 = if norm_from.len() >= 2 && norm_from.as_bytes()[0] == BYTE_SLASH {
+                prefix_non_root_min_len = prefix_non_root_min_len.min(norm_from.len());
                 norm_from.as_bytes()[1]
             } else {
+                has_short_prefix = true;
                 0
             };
             let norm_to: String = if raw_to.is_empty() {
@@ -455,6 +475,14 @@ impl CompiledRewrite {
                 preserve_query: rule.get_preserve_query(),
                 to_has_query,
             });
+        }
+        let mut prefix_mix_mask: [u64; 4] = [0u64; 4];
+        for rule in &prefix_rules {
+            let fb: &[u8] = rule.from.as_bytes();
+            if fb.len() >= 2 && fb[0] == BYTE_SLASH {
+                let bit: usize = path_mix_bit(fb, prefix_non_root_min_len);
+                prefix_mix_mask[bit >> 6] |= 1u64 << (bit & 63);
+            }
         }
         prefix_rules.sort_by_key(|rule: &CompiledPrefixRule| Reverse(rule.from.len()));
         let mut prefix_fallback_rules: Vec<CompiledPrefixRule> = Vec::new();
@@ -508,6 +536,33 @@ impl CompiledRewrite {
                 preserve_query: rule.get_preserve_query(),
             });
         }
+        let mut regex_all_prefixed: bool = !regex_rules.is_empty();
+        let mut regex_min_len: usize = usize::MAX;
+        let mut regex_lits: Vec<&[u8]> = Vec::with_capacity(regex_rules.len());
+        for rule in &regex_rules {
+            let lit: Option<&str> = match &rule.matcher {
+                CompiledRegexMatcher::ExactLiteral { needle, .. } => Some(needle.as_str()),
+                CompiledRegexMatcher::PrefixSuffixCapture { prefix, .. } => Some(prefix.as_str()),
+                CompiledRegexMatcher::General { .. } => None,
+            };
+            if let Some(p) = lit
+                && p.len() >= 2
+                && p.as_bytes()[0] == BYTE_SLASH
+            {
+                regex_min_len = regex_min_len.min(p.len());
+                regex_lits.push(p.as_bytes());
+            } else {
+                regex_all_prefixed = false;
+                break;
+            }
+        }
+        let mut regex_prefix_mask: [u64; 4] = [0u64; 4];
+        if regex_all_prefixed {
+            for pb in regex_lits {
+                let bit: usize = path_mix_bit(pb, regex_min_len);
+                regex_prefix_mask[bit >> 6] |= 1u64 << (bit & 63);
+            }
+        }
         let general_regex_set: Option<RegexSet> = if general_patterns.len() >= 2 {
             RegexSet::new(&general_patterns).ok()
         } else {
@@ -520,13 +575,22 @@ impl CompiledRewrite {
             canonical_http_origin,
             exact_min_len,
             exact_max_len,
+            exact_mix_mask,
+            exact_non_root_min_len,
+            has_short_exact,
             exact_map,
             prebuilt_exact_wires: prebuilt_exact_wires.into_boxed_slice(),
             prefix_min_len,
+            prefix_mix_mask,
+            prefix_non_root_min_len,
+            has_short_prefix,
             prefix_rules,
             prefix_by_segment,
             prefix_fallback_rules,
             regex_rules,
+            regex_all_prefixed,
+            regex_prefix_mask,
+            regex_min_len,
             general_regex_set,
         })
     }
@@ -544,13 +608,24 @@ impl CompiledRewrite {
     fn match_prefix_rules(&self, working_path: &str) -> Option<(&CompiledPrefixRule, usize)> {
         let Self {
             prefix_min_len,
+            prefix_mix_mask,
+            prefix_non_root_min_len,
+            has_short_prefix,
             prefix_rules,
             prefix_by_segment,
             prefix_fallback_rules,
             ..
         } = self;
         let path_len: usize = working_path.len();
-        if prefix_rules.is_empty() || path_len < *prefix_min_len {
+        if prefix_rules.is_empty()
+            || path_len < *prefix_min_len
+            || !path_mix_may_match(
+                working_path.as_bytes(),
+                prefix_mix_mask,
+                *prefix_non_root_min_len,
+                *has_short_prefix,
+            )
+        {
             return None;
         }
         if let Some(by_seg) = prefix_by_segment {
@@ -610,9 +685,22 @@ impl CompiledRewrite {
     fn match_regex_rules(&self, working_path: &str) -> Option<(String, RewriteAction, bool)> {
         let Self {
             regex_rules,
+            regex_all_prefixed,
+            regex_prefix_mask,
+            regex_min_len,
             general_regex_set,
             ..
         } = self;
+        if *regex_all_prefixed
+            && !path_mix_may_match(
+                working_path.as_bytes(),
+                regex_prefix_mask,
+                *regex_min_len,
+                false,
+            )
+        {
+            return None;
+        }
         let mut general_checked: bool = false;
         let mut general_any_match: bool = true;
         for rule in regex_rules {
@@ -655,6 +743,9 @@ impl CompiledRewrite {
             canonical_http_origin,
             exact_min_len,
             exact_max_len,
+            exact_mix_mask,
+            exact_non_root_min_len,
+            has_short_exact,
             exact_map,
             regex_rules,
             ..
@@ -763,6 +854,12 @@ impl CompiledRewrite {
         if !exact_map.is_empty()
             && path_len >= *exact_min_len
             && path_len <= *exact_max_len
+            && path_mix_may_match(
+                working_path.as_bytes(),
+                exact_mix_mask,
+                *exact_non_root_min_len,
+                *has_short_exact,
+            )
             && let Some(hit) = exact_map.get(working_path)
         {
             match hit.action {
@@ -851,6 +948,9 @@ impl CompiledRewrite {
             canonical_http_origin,
             exact_min_len,
             exact_max_len,
+            exact_mix_mask,
+            exact_non_root_min_len,
+            has_short_exact,
             exact_map,
             regex_rules,
             ..
@@ -896,7 +996,9 @@ impl CompiledRewrite {
                 if can_fast_wire {
                     let raw_path: &str = ctx.get_request().get_path();
                     let wire_prefix: &[u8] = redirect_wire_prefix(status);
-                    let mut stack: [u8; REDIRECT_WIRE_STACK_CAP] = [0u8; REDIRECT_WIRE_STACK_CAP];
+                    let mut stack: [MaybeUninit<u8>; REDIRECT_WIRE_STACK_CAP] =
+                        [const { MaybeUninit::uninit() }; REDIRECT_WIRE_STACK_CAP];
+                    let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
                     let mut pos: usize = wire_prefix.len();
                     let host_ok: bool = if let Some(origin) = prebuilt_origin {
                         let ob: &[u8] = origin.as_bytes();
@@ -904,11 +1006,13 @@ impl CompiledRewrite {
                         if pos + ob.len() + pb.len() + WIRE_HEADER_END.len()
                             <= REDIRECT_WIRE_STACK_CAP
                         {
-                            stack[..pos].copy_from_slice(wire_prefix);
-                            stack[pos..pos + ob.len()].copy_from_slice(ob);
-                            pos += ob.len();
-                            stack[pos..pos + pb.len()].copy_from_slice(pb);
-                            pos += pb.len();
+                            unsafe {
+                                copy_nonoverlapping(wire_prefix.as_ptr(), stack_ptr, pos);
+                                copy_nonoverlapping(ob.as_ptr(), stack_ptr.add(pos), ob.len());
+                                pos += ob.len();
+                                copy_nonoverlapping(pb.as_ptr(), stack_ptr.add(pos), pb.len());
+                                pos += pb.len();
+                            }
                             true
                         } else {
                             false
@@ -929,15 +1033,21 @@ impl CompiledRewrite {
                             + WIRE_HEADER_END.len()
                             <= REDIRECT_WIRE_STACK_CAP
                         {
-                            stack[..pos].copy_from_slice(wire_prefix);
-                            stack[pos..pos + scheme.len()].copy_from_slice(scheme);
-                            pos += scheme.len();
-                            stack[pos..pos + sep.len()].copy_from_slice(sep);
-                            pos += sep.len();
-                            stack[pos..pos + hb.len()].copy_from_slice(hb);
-                            pos += hb.len();
-                            stack[pos..pos + pb.len()].copy_from_slice(pb);
-                            pos += pb.len();
+                            unsafe {
+                                copy_nonoverlapping(wire_prefix.as_ptr(), stack_ptr, pos);
+                                copy_nonoverlapping(
+                                    scheme.as_ptr(),
+                                    stack_ptr.add(pos),
+                                    scheme.len(),
+                                );
+                                pos += scheme.len();
+                                copy_nonoverlapping(sep.as_ptr(), stack_ptr.add(pos), sep.len());
+                                pos += sep.len();
+                                copy_nonoverlapping(hb.as_ptr(), stack_ptr.add(pos), hb.len());
+                                pos += hb.len();
+                                copy_nonoverlapping(pb.as_ptr(), stack_ptr.add(pos), pb.len());
+                                pos += pb.len();
+                            }
                             true
                         } else {
                             false
@@ -945,19 +1055,34 @@ impl CompiledRewrite {
                     } else {
                         false
                     };
-                    if host_ok
-                        && let Some(end_q) = write_query_bytes_from_ctx(
-                            &mut stack[..REDIRECT_WIRE_STACK_CAP - WIRE_HEADER_END.len()],
-                            pos,
-                            ctx,
-                            true,
-                            false,
-                        )
-                        && is_valid_wire_header_value_bytes(&stack[wire_prefix.len()..end_q])
-                    {
-                        let total: usize = end_q + WIRE_HEADER_END.len();
-                        stack[end_q..total].copy_from_slice(WIRE_HEADER_END);
-                        return Some(PendingRedirect::Wire(stack[..total].to_vec()));
+                    if host_ok {
+                        let q_limit: usize = REDIRECT_WIRE_STACK_CAP - WIRE_HEADER_END.len();
+                        let q_slice: &mut [u8] =
+                            unsafe { from_raw_parts_mut(stack_ptr.add(pos), q_limit - pos) };
+                        if let Some(q_written) =
+                            write_query_bytes_from_ctx(q_slice, 0, ctx, true, false)
+                        {
+                            let end_q: usize = pos + q_written;
+                            let val_slice: &[u8] = unsafe {
+                                from_raw_parts(
+                                    stack_ptr.add(wire_prefix.len()).cast_const(),
+                                    end_q - wire_prefix.len(),
+                                )
+                            };
+                            if is_valid_wire_header_value_bytes(val_slice) {
+                                let total: usize = end_q + WIRE_HEADER_END.len();
+                                unsafe {
+                                    copy_nonoverlapping(
+                                        WIRE_HEADER_END.as_ptr(),
+                                        stack_ptr.add(end_q),
+                                        WIRE_HEADER_END.len(),
+                                    );
+                                    let out_slice: &[u8] =
+                                        from_raw_parts(stack_ptr.cast_const(), total);
+                                    return Some(PendingRedirect::Wire(out_slice.to_vec()));
+                                }
+                            }
+                        }
                     }
                 }
                 if matches!(self.apply(ctx), RewriteOutcome::Redirected { .. }) {
@@ -999,6 +1124,12 @@ impl CompiledRewrite {
         if !exact_map.is_empty()
             && path_len >= *exact_min_len
             && path_len <= *exact_max_len
+            && path_mix_may_match(
+                working_path.as_bytes(),
+                exact_mix_mask,
+                *exact_non_root_min_len,
+                *has_short_exact,
+            )
             && let Some(hit) = exact_map.get(working_path)
         {
             return match hit.action {
@@ -1118,7 +1249,7 @@ impl CompiledRewrite {
         Status::Continue
     }
 
-    /// Formats an HTTP/1.1 redirect wire response into `stack` with zero heap allocations.
+    /// Formats an HTTP/1.1 redirect wire response into an uninitialized stack buffer with zero heap allocations.
     ///
     /// # Arguments
     ///
@@ -1127,7 +1258,7 @@ impl CompiledRewrite {
     /// - `&str` - Validated base redirect location.
     /// - `bool` - Whether to append incoming query parameters.
     /// - `bool` - Whether `base_location` already contains `'?'`.
-    /// - `&mut [u8; REDIRECT_WIRE_STACK_CAP]` - Destination stack wire buffer.
+    /// - `&mut [MaybeUninit<u8>; REDIRECT_WIRE_STACK_CAP]` - Uninitialized destination stack wire buffer.
     ///
     /// # Returns
     ///
@@ -1139,7 +1270,7 @@ impl CompiledRewrite {
         base_location: &str,
         preserve_query: bool,
         target_has_query: bool,
-        stack: &mut [u8; REDIRECT_WIRE_STACK_CAP],
+        stack: &mut [MaybeUninit<u8>; REDIRECT_WIRE_STACK_CAP],
     ) -> Option<usize> {
         let wire_prefix: &[u8] = redirect_wire_prefix(status);
         let loc_bytes: &[u8] = base_location.as_bytes();
@@ -1147,20 +1278,38 @@ impl CompiledRewrite {
         if prefix_total + WIRE_HEADER_END.len() > REDIRECT_WIRE_STACK_CAP {
             return None;
         }
-        stack[..wire_prefix.len()].copy_from_slice(wire_prefix);
-        stack[wire_prefix.len()..prefix_total].copy_from_slice(loc_bytes);
-        let end_q: usize = write_query_bytes_from_ctx(
-            &mut stack[..REDIRECT_WIRE_STACK_CAP - WIRE_HEADER_END.len()],
-            prefix_total,
-            ctx,
-            preserve_query,
-            target_has_query,
-        )?;
-        if !is_valid_wire_header_value_bytes(&stack[wire_prefix.len()..end_q]) {
+        let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        unsafe {
+            copy_nonoverlapping(wire_prefix.as_ptr(), stack_ptr, wire_prefix.len());
+            copy_nonoverlapping(
+                loc_bytes.as_ptr(),
+                stack_ptr.add(wire_prefix.len()),
+                loc_bytes.len(),
+            );
+        }
+        let q_limit: usize = REDIRECT_WIRE_STACK_CAP - WIRE_HEADER_END.len();
+        let q_slice: &mut [u8] =
+            unsafe { from_raw_parts_mut(stack_ptr.add(prefix_total), q_limit - prefix_total) };
+        let q_written: usize =
+            write_query_bytes_from_ctx(q_slice, 0, ctx, preserve_query, target_has_query)?;
+        let end_q: usize = prefix_total + q_written;
+        let val_slice: &[u8] = unsafe {
+            from_raw_parts(
+                stack_ptr.add(wire_prefix.len()).cast_const(),
+                end_q - wire_prefix.len(),
+            )
+        };
+        if !is_valid_wire_header_value_bytes(val_slice) {
             return None;
         }
         let total: usize = end_q + WIRE_HEADER_END.len();
-        stack[end_q..total].copy_from_slice(WIRE_HEADER_END);
+        unsafe {
+            copy_nonoverlapping(
+                WIRE_HEADER_END.as_ptr(),
+                stack_ptr.add(end_q),
+                WIRE_HEADER_END.len(),
+            );
+        }
         Some(total)
     }
 
@@ -1188,7 +1337,8 @@ impl CompiledRewrite {
         can_fast_wire: bool,
     ) -> PendingRedirect {
         if can_fast_wire {
-            let mut stack: [u8; REDIRECT_WIRE_STACK_CAP] = [0u8; REDIRECT_WIRE_STACK_CAP];
+            let mut stack: [MaybeUninit<u8>; REDIRECT_WIRE_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; REDIRECT_WIRE_STACK_CAP];
             if let Some(total) = Self::format_redirect_wire_stack(
                 ctx,
                 status,
@@ -1197,7 +1347,8 @@ impl CompiledRewrite {
                 target_has_query,
                 &mut stack,
             ) {
-                return PendingRedirect::Wire(stack[..total].to_vec());
+                let slice: &[u8] = unsafe { from_raw_parts(stack.as_ptr().cast::<u8>(), total) };
+                return PendingRedirect::Wire(slice.to_vec());
             }
         }
         append_query_from_ctx(&mut location, ctx, preserve_query, target_has_query);
@@ -1233,7 +1384,8 @@ impl CompiledRewrite {
         can_fast_wire: bool,
     ) -> PendingRedirect {
         if can_fast_wire {
-            let mut stack: [u8; REDIRECT_WIRE_STACK_CAP] = [0u8; REDIRECT_WIRE_STACK_CAP];
+            let mut stack: [MaybeUninit<u8>; REDIRECT_WIRE_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; REDIRECT_WIRE_STACK_CAP];
             if let Some(total) = Self::format_redirect_wire_stack(
                 ctx,
                 status,
@@ -1242,7 +1394,8 @@ impl CompiledRewrite {
                 target_has_query,
                 &mut stack,
             ) {
-                return PendingRedirect::Wire(stack[..total].to_vec());
+                let slice: &[u8] = unsafe { from_raw_parts(stack.as_ptr().cast::<u8>(), total) };
+                return PendingRedirect::Wire(slice.to_vec());
             }
         }
         Self::build_redirect_pending(

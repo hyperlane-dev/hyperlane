@@ -1059,4 +1059,227 @@ fn quota_wave15_large_maps_upsert_and_many_plans_edges() {
             .get_cost(),
         1
     );
+
+    assert!(quota_shard_idx("") < QUOTA_SHARD_COUNT);
+    assert!(quota_shard_idx("abc") < QUOTA_SHARD_COUNT);
+    assert!(quota_shard_idx("0123456789abcdef0123") < QUOTA_SHARD_COUNT);
+
+    let mut qtable: QuotaShardTable = QuotaShardTable::new();
+    for i in 0..12usize {
+        let slot: Arc<QuotaSlot> = Arc::new(QuotaSlot::new(100 + (i as u64) * 10));
+        qtable.insert_new(format!("k-{i}"), slot);
+    }
+    assert_eq!(qtable.len(), 12);
+    assert!(qtable.large.is_some());
+    assert!(qtable.get("k-0").is_some());
+    assert!(qtable.get("missing").is_none());
+    let ev_large: usize = qtable.evict_stale_or_oldest(150, 45, 5);
+    assert!(ev_large >= 1);
+    let ev_large_under: usize = qtable.evict_stale_or_oldest(150, 1_000, 100);
+    assert_eq!(ev_large_under, 0);
+    let mut qtable_small: QuotaShardTable = QuotaShardTable::new();
+    qtable_small.insert_new("aaa".to_owned(), Arc::new(QuotaSlot::new(100)));
+    qtable_small.insert_new("aa".to_owned(), Arc::new(QuotaSlot::new(100)));
+    qtable_small.insert_new("bb".to_owned(), Arc::new(QuotaSlot::new(50)));
+    qtable_small.insert_new("cc".to_owned(), Arc::new(QuotaSlot::new(200)));
+    assert!(qtable_small.get("dd").is_none());
+    assert_eq!(qtable_small.evict_stale_or_oldest(250, 1_000, 2), 1);
+    assert_eq!(qtable_small.evict_stale_or_oldest(250, 1_000, 10), 0);
+
+    let mut r_part: Response = Response::default();
+    r_part.set_header(HEADER_X_QUOTA_LIMIT, "10");
+    upsert_quota_headers_single_pass(&mut r_part, "20", "19", "60", Some("warn"));
+    let mut r_part2: Response = Response::default();
+    r_part2.set_header(HEADER_X_QUOTA_REMAINING, "5");
+    r_part2.set_header(HEADER_X_QUOTA_WARNING, "old");
+    upsert_quota_headers_single_pass(&mut r_part2, "20", "19", "60", Some("new"));
+    let mut r_part3: Response = Response::default();
+    r_part3.set_header(HEADER_X_QUOTA_RESET, "1");
+    upsert_quota_headers_single_pass(&mut r_part3, "20", "19", "60", None);
+    let mut r_big: Response = Response::default();
+    for i in 0..24usize {
+        r_big.set_header(format!("x-q-{i}"), "1");
+    }
+    upsert_quota_headers_single_pass(&mut r_big, "20", "19", "60", Some("w"));
+    upsert_quota_headers_single_pass(&mut r_big, "20", "18", "59", None);
+
+    let sum_stub: QuotaEvalSummary = QuotaEvalSummary {
+        outcome: QuotaOutcome::Allowed,
+        plan_idx: 0,
+        cost: 1,
+        limit: 100,
+        used: 1,
+        remaining: 99,
+        reset_after_secs: 60,
+        retry_after_secs: 0,
+    };
+    let mut ctx_s: Context = Context::default();
+    ctx_s.set_attribute("other", 1u8);
+    store_quota_state_in_place(&mut ctx_s, sum_stub, "p1", None);
+    store_quota_state_in_place(&mut ctx_s, sum_stub, "p1", Some(("u1", 0)));
+    store_quota_state_in_place(&mut ctx_s, sum_stub, "p1", Some(("u1", 0)));
+    store_quota_state_in_place(&mut ctx_s, sum_stub, "p2", Some(("u2", 1)));
+    let _: Option<ArcAnySendSync> = ctx_s
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_s
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_s
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_quota_state_in_place(&mut ctx_s, sum_stub, "p3", Some(("u3", 2)));
+    assert_eq!(
+        find_meter_attrs_single_pass(ctx_s.get_attributes()),
+        Some(("u3", 2))
+    );
+
+    let mut ctx_partial_key: Context = Context::default();
+    store_quota_state_in_place(&mut ctx_partial_key, sum_stub, "p0", None);
+    let _: Option<ArcAnySendSync> = ctx_partial_key.get_mut_attributes().insert(
+        ATTR_QUOTA_RESOLVED_KEY_MAP_KEY.to_owned(),
+        Arc::new("k0".to_owned()),
+    );
+    assert_eq!(
+        find_meter_attrs_single_pass(ctx_partial_key.get_attributes()),
+        Some(("k0", 0))
+    );
+    store_quota_state_in_place(&mut ctx_partial_key, sum_stub, "p1", Some(("k1", 1)));
+    let mut ctx_partial_plan: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_partial_plan
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(0usize));
+    store_quota_state_in_place(&mut ctx_partial_plan, sum_stub, "p1", Some(("k2", 2)));
+
+    let mut ctx_big: Context = Context::default();
+    for i in 0..24usize {
+        ctx_big.set_attribute(format!("k{i}"), i);
+    }
+    assert!(find_meter_attrs_single_pass(ctx_big.get_attributes()).is_none());
+    store_quota_state_in_place(&mut ctx_big, sum_stub, "p1", None);
+    store_quota_state_in_place(&mut ctx_big, sum_stub, "p1", Some(("u1", 0)));
+    store_quota_state_in_place(&mut ctx_big, sum_stub, "p1", Some(("u1", 0)));
+    store_quota_state_in_place(&mut ctx_big, sum_stub, "p2", Some(("u2", 1)));
+    let shared_b_dec: ArcAnySendSync = ctx_big
+        .get_attributes()
+        .get(ATTR_QUOTA_DECISION_MAP_KEY)
+        .unwrap()
+        .clone();
+    let shared_b_key: ArcAnySendSync = ctx_big
+        .get_attributes()
+        .get(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
+        .unwrap()
+        .clone();
+    let shared_b_plan: ArcAnySendSync = ctx_big
+        .get_attributes()
+        .get(ATTR_QUOTA_PLAN_IDX_MAP_KEY)
+        .unwrap()
+        .clone();
+    store_quota_state_in_place(&mut ctx_big, sum_stub, "p3", Some(("u3", 2)));
+    drop(shared_b_dec);
+    drop(shared_b_key);
+    drop(shared_b_plan);
+    let _: Option<ArcAnySendSync> = ctx_big
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_big
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_big
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_quota_state_in_place(&mut ctx_big, sum_stub, "p4", Some(("u4", 3)));
+    assert_eq!(
+        find_meter_attrs_single_pass(ctx_big.get_attributes()),
+        Some(("u4", 3))
+    );
+
+    let mut csr_cfg: QuotaConfig = QuotaConfig::with_default_plan_name("p")
+        .with_plan(QuotaPlan::new("p", 60, 100))
+        .with_route(RouteCost::prefix("/alpha", 2))
+        .with_route(RouteCost::prefix("/beta", 3).with_methods(QUOTA_METHOD_POST))
+        .with_route(RouteCost::prefix("/gamma", 4))
+        .with_route(RouteCost::prefix("/delta", 5))
+        .with_route(RouteCost::prefix("/epsilon", 6))
+        .with_route(RouteCost::prefix("/zeta", 7))
+        .with_route(RouteCost::prefix("/", 11).with_methods(QUOTA_METHOD_POST))
+        .with_route(RouteCost::prefix("/", 9));
+    csr_cfg = csr_cfg.with_route(RouteCost::prefix("/eta", 8));
+    let csr_plugin: QuotaPlugin = QuotaPlugin::compile(csr_cfg).expect("compile csr");
+    let mut c_hit: Context = make_ctx(
+        Method::Get,
+        "/alpha/1",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(csr_plugin.evaluate_at_ms(&mut c_hit, 1_000).get_cost(), 2);
+    let mut c_post: Context = make_ctx(
+        Method::Post,
+        "/beta/1",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(csr_plugin.evaluate_at_ms(&mut c_post, 1_000).get_cost(), 3);
+    let mut c_beta_get: Context = make_ctx(
+        Method::Get,
+        "/beta/1",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        csr_plugin.evaluate_at_ms(&mut c_beta_get, 1_000).get_cost(),
+        9
+    );
+    let mut c_apx: Context = make_ctx(
+        Method::Post,
+        "/apx/1",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(csr_plugin.evaluate_at_ms(&mut c_apx, 1_000).get_cost(), 11);
+    let mut c_root: Context = make_ctx(
+        Method::Get,
+        "/unmatched",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(csr_plugin.evaluate_at_ms(&mut c_root, 1_000).get_cost(), 9);
+    let mut c_slash: Context = make_ctx(
+        Method::Get,
+        "/",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(csr_plugin.evaluate_at_ms(&mut c_slash, 1_000).get_cost(), 9);
+    let mut c_empty: Context = make_ctx(
+        Method::Get,
+        "",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(csr_plugin.evaluate_at_ms(&mut c_empty, 1_000).get_cost(), 1);
+
+    let all_root_csr: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("p")
+            .with_plan(QuotaPlan::new("p", 60, 100))
+            .with_route(RouteCost::prefix("/", 2).with_methods(QUOTA_METHOD_POST))
+            .with_route(RouteCost::prefix("/", 3).with_methods(QUOTA_METHOD_PUT))
+            .with_route(RouteCost::prefix("/", 4).with_methods(QUOTA_METHOD_DELETE))
+            .with_route(RouteCost::prefix("/", 5).with_methods(QUOTA_METHOD_PATCH))
+            .with_route(RouteCost::prefix("/", 6).with_methods(QUOTA_METHOD_HEAD))
+            .with_route(RouteCost::prefix("/", 7).with_methods(QUOTA_METHOD_GET)),
+    )
+    .expect("compile all root csr");
+    let mut c_all_root: Context = make_ctx(
+        Method::Get,
+        "/anything",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        all_root_csr
+            .evaluate_at_ms(&mut c_all_root, 1_000)
+            .get_cost(),
+        7
+    );
 }

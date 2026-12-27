@@ -34,6 +34,7 @@ use std::{
     fmt::{self, Write},
     hint::black_box,
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{

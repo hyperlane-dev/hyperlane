@@ -8,7 +8,7 @@ pub const DEFAULT_PRECONDITION_CONTENT_TYPE: &str = "application/json; charset=u
 pub const DEFAULT_PRECONDITION_BODY: &[u8] =
     br#"{"error":"precondition_failed","message":"entity tag precondition failed"}"#;
 
-/// Lowercase hexadecimal alphabet used by 16-byte NEON `vqtbl1q_u8` encoding.
+/// Lowercase hexadecimal alphabet used by 16-byte NEON table-lookup encoding.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const HEX_DIGITS_16: [u8; 16] = *b"0123456789abcdef";
 

@@ -629,4 +629,15 @@ fn test_circuit_breaker_wave15_mask_and_large_attr_edges() {
     assert_eq!(eng_two.match_slot("/a/1"), Some(1));
     assert_eq!(eng_two.match_slot("/api/1"), Some(0));
     assert!(eng_two.match_slot("/b").is_none());
+
+    let mut cfg_csr: CircuitBreakerConfig = CircuitBreakerConfig::default();
+    for p in ["/alpha", "/beta", "/gamma", "/delta", "/epsilon", "/zeta"] {
+        cfg_csr = cfg_csr.with_rule(BreakerRule::new(p).with_window(8_000, 8));
+    }
+    let eng_csr: CircuitBreakerEngine = CircuitBreakerEngine::new(cfg_csr);
+    assert!(eng_csr.match_slot("/alpha/1").is_some());
+    assert!(eng_csr.match_slot("/zeta/9").is_some());
+    assert!(eng_csr.match_slot("/omega/1").is_none());
+    let permit: BreakerPermit = eng_csr.before_request("/alpha/1").unwrap().unwrap();
+    eng_csr.after_response(&permit, 200);
 }

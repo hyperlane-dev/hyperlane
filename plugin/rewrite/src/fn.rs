@@ -1,6 +1,6 @@
 use super::*;
 
-/// Reports whether `bytes` contains only RFC 9110 valid HTTP header field-value bytes using 16-byte SIMD/SWAR.
+/// Reports whether `bytes` contains only RFC 9110 valid HTTP header field-value bytes using overlapping-tail 16-byte SIMD/SWAR.
 ///
 /// # Arguments
 ///
@@ -11,26 +11,33 @@ use super::*;
 /// - `bool` - `true` iff every byte is valid on an HTTP/1.1 header value wire line.
 #[inline]
 pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-            let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
-            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
-                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
-                if vmaxvq_u8(bad) != 0 {
-                    return false;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+                let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+                let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let low_ctl: uint8x16_t =
+                        vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                    let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+                    if vmaxvq_u8(bad) != 0 {
+                        return false;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(tail, vspace), vceqq_u8(tail, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(tail, vdel));
+                return vmaxvq_u8(bad) == 0;
             }
         }
-        for &byte in &bytes[idx..] {
+        for &byte in bytes {
             if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
                 return false;
             }
@@ -39,27 +46,36 @@ pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vzero: __m128i = _mm_set1_epi8(0);
-            let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
-            let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
-            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let is_low: __m128i =
-                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
-                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
-                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
-                    return false;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vzero: __m128i = _mm_set1_epi8(0);
+                let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+                let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+                let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let is_low: __m128i = _mm_andnot_si128(
+                        _mm_cmplt_epi8(chunk, vzero),
+                        _mm_cmplt_epi8(chunk, vspace),
+                    );
+                    let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                        return false;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let is_low: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(tail, vzero), _mm_cmplt_epi8(tail, vspace));
+                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(tail, vtab), is_low);
+                let is_del: __m128i = _mm_cmpeq_epi8(tail, vdel);
+                return _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) == 0;
             }
         }
-        for &byte in &bytes[idx..] {
+        for &byte in bytes {
             if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
                 return false;
             }
@@ -68,6 +84,7 @@ pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        let _: usize = len;
         let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
         for chunk in chunks {
             let word: u64 = u64::from_ne_bytes(*chunk);
@@ -91,7 +108,7 @@ pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
     }
 }
 
-/// Reports whether `value` contains forbidden HTTP header CR, LF, or NUL bytes using 16-byte SIMD/SWAR scanning.
+/// Reports whether `value` contains forbidden HTTP header CR, LF, or NUL bytes using overlapping-tail 16-byte SIMD/SWAR.
 ///
 /// # Arguments
 ///
@@ -103,28 +120,36 @@ pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
 #[inline]
 pub(crate) fn has_unsafe_header_chars(value: &str) -> bool {
     let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vnul: uint8x16_t = vdupq_n_u8(BYTE_NUL);
-            let vlf: uint8x16_t = vdupq_n_u8(BYTE_LF);
-            let vcr: uint8x16_t = vdupq_n_u8(BYTE_CR);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let bad: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, vnul), vceqq_u8(chunk, vlf)),
-                    vceqq_u8(chunk, vcr),
-                );
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vnul: uint8x16_t = vdupq_n_u8(BYTE_NUL);
+                let vlf: uint8x16_t = vdupq_n_u8(BYTE_LF);
+                let vcr: uint8x16_t = vdupq_n_u8(BYTE_CR);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let bad: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, vnul), vceqq_u8(chunk, vlf)),
+                        vceqq_u8(chunk, vcr),
+                    );
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let bad: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(tail, vnul), vceqq_u8(tail, vlf)),
+                    vceqq_u8(tail, vcr),
+                );
+                return vmaxvq_u8(bad) != 0;
             }
         }
-        for &b in &bytes[idx..] {
+        for &b in bytes {
             if b == BYTE_CR || b == BYTE_LF || b == BYTE_NUL {
                 return true;
             }
@@ -133,26 +158,33 @@ pub(crate) fn has_unsafe_header_chars(value: &str) -> bool {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        unsafe {
-            let vnul: __m128i = _mm_set1_epi8(BYTE_NUL as i8);
-            let vlf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
-            let vcr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let bad: __m128i = _mm_or_si128(
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vnul), _mm_cmpeq_epi8(chunk, vlf)),
-                    _mm_cmpeq_epi8(chunk, vcr),
-                );
-                if _mm_movemask_epi8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            unsafe {
+                let vnul: __m128i = _mm_set1_epi8(BYTE_NUL as i8);
+                let vlf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
+                let vcr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let bad: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vnul), _mm_cmpeq_epi8(chunk, vlf)),
+                        _mm_cmpeq_epi8(chunk, vcr),
+                    );
+                    if _mm_movemask_epi8(bad) != 0 {
+                        return true;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let bad: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(tail, vnul), _mm_cmpeq_epi8(tail, vlf)),
+                    _mm_cmpeq_epi8(tail, vcr),
+                );
+                return _mm_movemask_epi8(bad) != 0;
             }
         }
-        for &b in &bytes[idx..] {
+        for &b in bytes {
             if b == BYTE_CR || b == BYTE_LF || b == BYTE_NUL {
                 return true;
             }
@@ -161,6 +193,7 @@ pub(crate) fn has_unsafe_header_chars(value: &str) -> bool {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        let _: usize = len;
         let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
         for chunk in chunks {
             let word: u64 = u64::from_ne_bytes(*chunk);
@@ -348,7 +381,60 @@ pub(crate) fn match_compiled_regex(matcher: &CompiledRegexMatcher, path: &str) -
     }
 }
 
-/// Looks up a canonical lowercased request header value in `O(1)` with an empty-map fast exit.
+/// Computes a 256-bit mixed prefilter bit index for a `/`-anchored path (`len >= min_len >= 2`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes.
+/// - `usize` - Minimum length across guarded entries (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Reports whether `path` passes a 256-bit mixed prefilter mask with optional short-entry bypass.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Incoming request path bytes.
+/// - `&[u64; 4]` - 256-bit mixed prefilter mask.
+/// - `usize` - Minimum length across entries encoded in `mask`.
+/// - `bool` - Whether a short (`< 2` bytes or non-`/`-anchored) rule exists.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match a rule.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_may_match(
+    path: &[u8],
+    mask: &[u64; 4],
+    min_len: usize,
+    has_short: bool,
+) -> bool {
+    if has_short {
+        return true;
+    }
+    if path.len() < min_len {
+        return false;
+    }
+    let bit: usize = path_mix_bit(path, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Looks up a canonical lowercased request header value using linear scan on small maps to avoid SipHash.
 ///
 /// # Arguments
 ///
@@ -358,12 +444,22 @@ pub(crate) fn match_compiled_regex(matcher: &CompiledRegexMatcher, path: &str) -
 /// # Returns
 ///
 /// - `Option<&'a str>` - Last header value slice if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_back_ref<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
     if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_name.len();
+        for (k, vals) in headers.iter() {
+            if k.len() == target_len && k.as_str() == lower_name {
+                return vals.back().map(String::as_str);
+            }
+        }
         return None;
     }
     headers
@@ -447,80 +543,100 @@ pub(crate) fn find_first_dup_slash_simd(bytes: &[u8]) -> usize {
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let mut idx: usize = 0;
-        let mut prev_slash: bool = false;
-        unsafe {
-            let vslash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
-            let vzero: uint8x16_t = vdupq_n_u8(0);
-            while idx + 16 <= len {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let mut idx: usize = 0;
+            let mut prev_slash: bool = false;
+            unsafe {
+                let vslash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
+                let vzero: uint8x16_t = vdupq_n_u8(0);
+                while idx + 16 < len {
+                    if prev_slash && *ptr.add(idx) == BYTE_SLASH {
+                        return idx - 1;
+                    }
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vslash);
+                    let shifted: uint8x16_t = vextq_u8::<1>(eq, vzero);
+                    let dup: uint8x16_t = vandq_u8(eq, shifted);
+                    if vmaxvq_u8(dup) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(dup), 4)),
+                            0,
+                        );
+                        return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    }
+                    prev_slash = *ptr.add(idx + 15) == BYTE_SLASH;
+                    idx += 16;
+                }
                 if prev_slash && *ptr.add(idx) == BYTE_SLASH {
                     return idx - 1;
                 }
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let eq: uint8x16_t = vceqq_u8(chunk, vslash);
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq: uint8x16_t = vceqq_u8(tail, vslash);
                 let shifted: uint8x16_t = vextq_u8::<1>(eq, vzero);
                 let dup: uint8x16_t = vandq_u8(eq, shifted);
                 if vmaxvq_u8(dup) != 0 {
-                    let mut j: usize = 0;
-                    loop {
-                        if *ptr.add(idx + j) == BYTE_SLASH && *ptr.add(idx + j + 1) == BYTE_SLASH {
-                            return idx + j;
-                        }
-                        j += 1;
-                    }
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(dup), 4)),
+                        0,
+                    );
+                    return tail_start + ((nibbles.trailing_zeros() as usize) >> 2);
                 }
-                prev_slash = *ptr.add(idx + 15) == BYTE_SLASH;
-                idx += 16;
+                return len;
             }
         }
-        if idx < len {
-            if prev_slash && bytes[idx] == BYTE_SLASH {
-                return idx - 1;
+        let mut j: usize = 0;
+        while j + 1 < len {
+            if bytes[j] == BYTE_SLASH && bytes[j + 1] == BYTE_SLASH {
+                return j;
             }
-            let mut j: usize = idx;
-            while j + 1 < len {
-                if bytes[j] == BYTE_SLASH && bytes[j + 1] == BYTE_SLASH {
-                    return j;
-                }
-                j += 1;
-            }
+            j += 1;
         }
         len
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let mut idx: usize = 0;
-        let mut prev_slash: bool = false;
-        unsafe {
-            let vslash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
-            while idx + 16 <= len {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let mut idx: usize = 0;
+            let mut prev_slash: bool = false;
+            unsafe {
+                let vslash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
+                while idx + 16 < len {
+                    if prev_slash && *ptr.add(idx) == BYTE_SLASH {
+                        return idx - 1;
+                    }
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let eq: __m128i = _mm_cmpeq_epi8(chunk, vslash);
+                    let shifted: __m128i = _mm_srli_si128::<1>(eq);
+                    let mask: i32 = _mm_movemask_epi8(_mm_and_si128(eq, shifted));
+                    if mask != 0 {
+                        return idx + (mask.trailing_zeros() as usize);
+                    }
+                    prev_slash = *ptr.add(idx + 15) == BYTE_SLASH;
+                    idx += 16;
+                }
                 if prev_slash && *ptr.add(idx) == BYTE_SLASH {
                     return idx - 1;
                 }
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let eq: __m128i = _mm_cmpeq_epi8(chunk, vslash);
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let eq: __m128i = _mm_cmpeq_epi8(tail, vslash);
                 let shifted: __m128i = _mm_srli_si128::<1>(eq);
                 let mask: i32 = _mm_movemask_epi8(_mm_and_si128(eq, shifted));
                 if mask != 0 {
-                    return idx + (mask.trailing_zeros() as usize);
+                    return tail_start + (mask.trailing_zeros() as usize);
                 }
-                prev_slash = *ptr.add(idx + 15) == BYTE_SLASH;
-                idx += 16;
+                return len;
             }
         }
-        if idx < len {
-            if prev_slash && bytes[idx] == BYTE_SLASH {
-                return idx - 1;
+        let mut j: usize = 0;
+        while j + 1 < len {
+            if bytes[j] == BYTE_SLASH && bytes[j + 1] == BYTE_SLASH {
+                return j;
             }
-            let mut j: usize = idx;
-            while j + 1 < len {
-                if bytes[j] == BYTE_SLASH && bytes[j + 1] == BYTE_SLASH {
-                    return j;
-                }
-                j += 1;
-            }
+            j += 1;
         }
         len
     }
@@ -946,10 +1062,12 @@ pub(crate) fn store_original_path_attr(ctx: &mut Context, original: String) -> O
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= 2 && attrs.capacity() <= 16 {
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         attrs
             .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| *k == ATTR_ORIGINAL_PATH_MAP_KEY)
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_ORIGINAL_PATH_MAP_KEY
+            })
             .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
     } else {
         attrs.get_mut(ATTR_ORIGINAL_PATH_MAP_KEY)
@@ -1061,7 +1179,7 @@ pub(crate) fn has_query_to_append(
     !ctx.get_request().get_querys().is_empty()
 }
 
-/// Stashes a prepared [`PendingRedirect`] in `ctx` so `RewriteHook::handle` skips re-evaluating rules.
+/// Stashes a prepared [`PendingRedirect`] in `ctx`, reusing any existing keep-alive slot in place.
 ///
 /// # Arguments
 ///
@@ -1069,12 +1187,40 @@ pub(crate) fn has_query_to_append(
 /// - `PendingRedirect` - Prepared redirect wire or prebuilt index.
 #[inline(always)]
 pub(crate) fn stash_pending_redirect(ctx: &mut Context, pending: PendingRedirect) {
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_REWRITE_REDIRECT_MAP_KEY.to_owned(), Arc::new(pending));
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_REWRITE_REDIRECT_MAP_KEY
+            })
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_REWRITE_REDIRECT_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(holder) = any_mut.downcast_mut::<PendingRedirectSlot>()
+        {
+            holder.pending = Some(pending);
+            return;
+        }
+        *slot = Arc::new(PendingRedirectSlot {
+            pending: Some(pending),
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_REWRITE_REDIRECT_MAP_KEY.to_owned(),
+        Arc::new(PendingRedirectSlot {
+            pending: Some(pending),
+        }),
+    );
 }
 
-/// Consumes any [`PendingRedirect`] stashed by `RewriteHook::try_handle_sync`.
+/// Consumes any [`PendingRedirect`] stashed by `RewriteHook::try_handle_sync` without dropping the keep-alive slot.
 ///
 /// # Arguments
 ///
@@ -1085,19 +1231,28 @@ pub(crate) fn stash_pending_redirect(ctx: &mut Context, pending: PendingRedirect
 /// - `Option<PendingRedirect>` - Stashed redirect ready to send, if present.
 #[inline(always)]
 pub(crate) fn take_pending_redirect(ctx: &mut Context) -> Option<PendingRedirect> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    let arc: ArcAnySendSync = ctx
-        .get_mut_attributes()
-        .remove(ATTR_REWRITE_REDIRECT_MAP_KEY)?;
-    match Arc::downcast::<PendingRedirect>(arc) {
-        Ok(owned) => match Arc::try_unwrap(owned) {
-            Ok(val) => Some(val),
-            Err(shared) => Some((*shared).clone()),
-        },
-        Err(_) => None,
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_REWRITE_REDIRECT_MAP_KEY
+            })
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_REWRITE_REDIRECT_MAP_KEY)
+    };
+    let slot: &mut ArcAnySendSync = existing_slot?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(holder) = any_mut.downcast_mut::<PendingRedirectSlot>()
+    {
+        return holder.pending.take();
     }
+    slot.downcast_ref::<PendingRedirectSlot>()
+        .and_then(|holder: &PendingRedirectSlot| holder.pending.clone())
 }
 
 /// Applies an internal path rewrite moving `target` directly into the request without cloning.

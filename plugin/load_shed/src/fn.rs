@@ -31,6 +31,57 @@ pub(crate) fn next_red_roll_bp() -> u64 {
     ((u128::from(z) * u128::from(RED_BASIS_POINTS)) >> 64) as u64
 }
 
+/// Reads an unaligned little-endian `u64` from `slice[offset..offset + 8]`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source byte slice with `offset + 8 <= slice.len()`.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u64` - Unaligned 8-byte word.
+#[inline(always)]
+pub(crate) fn read_u64_unaligned_at(slice: &[u8], offset: usize) -> u64 {
+    // SAFETY: Caller guarantees `offset + 8 <= slice.len()`.
+    unsafe { slice.as_ptr().add(offset).cast::<u64>().read_unaligned() }
+}
+
+/// Checks whether `path_bytes` matches `rule` stored in `arena` at a clean `'/'` segment boundary.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Incoming request path bytes.
+/// - `&FlatRouteRule` - Compact rule descriptor.
+/// - `&[u8]` - Contiguous prefix byte arena.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path_bytes` equals the rule prefix or is nested beneath it.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn flat_rule_matches(path_bytes: &[u8], rule: &FlatRouteRule, arena: &[u8]) -> bool {
+    let plen: usize = usize::from(rule.len);
+    if plen == 1 {
+        return !path_bytes.is_empty() && path_bytes[0] == PATH_SLASH_BYTE;
+    }
+    if path_bytes.len() < plen {
+        return false;
+    }
+    if path_bytes.len() > plen && path_bytes[plen] != PATH_SLASH_BYTE {
+        return false;
+    }
+    let off: usize = rule.offset as usize;
+    if plen >= 8 {
+        if read_u64_unaligned_at(path_bytes, plen - 8) != rule.tail8 {
+            return false;
+        }
+        let head_len: usize = plen - 8;
+        return path_bytes[..head_len] == arena[off..off + head_len];
+    }
+    path_bytes[..plen] == arena[off..off + plen]
+}
+
 /// Normalizes a route prefix to start with `/` and omit trailing slashes except for `/`.
 ///
 /// # Arguments
@@ -54,37 +105,6 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
         out.push_str(without_trailing);
         out
     }
-}
-
-/// Checks whether `path` matches `normalized_prefix` at a clean `/` segment boundary.
-///
-/// # Arguments
-///
-/// - `&str` - Incoming request path.
-/// - `&str` - Prefix previously normalized with [`normalize_prefix`].
-///
-/// # Returns
-///
-/// - `bool` - `true` when `path` equals `normalized_prefix` or is nested beneath it.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
-    let pb: &[u8] = normalized_prefix.as_bytes();
-    let plen: usize = pb.len();
-    let path_bytes: &[u8] = path.as_bytes();
-    if plen == 1 {
-        return !path_bytes.is_empty() && path_bytes[0] == PATH_SLASH_BYTE;
-    }
-    if path_bytes.len() < plen {
-        return false;
-    }
-    if path_bytes.len() > plen && path_bytes[plen] != PATH_SLASH_BYTE {
-        return false;
-    }
-    if path_bytes[plen - 1] != pb[plen - 1] {
-        return false;
-    }
-    &path_bytes[..plen] == pb
 }
 
 /// Prebuilds the canonical HTTP/1.1 `503 Service Unavailable` + `Retry-After` full and `HEAD` wire bytes.
@@ -255,6 +275,75 @@ pub(crate) fn path_mix_may_match(
     }
     let bit: usize = path_mix_bit(bytes, min_len);
     (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Updates both `X-Load-Priority` and `X-Load-Shed-State` headers in a single pass on small response maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Canonical lowercase priority label.
+/// - `&str` - Active CoDel state label (`"normal"` or `"dropping"`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_load_shed_headers_fast(
+    response: &mut Response,
+    priority_label: &str,
+    state_label: &str,
+) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        response.set_headers_batch(&[
+            (HEADER_X_LOAD_PRIORITY, priority_label),
+            (HEADER_X_LOAD_SHED_STATE, state_label),
+        ]);
+        return;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut set_prio: bool = false;
+        let mut set_state: bool = false;
+        for (k, vals) in headers.iter_mut() {
+            let target: Option<&str> = if k.as_str() == HEADER_X_LOAD_PRIORITY {
+                set_prio = true;
+                Some(priority_label)
+            } else if k.as_str() == HEADER_X_LOAD_SHED_STATE {
+                set_state = true;
+                Some(state_label)
+            } else {
+                None
+            };
+            if let Some(val) = target {
+                if let Some(slot) = vals.front_mut() {
+                    if slot.as_str() != val {
+                        slot.clear();
+                        slot.push_str(val);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(val.to_owned());
+                }
+                if set_prio && set_state {
+                    return;
+                }
+            }
+        }
+        if !set_prio && !set_state {
+            response.set_headers_batch(&[
+                (HEADER_X_LOAD_PRIORITY, priority_label),
+                (HEADER_X_LOAD_SHED_STATE, state_label),
+            ]);
+            return;
+        }
+        if !set_prio {
+            response.set_header(HEADER_X_LOAD_PRIORITY, priority_label);
+        }
+        if !set_state {
+            response.set_header(HEADER_X_LOAD_SHED_STATE, state_label);
+        }
+        return;
+    }
+    upsert_response_header_fast(response, HEADER_X_LOAD_PRIORITY, priority_label);
+    upsert_response_header_fast(response, HEADER_X_LOAD_SHED_STATE, state_label);
 }
 
 /// Updates an existing response header in place on small response maps, avoiding SipHash and reallocation.

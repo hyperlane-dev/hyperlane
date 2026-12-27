@@ -16,6 +16,9 @@ pub(crate) const SWAR_SLASH_MASK: u64 = 0x2f2f_2f2f_2f2f_2f2f;
 /// Maximum prefix rule count evaluated linearly before promoting to `O(1)` first-segment indexing.
 pub(crate) const PREFIX_INDEX_THRESHOLD: usize = 4;
 
+/// Maximum header or attribute map capacity scanned linearly to avoid SipHash overhead.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Scheme string denoting HTTPS traffic.
 pub(crate) const SCHEME_HTTPS: &str = "https";
 

@@ -61,12 +61,12 @@ pub(crate) enum V4CidrIndex {
         /// Inclusive interval upper bound.
         hi: u32,
     },
-    /// Up to [`CIDR_INLINE_LIMIT`] sorted disjoint intervals stored inline without heap indirection.
+    /// Up to [`CIDR_V4_INLINE_LIMIT`] disjoint intervals stored in SIMD-aligned SoA arrays without heap indirection.
     Inline {
-        /// Number of valid intervals in `items`.
-        len: u8,
-        /// Inline sorted disjoint `(start, end)` intervals.
-        items: [(u32, u32); CIDR_INLINE_LIMIT],
+        /// Inclusive lower bounds (unused lanes padded with `u32::MAX`).
+        los: [u32; CIDR_V4_INLINE_LIMIT],
+        /// Inclusive upper bounds (unused lanes padded with `0`).
+        his: [u32; CIDR_V4_INLINE_LIMIT],
     },
     /// Large table indexed by 256-bit `/8` full-block bitmap and CSR `/8` radix buckets.
     Radix(Box<V4CidrCsr>),

@@ -127,6 +127,12 @@ pub(crate) struct CompiledRegexRule {
     pub(crate) preserve_query: bool,
 }
 
+/// Keep-alive reusable attribute slot staging a prepared redirect across `try_handle_sync -> handle`.
+pub(crate) struct PendingRedirectSlot {
+    /// Prepared redirect waiting to be flushed by [`RewriteHook::handle`], or `None`.
+    pub(crate) pending: Option<PendingRedirect>,
+}
+
 /// Precompiled zero-allocation-fast-path URL rewrite & redirect engine backing [`RewritePlugin`].
 #[derive(Clone, Debug)]
 pub struct CompiledRewrite {
@@ -142,12 +148,24 @@ pub struct CompiledRewrite {
     pub(crate) exact_min_len: usize,
     /// Maximum exact-rule path length for fast out-of-range rejection.
     pub(crate) exact_max_len: usize,
+    /// 256-bit 2-byte mixed prefilter mask over non-root exact rules.
+    pub(crate) exact_mix_mask: [u64; 4],
+    /// Minimum non-root exact-rule length for `exact_mix_mask`.
+    pub(crate) exact_non_root_min_len: usize,
+    /// Whether an exact rule has length `< 2` (such as `"/"`).
+    pub(crate) has_short_exact: bool,
     /// `O(1)` zero-allocation exact-path lookup table.
     pub(crate) exact_map: FxHashMap<String, CompiledExactTarget>,
     /// Prebuilt static HTTP/1.1 redirect wire buffers for exact redirect rules.
     pub(crate) prebuilt_exact_wires: Box<[Vec<u8>]>,
     /// Minimum prefix-rule length for fast short-path rejection.
     pub(crate) prefix_min_len: usize,
+    /// 256-bit 2-byte mixed prefilter mask over non-root prefix rules.
+    pub(crate) prefix_mix_mask: [u64; 4],
+    /// Minimum non-root prefix length for `prefix_mix_mask`.
+    pub(crate) prefix_non_root_min_len: usize,
+    /// Whether any prefix rule is `"/"` or lacks a leading `'/'`.
+    pub(crate) has_short_prefix: bool,
     /// Longest-first segment-bounded prefix rewrite rules (scanned linearly when `<= PREFIX_INDEX_THRESHOLD`).
     pub(crate) prefix_rules: Vec<CompiledPrefixRule>,
     /// Optional `O(1)` first-segment prefix index built when `prefix_rules.len() > PREFIX_INDEX_THRESHOLD`.
@@ -156,6 +174,12 @@ pub struct CompiledRewrite {
     pub(crate) prefix_fallback_rules: Vec<CompiledPrefixRule>,
     /// Precompiled regex rewrite rules (with regex-free fast matchers when applicable).
     pub(crate) regex_rules: Vec<CompiledRegexRule>,
+    /// `true` when every regex rule has a non-empty `/`-anchored literal prefix eligible for 256-bit gating.
+    pub(crate) regex_all_prefixed: bool,
+    /// 256-bit 2-byte mixed prefilter mask across all regex literal prefixes when `regex_all_prefixed`.
+    pub(crate) regex_prefix_mask: [u64; 4],
+    /// Minimum literal prefix length across regex rules when `regex_all_prefixed`.
+    pub(crate) regex_min_len: usize,
     /// Optional combined `RegexSet` prefilter when `>= 2` general regex rules exist.
     pub(crate) general_regex_set: Option<RegexSet>,
 }

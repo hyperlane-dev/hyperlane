@@ -20,12 +20,25 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 
 pub(crate) use {r#fn::*, r#static::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    uint8x16_t, uint32x4_t, vandq_u32, vceqq_u8, vcgeq_u32, vcleq_u32, vdupq_n_u8, vdupq_n_u32,
+    vget_lane_u64, vld1q_u8, vld1q_u32, vmaxvq_u8, vmaxvq_u32, vorrq_u32, vreinterpret_u64_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16,
+};
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi32, _mm_loadu_si128,
+    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_set1_epi32, _mm_xor_si128,
+};
+
 use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    str::{FromStr, from_utf8},
+    str::{FromStr, from_utf8, from_utf8_unchecked},
     sync::{Arc, OnceLock},
 };
 

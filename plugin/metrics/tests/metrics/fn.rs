@@ -228,19 +228,9 @@ fn test_metrics_types_registry_large_histograms_and_poison_fallbacks() {
     assert_eq!(small_hist.count(), 106u64);
     assert!(small_hist.sum() > 7.0);
     let mut small_out: String = String::new();
-    let small_prefixes: [String; 3] = [
-        "h_bucket{le=\"0.1\"} ".to_owned(),
-        "h_bucket{le=\"0.5\"} ".to_owned(),
-        "h_bucket{le=\"1\"} ".to_owned(),
-    ];
-    small_hist.write_prometheus_preformatted(
-        "# TYPE h histogram\n",
-        &small_prefixes,
-        "h_bucket{le=\"+Inf\"} ",
-        "h_sum ",
-        "h_count ",
-        &mut small_out,
-    );
+    let small_tpl: &str = "# TYPE h histogram\nh_bucket{le=\"0.1\"} h_bucket{le=\"0.5\"} h_bucket{le=\"1\"} h_bucket{le=\"+Inf\"} h_sum h_count ";
+    let small_off: [usize; 7] = [0, 38, 57, 74, 94, 100, 108];
+    small_hist.write_prometheus_template(small_tpl, &small_off, 256, &mut small_out);
     assert!(small_out.contains("h_bucket{le=\"0.1\"} 105\n"));
     assert!(small_out.contains("h_bucket{le=\"0.5\"} 105\n"));
     assert!(small_out.contains("h_bucket{le=\"+Inf\"} 106\n"));
@@ -603,4 +593,25 @@ async fn test_metrics_plugin_and_hooks_lifecycle() {
     assert!(sum_out.contains("2\n"));
     assert!(sum_out.contains("1.23\n"));
     assert!(sum_out.contains("0.000000005\n"));
+
+    let mut req_big: Request = Request::default();
+    for i in 0..24usize {
+        req_big
+            .get_mut_headers()
+            .insert(format!("x-m-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert_eq!(request_header_back(&req_big, "x-m-5"), Some("v"));
+    assert_eq!(request_header_back(&req_big, "x-missing"), None);
+
+    let reg_w19: MetricsRegistry = MetricsRegistry::new("w19");
+    reg_w19.record_request_finish(200, 10, 0.001);
+    let empty_h: Arc<Histogram> = reg_w19.register_histogram("empty_h", "empty", &[]);
+    empty_h.observe(0.5);
+    let big_bounds: Vec<f64> = (1..=36usize).map(|i: usize| i as f64).collect();
+    let big_h: Arc<Histogram> = reg_w19.register_histogram("big_h", "big", &big_bounds);
+    big_h.observe(3.5);
+    let rendered_w19: String = reg_w19.render_prometheus();
+    assert!(rendered_w19.contains("w19_http_requests_in_flight -1\n"));
+    assert!(rendered_w19.contains("empty_h_count 1\n"));
+    assert!(rendered_w19.contains("big_h_count 1\n"));
 }

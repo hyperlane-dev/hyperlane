@@ -180,3 +180,23 @@ pub(crate) const FAST_DIV1000_MAX: u64 = (u32::MAX as u64) - 999;
 
 /// Two-digit ASCII decimal lookup table for branch-light `u64` serialization.
 pub(crate) const QUOTA_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Preformatted `"0"`..=`"99"` decimal strings avoiding division on common quota reset and remaining values.
+pub(crate) const QUOTA_DEC_0_99: [&str; 100] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99",
+];
+
+/// Maximum shard key count stored in a contiguous small vector before promoting to `HashMapXxHash3_64`.
+pub(crate) const QUOTA_SHARD_SMALL_LIMIT: usize = 8;
+
+/// Maximum prefix route-cost rule count scanned linearly before enabling 256-bucket CSR indexing.
+pub(crate) const QUOTA_PREFIX_CSR_THRESHOLD: usize = 4;
+
+/// Number of CSR bucket boundary offsets (`256 + 1`).
+pub(crate) const QUOTA_PREFIX_CSR_OFFSETS_LEN: usize = 257;

@@ -946,4 +946,94 @@ fn test_ip_filter_wave10_slot_reuse_and_large_attrs() {
         peel_xff_right_to_left(&xff_ws, &trusted, 4),
         Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
     );
+
+    assert_eq!(
+        find_byte_simd(b"0123456789abcdef0123456789abcdef,tail", b','),
+        Some(32)
+    );
+    assert_eq!(
+        find_byte_simd(b"0123456789abcdef0123456789abcdef", b','),
+        None
+    );
+    assert_eq!(find_byte_simd(b"short,x", b','), Some(5));
+    assert_eq!(find_byte_simd(b"short", b','), None);
+    assert_eq!(
+        rfind_byte_simd(b"head,0123456789abcdef0123456789abcdef", b','),
+        Some(4)
+    );
+    assert_eq!(
+        rfind_byte_simd(b"0123456789abcdef0123456789abcdef", b','),
+        None
+    );
+    assert_eq!(rfind_byte_simd(b"a,b,c", b','), Some(3));
+    assert_eq!(rfind_byte_simd(b"abc", b','), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"1.2.3.4:999999"), None);
+
+    assert!(
+        IpFilterConfig::default()
+            .with_allowlist(["bad-cidr"])
+            .is_err()
+    );
+    assert!(
+        IpFilterConfig::default()
+            .with_denylist(["bad-cidr"])
+            .is_err()
+    );
+    assert!(
+        IpFilterConfig::default()
+            .with_trusted_proxies(["bad-cidr"])
+            .is_err()
+    );
+
+    let mut many_exempts: Vec<String> = vec![
+        "/".to_owned(),
+        "x".to_owned(),
+        "/longer".to_owned(),
+        "/a".to_owned(),
+    ];
+    for i in 0..10usize {
+        many_exempts.push(format!("/ex/{i}"));
+    }
+    let cfg_ex: IpFilterConfig = IpFilterConfig::default()
+        .with_exempt_paths(many_exempts)
+        .with_exempt_prefixes(["/p", "/pub"]);
+    let compiled_ex: CompiledIpFilter = CompiledIpFilter::compile(cfg_ex);
+    assert!(compiled_ex.is_path_exempt("/"));
+    assert!(!compiled_ex.is_path_exempt("x"));
+    assert!(compiled_ex.is_path_exempt("/a"));
+    assert!(compiled_ex.is_path_exempt("/ex/4"));
+    assert!(!compiled_ex.is_path_exempt("/ex/x"));
+    assert!(!compiled_ex.is_path_exempt("/ex/99"));
+    assert!(compiled_ex.is_path_exempt("/p/1"));
+    assert!(!compiled_ex.is_path_exempt("/z/1"));
+
+    let compiled_small_ex: CompiledIpFilter = CompiledIpFilter::compile(
+        IpFilterConfig::default().with_exempt_paths(["/ex/0", "/ex/long"]),
+    );
+    assert!(compiled_small_ex.is_path_exempt("/ex/0"));
+    assert!(!compiled_small_ex.is_path_exempt("/ex/x"));
+
+    let compiled_root_pfx: CompiledIpFilter =
+        CompiledIpFilter::compile(IpFilterConfig::default().with_exempt_prefixes(["/"]));
+    assert!(compiled_root_pfx.is_path_exempt("/anything"));
+
+    let mut ctx_rej: Context = Context::default();
+    assert!(!CompiledIpFilter::take_rejected(&mut ctx_rej));
+    CompiledIpFilter::mark_rejected(&mut ctx_rej);
+    let cloned_rej: ArcAnySendSync = ctx_rej
+        .get_attributes()
+        .get(ATTR_IP_FILTER_REJECT_MAP_KEY)
+        .unwrap()
+        .clone();
+    assert!(!CompiledIpFilter::take_rejected(&mut ctx_rej));
+    CompiledIpFilter::mark_rejected(&mut ctx_rej);
+    drop(cloned_rej);
+    assert!(CompiledIpFilter::take_rejected(&mut ctx_rej));
+    assert!(!CompiledIpFilter::take_rejected(&mut ctx_rej));
+    let _: Option<ArcAnySendSync> = ctx_rej
+        .get_mut_attributes()
+        .insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), Arc::new(9u32));
+    assert!(!CompiledIpFilter::take_rejected(&mut ctx_rej));
+    CompiledIpFilter::mark_rejected(&mut ctx_rej);
+    assert!(CompiledIpFilter::take_rejected(&mut ctx_rej));
 }

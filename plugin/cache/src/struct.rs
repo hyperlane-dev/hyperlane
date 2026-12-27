@@ -108,6 +108,14 @@ pub(crate) struct StashedCacheHit {
     pub(crate) is_head: bool,
 }
 
+/// Keep-alive reusable attribute slot holding the active HTTP cache key across request and response hooks.
+pub(crate) struct CacheKeySlot {
+    /// `true` while a cacheable request miss is awaiting response-hook storage.
+    pub(crate) active: bool,
+    /// Reusable heap string buffer preserving capacity across keep-alive requests.
+    pub(crate) key: String,
+}
+
 /// Cache-line-aligned mutable cache metrics isolated from read-only shard pointers and configuration.
 #[repr(align(128))]
 pub(crate) struct CacheCounters {
@@ -117,13 +125,23 @@ pub(crate) struct CacheCounters {
     pub(crate) total_bytes: AtomicUsize,
     /// Lower bound on the earliest `expires_at_ms` across all live entries (`u64::MAX` when empty).
     pub(crate) min_expires_at_ms: AtomicU64,
+    /// 64-bit bitmap marking shards that currently hold at least one entry.
+    pub(crate) non_empty_shards: AtomicU64,
+}
+
+/// Hybrid small-slice / hash-map shard table eliminating hashbrown bucket overhead on sparse shards.
+pub(crate) struct ShardTable {
+    /// Contiguous `(hash, key, entry)` list used while `len <= SHARD_SMALL_VEC_LIMIT` (empty once promoted).
+    pub(crate) small: Vec<(u64, String, Arc<CacheEntry>)>,
+    /// Promoted boxed `XxHash3_64` hash map used when a shard holds more than [`SHARD_SMALL_VEC_LIMIT`] keys.
+    pub(crate) large: Option<Box<HashMapXxHash3_64<String, Arc<CacheEntry>>>>,
 }
 
 /// Cache-line padded shard container preventing false sharing between adjacent shard locks.
 #[repr(align(128))]
 pub(crate) struct CacheShard {
-    /// Read-write guarded per-shard map of cached entries.
-    pub(crate) map: RwLock<HashMapXxHash3_64<String, Arc<CacheEntry>>>,
+    /// Read-write guarded per-shard table of cached entries.
+    pub(crate) map: RwLock<ShardTable>,
 }
 
 /// Shared interior state of [`ShardedMemoryCache`].

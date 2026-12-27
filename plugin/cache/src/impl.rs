@@ -115,6 +115,228 @@ impl Default for ShardedMemoryCache {
 }
 
 /// Inherent implementation of [`ShardedMemoryCache`].
+/// Inherent hybrid small-slice / hash-map operations for [`ShardTable`].
+impl ShardTable {
+    /// Creates an empty [`ShardTable`] without allocating a hash table.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty shard table.
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            small: Vec::new(),
+            large: None,
+        }
+    }
+
+    /// Reports whether this shard holds zero entries.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when empty.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { small, large } = self;
+        match large {
+            Some(map) => map.is_empty(),
+            None => small.is_empty(),
+        }
+    }
+
+    /// Looks up `key` in this shard using precomputed `key_hash`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cache key to locate.
+    /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Arc<CacheEntry>>` - Matching cache entry reference, if present.
+    #[inline(always)]
+    pub(crate) fn get(&self, key: &str, key_hash: u64) -> Option<&Arc<CacheEntry>> {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            return map.get(key);
+        }
+        let kb: &[u8] = key.as_bytes();
+        for (h, k, v) in small.iter() {
+            if *h == key_hash && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Looks up a mutable entry slot for `key` in this shard using precomputed `key_hash`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cache key to locate.
+    /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&mut Arc<CacheEntry>>` - Mutable cache entry reference, if present.
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, key: &str, key_hash: u64) -> Option<&mut Arc<CacheEntry>> {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            return map.get_mut(key);
+        }
+        let kb: &[u8] = key.as_bytes();
+        for (h, k, v) in small.iter_mut() {
+            if *h == key_hash && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Inserts a new `(key_hash, key, entry)` tuple, promoting to `HashMapXxHash3_64` once exceeding [`SHARD_SMALL_VEC_LIMIT`].
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit key hash.
+    /// - `String` - Cache key.
+    /// - `Arc<CacheEntry>` - Cache entry to store.
+    #[inline]
+    pub(crate) fn insert_new(&mut self, key_hash: u64, key: String, entry: Arc<CacheEntry>) {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            let _: Option<Arc<CacheEntry>> = map.insert(key, entry);
+            return;
+        }
+        if small.len() < SHARD_SMALL_VEC_LIMIT {
+            small.push((key_hash, key, entry));
+            return;
+        }
+        let mut map: HashMapXxHash3_64<String, Arc<CacheEntry>> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        map.reserve(small.len() + 1);
+        for (_, k, v) in small.drain(..) {
+            let _: Option<Arc<CacheEntry>> = map.insert(k, v);
+        }
+        let _: Option<Arc<CacheEntry>> = map.insert(key, entry);
+        *large = Some(Box::new(map));
+    }
+
+    /// Removes `key` from this shard if present using precomputed `key_hash`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cache key to remove.
+    /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<CacheEntry>>` - Removed entry, if present.
+    #[inline]
+    pub(crate) fn remove(&mut self, key: &str, key_hash: u64) -> Option<Arc<CacheEntry>> {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            return map.remove(key);
+        }
+        let kb: &[u8] = key.as_bytes();
+        let mut idx: usize = 0;
+        while idx < small.len() {
+            if small[idx].0 == key_hash && small[idx].1.as_bytes() == kb {
+                return Some(small.swap_remove(idx).2);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Evicts one entry with the earliest `expires_at_ms` from this non-empty shard and returns its footprint.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Footprint in bytes of the evicted entry.
+    pub(crate) fn evict_oldest(&mut self) -> usize {
+        let Self { small, large } = self;
+        if let Some(map) = large {
+            let mut min_exp: u64 = u64::MAX;
+            for cur in map.values() {
+                if cur.expires_at_ms < min_exp {
+                    min_exp = cur.expires_at_ms;
+                }
+            }
+            let mut evicted_bytes: usize = 0;
+            let mut did_evict: bool = false;
+            map.retain(|_: &String, cur: &mut Arc<CacheEntry>| {
+                if !did_evict && cur.expires_at_ms == min_exp {
+                    evicted_bytes = cur.footprint_bytes;
+                    did_evict = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            return evicted_bytes;
+        }
+        let mut min_idx: usize = 0;
+        let mut min_exp: u64 = small[0].2.expires_at_ms;
+        let mut i: usize = 1;
+        while i < small.len() {
+            let exp: u64 = small[i].2.expires_at_ms;
+            if exp < min_exp {
+                min_exp = exp;
+                min_idx = i;
+            }
+            i += 1;
+        }
+        small.swap_remove(min_idx).2.footprint_bytes
+    }
+
+    /// Purges all entries expired at `now_ms`, returning `(evicted_count, freed_bytes, min_live_expiry)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current Unix millisecond timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u64)` - `(evicted_count, freed_bytes, next_min_expires_at_ms)`.
+    pub(crate) fn purge_expired(&mut self, now_ms: u64) -> (usize, usize, u64) {
+        let Self { small, large } = self;
+        let mut evicted: usize = 0;
+        let mut freed_bytes: usize = 0;
+        let mut next_min: u64 = u64::MAX;
+        if let Some(map) = large {
+            map.retain(|_: &String, entry: &mut Arc<CacheEntry>| {
+                if now_ms >= entry.expires_at_ms {
+                    evicted += 1;
+                    freed_bytes += entry.footprint_bytes;
+                    false
+                } else {
+                    if entry.expires_at_ms < next_min {
+                        next_min = entry.expires_at_ms;
+                    }
+                    true
+                }
+            });
+            return (evicted, freed_bytes, next_min);
+        }
+        let mut idx: usize = 0;
+        while idx < small.len() {
+            if now_ms >= small[idx].2.expires_at_ms {
+                let removed: (u64, String, Arc<CacheEntry>) = small.swap_remove(idx);
+                evicted += 1;
+                freed_bytes += removed.2.footprint_bytes;
+            } else {
+                let exp: u64 = small[idx].2.expires_at_ms;
+                if exp < next_min {
+                    next_min = exp;
+                }
+                idx += 1;
+            }
+        }
+        (evicted, freed_bytes, next_min)
+    }
+}
+
 impl ShardedMemoryCache {
     /// Creates a 64-way sharded bounded [`ShardedMemoryCache`] governed by `config`.
     ///
@@ -128,7 +350,7 @@ impl ShardedMemoryCache {
     pub fn new(config: CacheConfig) -> Self {
         let shards: Box<[CacheShard; CACHE_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| CacheShard {
-                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                map: RwLock::new(ShardTable::new()),
             }));
         let inflight: InFlightShardArray = Box::new(from_fn(|_: usize| {
             Mutex::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64())
@@ -142,6 +364,7 @@ impl ShardedMemoryCache {
                     entry_count: AtomicUsize::new(0),
                     total_bytes: AtomicUsize::new(0),
                     min_expires_at_ms: AtomicU64::new(u64::MAX),
+                    non_empty_shards: AtomicU64::new(0),
                 },
             }),
         }
@@ -185,22 +408,30 @@ impl ShardedMemoryCache {
     ///
     /// - `&CacheShard` - Target shard.
     /// - `&CacheCounters` - Shared cache counters.
+    /// - `usize` - Target shard index (`0..CACHE_SHARD_COUNT`).
     /// - `&str` - Expired cache key.
     /// - `u64` - Observed Unix millisecond timestamp.
     #[inline]
     pub(crate) fn evict_expired_in_shard(
         shard: &CacheShard,
         counters: &CacheCounters,
+        shard_idx: usize,
         key: &str,
         now_ms: u64,
     ) {
+        let key_hash: u64 = cache_shard_hash(key).1;
         if let Ok(mut guard) = shard.map.write()
             && let Some(footprint) = guard
-                .get(key)
+                .get(key, key_hash)
                 .filter(|cur: &&Arc<CacheEntry>| now_ms >= cur.expires_at_ms)
                 .map(|cur: &Arc<CacheEntry>| cur.footprint_bytes)
         {
-            let _: Option<Arc<CacheEntry>> = guard.remove(key);
+            let _: Option<Arc<CacheEntry>> = guard.remove(key, key_hash);
+            if guard.is_empty() {
+                counters
+                    .non_empty_shards
+                    .fetch_and(!(1u64 << shard_idx), Ordering::Relaxed);
+            }
             counters.entry_count.fetch_sub(1, Ordering::Relaxed);
             counters.total_bytes.fetch_sub(footprint, Ordering::Relaxed);
         }
@@ -220,20 +451,17 @@ impl ShardedMemoryCache {
     #[inline]
     pub(crate) fn get_entry_sync(&self, key: &str) -> Option<(Arc<CacheEntry>, u64)> {
         let Self { inner } = self;
-        if inner.counters.entry_count.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let idx: usize = cache_shard_index(key);
+        let (idx, key_hash): (usize, u64) = cache_shard_hash(key);
+        let shard: &CacheShard = &inner.shards[idx];
         let entry: Arc<CacheEntry> = {
-            let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
-                inner.shards[idx].map.read().ok()?;
-            Arc::clone(shard_map_get(&guard, key)?)
+            let guard: RwLockReadGuard<'_, ShardTable> = shard.map.read().ok()?;
+            Arc::clone(guard.get(key, key_hash)?)
         };
         let now_ms: u64 = cache_now_ms();
         if now_ms < entry.expires_at_ms {
             return Some((entry, now_ms));
         }
-        Self::evict_expired_in_shard(&inner.shards[idx], &inner.counters, key, now_ms);
+        Self::evict_expired_in_shard(shard, &inner.counters, idx, key, now_ms);
         None
     }
 
@@ -249,22 +477,30 @@ impl ShardedMemoryCache {
     #[inline]
     pub fn get_sync(&self, key: &str) -> Option<CachedValue> {
         let Self { inner } = self;
-        if inner.counters.entry_count.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let idx: usize = cache_shard_index(key);
+        let (idx, key_hash): (usize, u64) = cache_shard_hash(key);
+        let shard: &CacheShard = &inner.shards[idx];
         let expired_now_ms: u64 = {
-            let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
-                inner.shards[idx].map.read().ok()?;
-            let entry: &Arc<CacheEntry> = shard_map_get(&guard, key)?;
+            let guard: RwLockReadGuard<'_, ShardTable> = shard.map.read().ok()?;
+            let entry: &Arc<CacheEntry> = guard.get(key, key_hash)?;
             let now_ms: u64 = cache_now_ms();
             if now_ms < entry.expires_at_ms {
                 return Some(entry.value.clone());
             }
             now_ms
         };
-        Self::evict_expired_in_shard(&inner.shards[idx], &inner.counters, key, expired_now_ms);
+        Self::evict_expired_in_shard(shard, &inner.counters, idx, key, expired_now_ms);
         None
+    }
+
+    /// Synchronous insert from a borrowed key avoiding `String` allocation when updating an existing entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Borrowed cache key.
+    /// - `CachedValue` - Value to store.
+    /// - `u64` - TTL in milliseconds.
+    pub(crate) fn put_sync_ref(&self, key: &str, value: CachedValue, ttl_ms: u64) {
+        self.put_sync_cow(Cow::Borrowed(key), value, ttl_ms);
     }
 
     /// Synchronous insert enforcing entry-count and byte-budget caps via expired & oldest eviction.
@@ -275,13 +511,25 @@ impl ShardedMemoryCache {
     /// - `CachedValue` - Value to store.
     /// - `u64` - TTL in milliseconds.
     pub fn put_sync(&self, key: String, value: CachedValue, ttl_ms: u64) {
+        self.put_sync_cow(Cow::Owned(key), value, ttl_ms);
+    }
+
+    /// Internal shared synchronous insert accepting borrowed or owned keys.
+    ///
+    /// # Arguments
+    ///
+    /// - `Cow<'_, str>` - Cache key.
+    /// - `CachedValue` - Value to store.
+    /// - `u64` - TTL in milliseconds.
+    fn put_sync_cow(&self, key: Cow<'_, str>, value: CachedValue, ttl_ms: u64) {
         if ttl_ms == 0 {
             return;
         }
         let Self { inner } = self;
         let max_bytes: usize = inner.config.get_max_bytes();
         let max_entries: usize = inner.config.get_max_entries();
-        let footprint: usize = estimate_entry_bytes(&key, &value);
+        let key_str: &str = key.as_ref();
+        let footprint: usize = estimate_entry_bytes(key_str, &value);
         if footprint > max_bytes {
             return;
         }
@@ -293,13 +541,13 @@ impl ShardedMemoryCache {
         {
             let _: usize = self.purge_expired();
         }
-        let idx: usize = cache_shard_index(&key);
-        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
-            match inner.shards[idx].map.write() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
-        if let Some(existing) = map.get_mut(&key) {
+        let (idx, key_hash): (usize, u64) = cache_shard_hash(key_str);
+        let shard: &CacheShard = &inner.shards[idx];
+        let mut map: RwLockWriteGuard<'_, ShardTable> = match shard.map.write() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if let Some(existing) = map.get_mut(key_str, key_hash) {
             let prev_footprint: usize = existing.footprint_bytes;
             let total_now: usize = inner.counters.total_bytes.load(Ordering::Relaxed);
             let projected_bytes: usize = total_now
@@ -336,7 +584,13 @@ impl ShardedMemoryCache {
                     .fetch_min(expires_at_ms, Ordering::Relaxed);
                 return;
             }
-            let _: Option<Arc<CacheEntry>> = map.remove(&key);
+            let _: Option<Arc<CacheEntry>> = map.remove(key_str, key_hash);
+            if map.is_empty() {
+                inner
+                    .counters
+                    .non_empty_shards
+                    .fetch_and(!(1u64 << idx), Ordering::Relaxed);
+            }
             inner.counters.entry_count.fetch_sub(1, Ordering::Relaxed);
             inner
                 .counters
@@ -347,23 +601,13 @@ impl ShardedMemoryCache {
             || inner.counters.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes)
             && !map.is_empty()
         {
-            let mut min_exp: u64 = u64::MAX;
-            for cur in map.values() {
-                if cur.expires_at_ms < min_exp {
-                    min_exp = cur.expires_at_ms;
-                }
+            let evicted_bytes: usize = map.evict_oldest();
+            if map.is_empty() {
+                inner
+                    .counters
+                    .non_empty_shards
+                    .fetch_and(!(1u64 << idx), Ordering::Relaxed);
             }
-            let mut evicted_bytes: usize = 0;
-            let mut did_evict: bool = false;
-            map.retain(|_: &String, cur: &mut Arc<CacheEntry>| {
-                if !did_evict && cur.expires_at_ms == min_exp {
-                    evicted_bytes = cur.footprint_bytes;
-                    did_evict = true;
-                    false
-                } else {
-                    true
-                }
-            });
             inner.counters.entry_count.fetch_sub(1, Ordering::Relaxed);
             inner
                 .counters
@@ -381,7 +625,14 @@ impl ShardedMemoryCache {
             footprint_bytes: footprint,
             wire_cache: OnceLock::new(),
         });
-        map.insert(key, entry);
+        let was_empty: bool = map.is_empty();
+        map.insert_new(key_hash, key.into_owned(), entry);
+        if was_empty {
+            inner
+                .counters
+                .non_empty_shards
+                .fetch_or(1u64 << idx, Ordering::Relaxed);
+        }
         inner.counters.entry_count.fetch_add(1, Ordering::Relaxed);
         inner
             .counters
@@ -536,16 +787,21 @@ impl CacheStore for ShardedMemoryCache {
     /// - `CacheFuture<'a, bool>` - `true` if removed.
     fn remove<'a>(&'a self, key: &'a str) -> CacheFuture<'a, bool> {
         let Self { inner } = self;
-        let idx: usize = cache_shard_index(key);
+        let (idx, key_hash): (usize, u64) = cache_shard_hash(key);
         let removed: bool = inner.shards[idx]
             .map
             .write()
             .ok()
-            .and_then(
-                |mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>>| {
-                    map.remove(key)
-                },
-            )
+            .and_then(|mut map: RwLockWriteGuard<'_, ShardTable>| {
+                let removed_entry: Option<Arc<CacheEntry>> = map.remove(key, key_hash);
+                if removed_entry.is_some() && map.is_empty() {
+                    inner
+                        .counters
+                        .non_empty_shards
+                        .fetch_and(!(1u64 << idx), Ordering::Relaxed);
+                }
+                removed_entry
+            })
             .map(|entry: Arc<CacheEntry>| {
                 inner.counters.entry_count.fetch_sub(1, Ordering::Relaxed);
                 inner
@@ -558,14 +814,15 @@ impl CacheStore for ShardedMemoryCache {
         Box::pin(async move { removed })
     }
 
-    /// Evicts expired entries across all 64 shards.
+    /// Evicts expired entries across all active shards using the 64-bit non-empty bitmap.
     ///
     /// # Returns
     ///
     /// - `usize` - Number of expired entries removed.
     fn purge_expired(&self) -> usize {
         let Self { inner } = self;
-        if inner.counters.entry_count.load(Ordering::Relaxed) == 0 {
+        let mut active_mask: u64 = inner.counters.non_empty_shards.load(Ordering::Relaxed);
+        if active_mask == 0 {
             return 0;
         }
         let now_ms: u64 = cache_now_ms();
@@ -576,23 +833,23 @@ impl CacheStore for ShardedMemoryCache {
         let mut next_min: u64 = u64::MAX;
         let mut evicted: usize = 0;
         let mut freed_bytes: usize = 0;
-        for shard in inner.shards.iter() {
-            if let Ok(mut map) = shard.map.write() {
-                if map.is_empty() {
-                    continue;
+        while active_mask != 0 {
+            let shard_idx: usize = active_mask.trailing_zeros() as usize;
+            active_mask &= active_mask - 1;
+            if let Ok(mut map) = inner.shards[shard_idx].map.write() {
+                let (shard_evicted, shard_freed, shard_min): (usize, usize, u64) =
+                    map.purge_expired(now_ms);
+                evicted += shard_evicted;
+                freed_bytes += shard_freed;
+                if shard_min < next_min {
+                    next_min = shard_min;
                 }
-                map.retain(|_: &String, entry: &mut Arc<CacheEntry>| {
-                    if now_ms >= entry.expires_at_ms {
-                        evicted += 1;
-                        freed_bytes += entry.footprint_bytes;
-                        false
-                    } else {
-                        if entry.expires_at_ms < next_min {
-                            next_min = entry.expires_at_ms;
-                        }
-                        true
-                    }
-                });
+                if map.is_empty() {
+                    inner
+                        .counters
+                        .non_empty_shards
+                        .fetch_and(!(1u64 << shard_idx), Ordering::Relaxed);
+                }
             }
         }
         inner
@@ -993,8 +1250,7 @@ impl CacheRequestHook {
         let bypass: bool = should_bypass_request_cache(req, config.get_bypass_authenticated());
         if bypass {
             if config.get_emit_diagnostic_headers() {
-                ctx.get_mut_response()
-                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
+                upsert_response_header_fast(ctx.get_mut_response(), HEADER_X_CACHE, X_CACHE_BYPASS);
             }
             return Some(Status::Continue);
         }
@@ -1187,43 +1443,50 @@ impl CacheResponseHook {
             return Some(Status::Continue);
         }
         let local: &ShardedMemoryCache = plugin.get_local_store()?;
-        let Some(key) = take_cache_key(ctx) else {
-            return Some(Status::Continue);
-        };
         let config: &CacheConfig = plugin.get_config();
-        let resp: &Response = ctx.get_response();
-        let status: usize = resp.get_status_code();
-        let body_len: usize = resp.get_body().len();
-        let (cc_header, vary_star, has_x_cache): (Option<&str>, bool, bool) =
-            scan_response_cache_headers(resp);
-        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
-            let (cc_ok, ttl_override): (bool, Option<u64>) = parse_cache_control(cc_header);
-            if cc_ok && !vary_star {
-                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
-                if ttl_ms > 0 {
-                    let mut headers: Vec<(String, String)> =
-                        Vec::with_capacity(resp.get_headers().len());
-                    for (name, values) in resp.get_headers() {
-                        let is_x_cache: bool = name.len() == HEADER_X_CACHE.len()
-                            && name.eq_ignore_ascii_case(HEADER_X_CACHE);
-                        let is_age: bool =
-                            name.len() == AGE.len() && name.eq_ignore_ascii_case(AGE);
-                        if !is_x_cache
-                            && !is_age
-                            && let Some(last) = values.back()
-                        {
-                            headers.push((name.clone(), last.clone()));
+        let has_x_cache: bool = {
+            let Some(key_ref) = deactivate_and_borrow_cache_key(ctx) else {
+                return Some(Status::Continue);
+            };
+            let key_ptr: *const u8 = key_ref.as_ptr();
+            let key_len: usize = key_ref.len();
+            let resp: &Response = ctx.get_response();
+            let status: usize = resp.get_status_code();
+            let body_len: usize = resp.get_body().len();
+            let (cc_header, vary_star, has_x_cache): (Option<&str>, bool, bool) =
+                scan_response_cache_headers(resp);
+            if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
+                let (cc_ok, ttl_override): (bool, Option<u64>) = parse_cache_control(cc_header);
+                if cc_ok && !vary_star {
+                    let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
+                    if ttl_ms > 0 {
+                        let mut headers: Vec<(String, String)> =
+                            Vec::with_capacity(resp.get_headers().len());
+                        for (name, values) in resp.get_headers() {
+                            let is_x_cache: bool = name.len() == HEADER_X_CACHE.len()
+                                && name.eq_ignore_ascii_case(HEADER_X_CACHE);
+                            let is_age: bool =
+                                name.len() == AGE.len() && name.eq_ignore_ascii_case(AGE);
+                            if !is_x_cache
+                                && !is_age
+                                && let Some(last) = values.back()
+                            {
+                                headers.push((name.clone(), last.clone()));
+                            }
                         }
+                        let cached: CachedValue =
+                            CachedValue::new(status, headers, resp.get_body().clone());
+                        // SAFETY: `ctx` attributes are not mutated while `resp` is borrowed; `key_ptr..key_len` points into the live `CacheKeySlot::key`.
+                        let key_slice: &str =
+                            unsafe { from_utf8_unchecked(from_raw_parts(key_ptr, key_len)) };
+                        local.put_sync_ref(key_slice, cached, ttl_ms);
                     }
-                    let cached: CachedValue =
-                        CachedValue::new(status, headers, resp.get_body().clone());
-                    local.put_sync(key, cached, ttl_ms);
                 }
             }
-        }
+            has_x_cache
+        };
         if config.get_emit_diagnostic_headers() && !has_x_cache {
-            ctx.get_mut_response()
-                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
+            upsert_response_header_fast(ctx.get_mut_response(), HEADER_X_CACHE, X_CACHE_MISS);
         }
         Some(Status::Continue)
     }
