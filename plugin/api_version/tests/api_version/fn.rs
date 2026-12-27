@@ -176,7 +176,7 @@ fn helpers_simd_swar_methods_paths_and_errors_full_coverage() {
             Some("application/vnd.acme."),
             "version"
         ),
-        Some("v2".to_owned())
+        Some("v2")
     );
     assert_eq!(
         extract_accept_version(
@@ -184,7 +184,7 @@ fn helpers_simd_swar_methods_paths_and_errors_full_coverage() {
             Some("application/vnd.acme."),
             "version"
         ),
-        Some("v2".to_owned())
+        Some("v2")
     );
     assert_eq!(
         extract_accept_version(
@@ -192,7 +192,7 @@ fn helpers_simd_swar_methods_paths_and_errors_full_coverage() {
             Some("application/vnd.acme."),
             "version"
         ),
-        Some("v1".to_owned())
+        Some("v1")
     );
     assert_eq!(
         extract_accept_version(
@@ -200,7 +200,7 @@ fn helpers_simd_swar_methods_paths_and_errors_full_coverage() {
             Some("application/vnd.acme."),
             "version"
         ),
-        Some("v2".to_owned())
+        Some("v2")
     );
     assert_eq!(
         extract_accept_version(
@@ -1088,4 +1088,44 @@ async fn global_plugin_lifecycle_and_hooks_full_coverage() {
     assert_eq!(metrics.get_unsupported_rejected(), 1);
     assert_eq!(installed.metrics(), metrics);
     let _: Arc<ApiVersionEngine> = Arc::new(installed);
+    let mut many_cfg: ApiVersionConfig = ApiVersionConfig::default();
+    for idx in 0..=EXACT_SET_THRESHOLD {
+        many_cfg = many_cfg.with_policy(ApiVersionPolicy::new(
+            format!("v{idx}"),
+            VersionLifecycle::Active,
+        ));
+    }
+    let many_eng: ApiVersionEngine = ApiVersionEngine::compile(many_cfg).unwrap();
+    let mut ctx_many: Context = make_ctx(Method::Get, "/v0/data", HttpVersion::Http1_1);
+    assert!(matches!(
+        many_eng.evaluate_request(&mut ctx_many),
+        ApiVersionDecision::Allowed(_)
+    ));
+    let mut ctx_empty_hdr: Context = make_ctx(Method::Get, "/v0/data", HttpVersion::Http1_1);
+    assert!(matches!(
+        many_eng.evaluate_request(&mut ctx_empty_hdr),
+        ApiVersionDecision::Allowed(_)
+    ));
+    ctx_empty_hdr
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(DEFAULT_RESPONSE_VERSION_HEADER.to_owned(), VecDeque::new());
+    assert!(many_eng.apply_response(&mut ctx_empty_hdr));
+    let vary_cfg: ApiVersionConfig = ApiVersionConfig::default()
+        .with_strategies(vec![VersionSource::AcceptMediaType, VersionSource::Header])
+        .with_policy(ApiVersionPolicy::new("v1", VersionLifecycle::Active));
+    let vary_eng: ApiVersionEngine = ApiVersionEngine::compile(vary_cfg).unwrap();
+    let mut ctx_vary: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    ctx_vary.get_mut_request().get_mut_headers().insert(
+        DEFAULT_API_VERSION_HEADER.to_owned(),
+        VecDeque::from(["v1".to_owned()]),
+    );
+    assert!(matches!(
+        vary_eng.evaluate_request(&mut ctx_vary),
+        ApiVersionDecision::Allowed(_)
+    ));
+    ctx_vary
+        .get_mut_response()
+        .set_header(VARY, "Accept, X-Custom");
+    assert!(vary_eng.apply_response(&mut ctx_vary));
 }

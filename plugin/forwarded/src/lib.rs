@@ -25,10 +25,12 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
+    borrow::Cow,
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},

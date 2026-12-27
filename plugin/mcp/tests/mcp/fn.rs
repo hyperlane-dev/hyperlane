@@ -1159,4 +1159,135 @@ fn test_mcp_fast_parser_edge_cases() {
         try_parse_mcp_request_fast(b"{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"ping\"}")
             .is_some()
     );
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"file:///a\"}}"
+    ).is_some());
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{}}"
+        )
+        .is_some()
+    );
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":123}"
+        )
+        .is_none()
+    );
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"other\":\"x\"}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\" \"x\"}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"x\",\"extra\":1}}"
+    ).is_none());
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}"
+        )
+        .is_some()
+    );
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}"
+    ).is_some());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}"
+    ).is_some());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"p\",\"arguments\":{}}}"
+    ).is_some());
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":123}"
+        )
+        .is_none()
+    );
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\" \"a\"}}"
+        )
+        .is_none()
+    );
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"name\":\"b\"}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"arguments\":123}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"arguments\":{\"k\":1}}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\" \"arguments\":{}}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":1}}}}}}"
+    ).is_none());
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"a\":1,\"b\":\"x\",\"c\":{}}}"
+    ).is_some());
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"a\" 1}}"
+        )
+        .is_none()
+    );
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"a\":1 \"b\":2}}"
+    ).is_none());
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":true}"
+        )
+        .is_none()
+    );
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{},\"params\":{}}"
+        )
+        .is_none()
+    );
+    assert!(
+        try_parse_mcp_request_fast(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"params\":{},\"method\":\"ping\"}"
+        )
+        .is_none()
+    );
+    assert!(try_parse_mcp_request_fast(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"arguments\":{},\"arguments\":{}}}"
+    ).is_none());
+    let seq_req: McpRpcRequest<'_> =
+        from_slice(br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":[1,2]}}"#)
+            .unwrap();
+    assert!(matches!(
+        seq_req.params,
+        McpParsedParams::Named { name: None, .. }
+    ));
+    let map_req: McpRpcRequest<'_> = from_slice(
+        br#"{"jsonrpc":"2.0","method":"resources/read","id":1,"params":{"uri":{"a":1}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(map_req.params, McpParsedParams::Uri { uri: None }));
+    let esc_uri_req: McpRpcRequest<'_> = from_slice(
+        br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"urn:a\u0062","extra":1}}"#,
+    )
+    .unwrap();
+    assert!(matches!(esc_uri_req.params, McpParsedParams::Uri { .. }));
+    let esc_tool_req: McpRpcRequest<'_> = from_slice(
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo\u0031","arguments":{"x":1},"extra":2}}"#,
+    )
+    .unwrap();
+    assert!(matches!(esc_tool_req.params, McpParsedParams::Named { .. }));
+    let bad_uri_req: McpRpcRequest<'_> =
+        from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":42}"#).unwrap();
+    assert!(matches!(bad_uri_req.params, McpParsedParams::Invalid));
+    let bad_tool_req: McpRpcRequest<'_> =
+        from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":42}"#).unwrap();
+    assert!(matches!(bad_tool_req.params, McpParsedParams::Invalid));
+    let init_fallback: McpRpcRequest<'_> =
+        from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"arr":[1,2]}}"#)
+            .unwrap();
+    assert!(matches!(init_fallback.params, McpParsedParams::None));
 }

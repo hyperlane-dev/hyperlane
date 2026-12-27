@@ -141,6 +141,21 @@ pub(crate) struct ForwardedTelemetryStripe {
     pub(crate) skipped: AtomicU64,
 }
 
+/// Zero-allocation borrowed RFC 7239 element produced by [`parse_rfc7239_stream`].
+#[derive(Default)]
+pub(crate) struct ForwardedElementRef<'a> {
+    /// Raw `for` parameter value (borrowed when unescaped).
+    pub(crate) for_node: Option<Cow<'a, str>>,
+    /// Parsed canonical IP address extracted from `for`.
+    pub(crate) for_ip: Option<IpAddr>,
+    /// Validated `proto` scheme parameter (static slice for common schemes, owned for custom).
+    pub(crate) proto: Option<Cow<'a, str>>,
+    /// Validated `host` parameter (borrowed when unescaped).
+    pub(crate) host: Option<Cow<'a, str>>,
+    /// Raw `by` parameter value (borrowed when unescaped).
+    pub(crate) by_node: Option<Cow<'a, str>>,
+}
+
 /// Precompiled bitmask tables for fast `O(N)` zero-allocation IPv4 and IPv6 CIDR matching.
 pub(crate) struct CompiledTrustedProxies {
     /// Compiled IPv4 `(network, mask)` pairs.

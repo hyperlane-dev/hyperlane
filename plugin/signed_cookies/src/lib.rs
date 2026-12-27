@@ -30,6 +30,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
     slice,
     str::from_utf8_unchecked,
     sync::{
@@ -37,6 +38,12 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+use std::arch::aarch64::{
+    uint32x4_t, vaddq_u32, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
 };
 
 #[cfg(target_arch = "aarch64")]

@@ -66,10 +66,10 @@ pub(crate) fn first_path_segment(path: &str) -> &str {
     if rest.is_empty() {
         return "";
     }
-    let mut end: usize = 0;
-    while end < rest.len() && rest[end] != ASCII_SLASH {
-        end += 1;
-    }
+    let end: usize = match rest.iter().position(|b: &u8| *b == ASCII_SLASH) {
+        Some(pos) => pos,
+        None => rest.len(),
+    };
     &path[start..start + end]
 }
 
@@ -123,8 +123,15 @@ pub(crate) fn build_upstream_url_from_request(
     } else {
         path
     };
+    let querys: &RequestQuerys = req.get_querys();
+    if querys.is_empty() {
+        let mut url: String = String::with_capacity(base_url.len() + forward_path.len());
+        url.push_str(base_url);
+        url.push_str(forward_path);
+        return url;
+    }
     let mut query_len: usize = 0;
-    for (k, vals) in req.get_querys() {
+    for (k, vals) in querys {
         for v in vals {
             query_len += 1 + k.len() + if v.is_empty() { 0 } else { 1 + v.len() };
         }
@@ -133,7 +140,7 @@ pub(crate) fn build_upstream_url_from_request(
     url.push_str(base_url);
     url.push_str(forward_path);
     let mut first: bool = true;
-    for (k, vals) in req.get_querys() {
+    for (k, vals) in querys {
         for v in vals {
             url.push(if first { '?' } else { '&' });
             first = false;

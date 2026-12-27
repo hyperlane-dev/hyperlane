@@ -606,9 +606,12 @@ impl GatewayRuntime {
                     route.get_strategy(),
                     LoadBalanceStrategy::LeastConnections | LoadBalanceStrategy::PowerOfTwoChoices
                 );
+                let is_single_segment: bool = normalized_prefix.len() > 1
+                    && !normalized_prefix.as_bytes()[1..].contains(&ASCII_SLASH);
                 CompiledRoute {
                     route: route.clone(),
                     normalized_prefix,
+                    is_single_segment,
                     normalized_host,
                     upstreams,
                     upstreams_mod,
@@ -734,7 +737,9 @@ impl GatewayRuntime {
             {
                 for &idx in candidates.iter() {
                     let compiled: &CompiledRoute = &routes[idx];
-                    if !GatewayPlugin::path_matches_prefix(path, &compiled.normalized_prefix) {
+                    if !compiled.is_single_segment
+                        && !GatewayPlugin::path_matches_prefix(path, &compiled.normalized_prefix)
+                    {
                         continue;
                     }
                     if let Some(ref required_host) = compiled.normalized_host {
@@ -1203,12 +1208,9 @@ impl GatewayPlugin {
         if extra_connection_headers.is_empty() {
             return false;
         }
-        if extra_connection_headers.contains(name) {
-            return true;
-        }
         let name_bytes: &[u8] = name.as_bytes();
         if !name_bytes.iter().any(u8::is_ascii_uppercase) {
-            return false;
+            return extra_connection_headers.contains(name);
         }
         if name_bytes.len() <= 64 {
             let mut stack_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];

@@ -280,5 +280,20 @@ pub(crate) const MCP_SEEN_JSONRPC: u8 = 1;
 /// Seen-field bitmask flag for `"method"`.
 pub(crate) const MCP_SEEN_METHOD: u8 = 2;
 
+/// Raw UTF-8 bytes of the `"params"` envelope key.
+pub(crate) const KEY_BYTES_PARAMS: &[u8] = b"params";
+
+/// Raw UTF-8 bytes of the `"uri"` params key.
+pub(crate) const KEY_BYTES_URI: &[u8] = b"uri";
+
+/// Raw UTF-8 bytes of the `"name"` params key.
+pub(crate) const KEY_BYTES_NAME: &[u8] = b"name";
+
+/// Raw UTF-8 bytes of the `"arguments"` params key.
+pub(crate) const KEY_BYTES_ARGUMENTS: &[u8] = b"arguments";
+
 /// Seen-field bitmask flag for `"id"`.
 pub(crate) const MCP_SEEN_ID: u8 = 4;
+
+/// Seen-field bitmask flag for `"params"`.
+pub(crate) const MCP_SEEN_PARAMS: u8 = 8;

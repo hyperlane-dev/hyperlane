@@ -1,0 +1,971 @@
+use super::*;
+
+/// Human-readable error formatting for [`CrossOriginIsolationError`].
+impl Display for CrossOriginIsolationError {
+    /// Formats `self` as a concise English diagnostic message.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(path) => write!(f, "{ERR_INVALID_PATH}{path}"),
+            Self::InvalidReportToEndpoint(ep) => write!(f, "{ERR_INVALID_REPORT_TO}{ep}"),
+            Self::DuplicateRule(pattern) => write!(f, "{ERR_DUPLICATE_RULE}{pattern}"),
+            Self::AlreadyInitialized => f.write_str(ERR_ALREADY_INITIALIZED),
+        }
+    }
+}
+
+/// Standard error trait marker for [`CrossOriginIsolationError`].
+impl Error for CrossOriginIsolationError {}
+
+/// Static wire-token helpers for [`CoopPolicy`].
+impl CoopPolicy {
+    /// Returns the canonical W3C `Cross-Origin-Opener-Policy` wire directive string.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Canonical lowercase directive token.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsafeNone => COOP_UNSAFE_NONE,
+            Self::SameOriginAllowPopups => COOP_SAME_ORIGIN_ALLOW_POPUPS,
+            Self::SameOrigin => COOP_SAME_ORIGIN,
+            Self::NoopenerAllowPopups => COOP_NOOPENER_ALLOW_POPUPS,
+        }
+    }
+}
+
+/// Static wire-token helpers for [`CoepPolicy`].
+impl CoepPolicy {
+    /// Returns the canonical W3C `Cross-Origin-Embedder-Policy` wire directive string.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Canonical lowercase directive token.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsafeNone => COEP_UNSAFE_NONE,
+            Self::RequireCorp => COEP_REQUIRE_CORP,
+            Self::Credentialless => COEP_CREDENTIALLESS,
+        }
+    }
+}
+
+/// Static wire-token helpers for [`CorpPolicy`].
+impl CorpPolicy {
+    /// Returns the canonical Fetch `Cross-Origin-Resource-Policy` wire directive string.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Canonical lowercase directive token.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameSite => CORP_SAME_SITE,
+            Self::SameOrigin => CORP_SAME_ORIGIN,
+            Self::CrossOrigin => CORP_CROSS_ORIGIN,
+        }
+    }
+}
+
+/// Constructors and fluent builders for [`CrossOriginIsolationPolicy`].
+impl CrossOriginIsolationPolicy {
+    /// Builds a [`CrossOriginIsolationPolicy`] from a built-in [`CrossOriginIsolationPreset`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationPreset` - Deployment preset.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Pre-populated policy ready for optional customization.
+    pub fn from_preset(preset: CrossOriginIsolationPreset) -> Self {
+        match preset {
+            CrossOriginIsolationPreset::StrictSabIsolation => Self {
+                coop: Some(CoopPolicy::SameOrigin),
+                coep: Some(CoepPolicy::RequireCorp),
+                corp: Some(CorpPolicy::SameOrigin),
+                origin_agent_cluster: true,
+                coop_report_only: None,
+                coep_report_only: None,
+                report_to: None,
+                only_on_html: false,
+            },
+            CrossOriginIsolationPreset::CredentiallessIsolation => Self {
+                coop: Some(CoopPolicy::SameOrigin),
+                coep: Some(CoepPolicy::Credentialless),
+                corp: Some(CorpPolicy::SameOrigin),
+                origin_agent_cluster: true,
+                coop_report_only: None,
+                coep_report_only: None,
+                report_to: None,
+                only_on_html: false,
+            },
+            CrossOriginIsolationPreset::ReportOnlyAudit => Self {
+                coop: None,
+                coep: None,
+                corp: None,
+                origin_agent_cluster: false,
+                coop_report_only: Some(CoopPolicy::SameOrigin),
+                coep_report_only: Some(CoepPolicy::RequireCorp),
+                report_to: None,
+                only_on_html: false,
+            },
+            CrossOriginIsolationPreset::Disabled => Self::default(),
+        }
+    }
+
+    /// Sets the enforced `Cross-Origin-Opener-Policy` directive.
+    ///
+    /// # Arguments
+    ///
+    /// - `CoopPolicy` - COOP directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_coop(mut self, coop: CoopPolicy) -> Self {
+        self.set_coop(Some(coop));
+        self
+    }
+
+    /// Clears the enforced `Cross-Origin-Opener-Policy` directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn without_coop(mut self) -> Self {
+        self.set_coop(None);
+        self
+    }
+
+    /// Sets the enforced `Cross-Origin-Embedder-Policy` directive.
+    ///
+    /// # Arguments
+    ///
+    /// - `CoepPolicy` - COEP directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_coep(mut self, coep: CoepPolicy) -> Self {
+        self.set_coep(Some(coep));
+        self
+    }
+
+    /// Clears the enforced `Cross-Origin-Embedder-Policy` directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn without_coep(mut self) -> Self {
+        self.set_coep(None);
+        self
+    }
+
+    /// Sets the `Cross-Origin-Resource-Policy` directive.
+    ///
+    /// # Arguments
+    ///
+    /// - `CorpPolicy` - CORP directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_corp(mut self, corp: CorpPolicy) -> Self {
+        self.set_corp(Some(corp));
+        self
+    }
+
+    /// Clears the `Cross-Origin-Resource-Policy` directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn without_corp(mut self) -> Self {
+        self.set_corp(None);
+        self
+    }
+
+    /// Configures whether `Origin-Agent-Cluster: ?1` is emitted.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to emit `Origin-Agent-Cluster: ?1`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_origin_agent_cluster(mut self, enabled: bool) -> Self {
+        self.set_origin_agent_cluster(enabled);
+        self
+    }
+
+    /// Sets the `Cross-Origin-Opener-Policy-Report-Only` audit directive.
+    ///
+    /// # Arguments
+    ///
+    /// - `CoopPolicy` - COOP-Report-Only directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_coop_report_only(mut self, coop: CoopPolicy) -> Self {
+        self.set_coop_report_only(Some(coop));
+        self
+    }
+
+    /// Sets the `Cross-Origin-Embedder-Policy-Report-Only` audit directive.
+    ///
+    /// # Arguments
+    ///
+    /// - `CoepPolicy` - COEP-Report-Only directive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_coep_report_only(mut self, coep: CoepPolicy) -> Self {
+        self.set_coep_report_only(Some(coep));
+        self
+    }
+
+    /// Sets the Reporting API `report-to="<endpoint>"` group token appended to COOP/COEP headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - RFC 7230 endpoint token string.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_report_to<S>(mut self, endpoint: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_report_to(Some(endpoint.into()));
+        self
+    }
+
+    /// Configures whether document-scoped headers (COOP, COEP, Report-Only, `Origin-Agent-Cluster`) apply only to HTML responses.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to gate document headers on `text/html` / `application/xhtml+xml`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated policy.
+    pub fn with_only_on_html(mut self, only_on_html: bool) -> Self {
+        self.set_only_on_html(only_on_html);
+        self
+    }
+}
+
+/// Constructors for path-scoped [`CrossOriginIsolationRule`] overrides.
+impl CrossOriginIsolationRule {
+    /// Creates an exact-path override rule (`O(1)` lookup).
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Exact path starting with `/`.
+    /// - `CrossOriginIsolationPolicy` - Policy applied to matching requests.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed exact-path rule.
+    pub fn exact<P>(pattern: P, policy: CrossOriginIsolationPolicy) -> Self
+    where
+        P: Into<String>,
+    {
+        Self {
+            pattern: pattern.into(),
+            match_kind: CrossOriginIsolationPathMatch::Exact,
+            policy,
+        }
+    }
+
+    /// Creates a segment-bounded prefix override rule (longest-prefix priority).
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Path prefix starting with `/`.
+    /// - `CrossOriginIsolationPolicy` - Policy applied to matching requests.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed prefix rule.
+    pub fn prefix<P>(pattern: P, policy: CrossOriginIsolationPolicy) -> Self
+    where
+        P: Into<String>,
+    {
+        Self {
+            pattern: pattern.into(),
+            match_kind: CrossOriginIsolationPathMatch::Prefix,
+            policy,
+        }
+    }
+}
+
+/// Default configuration using [`CrossOriginIsolationPreset::StrictSabIsolation`].
+impl Default for CrossOriginIsolationConfig {
+    /// Creates a default [`CrossOriginIsolationConfig`] with [`CrossOriginIsolationPreset::StrictSabIsolation`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            default_policy: CrossOriginIsolationPolicy::from_preset(
+                CrossOriginIsolationPreset::StrictSabIsolation,
+            ),
+            rules: Vec::new(),
+            skip_if_present: false,
+        }
+    }
+}
+
+/// Constructors and fluent builders for [`CrossOriginIsolationConfig`].
+impl CrossOriginIsolationConfig {
+    /// Creates a configuration whose default policy is initialized from `preset`.
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationPreset` - Built-in isolation preset.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Configuration initialized from `preset`.
+    pub fn from_preset(preset: CrossOriginIsolationPreset) -> Self {
+        Self {
+            default_policy: CrossOriginIsolationPolicy::from_preset(preset),
+            rules: Vec::new(),
+            skip_if_present: false,
+        }
+    }
+
+    /// Replaces the default fallback [`CrossOriginIsolationPolicy`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationPolicy` - Default policy for unmatched paths.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_default_policy(mut self, policy: CrossOriginIsolationPolicy) -> Self {
+        self.set_default_policy(policy);
+        self
+    }
+
+    /// Appends a path override [`CrossOriginIsolationRule`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationRule` - Exact or prefix override rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_rule(mut self, rule: CrossOriginIsolationRule) -> Self {
+        self.get_mut_rules().push(rule);
+        self
+    }
+
+    /// Appends an exact-path override rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Exact request path starting with `/`.
+    /// - `CrossOriginIsolationPolicy` - Override policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exact_rule<P>(self, pattern: P, policy: CrossOriginIsolationPolicy) -> Self
+    where
+        P: Into<String>,
+    {
+        self.with_rule(CrossOriginIsolationRule::exact(pattern, policy))
+    }
+
+    /// Appends a segment-bounded prefix override rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Prefix path starting with `/`.
+    /// - `CrossOriginIsolationPolicy` - Override policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_prefix_rule<P>(self, pattern: P, policy: CrossOriginIsolationPolicy) -> Self
+    where
+        P: Into<String>,
+    {
+        self.with_rule(CrossOriginIsolationRule::prefix(pattern, policy))
+    }
+
+    /// Configures whether existing isolation headers on the response skip overwriting.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to preserve headers already set by routes or earlier middleware.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_skip_if_present(mut self, skip: bool) -> Self {
+        self.set_skip_if_present(skip);
+        self
+    }
+}
+
+/// Core compilation, matching, response injection, and telemetry methods for [`CrossOriginIsolationEngine`].
+impl CrossOriginIsolationEngine {
+    /// Validates and compiles a [`CrossOriginIsolationConfig`] into an immutable zero-allocation hot-path engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationConfig` - Declarative configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `CrossOriginIsolationResult<Self>` - Compiled engine or validation error.
+    pub fn compile(config: CrossOriginIsolationConfig) -> CrossOriginIsolationResult<Self> {
+        let mut policies: Vec<CompiledPolicy> = Vec::with_capacity(config.get_rules().len() + 1);
+        policies.push(compile_policy(config.get_default_policy(), 0, false)?);
+        let mut exact_map: HashMapXxHash3_64<Box<str>, usize> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut prefix_seen: HashMapXxHash3_64<Box<str>, ()> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut prefix_rules: Vec<CompiledPrefixRule> = Vec::new();
+        for rule in config.get_rules() {
+            let norm_path: Box<str> = normalize_rule_path(rule.get_pattern())?;
+            let policy_idx: usize = policies.len();
+            let compiled: CompiledPolicy = compile_policy(rule.get_policy(), policy_idx, true)?;
+            match rule.get_match_kind() {
+                CrossOriginIsolationPathMatch::Exact => {
+                    if exact_map.contains_key(norm_path.as_ref()) {
+                        return Err(CrossOriginIsolationError::DuplicateRule(
+                            norm_path.into_string(),
+                        ));
+                    }
+                    let _: Option<usize> = exact_map.insert(norm_path, policy_idx);
+                }
+                CrossOriginIsolationPathMatch::Prefix => {
+                    if prefix_seen.contains_key(norm_path.as_ref()) {
+                        return Err(CrossOriginIsolationError::DuplicateRule(
+                            norm_path.into_string(),
+                        ));
+                    }
+                    let _: Option<()> = prefix_seen.insert(norm_path.clone(), ());
+                    prefix_rules.push(CompiledPrefixRule {
+                        prefix: norm_path,
+                        policy_idx,
+                    });
+                }
+            }
+            policies.push(compiled);
+        }
+        prefix_rules.sort_by(|a: &CompiledPrefixRule, b: &CompiledPrefixRule| {
+            b.prefix.len().cmp(&a.prefix.len())
+        });
+        let has_exact: bool = !exact_map.is_empty();
+        let has_prefixes: bool = !prefix_rules.is_empty();
+        let telemetry: Box<[CrossOriginIsolationTelemetryStripe; TELEMETRY_STRIPES]> =
+            Box::new(from_fn(|_: usize| {
+                CrossOriginIsolationTelemetryStripe::default()
+            }));
+        Ok(Self {
+            inner: Arc::new(CrossOriginIsolationEngineInner {
+                policies: policies.into_boxed_slice(),
+                exact_map,
+                prefix_rules: prefix_rules.into_boxed_slice(),
+                has_exact,
+                has_prefixes,
+                skip_if_present: config.get_skip_if_present(),
+                telemetry,
+            }),
+        })
+    }
+
+    /// Validates whether `endpoint` is a safe RFC 7230 `report-to` Reporting API token.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate endpoint group name.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `endpoint` is valid.
+    pub fn validate_report_to_endpoint(endpoint: &str) -> bool {
+        is_valid_report_to_endpoint(endpoint)
+    }
+
+    /// Resolves the active policy index for `raw_path` (`0` = default, `1..` = override).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming HTTP request path.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Matching policy index in `self.inner.policies`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn match_policy_idx(&self, raw_path: &str) -> usize {
+        let Self { inner } = self;
+        if !inner.has_exact && !inner.has_prefixes {
+            return 0;
+        }
+        let path: &str = normalize_request_path(raw_path);
+        if inner.has_exact
+            && let Some(&idx) = inner.exact_map.get(path)
+        {
+            return idx;
+        }
+        if inner.has_prefixes {
+            for rule in inner.prefix_rules.iter() {
+                if matches_segment_prefix(path, rule.prefix.as_ref()) {
+                    return rule.policy_idx;
+                }
+            }
+        }
+        0
+    }
+
+    /// Materializes a [`CrossOriginIsolationDecision`] descriptor from compiled policy slot `idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Policy index inside `self.inner.policies`.
+    ///
+    /// # Returns
+    ///
+    /// - `CrossOriginIsolationDecision` - Materialized policy decision.
+    pub(crate) fn build_decision(&self, idx: usize) -> CrossOriginIsolationDecision {
+        let Self { inner } = self;
+        let compiled: &CompiledPolicy = &inner.policies[idx];
+        CrossOriginIsolationDecision {
+            coop_header: compiled.coop_header.as_deref().map(str::to_owned),
+            coep_header: compiled.coep_header.as_deref().map(str::to_owned),
+            corp_header: compiled.corp_header.as_deref().map(str::to_owned),
+            coop_report_only_header: compiled
+                .coop_report_only_header
+                .as_deref()
+                .map(str::to_owned),
+            coep_report_only_header: compiled
+                .coep_report_only_header
+                .as_deref()
+                .map(str::to_owned),
+            origin_agent_cluster: compiled.origin_agent_cluster,
+            is_cross_origin_isolated: compiled.is_cross_origin_isolated,
+            matched_override: idx != 0,
+        }
+    }
+
+    /// Resolves the [`CrossOriginIsolationDecision`] applicable to `path` without touching a [`Context`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming HTTP request path.
+    ///
+    /// # Returns
+    ///
+    /// - `CrossOriginIsolationDecision` - Resolved policy decision for `path`.
+    pub fn resolve_path(&self, path: &str) -> CrossOriginIsolationDecision {
+        let idx: usize = self.match_policy_idx(path);
+        self.build_decision(idx)
+    }
+
+    /// Synchronously evaluates the incoming request in `ctx`, stashing the zero-alloc policy slot for the response phase.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the matched policy enables `self.crossOriginIsolated` (`SharedArrayBuffer`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub fn evaluate_request(&self, ctx: &mut Context) -> bool {
+        let Self { inner } = self;
+        let stripe: &CrossOriginIsolationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+        stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
+        let idx: usize = self.match_policy_idx(ctx.get_request().get_path());
+        let compiled: &CompiledPolicy = &inner.policies[idx];
+        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, Arc::clone(&compiled.slot_attr));
+        compiled.is_cross_origin_isolated
+    }
+
+    /// Synchronously injects pre-formatted Cross-Origin Isolation headers onto the response in `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of isolation headers written onto the response.
+    pub fn apply_response(&self, ctx: &mut Context) -> usize {
+        let Self { inner } = self;
+        let stripe: &CrossOriginIsolationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+        stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
+        let policy_idx: usize = ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_DECISION)
+            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedPolicySlot>())
+            .map(|slot: &MatchedPolicySlot| slot.policy_idx)
+            .unwrap_or_else(|| self.match_policy_idx(ctx.get_request().get_path()));
+        let compiled: &CompiledPolicy = &inner.policies[policy_idx];
+        if compiled.is_empty {
+            return 0;
+        }
+        let skip_if_present: bool = inner.skip_if_present;
+        let response: &mut Response = ctx.get_mut_response();
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
+        let mut written: usize = 0;
+        let mut skipped_present: u64 = 0;
+        if let Some(corp) = compiled.corp_header.as_deref()
+            && write_isolation_header(
+                headers,
+                HEADER_CORP,
+                corp,
+                skip_if_present,
+                &mut skipped_present,
+            )
+        {
+            written += 1;
+            stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+        }
+        if compiled.has_document_headers {
+            if compiled.only_on_html && !response_is_html(headers) {
+                stripe.skipped_non_html.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if let Some(coop) = compiled.coop_header.as_deref()
+                    && write_isolation_header(
+                        headers,
+                        HEADER_COOP,
+                        coop,
+                        skip_if_present,
+                        &mut skipped_present,
+                    )
+                {
+                    written += 1;
+                    stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(coep) = compiled.coep_header.as_deref()
+                    && write_isolation_header(
+                        headers,
+                        HEADER_COEP,
+                        coep,
+                        skip_if_present,
+                        &mut skipped_present,
+                    )
+                {
+                    written += 1;
+                    stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                if compiled.origin_agent_cluster
+                    && write_isolation_header(
+                        headers,
+                        HEADER_ORIGIN_AGENT_CLUSTER,
+                        VALUE_ORIGIN_AGENT_CLUSTER_ENABLED,
+                        skip_if_present,
+                        &mut skipped_present,
+                    )
+                {
+                    written += 1;
+                    stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut report_only_count: u64 = 0;
+                if let Some(coop_ro) = compiled.coop_report_only_header.as_deref()
+                    && write_isolation_header(
+                        headers,
+                        HEADER_COOP_REPORT_ONLY,
+                        coop_ro,
+                        skip_if_present,
+                        &mut skipped_present,
+                    )
+                {
+                    written += 1;
+                    report_only_count += 1;
+                }
+                if let Some(coep_ro) = compiled.coep_report_only_header.as_deref()
+                    && write_isolation_header(
+                        headers,
+                        HEADER_COEP_REPORT_ONLY,
+                        coep_ro,
+                        skip_if_present,
+                        &mut skipped_present,
+                    )
+                {
+                    written += 1;
+                    report_only_count += 1;
+                }
+                if report_only_count > 0 {
+                    stripe
+                        .report_only_injected
+                        .fetch_add(report_only_count, Ordering::Relaxed);
+                }
+            }
+        }
+        if skipped_present > 0 {
+            stripe
+                .skipped_present
+                .fetch_add(skipped_present, Ordering::Relaxed);
+        }
+        written
+    }
+
+    /// Aggregates all 32 cache-line-aligned atomic telemetry stripes into a point-in-time snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `CrossOriginIsolationMetricsSnapshot` - Aggregated telemetry counters.
+    pub fn metrics(&self) -> CrossOriginIsolationMetricsSnapshot {
+        let Self { inner } = self;
+        let mut snap: CrossOriginIsolationMetricsSnapshot =
+            CrossOriginIsolationMetricsSnapshot::default();
+        for stripe in inner.telemetry.iter() {
+            snap.requests_evaluated += stripe.requests_evaluated.load(Ordering::Relaxed);
+            snap.responses_processed += stripe.responses_processed.load(Ordering::Relaxed);
+            snap.coop_injected += stripe.coop_injected.load(Ordering::Relaxed);
+            snap.coep_injected += stripe.coep_injected.load(Ordering::Relaxed);
+            snap.corp_injected += stripe.corp_injected.load(Ordering::Relaxed);
+            snap.oac_injected += stripe.oac_injected.load(Ordering::Relaxed);
+            snap.report_only_injected += stripe.report_only_injected.load(Ordering::Relaxed);
+            snap.skipped_non_html += stripe.skipped_non_html.load(Ordering::Relaxed);
+            snap.skipped_present += stripe.skipped_present.load(Ordering::Relaxed);
+        }
+        snap
+    }
+
+    /// Resets all 32 atomic telemetry stripes back to zero.
+    pub fn reset_metrics(&self) {
+        let Self { inner } = self;
+        for stripe in inner.telemetry.iter() {
+            stripe.requests_evaluated.store(0, Ordering::Relaxed);
+            stripe.responses_processed.store(0, Ordering::Relaxed);
+            stripe.coop_injected.store(0, Ordering::Relaxed);
+            stripe.coep_injected.store(0, Ordering::Relaxed);
+            stripe.corp_injected.store(0, Ordering::Relaxed);
+            stripe.oac_injected.store(0, Ordering::Relaxed);
+            stripe.report_only_injected.store(0, Ordering::Relaxed);
+            stripe.skipped_non_html.store(0, Ordering::Relaxed);
+            stripe.skipped_present.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Process-wide lifecycle controller and [`Context`] inspection APIs for [`CrossOriginIsolationPlugin`].
+impl CrossOriginIsolationPlugin {
+    /// Compiles `config` and installs it as the process-wide global [`CrossOriginIsolationEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationConfig` - Declarative cross-origin isolation configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `CrossOriginIsolationResult<CrossOriginIsolationEngine>` - Cloned handle to the installed engine, or an error.
+    pub fn init(
+        config: CrossOriginIsolationConfig,
+    ) -> CrossOriginIsolationResult<CrossOriginIsolationEngine> {
+        let engine: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(config)?;
+        Self::init_with_engine(engine.clone())?;
+        Ok(engine)
+    }
+
+    /// Installs a pre-compiled [`CrossOriginIsolationEngine`] as the global engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `CrossOriginIsolationEngine` - Pre-compiled engine handle.
+    ///
+    /// # Returns
+    ///
+    /// - `CrossOriginIsolationResult<()>` - `Ok(())` on first initialization, or [`CrossOriginIsolationError::AlreadyInitialized`].
+    pub fn init_with_engine(engine: CrossOriginIsolationEngine) -> CrossOriginIsolationResult<()> {
+        GLOBAL_COI_ENGINE
+            .set(engine)
+            .map_err(|_: CrossOriginIsolationEngine| CrossOriginIsolationError::AlreadyInitialized)
+    }
+
+    /// Reports whether the global [`CrossOriginIsolationEngine`] has been initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` after [`CrossOriginIsolationPlugin::init`] succeeds.
+    pub fn is_initialized() -> bool {
+        GLOBAL_COI_ENGINE.get().is_some()
+    }
+
+    /// Returns a cloned handle to the globally installed [`CrossOriginIsolationEngine`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<CrossOriginIsolationEngine>` - Installed global engine handle, or `None`.
+    pub fn engine() -> Option<CrossOriginIsolationEngine> {
+        GLOBAL_COI_ENGINE.get().cloned()
+    }
+
+    /// Returns the aggregated telemetry snapshot of the globally installed engine, if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<CrossOriginIsolationMetricsSnapshot>` - Aggregated telemetry snapshot, or `None`.
+    pub fn metrics() -> Option<CrossOriginIsolationMetricsSnapshot> {
+        GLOBAL_COI_ENGINE
+            .get()
+            .map(CrossOriginIsolationEngine::metrics)
+    }
+
+    /// Reads the matched [`CrossOriginIsolationDecision`] attached to `ctx` using the global engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<CrossOriginIsolationDecision>` - Resolved decision metadata, or `None`.
+    pub fn get_decision(ctx: &Context) -> Option<CrossOriginIsolationDecision> {
+        let engine: &CrossOriginIsolationEngine = GLOBAL_COI_ENGINE.get()?;
+        Self::get_decision_with_engine(ctx, engine)
+    }
+
+    /// Reads the matched [`CrossOriginIsolationDecision`] attached to `ctx` using an explicit [`CrossOriginIsolationEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request context.
+    /// - `&CrossOriginIsolationEngine` - Engine that evaluated `ctx`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<CrossOriginIsolationDecision>` - Resolved decision metadata, or `None`.
+    pub fn get_decision_with_engine(
+        ctx: &Context,
+        engine: &CrossOriginIsolationEngine,
+    ) -> Option<CrossOriginIsolationDecision> {
+        let slot: MatchedPolicySlot = ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_DECISION)
+            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedPolicySlot>())
+            .copied()?;
+        Some(engine.build_decision(slot.policy_idx))
+    }
+}
+
+/// Implements [`ServerHook`] for [`CrossOriginIsolationRequestHook`] (`#[request_middleware(-133)]`).
+impl ServerHook for CrossOriginIsolationRequestHook {
+    /// Synchronously resolves the request's isolation policy with zero future allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if let Some(engine) = GLOBAL_COI_ENGINE.get() {
+            let _: bool = engine.evaluate_request(ctx);
+        }
+        Some(Status::Continue)
+    }
+
+    /// Constructs [`CrossOriginIsolationRequestHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    /// Fallback async request handler delegating directly to [`Self::try_handle_sync`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let _: Option<Status> = Self::try_handle_sync(stream, ctx);
+        Status::Continue
+    }
+}
+
+/// Implements [`ServerHook`] for [`CrossOriginIsolationResponseHook`] (`#[response_middleware(-33)]`).
+impl ServerHook for CrossOriginIsolationResponseHook {
+    /// Synchronously injects pre-formatted Cross-Origin Isolation headers with zero future allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if let Some(engine) = GLOBAL_COI_ENGINE.get() {
+            let _: usize = engine.apply_response(ctx);
+        }
+        Some(Status::Continue)
+    }
+
+    /// Constructs [`CrossOriginIsolationResponseHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    /// Fallback async response handler delegating directly to [`Self::try_handle_sync`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let _: Option<Status> = Self::try_handle_sync(stream, ctx);
+        Status::Continue
+    }
+}

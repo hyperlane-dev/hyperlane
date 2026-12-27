@@ -43,6 +43,7 @@ use std::{
     fmt::{self, Display, Formatter},
     hash::Hasher,
     mem::MaybeUninit,
+    slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,

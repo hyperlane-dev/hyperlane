@@ -944,14 +944,22 @@ pub(crate) fn evaluate_policy_doc(
     let ua_bytes: &[u8] = user_agent.as_bytes();
     let mut best_agent_len: usize = 0;
     let mut best_agent_name: Option<&str> = None;
+    let use_mask: bool = policy.groups.len() <= 64;
+    let mut best_group_mask: u64 = 0;
     if !ua_bytes.is_empty() {
-        for group in policy.groups.iter() {
+        for (group_idx, group) in policy.groups.iter().enumerate() {
             for (agent_idx, agent_bytes) in group.agents_lower.iter().enumerate() {
-                if agent_bytes.len() > best_agent_len
-                    && contains_ascii_icase_simd(ua_bytes, agent_bytes)
-                {
-                    best_agent_len = agent_bytes.len();
-                    best_agent_name = Some(group.agents_str[agent_idx].as_str());
+                let alen: usize = agent_bytes.len();
+                if alen >= best_agent_len && contains_ascii_icase_simd(ua_bytes, agent_bytes) {
+                    if alen > best_agent_len {
+                        best_agent_len = alen;
+                        best_agent_name = Some(group.agents_str[agent_idx].as_str());
+                        if use_mask {
+                            best_group_mask = 1u64 << group_idx;
+                        }
+                    } else if use_mask {
+                        best_group_mask |= 1u64 << group_idx;
+                    }
                 }
             }
         }
@@ -959,16 +967,20 @@ pub(crate) fn evaluate_policy_doc(
     let path_bytes: &[u8] = path.as_bytes();
     let mut matched_any_group: bool = false;
     let mut winning_rule: Option<&CompiledRulePattern> = None;
-    for group in policy.groups.iter() {
+    for (group_idx, group) in policy.groups.iter().enumerate() {
         let group_matches: bool = if best_agent_len > 0 {
-            group
-                .agents_lower
-                .iter()
-                .map(Box::as_ref)
-                .any(|agent_bytes: &[u8]| {
-                    agent_bytes.len() == best_agent_len
-                        && contains_ascii_icase_simd(ua_bytes, agent_bytes)
-                })
+            if use_mask {
+                (best_group_mask & (1u64 << group_idx)) != 0
+            } else {
+                group
+                    .agents_lower
+                    .iter()
+                    .map(Box::as_ref)
+                    .any(|agent_bytes: &[u8]| {
+                        agent_bytes.len() == best_agent_len
+                            && contains_ascii_icase_simd(ua_bytes, agent_bytes)
+                    })
+            }
         } else {
             group.is_wildcard
         };
@@ -1014,27 +1026,22 @@ pub(crate) fn evaluate_policy_doc(
     }
 }
 
-/// Evaluates whether a compiled [`CompiledTagRule`] matches `path`.
+/// Evaluates whether a compiled [`CompiledTagRule`] matches `path` using a pre-normalized exact path slice.
 ///
 /// # Arguments
 ///
 /// - `&CompiledTagRule` - Pre-compiled `X-Robots-Tag` rule.
 /// - `&str` - Incoming request path.
+/// - `&str` - Pre-normalized request path without trailing slashes (except `"/"`).
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the rule applies to `path`.
-#[inline(always)]
-pub(crate) fn matches_tag_rule(rule: &CompiledTagRule, path: &str) -> bool {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_tag_rule(rule: &CompiledTagRule, path: &str, normalized: &str) -> bool {
     match rule.match_kind {
-        RobotsPathMatchKind::Exact => {
-            let normalized: &str = if path.len() > 1 {
-                path.trim_end_matches('/')
-            } else {
-                path
-            };
-            normalized == rule.pattern
-        }
+        RobotsPathMatchKind::Exact => normalized == rule.pattern,
         RobotsPathMatchKind::Prefix => path_matches_prefix(path, &rule.pattern),
         RobotsPathMatchKind::Suffix => path.ends_with(&rule.pattern),
     }

@@ -43,7 +43,7 @@ use std::{
     path::{Component, Path, PathBuf},
     pin::Pin,
     slice::from_raw_parts,
-    str::{Split, from_utf8, from_utf8_unchecked},
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, Mutex, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicUsize, Ordering},

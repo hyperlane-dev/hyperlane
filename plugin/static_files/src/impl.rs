@@ -957,17 +957,48 @@ impl StaticFilesPlugin {
     /// - `bool` - `true` when the client validator matches (`304 Not Modified`).
     #[inline]
     pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
-        let trimmed: &str = header.trim();
-        if trimmed == ETAG_WILDCARD || trimmed == etag {
+        let bytes: &[u8] = header.as_bytes();
+        let etag_bytes: &[u8] = etag.as_bytes();
+        let mut start: usize = 0;
+        let mut end: usize = bytes.len();
+        while start < end && is_range_ows(bytes[start]) {
+            start += 1;
+        }
+        while end > start && is_range_ows(bytes[end - 1]) {
+            end -= 1;
+        }
+        let trimmed: &[u8] = &bytes[start..end];
+        if trimmed == ETAG_WILDCARD.as_bytes() || trimmed == etag_bytes {
             return true;
         }
-        trimmed.split(',').any(|token: &str| {
-            let candidate: &str = token.trim();
-            let normalized: &str = candidate
-                .strip_prefix(WEAK_ETAG_PREFIX)
-                .unwrap_or(candidate);
-            normalized == etag
-        })
+        let mut pos: usize = 0;
+        let len: usize = trimmed.len();
+        while pos < len {
+            let mut seg_end: usize = pos;
+            while seg_end < len && trimmed[seg_end] != BYTE_COMMA {
+                seg_end += 1;
+            }
+            let mut s: usize = pos;
+            let mut e: usize = seg_end;
+            while s < e && is_range_ows(trimmed[s]) {
+                s += 1;
+            }
+            while e > s && is_range_ows(trimmed[e - 1]) {
+                e -= 1;
+            }
+            let mut candidate: &[u8] = &trimmed[s..e];
+            if candidate.len() == etag_bytes.len() + 2
+                && candidate[0] == BYTE_UPPER_W
+                && candidate[1] == BYTE_SLASH
+            {
+                candidate = &candidate[2..];
+            }
+            if candidate == etag_bytes {
+                return true;
+            }
+            pos = seg_end + 1;
+        }
+        false
     }
 
     /// Parses a single RFC 9110 byte `Range` header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).

@@ -426,19 +426,50 @@ impl ApiVersionEngineInner {
             .any(|prefix: &String| path_matches_segment_prefix(path, prefix))
     }
 
-    /// Extracts a candidate `(token, source, optional_stripped_path)` from `req` in strategy order.
+    /// Looks up a compiled policy index by canonical version name or alias without hashing on small tables.
     ///
     /// # Arguments
     ///
-    /// - `&Request` - Incoming HTTP request.
+    /// - `&str` - Candidate version token.
     ///
     /// # Returns
     ///
-    /// - `Option<(String, VersionSource, Option<String>)>` - Extracted version candidate if any strategy matched.
-    fn extract_candidate(&self, req: &Request) -> Option<(String, VersionSource, Option<String>)> {
+    /// - `Option<usize>` - Matched policy index in `self.policies`, or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn lookup_policy(&self, token: &str) -> Option<usize> {
+        let Self {
+            policy_lookup_small,
+            policy_lookup,
+            ..
+        } = self;
+        if let Some(map) = policy_lookup.as_ref() {
+            return map.get(token).copied();
+        }
+        let t_bytes: &[u8] = token.as_bytes();
+        for (key, idx) in policy_lookup_small.iter() {
+            if key.as_bytes() == t_bytes {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    /// Extracts a borrowed candidate `(token, source, optional_path_tail)` from `req` in strategy order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(&'a str, VersionSource, Option<&'a str>)>` - Borrowed version candidate if any strategy matched.
+    fn extract_candidate<'a>(
+        &self,
+        req: &'a Request,
+    ) -> Option<(&'a str, VersionSource, Option<&'a str>)> {
         let Self {
             strategies,
-            policy_lookup,
             path_prefix_base,
             strip_version_prefix,
             header_names,
@@ -450,15 +481,16 @@ impl ApiVersionEngineInner {
         for &strategy in strategies.iter() {
             match strategy {
                 VersionSource::PathPrefix => {
-                    if let Some((seg, stripped)) =
-                        extract_path_prefix_version(req.get_path(), path_prefix_base, policy_lookup)
+                    if let Some((seg, tail)) =
+                        split_path_prefix_segment(req.get_path(), path_prefix_base)
+                        && self.lookup_policy(seg).is_some()
                     {
-                        let next_path: Option<String> = if *strip_version_prefix {
-                            Some(stripped)
+                        let next_tail: Option<&'a str> = if *strip_version_prefix {
+                            Some(tail)
                         } else {
                             None
                         };
-                        return Some((seg.to_owned(), VersionSource::PathPrefix, next_path));
+                        return Some((seg, VersionSource::PathPrefix, next_tail));
                     }
                 }
                 VersionSource::Header => {
@@ -467,9 +499,9 @@ impl ApiVersionEngineInner {
                         if let Some(vals) = headers.get(name)
                             && let Some(first) = vals.front()
                         {
-                            let trimmed: &str = first.trim();
+                            let trimmed: &'a str = first.trim();
                             if !trimmed.is_empty() {
-                                return Some((trimmed.to_owned(), VersionSource::Header, None));
+                                return Some((trimmed, VersionSource::Header, None));
                             }
                         }
                     }
@@ -491,9 +523,9 @@ impl ApiVersionEngineInner {
                     if let Some(vals) = req.get_querys().get(query_param_name)
                         && let Some(first) = vals.front()
                     {
-                        let trimmed: &str = first.trim();
+                        let trimmed: &'a str = first.trim();
                         if !trimmed.is_empty() {
-                            return Some((trimmed.to_owned(), VersionSource::QueryParam, None));
+                            return Some((trimmed, VersionSource::QueryParam, None));
                         }
                     }
                 }
@@ -517,8 +549,8 @@ impl ApiVersionEngineInner {
         let Self {
             mode,
             policies,
-            policy_lookup,
             default_policy_index,
+            path_prefix_base,
             resolved_request_header,
             methods_mask,
             telemetry,
@@ -530,22 +562,24 @@ impl ApiVersionEngineInner {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return ApiVersionDecision::Skipped;
         }
-        let candidate: Option<(String, VersionSource, Option<String>)> =
-            self.extract_candidate(ctx.get_request());
         let (policy_index, matched_token, source, stripped_path): (
             usize,
             String,
             VersionSource,
             Option<String>,
-        ) = match candidate {
-            Some((token, src, stripped)) => match policy_lookup.get(&token) {
-                Some(&idx) => (idx, token, src, stripped),
+        ) = match self.extract_candidate(ctx.get_request()) {
+            Some((token, src, tail_opt)) => match self.lookup_policy(token) {
+                Some(idx) => {
+                    let stripped: Option<String> =
+                        tail_opt.map(|tail: &str| build_stripped_path(path_prefix_base, tail));
+                    (idx, token.to_owned(), src, stripped)
+                }
                 None => {
                     stripe.unsupported_rejected.fetch_add(1, Ordering::Relaxed);
                     if *mode == ApiVersionMode::Monitor {
                         return ApiVersionDecision::Skipped;
                     }
-                    return ApiVersionDecision::RejectUnsupported(Some(token));
+                    return ApiVersionDecision::RejectUnsupported(Some(token.to_owned()));
                 }
             },
             None => match *default_policy_index {
@@ -925,6 +959,17 @@ impl ApiVersionEngine {
         for prefix in config.get_exempt_prefixes() {
             exempt_prefixes.push(normalize_path(prefix)?);
         }
+        let mut policy_lookup_small: Box<[(Box<str>, usize)]> = Box::new([]);
+        let mut policy_lookup_opt: Option<HashMapXxHash3_64<String, usize>> = None;
+        if policy_lookup.len() > EXACT_SET_THRESHOLD {
+            policy_lookup_opt = Some(policy_lookup);
+        } else {
+            let mut entries: Vec<(Box<str>, usize)> = Vec::with_capacity(policy_lookup.len());
+            for (k, v) in policy_lookup {
+                entries.push((k.into_boxed_str(), v));
+            }
+            policy_lookup_small = entries.into_boxed_slice();
+        }
         let telemetry: Box<[ApiVersionTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| ApiVersionTelemetryStripe::default()));
         Ok(Self {
@@ -932,7 +977,8 @@ impl ApiVersionEngine {
                 mode: config.get_mode(),
                 strategies: config.get_strategies().clone().into_boxed_slice(),
                 policies: compiled_policies.into_boxed_slice(),
-                policy_lookup,
+                policy_lookup_small,
+                policy_lookup: policy_lookup_opt,
                 default_policy_index,
                 unknown_status: config.get_unknown_status(),
                 supported_versions_header,

@@ -247,23 +247,22 @@ pub(crate) fn path_matches_segment_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.starts_with('/')
 }
 
-/// Extracts an API version token from a URL path prefix and computes the stripped remainder path
-/// when `strip_version_prefix` is enabled.
+/// Extracts an API version segment and unstripped remainder tail from a URL path prefix without allocating.
 ///
 /// # Arguments
 ///
 /// - `&'a str` - Incoming request path.
 /// - `&str` - Optional normalized base prefix (empty for `/v1/...` or `"/api"` for `/api/v1/...`).
-/// - `&HashMapXxHash3_64<String, usize>` - Compiled policy table used to recognize registered version segments.
 ///
 /// # Returns
 ///
-/// - `Option<(&'a str, String)>` - `(matched_segment, normalized_stripped_path)` when a version segment matches.
-pub(crate) fn extract_path_prefix_version<'a>(
+/// - `Option<(&'a str, &'a str)>` - `(candidate_segment, tail_after_segment)` when structurally present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn split_path_prefix_segment<'a>(
     path: &'a str,
     base_prefix: &str,
-    policy_lookup: &HashMapXxHash3_64<String, usize>,
-) -> Option<(&'a str, String)> {
+) -> Option<(&'a str, &'a str)> {
     let after_base: &'a str = if base_prefix.is_empty() {
         path.strip_prefix('/')?
     } else {
@@ -274,10 +273,26 @@ pub(crate) fn extract_path_prefix_version<'a>(
         Some(idx) => (&after_base[..idx], &after_base[idx..]),
         None => (after_base, ""),
     };
-    if seg.is_empty() || !policy_lookup.contains_key(seg) {
+    if seg.is_empty() {
         return None;
     }
-    let stripped: String = if base_prefix.is_empty() {
+    Some((seg, tail))
+}
+
+/// Builds the stripped normalized path when `strip_version_prefix` is enabled.
+///
+/// # Arguments
+///
+/// - `&str` - Optional normalized base prefix.
+/// - `&str` - Remainder path tail after the matched version segment.
+///
+/// # Returns
+///
+/// - `String` - Rewritten path without the version segment.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn build_stripped_path(base_prefix: &str, tail: &str) -> String {
+    if base_prefix.is_empty() {
         if tail.is_empty() {
             ROOT_PATH.to_owned()
         } else {
@@ -288,34 +303,33 @@ pub(crate) fn extract_path_prefix_version<'a>(
         buf.push_str(base_prefix);
         buf.push_str(tail);
         buf
-    };
-    Some((seg, stripped))
+    }
 }
 
-/// Extracts a version token from an RFC 9110 `Accept` header value via either a configured vendor
-/// media-type prefix (`application/vnd.acme.v2+json`) or a media-type parameter (`; version=2`).
+/// Extracts a borrowed version token from an RFC 9110 `Accept` header value via either a configured
+/// vendor media-type prefix (`application/vnd.acme.v2+json`) or a media-type parameter (`; version=2`).
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw `Accept` header value.
+/// - `&'a str` - Raw `Accept` header value.
 /// - `Option<&str>` - Optional lowercase vendor prefix (e.g., `"application/vnd.acme."`).
 /// - `&str` - Lowercase parameter name (e.g., `"version"`).
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Extracted version token when matched.
-pub(crate) fn extract_accept_version(
-    accept: &str,
+/// - `Option<&'a str>` - Borrowed extracted version token when matched.
+pub(crate) fn extract_accept_version<'a>(
+    accept: &'a str,
     vendor_prefix: Option<&str>,
     param_name: &str,
-) -> Option<String> {
+) -> Option<&'a str> {
     if has_invalid_header_bytes(accept.as_bytes()) {
         return None;
     }
-    let mut rest: &str = accept;
+    let mut rest: &'a str = accept;
     while !rest.is_empty() {
         let delim_pos: usize = find_accept_delim(rest.as_bytes());
-        let media_part: &str = rest[..delim_pos].trim();
+        let media_part: &'a str = rest[..delim_pos].trim();
         let delim: Option<u8> = rest.as_bytes().get(delim_pos).copied();
         rest = if delim_pos < rest.len() {
             &rest[delim_pos + 1..]
@@ -326,19 +340,19 @@ pub(crate) fn extract_accept_version(
             && media_part.len() > prefix.len()
             && media_part.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         {
-            let tail: &str = &media_part[prefix.len()..];
-            let token: &str = match tail.find('+') {
+            let tail: &'a str = &media_part[prefix.len()..];
+            let token: &'a str = match tail.find('+') {
                 Some(plus) => &tail[..plus],
                 None => tail,
             };
             if is_valid_token(token.as_bytes(), MAX_VERSION_TOKEN_LEN) {
-                return Some(token.to_owned());
+                return Some(token);
             }
         }
         let mut next_delim: Option<u8> = delim;
         while next_delim == Some(b';') {
             let p_delim: usize = find_accept_delim(rest.as_bytes());
-            let param: &str = rest[..p_delim].trim();
+            let param: &'a str = rest[..p_delim].trim();
             next_delim = rest.as_bytes().get(p_delim).copied();
             rest = if p_delim < rest.len() {
                 &rest[p_delim + 1..]
@@ -348,14 +362,14 @@ pub(crate) fn extract_accept_version(
             if let Some((k, v)) = param.split_once('=') {
                 let key: &str = k.trim();
                 if key.eq_ignore_ascii_case(param_name) {
-                    let raw_val: &str = v.trim();
-                    let unquoted: &str = raw_val
+                    let raw_val: &'a str = v.trim();
+                    let unquoted: &'a str = raw_val
                         .strip_prefix('"')
-                        .and_then(|s: &str| s.strip_suffix('"'))
+                        .and_then(|s: &'a str| s.strip_suffix('"'))
                         .unwrap_or(raw_val)
                         .trim();
                     if is_valid_token(unquoted.as_bytes(), MAX_VERSION_TOKEN_LEN) {
-                        return Some(unquoted.to_owned());
+                        return Some(unquoted);
                     }
                 }
             }
@@ -364,7 +378,7 @@ pub(crate) fn extract_accept_version(
     None
 }
 
-/// Inserts or replaces a single response header entry in `headers`.
+/// Inserts or replaces a single response header entry in `headers`, reusing existing slot capacity.
 ///
 /// # Arguments
 ///
@@ -373,6 +387,16 @@ pub(crate) fn extract_accept_version(
 /// - `&str` - Header value string.
 #[inline(always)]
 pub(crate) fn set_response_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    if let Some(existing) = headers.get_mut(name) {
+        if let Some(slot) = existing.front_mut() {
+            slot.clear();
+            slot.push_str(value);
+            existing.truncate(1);
+        } else {
+            existing.push_back(value.to_owned());
+        }
+        return;
+    }
     let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
     vals.push_back(value.to_owned());
     headers.insert(name.to_owned(), vals);
@@ -412,7 +436,8 @@ pub(crate) fn merge_vary_header(headers: &mut ResponseHeaders, tokens: &[String]
     if let Some(existing_vals) = headers.get_mut(VARY)
         && let Some(first) = existing_vals.front_mut()
     {
-        if first.trim() == "*" {
+        let trimmed_first: &str = first.trim();
+        if trimmed_first == "*" || trimmed_first.eq_ignore_ascii_case(joined) {
             return;
         }
         for token in tokens {

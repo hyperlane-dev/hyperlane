@@ -757,5 +757,44 @@ fn test_plugin_lifecycle_and_end_to_end_server_hooks() {
             eng_val.sign_cookie_value("sid", "0123456789abcdef bad"),
             Err(SignedCookiesError::InvalidCookieValue)
         );
+        let long_val: String = "v".repeat(160);
+        let signed_long: String = eng_val
+            .sign_cookie_value_at("sid", &long_val, 1_700_000_000)
+            .unwrap();
+        let verified_long: VerifiedCookie = eng_val
+            .verify_cookie_value_at("sid", &signed_long, 1_700_000_000)
+            .unwrap();
+        assert_eq!(verified_long.get_value(), &long_val);
+        let no_mutate_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+            SignedCookiesConfig::with_active_key("k1", b"0123456789abcdef".to_vec())
+                .with_mode(SignedCookiesMode::Monitor)
+                .with_scope(CookieScope::AllowList(vec!["sid".to_owned()])),
+        )
+        .unwrap();
+        let mut ctx_nomut: Context = make_ctx("/p", Some("other=1; sid=bad"));
+        assert!(no_mutate_eng.verify_request(&mut ctx_nomut));
+        let strip_no_unwrap_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+            SignedCookiesConfig::with_active_key("k1", b"0123456789abcdef".to_vec())
+                .with_mode(SignedCookiesMode::Enforce)
+                .with_tamper_policy(TamperPolicy::StripTampered)
+                .with_unwrap_verified_cookies(false),
+        )
+        .unwrap();
+        let valid_cookie: String = strip_no_unwrap_eng
+            .sign_cookie_value_at("sid", "ok", 1_700_000_000)
+            .unwrap();
+        let mut ctx_strip: Context =
+            make_ctx("/p", Some(&format!("sid={valid_cookie}; bad=tampered")));
+        assert!(strip_no_unwrap_eng.verify_request(&mut ctx_strip));
+        let unwrap_mon_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+            SignedCookiesConfig::with_active_key("k1", b"0123456789abcdef".to_vec())
+                .with_mode(SignedCookiesMode::Enforce)
+                .with_tamper_policy(TamperPolicy::Monitor)
+                .with_unwrap_verified_cookies(true),
+        )
+        .unwrap();
+        let mut ctx_um: Context =
+            make_ctx("/p", Some(&format!("sid={valid_cookie}; bad=tampered")));
+        assert!(unwrap_mon_eng.verify_request(&mut ctx_um));
     });
 }
