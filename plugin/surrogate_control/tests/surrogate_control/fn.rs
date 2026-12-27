@@ -984,3 +984,107 @@ fn surrogate_control_large_maps_lut_and_non_empty_response_edges() {
         .is_err()
     );
 }
+
+#[test]
+fn surrogate_control_w15_simd_prefilter_and_large_map_edges() {
+    assert!(has_control_bytes(b"abc\n"));
+    assert!(has_control_bytes(b"abc\x7f"));
+    assert!(!has_control_bytes(b"abcdefghijklmnopqrst"));
+    assert!(!has_control_bytes(b"abcdefghijklmnopqrstuvwxyz0123456789"));
+    assert!(has_control_bytes(b"abcdefghijklmnopqr\x01t"));
+    assert!(is_valid_surrogate_key("surrogate-key-012345"));
+    assert!(is_valid_surrogate_key(
+        "surrogate-key-0123456789abcdefghijkl"
+    ));
+    assert!(!is_valid_surrogate_key("surrogate-key-0123,5"));
+    assert!(!is_valid_surrogate_key("surrogate-key-0123\u{00E9}5"));
+    assert!(is_valid_capability_token("Surrogate/1.0-ab"));
+    assert!(is_valid_capability_token("Surrogate/1.0-abcdef"));
+    assert!(is_valid_capability_token(
+        "Surrogate/1.0-0123456789abcdefghijkl"
+    ));
+    assert!(!is_valid_capability_token("Surrogate/1.0-abc ef"));
+    assert!(!is_valid_capability_token("Surrogate/1.0-abc\u{00E9}ef"));
+
+    let p_nsr: Option<String> =
+        compile_surrogate_control(&SurrogatePolicy::default().with_no_store_remote(true)).unwrap();
+    assert_eq!(p_nsr.as_deref(), Some(DIR_NO_STORE_REMOTE));
+    let p_swr: Option<String> =
+        compile_surrogate_control(&SurrogatePolicy::default().with_stale_while_revalidate_secs(30))
+            .unwrap();
+    assert!(p_swr.is_some());
+    let p_sie: Option<String> =
+        compile_surrogate_control(&SurrogatePolicy::default().with_stale_if_error_secs(60))
+            .unwrap();
+    assert!(p_sie.is_some());
+    let p_cap: Option<String> =
+        compile_surrogate_control(&SurrogatePolicy::default().with_content_capability("ESI/1.0"))
+            .unwrap();
+    assert!(p_cap.is_some());
+
+    let mut big_req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("v".to_owned());
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = big_req_hdrs.insert(format!("x-s-{i}"), dq.clone());
+    }
+    assert!(find_request_header_values(&big_req_hdrs, SURROGATE_CAPABILITY_HEADER).is_none());
+
+    let mut big_ctx: Context = make_context("/x", 200);
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("s-{i}"), i);
+    }
+    assert!(
+        find_attr_ref(
+            big_ctx.get_attributes(),
+            SURROGATE_CAPABILITIES_ATTR_MAP_KEY
+        )
+        .is_none()
+    );
+    put_capabilities_slot(&mut big_ctx, SurrogateCapabilities::default());
+    assert!(
+        find_attr_ref(
+            big_ctx.get_attributes(),
+            SURROGATE_CAPABILITIES_ATTR_MAP_KEY
+        )
+        .is_some()
+    );
+    put_capabilities_slot(&mut big_ctx, SurrogateCapabilities::default());
+
+    let mut resp: Response = Response::default();
+    resp.set_header("x-other", "1");
+    resp.set_header("x-seventeen-chars", "1");
+    resp.set_header(SURROGATE_CONTROL_HEADER, "max-age=60");
+    resp.set_header("Surrogate-Control", "old");
+    set_response_header_single(&mut resp, SURROGATE_CONTROL_HEADER, "max-age=60");
+    resp.get_mut_headers()
+        .get_mut(SURROGATE_CONTROL_HEADER)
+        .unwrap()
+        .clear();
+    set_response_header_single(&mut resp, SURROGATE_CONTROL_HEADER, "max-age=120");
+    let mut resp_ci_only: Response = Response::default();
+    resp_ci_only.set_header("Surrogate-Control", "old");
+    set_response_header_single(&mut resp_ci_only, SURROGATE_CONTROL_HEADER, "max-age=60");
+
+    let pref_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_path_rule(SurrogatePathRule::from_prefix(
+            "/api",
+            SurrogatePolicy::default().with_max_age_secs(30),
+        ))
+        .with_path_rule(SurrogatePathRule::from_prefix(
+            "/app",
+            SurrogatePolicy::default().with_max_age_secs(45),
+        ))
+        .with_path_rule(SurrogatePathRule::from_prefix(
+            "/assets/static",
+            SurrogatePolicy::default().with_max_age_secs(300),
+        ))
+        .build()
+        .unwrap();
+    let mut ctx_short: Context = make_context("/", 200);
+    assert!(pref_eng.apply_response(&mut ctx_short));
+    let mut ctx_miss: Context = make_context("/zzz/item", 200);
+    assert!(pref_eng.apply_response(&mut ctx_miss));
+    let mut ctx_loop_miss: Context = make_context("/apx/item", 200);
+    assert!(pref_eng.apply_response(&mut ctx_loop_miss));
+}

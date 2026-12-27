@@ -942,45 +942,36 @@ fn test_link_preload_large_maps_exact_rules_and_slot_edges() {
     assert!(find_request_header_front(&req_hdrs, HEADER_LINK_LOWER).is_some());
 
     let mut resp_hdrs: ResponseHeaders = ResponseHeaders::default();
-    assert!(
-        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE)
-            .is_none()
-    );
+    assert_eq!(inspect_response_link_and_ct(&resp_hdrs), (None, None));
     let mut dq_ct: VecDeque<String> = VecDeque::new();
     dq_ct.push_back("text/html".to_owned());
     let _: Option<VecDeque<String>> = resp_hdrs.insert("x-a".to_owned(), dq_ct.clone());
-    assert!(
-        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE)
-            .is_none()
-    );
+    assert_eq!(inspect_response_link_and_ct(&resp_hdrs), (None, None));
     let _: Option<VecDeque<String>> =
         resp_hdrs.insert(HEADER_CONTENT_TYPE_TITLE.to_owned(), dq_ct.clone());
     let _: Option<VecDeque<String>> = resp_hdrs.insert("x-b".to_owned(), dq_ct.clone());
     let _: Option<VecDeque<String>> = resp_hdrs.insert("x-c".to_owned(), dq_ct.clone());
     assert_eq!(
-        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE),
-        Some("text/html")
+        inspect_response_link_and_ct(&resp_hdrs),
+        (None, Some("text/html"))
     );
-    for i in 0..6usize {
+    for i in 0..20usize {
         let _: Option<VecDeque<String>> = resp_hdrs.insert(format!("x-r-{i}"), dq_ct.clone());
     }
     assert_eq!(
-        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE),
-        Some("text/html")
+        inspect_response_link_and_ct(&resp_hdrs),
+        (None, Some("text/html"))
     );
     let _: Option<VecDeque<String>> = resp_hdrs.insert(CONTENT_TYPE.to_owned(), dq_ct.clone());
     assert_eq!(
-        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE),
-        Some("text/html")
+        inspect_response_link_and_ct(&resp_hdrs),
+        (None, Some("text/html"))
     );
     let mut resp_big_miss: ResponseHeaders = ResponseHeaders::default();
-    for i in 0..6usize {
+    for i in 0..20usize {
         let _: Option<VecDeque<String>> = resp_big_miss.insert(format!("x-m-{i}"), dq_ct.clone());
     }
-    assert!(
-        find_response_header_front_pair(&resp_big_miss, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE)
-            .is_none()
-    );
+    assert_eq!(inspect_response_link_and_ct(&resp_big_miss), (None, None));
 
     let mut ctx: Context = Context::default();
     assert!(find_attr_ref(ctx.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_none());
@@ -1040,5 +1031,95 @@ fn test_link_preload_large_maps_exact_rules_and_slot_edges() {
             .get_response()
             .try_get_header_front(HEADER_LINK)
             .is_none()
+    );
+}
+
+#[test]
+fn link_preload_w15_simd_prefilter_and_large_map_edges() {
+    assert!(validate_hreflang("en-US-x-01234567").is_ok());
+    assert!(validate_hreflang("en-US-x-0123456789ab").is_ok());
+    assert!(validate_hreflang("en-US-x-0123456789abcdefghijklmnopqr").is_ok());
+    assert!(validate_hreflang("en-US-x-0123456789!b").is_err());
+
+    let mut big_req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("</a.css>; rel=preload".to_owned());
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = big_req_hdrs.insert(format!("x-lp-{i}"), dq.clone());
+    }
+    assert!(find_request_header_front(&big_req_hdrs, HEADER_LINK_LOWER).is_none());
+    let _: Option<VecDeque<String>> = big_req_hdrs.insert(HEADER_LINK_LOWER.to_owned(), dq);
+    assert!(find_request_header_front(&big_req_hdrs, HEADER_LINK_LOWER).is_some());
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        let _: &mut Response = big_resp.set_header(format!("x-r-{i}"), "v");
+    }
+    let _: &mut Response = big_resp.set_header(HEADER_LINK_LOWER, "</l.css>; rel=preload");
+    let _: &mut Response = big_resp.set_header(HEADER_CONTENT_TYPE_TITLE, "text/html");
+    let (l_big, ct_big): ResponseLinkCtPair<'_> =
+        inspect_response_link_and_ct(big_resp.get_headers());
+    assert!(l_big.is_some());
+    assert!(ct_big.is_some());
+    set_link_header_in_place(&mut big_resp, "</a.css>; rel=preload");
+    set_link_header_in_place(&mut big_resp, "</a.css>; rel=preload");
+    set_link_header_in_place(&mut big_resp, "</b.css>; rel=preload");
+    big_resp
+        .get_mut_headers()
+        .get_mut(HEADER_LINK)
+        .unwrap()
+        .clear();
+    set_link_header_in_place(&mut big_resp, "</c.css>; rel=preload");
+
+    let mut big_ctx: Context = make_ctx("/x", 200, Some("text/html"));
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("lp-{i}"), i);
+    }
+    assert!(find_attr_ref(big_ctx.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_none());
+    put_incoming_links_slot(&mut big_ctx, Vec::new());
+    assert!(find_attr_ref(big_ctx.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_some());
+    put_incoming_links_slot(&mut big_ctx, Vec::new());
+
+    let pref_eng: LinkPreloadEngine = LinkPreloadEngine::compile(
+        LinkPreloadConfig::default()
+            .with_exclude_prefix("/admin")
+            .with_append_to_existing(true)
+            .with_path_rule(LinkPathRule::prefix(
+                "/app",
+                vec![LinkEntry::preload("/app.css", LinkAs::Style)],
+            )),
+    )
+    .unwrap();
+    let mut ctx_miss: Context = make_ctx("/zzz/page", 200, Some("text/html"));
+    assert_eq!(
+        pref_eng.process_response_sync(&mut ctx_miss),
+        Status::Continue
+    );
+    let mut ctx_adminx: Context = make_ctx("/adminx/page", 200, Some("text/html"));
+    assert_eq!(
+        pref_eng.process_response_sync(&mut ctx_adminx),
+        Status::Continue
+    );
+    let mut ctx_dup: Context = make_ctx("/app/home", 200, Some("text/html"));
+    let _: &mut Response = ctx_dup
+        .get_mut_response()
+        .set_header(HEADER_LINK, "</app.css>; rel=preload; as=style");
+    assert_eq!(
+        pref_eng.process_response_sync(&mut ctx_dup),
+        Status::Continue
+    );
+    let exact_excl_only_eng: LinkPreloadEngine = LinkPreloadEngine::compile(
+        LinkPreloadConfig::default()
+            .with_exclude_path("/skip-me")
+            .with_path_rule(LinkPathRule::prefix(
+                "/app",
+                vec![LinkEntry::preload("/app.css", LinkAs::Style)],
+            )),
+    )
+    .unwrap();
+    let mut ctx_not_excl: Context = make_ctx("/app/page", 200, Some("text/html"));
+    assert_eq!(
+        exact_excl_only_eng.process_response_sync(&mut ctx_not_excl),
+        Status::Continue
     );
 }

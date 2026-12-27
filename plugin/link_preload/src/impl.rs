@@ -781,6 +781,14 @@ impl LinkPreloadEngine {
         for prefix in config.get_exclude_prefixes() {
             exclude_prefixes.push(normalize_path_pattern(prefix)?);
         }
+        let (prefix_rule_mask, prefix_rule_min_len, prefix_rule_has_root): SecondBytePrefixFilter =
+            build_second_byte_prefix_filter(
+                prefix_rules
+                    .iter()
+                    .map(|rule: &CompiledPrefixRule| rule.prefix.as_ref()),
+            );
+        let (exclude_prefix_mask, exclude_prefix_min_len, exclude_prefix_has_root): SecondBytePrefixFilter =
+            build_second_byte_prefix_filter(exclude_prefixes.iter().map(Box::as_ref));
         let has_exclusions: bool = !exclude_paths.is_empty() || !exclude_prefixes.is_empty();
         let (exact_small, exact_rules): ExactLinkPartition =
             if exact_rules.len() <= EXACT_LINEAR_THRESHOLD {
@@ -802,6 +810,9 @@ impl LinkPreloadEngine {
                 exact_small,
                 exact_rules,
                 prefix_rules: prefix_rules.into_boxed_slice(),
+                prefix_rule_mask,
+                prefix_rule_min_len,
+                prefix_rule_has_root,
                 only_on_success: config.get_only_on_success(),
                 append_to_existing: config.get_append_to_existing(),
                 skip_if_present: config.get_skip_if_present(),
@@ -809,6 +820,9 @@ impl LinkPreloadEngine {
                 max_links_per_response: max_links,
                 exclude_paths: exclude_paths.into_boxed_slice(),
                 exclude_prefixes: exclude_prefixes.into_boxed_slice(),
+                exclude_prefix_mask,
+                exclude_prefix_min_len,
+                exclude_prefix_has_root,
                 has_exclusions,
                 telemetry,
             }),
@@ -826,59 +840,76 @@ impl LinkPreloadEngine {
         &inner.telemetry[current_telemetry_stripe_index()]
     }
 
-    /// Checks whether `path` is excluded by exact or prefix exclusion rules.
+    /// Normalizes a request path into a borrowed lookup key without allocating.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Request path.
+    /// - `&'a str` - Raw request path.
+    ///
+    /// # Returns
+    ///
+    /// - `&'a str` - Normalized path without trailing slashes (preserving `"/"`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn normalize_lookup<'a>(path: &'a str) -> &'a str {
+        let normalized: &'a str = path.trim_end_matches(BYTE_SLASH as char);
+        if normalized.is_empty() {
+            &path[..1.min(path.len())]
+        } else {
+            normalized
+        }
+    }
+
+    /// Checks whether a pre-normalized `lookup` path is excluded by exact or prefix exclusion rules.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized request path.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when processing should be bypassed.
     #[inline(always)]
-    fn is_excluded(&self, path: &str) -> bool {
+    fn is_excluded_normalized(&self, lookup: &str) -> bool {
         let Self { inner } = self;
         if !inner.has_exclusions {
             return false;
         }
-        let normalized: &str = path.trim_end_matches(BYTE_SLASH as char);
-        let lookup: &str = if normalized.is_empty() {
-            &path[..1.min(path.len())]
-        } else {
-            normalized
-        };
         for p in inner.exclude_paths.iter() {
             if p.as_ref() == lookup {
                 return true;
             }
         }
-        for prefix in inner.exclude_prefixes.iter() {
-            if matches_segment_prefix(lookup, prefix.as_ref()) {
-                return true;
+        if !inner.exclude_prefixes.is_empty()
+            && matches_second_byte_prefix_filter(
+                &inner.exclude_prefix_mask,
+                inner.exclude_prefix_min_len,
+                inner.exclude_prefix_has_root,
+                lookup,
+            )
+        {
+            for prefix in inner.exclude_prefixes.iter() {
+                if matches_segment_prefix(lookup, prefix.as_ref()) {
+                    return true;
+                }
             }
         }
         false
     }
 
-    /// Resolves the precompiled [`CompiledLinkSet`] for `path` (exact -> longest prefix -> global).
+    /// Resolves the precompiled [`CompiledLinkSet`] for a pre-normalized `lookup` path (exact -> longest prefix -> global).
     ///
     /// # Arguments
     ///
-    /// - `&str` - Request path.
+    /// - `&str` - Normalized request path.
     ///
     /// # Returns
     ///
     /// - `Option<&CompiledLinkSet>` - Matched link set, if any.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn resolve_static_links(&self, path: &str) -> Option<&CompiledLinkSet> {
+    fn resolve_static_links_normalized(&self, lookup: &str) -> Option<&CompiledLinkSet> {
         let Self { inner } = self;
-        let normalized: &str = path.trim_end_matches(BYTE_SLASH as char);
-        let lookup: &str = if normalized.is_empty() {
-            &path[..1.min(path.len())]
-        } else {
-            normalized
-        };
         if !inner.exact_small.is_empty() {
             for (pattern, set) in inner.exact_small.iter() {
                 if pattern.as_ref() == lookup {
@@ -890,9 +921,18 @@ impl LinkPreloadEngine {
         {
             return Some(exact);
         }
-        for rule in inner.prefix_rules.iter() {
-            if matches_segment_prefix(lookup, rule.prefix.as_ref()) {
-                return Some(&rule.link_set);
+        if !inner.prefix_rules.is_empty()
+            && matches_second_byte_prefix_filter(
+                &inner.prefix_rule_mask,
+                inner.prefix_rule_min_len,
+                inner.prefix_rule_has_root,
+                lookup,
+            )
+        {
+            for rule in inner.prefix_rules.iter() {
+                if matches_segment_prefix(lookup, rule.prefix.as_ref()) {
+                    return Some(&rule.link_set);
+                }
             }
         }
         inner.global_set.as_ref()
@@ -915,8 +955,8 @@ impl LinkPreloadEngine {
         if !inner.parse_incoming_links {
             return Status::Continue;
         }
-        let req_path: &str = ctx.get_request().get_path().as_str();
-        if self.is_excluded(req_path) {
+        let lookup: &str = Self::normalize_lookup(ctx.get_request().get_path().as_str());
+        if self.is_excluded_normalized(lookup) {
             return Status::Continue;
         }
         let Some(raw_header) =
@@ -950,7 +990,8 @@ impl LinkPreloadEngine {
     pub fn process_response_sync(&self, ctx: &mut Context) -> Status {
         let Self { inner } = self;
         let stripe: &LinkPreloadTelemetryStripe = self.stripe();
-        if self.is_excluded(ctx.get_request().get_path()) {
+        let lookup: &str = Self::normalize_lookup(ctx.get_request().get_path().as_str());
+        if self.is_excluded_normalized(lookup) {
             return Status::Continue;
         }
         if inner.only_on_success {
@@ -961,8 +1002,8 @@ impl LinkPreloadEngine {
             }
         }
         let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
-        let existing_link_ref: Option<&str> =
-            find_response_header_front_pair(resp_headers, HEADER_LINK, HEADER_LINK_LOWER);
+        let (existing_link_ref, ct_ref): ResponseLinkCtPair<'_> =
+            inspect_response_link_and_ct(resp_headers);
         if inner.skip_if_present && existing_link_ref.is_some() {
             return Status::Continue;
         }
@@ -970,18 +1011,11 @@ impl LinkPreloadEngine {
             find_attr_ref(ctx.get_attributes(), ATTR_DYNAMIC_LINKS_MAP_KEY)
                 .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Vec<String>>())
                 .filter(|v: &&Vec<String>| !v.is_empty());
-        let static_set: Option<&CompiledLinkSet> =
-            self.resolve_static_links(ctx.get_request().get_path());
+        let static_set: Option<&CompiledLinkSet> = self.resolve_static_links_normalized(lookup);
         let static_allowed: Option<&CompiledLinkSet> = match static_set {
             Some(set) => {
                 if set.only_on_html {
-                    let ct: Option<&str> = find_response_header_front_pair(
-                        resp_headers,
-                        CONTENT_TYPE,
-                        HEADER_CONTENT_TYPE_TITLE,
-                    );
-                    let is_html: bool = ct.is_some_and(is_html_content_type);
-                    if is_html {
+                    if ct_ref.is_some_and(is_html_content_type) {
                         Some(set)
                     } else {
                         stripe.skipped_content_type.fetch_add(1, Ordering::Relaxed);
@@ -1001,12 +1035,18 @@ impl LinkPreloadEngine {
             && !has_existing_merge
             && dynamic_links_ref.is_none()
         {
-            ctx.get_mut_response()
-                .set_header(HEADER_LINK, set.frozen_header.as_ref());
+            set_link_header_in_place(ctx.get_mut_response(), set.frozen_header.as_ref());
             stripe.responses_enriched.fetch_add(1, Ordering::Relaxed);
             stripe
                 .static_links_emitted
                 .fetch_add(set.entries.len() as u64, Ordering::Relaxed);
+            return Status::Continue;
+        }
+        if let Some(set) = static_allowed
+            && has_existing_merge
+            && dynamic_links_ref.is_none()
+            && existing_link_ref == Some(set.frozen_header.as_ref())
+        {
             return Status::Continue;
         }
         let existing_owned: Option<String> = if has_existing_merge {
@@ -1059,7 +1099,7 @@ impl LinkPreloadEngine {
             return Status::Continue;
         }
         join_links_with_stack_buf(&merged, |header_val: &str| {
-            ctx.get_mut_response().set_header(HEADER_LINK, header_val);
+            set_link_header_in_place(ctx.get_mut_response(), header_val);
         });
         stripe.responses_enriched.fetch_add(1, Ordering::Relaxed);
         if added_static > 0 {

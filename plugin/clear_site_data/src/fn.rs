@@ -157,7 +157,7 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// Validates a custom directive token (`[A-Za-z0-9_-]+`, bounded by [`MAX_CUSTOM_TOKEN_LEN`]) using 16-byte SIMD (NEON/SSE2) or scalar tail.
+/// Validates a custom directive token (`[A-Za-z0-9_-]+`, bounded by [`MAX_CUSTOM_TOKEN_LEN`]) using exact 6-instruction NEON `vqtbl1q_u8` nibble LUTs, 16-byte SSE2 with overlapping tail, or scalar fallback.
 ///
 /// # Arguments
 ///
@@ -172,37 +172,34 @@ pub(crate) fn is_valid_directive_token(bytes: &[u8]) -> bool {
     if len == 0 || len > MAX_CUSTOM_TOKEN_LEN {
         return false;
     }
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(BYTE_LOWER_A);
-            let vlz: uint8x16_t = vdupq_n_u8(BYTE_LOWER_Z);
-            let vua: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
-            let vuz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
-            let v0: uint8x16_t = vdupq_n_u8(BYTE_DIGIT_0);
-            let v9: uint8x16_t = vdupq_n_u8(BYTE_DIGIT_9);
-            let vdash: uint8x16_t = vdupq_n_u8(BYTE_DASH);
-            let vunder: uint8x16_t = vdupq_n_u8(BYTE_UNDERSCORE);
-            while idx + 16 <= len {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_DIRECTIVE_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_DIRECTIVE_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let is_sep: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
-                let ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_sep));
-                if vminvq_u8(ok) == 0 {
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -214,7 +211,8 @@ pub(crate) fn is_valid_directive_token(bytes: &[u8]) -> bool {
             let v9: __m128i = _mm_set1_epi8((BYTE_DIGIT_9 + 1) as i8);
             let vdash: __m128i = _mm_set1_epi8(BYTE_DASH as i8);
             let vunder: __m128i = _mm_set1_epi8(BYTE_UNDERSCORE as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let is_lower: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
@@ -231,10 +229,17 @@ pub(crate) fn is_valid_directive_token(bytes: &[u8]) -> bool {
                 if _mm_movemask_epi8(ok) != 0xFFFF {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         let byte: u8 = bytes[idx];
         if !(byte.is_ascii_alphanumeric() || byte == BYTE_DASH || byte == BYTE_UNDERSCORE) {
@@ -245,7 +250,7 @@ pub(crate) fn is_valid_directive_token(bytes: &[u8]) -> bool {
     true
 }
 
-/// Validates that `bytes` consists solely of printable ASCII bytes (`0x20..=0x7E`, rejecting CR/LF/NUL/CTL and non-ASCII) using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
+/// Validates that `bytes` consists solely of printable ASCII bytes (`0x20..=0x7E`, rejecting CR/LF/NUL/CTL and non-ASCII) using overlapping-tail 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -263,42 +268,56 @@ pub(crate) fn is_safe_ascii_bytes(bytes: &[u8], allow_space: bool) -> bool {
         BYTE_PRINTABLE_MIN
     };
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
             let vmin: uint8x16_t = vdupq_n_u8(min_byte);
             let vmax: uint8x16_t = vdupq_n_u8(BYTE_PRINTABLE_MAX);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let ok: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vmin), vcleq_u8(chunk, vmax));
                 if vminvq_u8(ok) == 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
             let vmin_m1: __m128i = _mm_set1_epi8((min_byte - 1) as i8);
             let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let ok: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, vmin_m1), _mm_cmplt_epi8(chunk, vdel));
                 if _mm_movemask_epi8(ok) != 0xFFFF {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
+    let mut idx: usize = 0;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let sub_mask: u64 = u64::from_ne_bytes([min_byte; 8]);
@@ -439,7 +458,98 @@ pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
     path_bytes.len() == prefix_bytes.len() || path_bytes[prefix_bytes.len()] == BYTE_SLASH
 }
 
-/// Returns the last stored value for `name` (exact lowercase fast path with ASCII case-insensitive fallback).
+/// Computes a 0..256 prefilter bit index from a normalized `/`-anchored path (`len >= 2`).
+///
+/// Uses a 2-byte mix of `(bytes[1], bytes[2])` when `min_len >= 3` to avoid single-letter collisions (e.g. `/api` vs `/auth`), or `bytes[1]` when any prefix has length 2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized `/`-anchored path bytes with length `>= min_len`.
+/// - `usize` - Minimum length across non-root prefixes (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn prefix_filter_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds a 256-bit prefilter mask, minimum prefix length, and root-prefix flag over normalized `/`-anchored prefixes.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized prefix strings.
+///
+/// # Returns
+///
+/// - `SecondBytePrefixFilter` - `(mask, min_prefix_len, has_root_prefix)`.
+pub(crate) fn build_second_byte_prefix_filter<'a, I>(prefixes: I) -> SecondBytePrefixFilter
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut collected: Vec<&'a [u8]> = Vec::new();
+    let mut min_len: usize = usize::MAX;
+    let mut has_root: bool = false;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+        collected.push(bytes);
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for bytes in collected {
+        let b: usize = prefix_filter_bit(bytes, min_len);
+        mask[b >> 6] |= 1u64 << (b & 63);
+    }
+    (mask, min_len, has_root)
+}
+
+/// Checks in O(1) whether `lookup` can possibly match a prefix table guarded by a 256-bit prefilter.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit mask of valid prefix hash bits.
+/// - `usize` - Minimum length across non-root prefixes.
+/// - `bool` - Whether a root `"/"` prefix is present.
+/// - `&str` - Normalized request path starting with `'/'`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when scanning the prefix table is required.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_second_byte_prefix_filter(
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+    lookup: &str,
+) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = lookup.as_bytes();
+    if bytes.len() < min_len {
+        return false;
+    }
+    let b: usize = prefix_filter_bit(bytes, min_len);
+    (mask[b >> 6] & (1u64 << (b & 63))) != 0
+}
+
+/// Returns the last stored value for `name` (compact small-map linear scan or hash fast path with ASCII case-insensitive fallback).
 ///
 /// # Arguments
 ///
@@ -451,6 +561,17 @@ pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
 /// - `Option<&'a str>` - Most recent header value if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(headers: &'a RequestHeaders, name: &str) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, values) in headers.iter() {
+            if key.len() == name.len() && key.eq_ignore_ascii_case(name) {
+                return values.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
     if let Some(values) = headers.get(name) {
         return values.back().map(String::as_str);
     }
@@ -628,49 +749,55 @@ pub(crate) fn is_request_secure_context(
     false
 }
 
-/// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
+/// Finds both the matched rule decision and dynamic header attribute in a single pass on compact maps.
 ///
 /// # Arguments
 ///
 /// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
-/// - `&str` - Preformatted `External("...")` map key.
 ///
 /// # Returns
 ///
-/// - `Option<&'a ArcAnySendSync>` - Stored attribute slot, if present.
+/// - `ClearAttrPair<'a>` - Borrowed `(matched_decision, dynamic_header)` attribute pair.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn find_attr_ref<'a>(
+pub(crate) fn find_clear_attrs_pair<'a>(
     attrs: &'a HashMap<String, ArcAnySendSync>,
-    map_key: &str,
-) -> Option<&'a ArcAnySendSync> {
-    if attrs.is_empty() {
-        return None;
-    }
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+) -> ClearAttrPair<'a> {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut matched_ref: Option<&'a MatchedClearDecision> = None;
+        let mut dynamic_ref: Option<&'a String> = None;
         for (key, slot) in attrs.iter() {
-            if key.as_str() == map_key {
-                return Some(slot);
+            let ks: &str = key.as_str();
+            if ks == ATTR_MATCHED_MAP_KEY {
+                matched_ref = slot.downcast_ref::<MatchedClearDecision>();
+            } else if ks == ATTR_DYNAMIC_MAP_KEY {
+                dynamic_ref = slot.downcast_ref::<String>();
             }
         }
-        return None;
+        return (matched_ref, dynamic_ref);
     }
-    attrs.get(map_key)
+    let matched_ref: Option<&'a MatchedClearDecision> = attrs
+        .get(ATTR_MATCHED_MAP_KEY)
+        .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<MatchedClearDecision>());
+    let dynamic_ref: Option<&'a String> = attrs
+        .get(ATTR_DYNAMIC_MAP_KEY)
+        .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<String>());
+    (matched_ref, dynamic_ref)
 }
 
-/// Stores a matched [`MatchedClearDecision`] in `ctx`, reusing any unique keep-alive `Arc` slot in place.
+/// Stores a pre-allocated [`MatchedClearDecision`] slot handle in `ctx`, reusing the keep-alive map entry in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `MatchedClearDecision` - Matched rule decision to store.
+/// - `ArcAnySendSync` - Pre-allocated shared decision slot handle.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn put_matched_decision_slot(ctx: &mut Context, decision: MatchedClearDecision) {
+pub(crate) fn put_matched_decision_arc(ctx: &mut Context, slot_arc: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_MATCHED_MAP_KEY)
@@ -679,17 +806,10 @@ pub(crate) fn put_matched_decision_slot(ctx: &mut Context, decision: MatchedClea
         attrs.get_mut(ATTR_MATCHED_MAP_KEY)
     };
     if let Some(slot) = existing_slot {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<MatchedClearDecision>()
-        {
-            *existing = decision;
-            return;
-        }
-        *slot = Arc::new(decision);
+        *slot = slot_arc;
         return;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_MATCHED_MAP_KEY.to_owned(), Arc::new(decision));
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MATCHED_MAP_KEY.to_owned(), slot_arc);
 }
 
 /// Borrows any existing `Clear-Site-Data` response header value without allocating.
@@ -719,7 +839,7 @@ pub(crate) fn existing_clear_site_data_header_ref(
     None
 }
 
-/// Sets `Clear-Site-Data` on `response`, fast-pathing empty headers and reusing existing slots in place.
+/// Sets `Clear-Site-Data` on `response`, fast-pathing empty headers and reusing existing slots in place without SipHash on compact maps.
 ///
 /// # Arguments
 ///
@@ -735,7 +855,15 @@ pub(crate) fn set_clear_site_data_header_in_place(response: &mut Response, value
         let _: Option<VecDeque<String>> = headers.insert(HEADER_CLEAR_SITE_DATA.to_owned(), deque);
         return;
     }
-    if let Some(vals) = headers.get_mut(HEADER_CLEAR_SITE_DATA)
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == HEADER_CLEAR_SITE_DATA)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(HEADER_CLEAR_SITE_DATA)
+    };
+    if let Some(vals) = existing
         && let Some(first) = vals.front_mut()
     {
         if first.as_str() != value {

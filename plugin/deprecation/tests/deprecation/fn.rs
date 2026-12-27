@@ -805,3 +805,212 @@ fn usize_stack_formatting_boundaries() {
     assert_eq!(format_usize_stack(100, &mut buf), b"100");
     assert_eq!(format_usize_stack(123_456, &mut buf), b"123456");
 }
+
+#[test]
+fn deprecation_w15_prefilter_and_large_map_edges() {
+    let mut big_ctx: Context = make_ctx(Method::Get, HttpVersion::Http1_1, "/v1");
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("dp-{i}"), i);
+    }
+    let (m0, d0): DeprecationAttrPair = find_deprecation_attrs_pair(big_ctx.get_attributes());
+    assert!(m0.is_none());
+    assert!(d0.is_none());
+    set_context_attr_reusing_slot(
+        &mut big_ctx,
+        ATTR_MAP_KEY_MATCH,
+        Arc::new(MatchedRuleSlot {
+            rule_idx: 0,
+            is_sunset: false,
+        }),
+    );
+    set_context_attr_reusing_slot(
+        &mut big_ctx,
+        ATTR_MAP_KEY_MATCH,
+        Arc::new(MatchedRuleSlot {
+            rule_idx: 1,
+            is_sunset: true,
+        }),
+    );
+    let (m1, _): DeprecationAttrPair = find_deprecation_attrs_pair(big_ctx.get_attributes());
+    assert!(m1.is_some());
+
+    let mut sm_resp: Response = Response::default();
+    sm_resp.set_header("x-eleven-ch", "1");
+    sm_resp.set_header("Deprecation", "@1");
+    assert!(!set_lifecycle_header_in_place(
+        &mut sm_resp,
+        HEADER_DEPRECATION,
+        "@2",
+        true
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut sm_resp,
+        HEADER_DEPRECATION,
+        "@2",
+        false
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut sm_resp,
+        HEADER_DEPRECATION,
+        "@2",
+        false
+    ));
+    sm_resp
+        .get_mut_headers()
+        .get_mut(HEADER_DEPRECATION)
+        .unwrap()
+        .clear();
+    assert!(set_lifecycle_header_in_place(
+        &mut sm_resp,
+        HEADER_DEPRECATION,
+        "@3",
+        false
+    ));
+
+    let mut empty_link_resp: Response = Response::default();
+    assert!(inject_or_merge_link(
+        &mut empty_link_resp,
+        "</v2>; rel=\"successor-version\"",
+        true
+    ));
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        big_resp.set_header(format!("x-dp-{i}"), "v");
+    }
+    big_resp.set_header("x-sixc", "v");
+    assert!(set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_SUNSET,
+        "fresh",
+        true
+    ));
+    let _: Option<VecDeque<String>> = big_resp.get_mut_headers().remove(HEADER_SUNSET);
+    assert!(set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_DEPRECATION,
+        "@1",
+        false
+    ));
+    assert!(!set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_DEPRECATION,
+        "@2",
+        true
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_DEPRECATION,
+        "@1",
+        false
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_DEPRECATION,
+        "@2",
+        false
+    ));
+    big_resp
+        .get_mut_headers()
+        .get_mut(HEADER_DEPRECATION)
+        .unwrap()
+        .clear();
+    assert!(set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_DEPRECATION,
+        "@3",
+        false
+    ));
+    big_resp.set_header("Sunset", "old");
+    assert!(!set_lifecycle_header_in_place(
+        &mut big_resp,
+        HEADER_SUNSET,
+        "new",
+        true
+    ));
+
+    assert!(inject_or_merge_link(
+        &mut big_resp,
+        "</v2>; rel=\"successor-version\"",
+        true
+    ));
+    assert!(!inject_or_merge_link(
+        &mut big_resp,
+        "</v2>; rel=\"successor-version\"",
+        true
+    ));
+    big_resp.set_header(HEADER_LINK, "   ");
+    assert!(inject_or_merge_link(
+        &mut big_resp,
+        "</v2>; rel=\"successor-version\"",
+        true
+    ));
+    big_resp.set_header(HEADER_LINK, " </v1>; rel=\"alternate\" ");
+    assert!(inject_or_merge_link(
+        &mut big_resp,
+        "</v2>; rel=\"successor-version\"",
+        true
+    ));
+    big_resp
+        .get_mut_headers()
+        .get_mut(HEADER_LINK)
+        .unwrap()
+        .clear();
+    assert!(inject_or_merge_link(
+        &mut big_resp,
+        "</v2>; rel=\"successor-version\"",
+        true
+    ));
+
+    let small_exact_eng: DeprecationEngine = DeprecationEngine::compile(
+        DeprecationConfig::default().with_rule(
+            DeprecationRule::exact("/only-get")
+                .with_methods(method_to_bit(&Method::Get))
+                .with_deprecated_at(1_000),
+        ),
+    )
+    .unwrap();
+    assert!(
+        small_exact_eng
+            .match_rule_idx("/only-get", &Method::Post)
+            .is_none()
+    );
+
+    let mut many_cfg: DeprecationConfig = DeprecationConfig::default();
+    for i in 0..10usize {
+        many_cfg = many_cfg.with_rule(
+            DeprecationRule::exact(format!("/ex-{i}"))
+                .with_methods(method_to_bit(&Method::Get))
+                .with_deprecated_at(1_000),
+        );
+    }
+    let many_eng: DeprecationEngine = DeprecationEngine::compile(many_cfg).unwrap();
+    assert!(many_eng.match_rule_idx("/ex-4", &Method::Get).is_some());
+    assert!(many_eng.match_rule_idx("/ex-4", &Method::Post).is_none());
+    assert!(many_eng.match_rule_idx("/ex-none", &Method::Get).is_none());
+
+    let root_pref_eng: DeprecationEngine =
+        DeprecationEngine::compile(DeprecationConfig::default().with_rules([
+            DeprecationRule::prefix("/").with_deprecated_at(1_000),
+            DeprecationRule::prefix("/api").with_deprecated_at(2_000),
+        ]))
+        .unwrap();
+    assert!(root_pref_eng.match_rule_idx("/any", &Method::Get).is_some());
+
+    let non_root_pref_eng: DeprecationEngine =
+        DeprecationEngine::compile(DeprecationConfig::default().with_rules([
+            DeprecationRule::prefix("/api").with_deprecated_at(1_000),
+            DeprecationRule::prefix("/assets/static").with_deprecated_at(2_000),
+        ]))
+        .unwrap();
+    assert!(
+        non_root_pref_eng
+            .match_rule_idx("/", &Method::Get)
+            .is_none()
+    );
+    assert!(
+        non_root_pref_eng
+            .match_rule_idx("/zzz/item", &Method::Get)
+            .is_none()
+    );
+}

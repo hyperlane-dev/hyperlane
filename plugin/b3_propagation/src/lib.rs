@@ -25,7 +25,9 @@ pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8, vorrq_u8, vsubq_u8,
+    uint8x8_t, uint8x16_t, vand_u8, vandq_u8, vceqq_u8, vcltq_u8, vcombine_u8, vdup_n_u8,
+    vdupq_n_u8, vld1_u8, vld1q_u8, vminvq_u8, vorrq_u8, vqtbl1q_u8, vshr_n_u8, vst1q_u8, vsubq_u8,
+    vzip1_u8, vzip2_u8,
 };
 
 #[cfg(target_arch = "x86_64")]

@@ -1246,36 +1246,32 @@ fn clear_site_data_large_rules_maps_and_slot_edges() {
     );
 
     let mut ctx: Context = Context::default();
-    assert!(find_attr_ref(ctx.get_attributes(), ATTR_MATCHED_MAP_KEY).is_none());
+    assert_eq!(find_clear_attrs_pair(ctx.get_attributes()), (None, None));
     ctx.set_attribute("p0", 1u8);
-    assert!(find_attr_ref(ctx.get_attributes(), ATTR_MATCHED_MAP_KEY).is_none());
-    let dec: MatchedClearDecision = MatchedClearDecision {
+    assert_eq!(find_clear_attrs_pair(ctx.get_attributes()), (None, None));
+    let dec_arc: ArcAnySendSync = Arc::new(MatchedClearDecision {
+        static_header: Some(HEADER_VALUE_LOGOUT),
         frozen_header: HEADER_VALUE_LOGOUT.into(),
         only_on_success: true,
         only_on_https: true,
         is_wildcard: false,
-    };
-    put_matched_decision_slot(&mut ctx, dec.clone());
-    put_matched_decision_slot(&mut ctx, dec.clone());
-    let shared: ArcAnySendSync =
-        Arc::clone(ctx.get_attributes().get(ATTR_MATCHED_MAP_KEY).unwrap());
-    put_matched_decision_slot(&mut ctx, dec.clone());
-    drop(shared);
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_MATCHED_MAP_KEY.to_owned(), Arc::new(3u8));
-    put_matched_decision_slot(&mut ctx, dec.clone());
-    for i in 1..7usize {
+    });
+    put_matched_decision_arc(&mut ctx, Arc::clone(&dec_arc));
+    put_matched_decision_arc(&mut ctx, Arc::clone(&dec_arc));
+    for i in 1..20usize {
         ctx.set_attribute(format!("pad_{i}"), i);
     }
-    assert!(find_attr_ref(ctx.get_attributes(), ATTR_MATCHED_MAP_KEY).is_some());
-    put_matched_decision_slot(&mut ctx, dec.clone());
+    assert!(find_clear_attrs_pair(ctx.get_attributes()).0.is_some());
+    put_matched_decision_arc(&mut ctx, Arc::clone(&dec_arc));
     let mut big_miss: Context = Context::default();
-    for i in 0..7usize {
+    for i in 0..20usize {
         big_miss.set_attribute(format!("bm_{i}"), i);
     }
-    assert!(find_attr_ref(big_miss.get_attributes(), ATTR_MATCHED_MAP_KEY).is_none());
-    put_matched_decision_slot(&mut big_miss, dec);
+    assert_eq!(
+        find_clear_attrs_pair(big_miss.get_attributes()),
+        (None, None)
+    );
+    put_matched_decision_arc(&mut big_miss, dec_arc);
 
     let mut resp: Response = Response::default();
     set_clear_site_data_header_in_place(&mut resp, HEADER_VALUE_LOGOUT);
@@ -1317,6 +1313,109 @@ fn clear_site_data_large_rules_maps_and_slot_edges() {
     );
     assert_eq!(
         big_eng.process_response_sync(&mut ctx_miss),
+        Status::Continue
+    );
+}
+
+#[test]
+fn clear_site_data_w15_simd_prefilter_and_large_map_edges() {
+    assert!(is_valid_directive_token(b"a_b"));
+    assert!(is_valid_directive_token(b"abcdefghijklmnopqrst"));
+    assert!(is_valid_directive_token(
+        b"abcdefghijklmnopqrstuvwxyz0123456789"
+    ));
+    assert!(!is_valid_directive_token(b"abcdefghijklmnopqr!t"));
+    assert_eq!(
+        request_header_back(&RequestHeaders::default(), HEADER_X_FORWARDED_PROTO),
+        None
+    );
+
+    let (m2, min2, root2): SecondBytePrefixFilter = build_second_byte_prefix_filter(["/a", "/ab"]);
+    assert_eq!(min2, 2);
+    assert!(!root2);
+    assert!(matches_second_byte_prefix_filter(&m2, min2, root2, "/a/1"));
+    assert!(!matches_second_byte_prefix_filter(&m2, min2, root2, "/"));
+
+    let mut big_req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("https".to_owned());
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = big_req_hdrs.insert(format!("x-req-{i}"), dq.clone());
+    }
+    let _: Option<VecDeque<String>> =
+        big_req_hdrs.insert("x-forwarded-protz".to_owned(), dq.clone());
+    assert_eq!(
+        request_header_back(&big_req_hdrs, HEADER_X_FORWARDED_PROTO),
+        None
+    );
+    let _: Option<VecDeque<String>> =
+        big_req_hdrs.insert("X-Forwarded-Proto".to_owned(), dq.clone());
+    assert_eq!(
+        request_header_back(&big_req_hdrs, HEADER_X_FORWARDED_PROTO),
+        Some("https")
+    );
+    let _: Option<VecDeque<String>> = big_req_hdrs.insert(HEADER_X_FORWARDED_PROTO.to_owned(), dq);
+    assert_eq!(
+        request_header_back(&big_req_hdrs, HEADER_X_FORWARDED_PROTO),
+        Some("https")
+    );
+
+    let mut big_ctx: Context = make_https_context(Method::Post, "/x", 200);
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("attr-{i}"), i);
+    }
+    let slot_arc: ArcAnySendSync = Arc::new(MatchedClearDecision {
+        frozen_header: Arc::from(HEADER_VALUE_LOGOUT),
+        static_header: Some(HEADER_VALUE_LOGOUT),
+        is_wildcard: false,
+        only_on_success: true,
+        only_on_https: false,
+    });
+    put_matched_decision_arc(&mut big_ctx, Arc::clone(&slot_arc));
+    put_matched_decision_arc(&mut big_ctx, slot_arc);
+    let _: Option<ArcAnySendSync> = big_ctx.get_mut_attributes().insert(
+        ATTR_DYNAMIC_MAP_KEY.to_owned(),
+        Arc::new(HEADER_VALUE_LOGOUT.to_owned()),
+    );
+    let (m_big, d_big): ClearAttrPair<'_> = find_clear_attrs_pair(big_ctx.get_attributes());
+    assert!(m_big.is_some());
+    assert!(d_big.is_some());
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        let _: &mut Response = big_resp.set_header(format!("x-resp-{i}"), "v");
+    }
+    set_clear_site_data_header_in_place(&mut big_resp, HEADER_VALUE_LOGOUT);
+    set_clear_site_data_header_in_place(&mut big_resp, HEADER_VALUE_LOGOUT);
+
+    let pref_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(
+        ClearSiteDataConfig::builder()
+            .with_exclude_prefix("/health")
+            .with_rule(ClearSiteDataPathRule::prefix(
+                "/auth",
+                ClearSiteDataMethodMask::post(),
+                ClearSiteDataDirectives::logout(),
+            )),
+    )
+    .unwrap();
+    let mut ctx_miss_both: Context = make_https_context(Method::Post, "/zzz/item", 200);
+    assert_eq!(
+        pref_eng.process_request_sync(&mut ctx_miss_both),
+        Status::Continue
+    );
+    let exact_excl_only_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(
+        ClearSiteDataConfig::builder()
+            .with_exclude_path("/skip-me")
+            .with_rule(ClearSiteDataPathRule::prefix(
+                "/auth",
+                ClearSiteDataMethodMask::post(),
+                ClearSiteDataDirectives::logout(),
+            )),
+    )
+    .unwrap();
+    let mut ctx_not_excl: Context = make_https_context(Method::Post, "/auth/logout", 200);
+    assert_eq!(
+        exact_excl_only_eng.process_request_sync(&mut ctx_not_excl),
         Status::Continue
     );
 }

@@ -919,49 +919,56 @@ impl CompiledClearRule {
         if directives.is_empty() && custom_tokens.is_empty() {
             return Err(ClearSiteDataError::EmptyDirectives);
         }
-        let (frozen_header, is_wildcard): (Arc<str>, bool) = if directives.is_wildcard() {
-            (Arc::from(HEADER_VALUE_WILDCARD), true)
-        } else if custom_tokens.is_empty() {
-            let static_hdr: &str = directives
-                .as_static_header()
-                .unwrap_or(HEADER_VALUE_WILDCARD);
-            (Arc::from(static_hdr), false)
-        } else {
-            let mut rendered: String = String::new();
-            if let Some(base) = directives.as_static_header() {
-                rendered.push_str(base);
-            }
-            for raw_tok in custom_tokens {
-                let tok: &str = raw_tok.trim_ascii();
-                if tok == TOKEN_WILDCARD {
-                    return Ok((
-                        pattern,
-                        rule.get_match_kind(),
-                        Self::finalize_compiled(
-                            rule,
-                            methods,
-                            Arc::from(HEADER_VALUE_WILDCARD),
-                            true,
-                            default_only_on_success,
-                            default_only_on_https,
-                        )?,
-                    ));
+        let (static_header, frozen_header, is_wildcard): (Option<&'static str>, Arc<str>, bool) =
+            if directives.is_wildcard() {
+                (
+                    Some(HEADER_VALUE_WILDCARD),
+                    Arc::from(HEADER_VALUE_WILDCARD),
+                    true,
+                )
+            } else if custom_tokens.is_empty() {
+                let static_hdr: &'static str = directives
+                    .as_static_header()
+                    .unwrap_or(HEADER_VALUE_WILDCARD);
+                (Some(static_hdr), Arc::from(static_hdr), false)
+            } else {
+                let mut rendered: String = String::new();
+                if let Some(base) = directives.as_static_header() {
+                    rendered.push_str(base);
                 }
-                if !is_valid_directive_token(tok.as_bytes()) {
-                    return Err(ClearSiteDataError::InvalidDirective(raw_tok.clone()));
+                for raw_tok in custom_tokens {
+                    let tok: &str = raw_tok.trim_ascii();
+                    if tok == TOKEN_WILDCARD {
+                        return Ok((
+                            pattern,
+                            rule.get_match_kind(),
+                            Self::finalize_compiled(
+                                rule,
+                                methods,
+                                Some(HEADER_VALUE_WILDCARD),
+                                Arc::from(HEADER_VALUE_WILDCARD),
+                                true,
+                                default_only_on_success,
+                                default_only_on_https,
+                            )?,
+                        ));
+                    }
+                    if !is_valid_directive_token(tok.as_bytes()) {
+                        return Err(ClearSiteDataError::InvalidDirective(raw_tok.clone()));
+                    }
+                    if !rendered.is_empty() {
+                        rendered.push_str(DIRECTIVE_JOINER);
+                    }
+                    rendered.push(BYTE_QUOTE as char);
+                    rendered.push_str(tok);
+                    rendered.push(BYTE_QUOTE as char);
                 }
-                if !rendered.is_empty() {
-                    rendered.push_str(DIRECTIVE_JOINER);
-                }
-                rendered.push(BYTE_QUOTE as char);
-                rendered.push_str(tok);
-                rendered.push(BYTE_QUOTE as char);
-            }
-            (Arc::from(rendered), false)
-        };
+                (None, Arc::from(rendered), false)
+            };
         let compiled: Self = Self::finalize_compiled(
             rule,
             methods,
+            static_header,
             frozen_header,
             is_wildcard,
             default_only_on_success,
@@ -976,6 +983,7 @@ impl CompiledClearRule {
     ///
     /// - `&ClearSiteDataPathRule` - Declarative rule.
     /// - `u16` - Non-zero HTTP method bitmask.
+    /// - `Option<&'static str>` - Optional static header slice avoiding atomic refcounts on standard directives.
     /// - `Arc<str>` - Precompiled frozen header string.
     /// - `bool` - Whether the frozen header is `"*"`.
     /// - `bool` - Global default `only_on_success`.
@@ -987,6 +995,7 @@ impl CompiledClearRule {
     fn finalize_compiled(
         rule: &ClearSiteDataPathRule,
         methods: u16,
+        static_header: Option<&'static str>,
         frozen_header: Arc<str>,
         is_wildcard: bool,
         default_only_on_success: bool,
@@ -1028,18 +1037,22 @@ impl CompiledClearRule {
             }
             None => None,
         };
-        Ok(Self {
-            methods,
+        let decision_slot: ArcAnySendSync = Arc::new(MatchedClearDecision {
+            static_header,
             frozen_header,
             is_wildcard,
-            trigger_query_param,
-            trigger_query_value,
-            trigger_header_name,
-            trigger_header_value,
             only_on_success: rule
                 .get_only_on_success()
                 .unwrap_or(default_only_on_success),
             only_on_https: rule.get_only_on_https().unwrap_or(default_only_on_https),
+        });
+        Ok(Self {
+            methods,
+            trigger_query_param,
+            trigger_query_value,
+            trigger_header_name,
+            trigger_header_value,
+            decision_slot,
         })
     }
 
@@ -1090,26 +1103,15 @@ impl CompiledClearRule {
         true
     }
 
-    /// Produces a [`MatchedClearDecision`] snapshot for carrying into the response hook.
+    /// Produces a pre-allocated shared [`MatchedClearDecision`] slot handle for carrying into the response hook.
     ///
     /// # Returns
     ///
-    /// - `MatchedClearDecision` - Clone-cheap `Arc<str>` decision payload.
+    /// - `ArcAnySendSync` - Pre-allocated shared decision slot handle.
     #[inline(always)]
-    fn to_decision(&self) -> MatchedClearDecision {
-        let Self {
-            frozen_header,
-            is_wildcard,
-            only_on_success,
-            only_on_https,
-            ..
-        } = self;
-        MatchedClearDecision {
-            frozen_header: Arc::clone(frozen_header),
-            is_wildcard: *is_wildcard,
-            only_on_success: *only_on_success,
-            only_on_https: *only_on_https,
-        }
+    fn decision_slot(&self) -> ArcAnySendSync {
+        let Self { decision_slot, .. } = self;
+        Arc::clone(decision_slot)
     }
 }
 
@@ -1184,6 +1186,14 @@ impl ClearSiteDataEngine {
         for prefix in config.get_exclude_prefixes() {
             exclude_prefixes.push(normalize_path_pattern(prefix)?);
         }
+        let (prefix_rule_mask, prefix_rule_min_len, prefix_rule_has_root): SecondBytePrefixFilter =
+            build_second_byte_prefix_filter(
+                prefix_vec
+                    .iter()
+                    .map(|bucket: &CompiledPrefixClearRule| bucket.prefix.as_ref()),
+            );
+        let (exclude_prefix_mask, exclude_prefix_min_len, exclude_prefix_has_root): SecondBytePrefixFilter =
+            build_second_byte_prefix_filter(exclude_prefixes.iter().map(Box::as_ref));
         let has_rules: bool =
             !exact_small.is_empty() || !exact_rules.is_empty() || !prefix_vec.is_empty();
         let has_exclusions: bool = !exclude_paths.is_empty() || !exclude_prefixes.is_empty();
@@ -1194,6 +1204,9 @@ impl ClearSiteDataEngine {
                 exact_small,
                 exact_rules,
                 prefix_rules: prefix_vec.into_boxed_slice(),
+                prefix_rule_mask,
+                prefix_rule_min_len,
+                prefix_rule_has_root,
                 has_rules,
                 only_on_success: default_success,
                 only_on_https: default_https,
@@ -1203,6 +1216,9 @@ impl ClearSiteDataEngine {
                 header_mode: config.get_header_mode(),
                 exclude_paths: exclude_paths.into_boxed_slice(),
                 exclude_prefixes: exclude_prefixes.into_boxed_slice(),
+                exclude_prefix_mask,
+                exclude_prefix_min_len,
+                exclude_prefix_has_root,
                 has_exclusions,
                 telemetry,
             }),
@@ -1240,9 +1256,18 @@ impl ClearSiteDataEngine {
                 return true;
             }
         }
-        for prefix in inner.exclude_prefixes.iter() {
-            if matches_segment_prefix(lookup, prefix.as_ref()) {
-                return true;
+        if !inner.exclude_prefixes.is_empty()
+            && matches_second_byte_prefix_filter(
+                &inner.exclude_prefix_mask,
+                inner.exclude_prefix_min_len,
+                inner.exclude_prefix_has_root,
+                lookup,
+            )
+        {
+            for prefix in inner.exclude_prefixes.iter() {
+                if matches_segment_prefix(lookup, prefix.as_ref()) {
+                    return true;
+                }
             }
         }
         false
@@ -1294,11 +1319,20 @@ impl ClearSiteDataEngine {
                 }
             }
         }
-        for bucket in inner.prefix_rules.iter() {
-            if matches_segment_prefix(lookup, bucket.prefix.as_ref()) {
-                for rule in bucket.rules.iter() {
-                    if rule.matches_request(request, method_bit) {
-                        return Some(rule);
+        if !inner.prefix_rules.is_empty()
+            && matches_second_byte_prefix_filter(
+                &inner.prefix_rule_mask,
+                inner.prefix_rule_min_len,
+                inner.prefix_rule_has_root,
+                lookup,
+            )
+        {
+            for bucket in inner.prefix_rules.iter() {
+                if matches_segment_prefix(lookup, bucket.prefix.as_ref()) {
+                    for rule in bucket.rules.iter() {
+                        if rule.matches_request(request, method_bit) {
+                            return Some(rule);
+                        }
                     }
                 }
             }
@@ -1323,8 +1357,7 @@ impl ClearSiteDataEngine {
             return Status::Continue;
         };
         stripe.rule_matched.fetch_add(1, Ordering::Relaxed);
-        let decision: MatchedClearDecision = matched_rule.to_decision();
-        put_matched_decision_slot(ctx, decision);
+        put_matched_decision_arc(ctx, matched_rule.decision_slot());
         Status::Continue
     }
 
@@ -1343,10 +1376,7 @@ impl ClearSiteDataEngine {
         if attrs.is_empty() {
             return Status::Continue;
         }
-        let matched_ref: Option<&MatchedClearDecision> = find_attr_ref(attrs, ATTR_MATCHED_MAP_KEY)
-            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<MatchedClearDecision>());
-        let dynamic_ref: Option<&String> = find_attr_ref(attrs, ATTR_DYNAMIC_MAP_KEY)
-            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<String>());
+        let (matched_ref, dynamic_ref): ClearAttrPair<'_> = find_clear_attrs_pair(attrs);
         if matched_ref.is_none() && dynamic_ref.is_none() {
             return Status::Continue;
         }
@@ -1386,9 +1416,13 @@ impl ClearSiteDataEngine {
             && dynamic_ref.is_none()
             && !(inner.header_mode == ClearSiteDataHeaderMode::Append && existing_ref.is_some())
         {
-            let frozen: Arc<str> = Arc::clone(&rule_dec.frozen_header);
             let is_wild: bool = rule_dec.is_wildcard;
-            set_clear_site_data_header_in_place(ctx.get_mut_response(), frozen.as_ref());
+            if let Some(static_hdr) = rule_dec.static_header {
+                set_clear_site_data_header_in_place(ctx.get_mut_response(), static_hdr);
+            } else {
+                let frozen: Arc<str> = Arc::clone(&rule_dec.frozen_header);
+                set_clear_site_data_header_in_place(ctx.get_mut_response(), frozen.as_ref());
+            }
             stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
             if is_wild {
                 stripe.wildcard_emitted.fetch_add(1, Ordering::Relaxed);

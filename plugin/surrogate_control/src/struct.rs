@@ -171,6 +171,12 @@ pub(crate) struct SurrogateControlEngineInner {
     pub(crate) default_rule: CompiledSurrogateRule,
     /// Path override rules sorted by descending prefix length for longest-prefix matching.
     pub(crate) path_rules: Box<[CompiledSurrogateRule]>,
+    /// 256-bit second-byte prefilter mask for `path_rules` (`prefix[1]` after leading `'/'`).
+    pub(crate) path_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `path_rules`.
+    pub(crate) path_rule_min_len: usize,
+    /// Whether `path_rules` contains a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
     /// Whether `Cache-Tag` is emitted alongside `Surrogate-Key`.
     pub(crate) emit_cache_tag: bool,
     /// Whether an existing `Surrogate-Control` header suppresses re-injection.

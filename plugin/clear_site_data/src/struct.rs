@@ -152,10 +152,6 @@ pub(crate) struct ClearSiteDataTelemetryStripe {
 pub(crate) struct CompiledClearRule {
     /// Method bitmask filter.
     pub(crate) methods: u16,
-    /// Pre-rendered frozen `Clear-Site-Data` header value.
-    pub(crate) frozen_header: Arc<str>,
-    /// Whether this rule emits `"*"`.
-    pub(crate) is_wildcard: bool,
     /// Optional required query parameter name.
     pub(crate) trigger_query_param: Option<Box<str>>,
     /// Optional required exact query parameter value.
@@ -164,10 +160,8 @@ pub(crate) struct CompiledClearRule {
     pub(crate) trigger_header_name: Option<Box<str>>,
     /// Optional required exact request header value.
     pub(crate) trigger_header_value: Option<Box<str>>,
-    /// Effective `only_on_success` guard for this rule.
-    pub(crate) only_on_success: bool,
-    /// Effective `only_on_https` guard for this rule.
-    pub(crate) only_on_https: bool,
+    /// Pre-allocated `Context` attribute slot carrying [`MatchedClearDecision`] with zero per-request allocation.
+    pub(crate) decision_slot: ArcAnySendSync,
 }
 
 /// Compiled prefix rule bucket ordered longest-prefix first.
@@ -181,6 +175,8 @@ pub(crate) struct CompiledPrefixClearRule {
 /// Context-carried decision stored by [`ClearSiteDataRequestHook`] when a path rule matched.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MatchedClearDecision {
+    /// Zero-atomic static header slice for standard directives and wildcard, when available.
+    pub(crate) static_header: Option<&'static str>,
     /// Pre-rendered frozen `Clear-Site-Data` header value.
     pub(crate) frozen_header: Arc<str>,
     /// Whether this decision emits `"*"`.
@@ -199,6 +195,12 @@ pub(crate) struct ClearSiteDataEngineInner {
     pub(crate) exact_rules: ExactRuleMap,
     /// Segment-bounded prefix rule buckets sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixClearRule]>,
+    /// 256-bit second-byte prefilter mask for `prefix_rules` (`byte[1]` after leading `'/'`).
+    pub(crate) prefix_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `prefix_rules`.
+    pub(crate) prefix_rule_min_len: usize,
+    /// Whether `prefix_rules` contains a root `"/"` catch-all bucket.
+    pub(crate) prefix_rule_has_root: bool,
     /// Fast flag skipping path rule lookup when no path rules are configured.
     pub(crate) has_rules: bool,
     /// Global default `only_on_success` guard applied to dynamic triggers.
@@ -217,6 +219,12 @@ pub(crate) struct ClearSiteDataEngineInner {
     pub(crate) exclude_paths: Box<[Box<str>]>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[Box<str>]>,
+    /// 256-bit second-byte prefilter mask for `exclude_prefixes` (`byte[1]` after leading `'/'`).
+    pub(crate) exclude_prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `exclude_prefixes`.
+    pub(crate) exclude_prefix_min_len: usize,
+    /// Whether `exclude_prefixes` contains a root `"/"` catch-all exclusion.
+    pub(crate) exclude_prefix_has_root: bool,
     /// Fast flag skipping exclusion checks when no exclusions are configured.
     pub(crate) has_exclusions: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

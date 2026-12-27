@@ -588,7 +588,7 @@ pub(crate) fn build_410_wire(
     Arc::from(wire)
 }
 
-/// Inserts or updates a [`Context`] attribute slot while reusing the existing key on keep-alive connections.
+/// Inserts or updates a [`Context`] attribute slot while reusing the existing key on keep-alive connections without SipHash on compact maps.
 ///
 /// # Arguments
 ///
@@ -603,39 +603,144 @@ pub(crate) fn set_context_attr_reusing_slot(
     value: ArcAnySendSync,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
     }
 }
 
-/// Checks whether a response already contains a header matching `lower_name` case-insensitively.
+/// Extracts both `ATTR_MAP_KEY_MATCH` and `ATTR_MAP_KEY_DYNAMIC` from `attrs` in a single pass on compact maps.
 ///
 /// # Arguments
 ///
-/// - `&Response` - Outgoing HTTP response.
-/// - `&str` - Lowercase header name to check.
+/// - `&HashMap<String, ArcAnySendSync>` - Context attribute map.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when the header is already present.
+/// - `DeprecationAttrPair` - `(matched_slot, dynamic_arc)`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn response_has_header(response: &Response, lower_name: &str) -> bool {
-    let headers: &HashMapXxHash3_64<String, VecDeque<String>> = response.get_headers();
-    if headers.is_empty() {
-        return false;
+pub(crate) fn find_deprecation_attrs_pair(
+    attrs: &HashMap<String, ArcAnySendSync>,
+) -> DeprecationAttrPair {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut matched: Option<MatchedRuleSlot> = None;
+        let mut dynamic: Option<ArcAnySendSync> = None;
+        for (k, v) in attrs.iter() {
+            let ks: &str = k.as_str();
+            if ks == ATTR_MAP_KEY_MATCH {
+                matched = v.downcast_ref::<MatchedRuleSlot>().copied();
+            } else if ks == ATTR_MAP_KEY_DYNAMIC {
+                dynamic = Some(Arc::clone(v));
+            }
+        }
+        return (matched, dynamic);
     }
-    if headers.contains_key(lower_name) {
-        return true;
-    }
-    headers
-        .keys()
-        .any(|k: &String| k.eq_ignore_ascii_case(lower_name))
+    let matched: Option<MatchedRuleSlot> = attrs
+        .get(ATTR_MAP_KEY_MATCH)
+        .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedRuleSlot>())
+        .copied();
+    let dynamic: Option<ArcAnySendSync> = attrs.get(ATTR_MAP_KEY_DYNAMIC).cloned();
+    (matched, dynamic)
 }
 
-/// Injects or appends an RFC 8288 `Link` header onto `response` using a 512-byte stack merge buffer.
+/// Sets a lowercase lifecycle response header in place, optionally skipping if a case-insensitive match already exists.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase header name to set.
+/// - `&str` - Header value to write.
+/// - `bool` - When `true`, skips overwriting any existing matching header.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header was inserted or updated, `false` when skipped due to `skip_if_present`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_lifecycle_header_in_place(
+    response: &mut Response,
+    lower_name: &str,
+    value: &str,
+    skip_if_present: bool,
+) -> bool {
+    let headers: &mut HashMapXxHash3_64<String, VecDeque<String>> = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), deque);
+        return true;
+    }
+    let target_len: usize = lower_name.len();
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut exact_slot: Option<&mut VecDeque<String>> = None;
+        let mut has_ci: bool = false;
+        for (k, v) in headers.iter_mut() {
+            if k.len() != target_len {
+                continue;
+            }
+            if k.as_str() == lower_name {
+                exact_slot = Some(v);
+                break;
+            }
+            if k.eq_ignore_ascii_case(lower_name) {
+                has_ci = true;
+            }
+        }
+        if skip_if_present && (exact_slot.is_some() || has_ci) {
+            return false;
+        }
+        if let Some(vals) = exact_slot {
+            if let Some(first) = vals.front_mut() {
+                if first.as_str() != value {
+                    first.clear();
+                    first.push_str(value);
+                }
+                vals.truncate(1);
+                return true;
+            }
+            vals.push_back(value.to_owned());
+            return true;
+        }
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), deque);
+        return true;
+    }
+    if skip_if_present
+        && (headers.contains_key(lower_name)
+            || headers
+                .keys()
+                .any(|k: &String| k.len() == target_len && k.eq_ignore_ascii_case(lower_name)))
+    {
+        return false;
+    }
+    if let Some(vals) = headers.get_mut(lower_name)
+        && let Some(first) = vals.front_mut()
+    {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+        return true;
+    }
+    response.set_header(lower_name, value);
+    true
+}
+
+/// Injects or appends an RFC 8288 `Link` header onto `response` in place without redundant hashing or stack copying.
 ///
 /// # Arguments
 ///
@@ -654,67 +759,50 @@ pub(crate) fn inject_or_merge_link(
     preserve_existing: bool,
 ) -> bool {
     if !preserve_existing {
-        response.set_header(HEADER_LINK, new_link);
-        return true;
+        return set_lifecycle_header_in_place(response, HEADER_LINK, new_link, false);
     }
-    let mut stack: [MaybeUninit<u8>; LINK_STACK_MERGE_CAP] =
-        [const { MaybeUninit::uninit() }; LINK_STACK_MERGE_CAP];
-    let merged_choice: Option<Result<usize, String>> = response
-        .get_headers()
-        .get(HEADER_LINK)
-        .and_then(|vals: &VecDeque<String>| vals.back())
-        .map(|existing: &String| {
-            let trimmed: &str = existing.trim();
-            if trimmed.contains(new_link) {
-                return Ok(0);
-            }
-            if trimmed.is_empty() {
-                return Ok(usize::MAX);
-            }
-            let merged_len: usize = trimmed.len() + LINK_SEPARATOR.len() + new_link.len();
-            if merged_len <= LINK_STACK_MERGE_CAP {
-                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-                // SAFETY: `merged_len <= LINK_STACK_MERGE_CAP` and all inputs are valid UTF-8.
-                unsafe {
-                    copy_nonoverlapping(trimmed.as_ptr(), dst, trimmed.len());
-                    copy_nonoverlapping(
-                        LINK_SEPARATOR.as_ptr(),
-                        dst.add(trimmed.len()),
-                        LINK_SEPARATOR.len(),
-                    );
-                    copy_nonoverlapping(
-                        new_link.as_ptr(),
-                        dst.add(trimmed.len() + LINK_SEPARATOR.len()),
-                        new_link.len(),
-                    );
-                }
-                return Ok(merged_len);
-            }
-            let mut merged: String = String::with_capacity(merged_len);
-            merged.push_str(trimmed);
+    let headers: &mut HashMapXxHash3_64<String, VecDeque<String>> = response.get_mut_headers();
+    let existing_vals: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == HEADER_LINK)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(HEADER_LINK)
+    };
+    if let Some(vals) = existing_vals
+        && let Some(existing) = vals.back_mut()
+    {
+        let trimmed_len: usize = existing.trim().len();
+        if trimmed_len == 0 {
+            existing.clear();
+            existing.push_str(new_link);
+            vals.truncate(1);
+            return true;
+        }
+        if existing.contains(new_link) {
+            return false;
+        }
+        if trimmed_len == existing.len() {
+            existing.push_str(LINK_SEPARATOR);
+            existing.push_str(new_link);
+        } else {
+            let mut merged: String =
+                String::with_capacity(trimmed_len + LINK_SEPARATOR.len() + new_link.len());
+            merged.push_str(existing.trim());
             merged.push_str(LINK_SEPARATOR);
             merged.push_str(new_link);
-            Err(merged)
-        });
-    match merged_choice {
-        None | Some(Ok(usize::MAX)) => {
-            response.set_header(HEADER_LINK, new_link);
-            true
+            *existing = merged;
         }
-        Some(Ok(0)) => false,
-        Some(Ok(stack_len)) => {
-            // SAFETY: First `stack_len` bytes of `stack` were initialized with valid UTF-8 above.
-            let merged_str: &str = unsafe {
-                from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), stack_len))
-            };
-            response.set_header(HEADER_LINK, merged_str);
-            true
-        }
-        Some(Err(heap_merged)) => {
-            response.set_header(HEADER_LINK, heap_merged);
-            true
-        }
+        vals.truncate(1);
+        return true;
     }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(new_link.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(HEADER_LINK.to_owned(), deque);
+    true
 }
 
 /// Applies `Deprecation`, `Sunset`, and `Link` headers onto `response`, returning `(dep_set, sun_set, link_set, skipped)`.
@@ -730,7 +818,7 @@ pub(crate) fn inject_or_merge_link(
 ///
 /// # Returns
 ///
-/// - `(bool, bool, bool, u64)` - `(deprecation_injected, sunset_injected, link_injected, skipped_count)`.
+/// - `LifecycleApplyResult` - `(deprecation_injected, sunset_injected, link_injected, skipped_count)`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn apply_lifecycle_headers(
@@ -740,25 +828,23 @@ pub(crate) fn apply_lifecycle_headers(
     link_header: Option<&str>,
     preserve_existing_link: bool,
     skip_if_present: bool,
-) -> (bool, bool, bool, u64) {
+) -> LifecycleApplyResult {
     let mut dep_set: bool = false;
     let mut sun_set: bool = false;
     let mut link_set: bool = false;
     let mut skipped: u64 = 0;
     if let Some(dep) = deprecation_header {
-        if skip_if_present && response_has_header(response, HEADER_DEPRECATION) {
-            skipped += 1;
-        } else {
-            response.set_header(HEADER_DEPRECATION, dep);
+        if set_lifecycle_header_in_place(response, HEADER_DEPRECATION, dep, skip_if_present) {
             dep_set = true;
+        } else {
+            skipped += 1;
         }
     }
     if let Some(sun) = sunset_header {
-        if skip_if_present && response_has_header(response, HEADER_SUNSET) {
-            skipped += 1;
-        } else {
-            response.set_header(HEADER_SUNSET, sun);
+        if set_lifecycle_header_in_place(response, HEADER_SUNSET, sun, skip_if_present) {
             sun_set = true;
+        } else {
+            skipped += 1;
         }
     }
     if let Some(link) = link_header {

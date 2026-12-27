@@ -1146,3 +1146,144 @@ fn test_reporting_api_fast_path_and_slot_edges() {
             .is_some()
     );
 }
+
+#[test]
+fn reporting_api_w15_simd_prefilter_and_large_map_edges() {
+    assert!(is_valid_http_token("endpoint-0123456"));
+    assert!(is_valid_http_token("endpoint-0123456789a"));
+    assert!(is_valid_http_token("endpoint-0123456789abcdefghijklmnopq"));
+    assert!(!is_valid_http_token("endpoint-012345678 a"));
+    assert_eq!(parse_usize_ascii(""), None);
+    assert_eq!(parse_usize_ascii("   "), None);
+
+    let mut sm_req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut sm_dq: VecDeque<String> = VecDeque::new();
+    sm_dq.push_back("1".to_owned());
+    let _: Option<VecDeque<String>> = sm_req_hdrs.insert("x-other".to_owned(), sm_dq);
+    assert_eq!(extract_ingest_headers(&sm_req_hdrs), (None, None));
+
+    let mut big_req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("123".to_owned());
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = big_req_hdrs.insert(format!("x-rp-{i}"), dq.clone());
+    }
+    let _: Option<VecDeque<String>> = big_req_hdrs.insert(CONTENT_LENGTH.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = big_req_hdrs.insert(CONTENT_TYPE.to_owned(), dq);
+    let (cl, ct): IngestHeaderPair<'_> = extract_ingest_headers(&big_req_hdrs);
+    assert_eq!(cl, Some("123"));
+    assert_eq!(ct, Some("123"));
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        let _: &mut Response = big_resp.set_header(format!("x-rr-{i}"), "v");
+    }
+    assert!(set_response_header_in_place(
+        &mut big_resp,
+        HEADER_NEL,
+        "v1",
+        false
+    ));
+    assert!(set_response_header_in_place(
+        &mut big_resp,
+        HEADER_NEL,
+        "v1",
+        false
+    ));
+    assert!(set_response_header_in_place(
+        &mut big_resp,
+        HEADER_NEL,
+        "v2",
+        false
+    ));
+    big_resp
+        .get_mut_headers()
+        .get_mut(HEADER_NEL)
+        .unwrap()
+        .clear();
+    assert!(set_response_header_in_place(
+        &mut big_resp,
+        HEADER_NEL,
+        "v3",
+        false
+    ));
+
+    let mut big_ctx: Context = make_request_ctx(HttpVersion::Http1_1, Method::Post, "/r", &[], b"");
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("ra-{i}"), i);
+    }
+    assert!(take_pending_ingest(&mut big_ctx).is_none());
+    store_pending_ingest(&mut big_ctx, IngestResponseKind::Accepted204);
+    store_pending_ingest(&mut big_ctx, IngestResponseKind::BadRequest400);
+    assert_eq!(
+        take_pending_ingest(&mut big_ctx),
+        Some(IngestResponseKind::BadRequest400)
+    );
+
+    let root_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_endpoint(ReportingEndpoint::new(
+                "default",
+                concat!("https:", "/", "/reports.example.com/ingest"),
+            ))
+            .with_path_rule(ReportingPathRule::new("/assets/static").with_endpoint(
+                ReportingEndpoint::new(
+                    "static",
+                    concat!("https:", "/", "/reports.example.com/static"),
+                ),
+            ))
+            .with_path_rule(
+                ReportingPathRule::new("/api").with_endpoint(ReportingEndpoint::new(
+                    "api",
+                    concat!("https:", "/", "/reports.example.com/api"),
+                )),
+            )
+            .with_path_rule(
+                ReportingPathRule::new("/").with_endpoint(ReportingEndpoint::new(
+                    "root",
+                    concat!("https:", "/", "/reports.example.com/root"),
+                )),
+            ),
+    )
+    .unwrap();
+    let mut ctx_root: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/other", &[], b"");
+    root_eng.apply_response(&mut ctx_root);
+
+    let non_root_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_endpoint(ReportingEndpoint::new(
+                "default",
+                concat!("https:", "/", "/reports.example.com/ingest"),
+            ))
+            .with_path_rule(
+                ReportingPathRule::new("/api").with_endpoint(ReportingEndpoint::new(
+                    "api",
+                    concat!("https:", "/", "/reports.example.com/api"),
+                )),
+            )
+            .with_path_rule(
+                ReportingPathRule::new("/app").with_endpoint(ReportingEndpoint::new(
+                    "app",
+                    concat!("https:", "/", "/reports.example.com/app"),
+                )),
+            )
+            .with_path_rule(ReportingPathRule::new("/assets/static").with_endpoint(
+                ReportingEndpoint::new(
+                    "static",
+                    concat!("https:", "/", "/reports.example.com/static"),
+                ),
+            )),
+    )
+    .unwrap();
+    let mut ctx_short: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/", &[], b"");
+    non_root_eng.apply_response(&mut ctx_short);
+    let mut ctx_miss: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/zzz/item", &[], b"");
+    non_root_eng.apply_response(&mut ctx_miss);
+    let mut ctx_loop_miss: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/apx/item", &[], b"");
+    non_root_eng.apply_response(&mut ctx_loop_miss);
+}

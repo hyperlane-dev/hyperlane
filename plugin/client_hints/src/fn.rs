@@ -10,7 +10,7 @@ pub(crate) fn current_telemetry_stripe() -> usize {
     THREAD_TELEMETRY_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Validates that `token` is a non-empty RFC 9110 HTTP header token using [`TCHAR_LUT`].
+/// Validates that `token` is a non-empty RFC 9110 HTTP header token using exact 6-instruction NEON `vqtbl1q_u8` LUTs or [`TCHAR_LUT`].
 ///
 /// # Arguments
 ///
@@ -22,8 +22,35 @@ pub(crate) fn current_telemetry_stripe() -> usize {
 #[inline]
 pub(crate) fn is_valid_hint_token(token: &str) -> bool {
     let bytes: &[u8] = token.as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_TCHAR_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_TCHAR_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
     }
     for &b in bytes {
         if !TCHAR_LUT[b as usize] {
@@ -175,36 +202,6 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
         idx += 1;
     }
     None
-}
-
-/// Borrows the last header value for a lowercase request header key without allocation.
-///
-/// # Arguments
-///
-/// - `&'a RequestHeaders` - Incoming request header map.
-/// - `&str` - Lowercased header name.
-///
-/// # Returns
-///
-/// - `Option<&'a str>` - Borrowed last header value, if present.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn request_header_back<'a>(
-    headers: &'a RequestHeaders,
-    lower_key: &str,
-) -> Option<&'a str> {
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        for (k, vals) in headers.iter() {
-            if k == lower_key {
-                return vals.back().map(String::as_str);
-            }
-        }
-        return None;
-    }
-    headers
-        .get(lower_key)
-        .and_then(|vals: &VecDeque<String>| vals.back())
-        .map(String::as_str)
 }
 
 /// Unquotes an RFC 8941 Structured-Field string literal (`"macOS"` -> `macOS`) without allocation.
@@ -361,7 +358,7 @@ pub(crate) fn parse_reduced_motion(raw: &str) -> Option<ReducedMotionPreference>
     }
 }
 
-/// Detects whether `request` arrived over HTTPS using HTTP/3 or trusted reverse-proxy scheme headers.
+/// Detects whether `request` arrived over HTTPS using HTTP/3 or a single-pass scan of trusted reverse-proxy scheme headers.
 ///
 /// # Arguments
 ///
@@ -383,54 +380,122 @@ pub(crate) fn is_request_https(request: &Request, trust_forwarded_proto: bool) -
     if headers.is_empty() {
         return false;
     }
-    if let Some(proto) = request_header_back(headers, HEADER_X_FORWARDED_PROTO) {
-        let first: &str = match find_byte_simd(proto.as_bytes(), BYTE_COMMA) {
-            Some(pos) => &proto[..pos],
-            None => proto,
+    for (key, vals) in headers.iter() {
+        let Some(val) = vals.back().map(String::as_str) else {
+            continue;
         };
-        if first.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
-            return true;
-        }
-    }
-    if let Some(scheme) = request_header_back(headers, HEADER_X_URL_SCHEME)
-        && scheme.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS)
-    {
-        return true;
-    }
-    if let Some(fe_https) = request_header_back(headers, HEADER_FRONT_END_HTTPS)
-        && fe_https.trim_ascii().eq_ignore_ascii_case(VALUE_ON)
-    {
-        return true;
-    }
-    if let Some(forwarded) = request_header_back(headers, HEADER_FORWARDED) {
-        let first_hop: &str = match find_byte_simd(forwarded.as_bytes(), BYTE_COMMA) {
-            Some(pos) => &forwarded[..pos],
-            None => forwarded,
-        };
-        let mut rest: &[u8] = first_hop.as_bytes();
-        loop {
-            let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_SEMICOLON) {
-                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-                None => (rest, &[]),
-            };
-            let trimmed: &[u8] = part.trim_ascii();
-            if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
-                && trimmed[..FORWARDED_PROTO_PREFIX.len()]
-                    .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX.as_bytes())
-            {
-                let val_bytes: &[u8] = &trimmed[FORWARDED_PROTO_PREFIX.len()..];
-                let val_str: &str = unsafe { from_utf8_unchecked(val_bytes) };
-                if unquote_sf_string(val_str).eq_ignore_ascii_case(SCHEME_HTTPS) {
+        match key.len() {
+            17 if key.as_str() == HEADER_X_FORWARDED_PROTO => {
+                let first: &str = match find_byte_simd(val.as_bytes(), BYTE_COMMA) {
+                    Some(pos) => &val[..pos],
+                    None => val,
+                };
+                if first.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
                     return true;
                 }
             }
-            if next.is_empty() {
-                break;
+            12 if key.as_str() == HEADER_X_URL_SCHEME => {
+                if val.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
+                    return true;
+                }
             }
-            rest = next;
+            15 if key.as_str() == HEADER_FRONT_END_HTTPS => {
+                if val.trim_ascii().eq_ignore_ascii_case(VALUE_ON) {
+                    return true;
+                }
+            }
+            9 if key.as_str() == HEADER_FORWARDED => {
+                let first_hop: &str = match find_byte_simd(val.as_bytes(), BYTE_COMMA) {
+                    Some(pos) => &val[..pos],
+                    None => val,
+                };
+                let mut rest: &[u8] = first_hop.as_bytes();
+                loop {
+                    let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_SEMICOLON) {
+                        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                        None => (rest, &[]),
+                    };
+                    let trimmed: &[u8] = part.trim_ascii();
+                    if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
+                        && trimmed[..FORWARDED_PROTO_PREFIX.len()]
+                            .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX.as_bytes())
+                    {
+                        let val_bytes: &[u8] = &trimmed[FORWARDED_PROTO_PREFIX.len()..];
+                        let val_str: &str = unsafe { from_utf8_unchecked(val_bytes) };
+                        if unquote_sf_string(val_str).eq_ignore_ascii_case(SCHEME_HTTPS) {
+                            return true;
+                        }
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    rest = next;
+                }
+            }
+            _ => {}
         }
     }
     false
+}
+
+/// Checks whether `headers` contains `key`, avoiding SipHash on compact response maps.
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing HTTP response header map.
+/// - `&str` - Lowercase header name to check.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `key` is already present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn response_contains_key_compact(headers: &ResponseHeaders, key: &str) -> bool {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for k in headers.keys() {
+            if k.as_str() == key {
+                return true;
+            }
+        }
+        return false;
+    }
+    headers.contains_key(key)
+}
+
+/// Sets a response header in place, reusing existing storage without SipHash on compact header maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value to set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(vals) = existing {
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            vals.truncate(1);
+            return;
+        }
+        vals.push_back(value.to_owned());
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
 }
 
 /// Checks whether `vary_val` already contains `token` (ASCII case-insensitive) or `*` using 16-byte SIMD comma scanning.

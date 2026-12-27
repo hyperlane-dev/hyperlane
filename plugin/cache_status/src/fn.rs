@@ -1,6 +1,6 @@
 use super::*;
 
-/// Scans `bytes` for non-printable ASCII bytes (`< 0x20` or `>= 0x7F`) using 16-byte NEON/SSE2
+/// Scans `bytes` for non-printable ASCII bytes (`< 0x20` or `>= 0x7F`) using overlapping-tail 16-byte NEON/SSE2
 /// SIMD (or 8-byte SWAR fallback).
 ///
 /// # Arguments
@@ -15,52 +15,68 @@ use super::*;
 pub(crate) fn has_non_printable_ascii(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let low: uint8x16_t = vcltq_u8(chunk, vspace);
-                let high: uint8x16_t = vcltq_u8(vdel, chunk);
-                let eq_del: uint8x16_t = vceqq_u8(chunk, vdel);
-                let bad: uint8x16_t = vorrq_u8(low, vorrq_u8(high, eq_del));
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+                let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let low: uint8x16_t = vcltq_u8(chunk, vspace);
+                    let high: uint8x16_t = vcltq_u8(vdel, chunk);
+                    let eq_del: uint8x16_t = vceqq_u8(chunk, vdel);
+                    let bad: uint8x16_t = vorrq_u8(low, vorrq_u8(high, eq_del));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| !(ASCII_SPACE_BYTE..=ASCII_TILDE_BYTE).contains(&b))
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vlow_max: __m128i = _mm_set1_epi8((ASCII_SPACE_BYTE - 1) as i8);
-            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
-            let vzero: __m128i = _mm_setzero_si128();
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let lt_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vlow_max), vzero);
-                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                if _mm_movemask_epi8(chunk) != 0
-                    || _mm_movemask_epi8(_mm_or_si128(lt_space, is_del)) != 0
-                {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vlow_max: __m128i = _mm_set1_epi8((ASCII_SPACE_BYTE - 1) as i8);
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+                let vzero: __m128i = _mm_setzero_si128();
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let lt_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vlow_max), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(chunk) != 0
+                        || _mm_movemask_epi8(_mm_or_si128(lt_space, is_del)) != 0
+                    {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| !(ASCII_SPACE_BYTE..=ASCII_TILDE_BYTE).contains(&b))
     }
@@ -83,7 +99,7 @@ pub(crate) fn has_non_printable_ascii(bytes: &[u8]) -> bool {
     }
 }
 
-/// Scans `bytes` for ASCII control/whitespace bytes (`<= 0x20` or `>= 0x7F`) using 16-byte
+/// Scans `bytes` for ASCII control/whitespace bytes (`<= 0x20` or `>= 0x7F`) using overlapping-tail 16-byte
 /// NEON/SSE2 SIMD (or 8-byte SWAR fallback).
 ///
 /// # Arguments
@@ -98,52 +114,68 @@ pub(crate) fn has_non_printable_ascii(bytes: &[u8]) -> bool {
 pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace_plus: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE + 1);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let low: uint8x16_t = vcltq_u8(chunk, vspace_plus);
-                let high: uint8x16_t = vcltq_u8(vdel, chunk);
-                let eq_del: uint8x16_t = vceqq_u8(chunk, vdel);
-                let bad: uint8x16_t = vorrq_u8(low, vorrq_u8(high, eq_del));
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace_plus: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE + 1);
+                let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let low: uint8x16_t = vcltq_u8(chunk, vspace_plus);
+                    let high: uint8x16_t = vcltq_u8(vdel, chunk);
+                    let eq_del: uint8x16_t = vceqq_u8(chunk, vdel);
+                    let bad: uint8x16_t = vorrq_u8(low, vorrq_u8(high, eq_del));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
-            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
-            let vzero: __m128i = _mm_setzero_si128();
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
-                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                if _mm_movemask_epi8(chunk) != 0
-                    || _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0
-                {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+                let vzero: __m128i = _mm_setzero_si128();
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(chunk) != 0
+                        || _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0
+                    {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
     }
@@ -167,7 +199,7 @@ pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Scans printable ASCII `bytes` for RFC 8941 string characters requiring escaping (`"` or `\`)
-/// using 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
+/// using overlapping-tail 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
 ///
 /// # Arguments
 ///
@@ -181,46 +213,63 @@ pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
 pub(crate) fn needs_sf_string_escape(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE_BYTE);
-            let vslash: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vslash));
-                if vmaxvq_u8(hit) != 0 {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE_BYTE);
+                let vslash: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH_BYTE);
+                loop {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hit: uint8x16_t =
+                        vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vslash));
+                    if vmaxvq_u8(hit) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b == ASCII_QUOTE_BYTE || b == ASCII_BACKSLASH_BYTE)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
-            let vslash: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let hit: __m128i =
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vslash));
-                if _mm_movemask_epi8(hit) != 0 {
-                    return true;
+        if len >= 16 {
+            let mut idx: usize = 0;
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
+                let vslash: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
+                loop {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let hit: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vslash));
+                    if _mm_movemask_epi8(hit) != 0 {
+                        return true;
+                    }
+                    if idx + 16 >= len {
+                        return false;
+                    }
+                    idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
                 }
-                idx += 16;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b == ASCII_QUOTE_BYTE || b == ASCII_BACKSLASH_BYTE)
     }
@@ -242,7 +291,7 @@ pub(crate) fn needs_sf_string_escape(bytes: &[u8]) -> bool {
     }
 }
 
-/// Reports whether `value` is a valid RFC 8941 §3.3.4 Structured Fields Token.
+/// Reports whether `value` is a valid RFC 8941 §3.3.4 Structured Fields Token using exact 6-instruction NEON `vqtbl1q_u8` LUT or `SF_TOKEN_TABLE`.
 ///
 /// Must start with an ASCII letter or `*`, and every subsequent byte must belong to `SF_TOKEN_TABLE`.
 ///
@@ -263,7 +312,35 @@ pub(crate) fn is_valid_sf_token(value: &str) -> bool {
     if !first.is_ascii_alphabetic() && first != b'*' {
         return false;
     }
-    bytes[1..].iter().all(|&b: &u8| SF_TOKEN_TABLE[b as usize])
+    let tail: &[u8] = &bytes[1..];
+    #[cfg(target_arch = "aarch64")]
+    if tail.len() >= 16 {
+        let len: usize = tail.len();
+        let ptr: *const u8 = tail.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_SF_TOKEN_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_SF_TOKEN_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
+    }
+    tail.iter().all(|&b: &u8| SF_TOKEN_TABLE[b as usize])
 }
 
 /// Validates and encodes a cache identifier as an RFC 8941 token or quoted string.
@@ -379,7 +456,7 @@ pub(crate) fn is_cacheable_status(status_code: usize) -> bool {
     status_code < CACHEABLE_STATUS_LUT.len() && CACHEABLE_STATUS_LUT[status_code]
 }
 
-/// Finds an immutable attribute reference for [`CACHE_STATUS_ATTR`], avoiding SipHash on small maps.
+/// Finds an immutable attribute reference for [`CACHE_STATUS_ATTR`], avoiding SipHash on compact maps.
 ///
 /// # Arguments
 ///
@@ -396,7 +473,7 @@ pub(crate) fn find_cache_status_ref(
     if attrs.is_empty() {
         return None;
     }
-    let slot: &ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter()
             .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == CACHE_STATUS_ATTR_MAP_KEY)
@@ -422,7 +499,7 @@ pub(crate) fn mutate_cache_status_slot(
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == CACHE_STATUS_ATTR_MAP_KEY)
@@ -515,6 +592,33 @@ pub(crate) fn inspect_response_headers_single_pass(
     (derived, has_upstream)
 }
 
+/// Parses a non-negative ASCII decimal `i64` without `str::parse` overhead.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed ASCII integer string.
+///
+/// # Returns
+///
+/// - `Option<i64>` - Parsed non-negative integer, or `None` if invalid or overflowing.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_nonneg_i64_ascii(raw: &str) -> Option<i64> {
+    let bytes: &[u8] = raw.trim_ascii().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(b'0');
+        if d >= 10 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(i64::from(d))?;
+    }
+    Some(acc)
+}
+
 /// Derives a [`CacheStatusContext`] from pre-extracted `X-Cache`, `Age`, and `Cache-Control` slices.
 ///
 /// # Arguments
@@ -531,9 +635,7 @@ fn derive_status_from_extracted(
     age_raw: Option<&str>,
     cc_raw: Option<&str>,
 ) -> Option<CacheStatusContext> {
-    let age_secs: Option<i64> = age_raw
-        .and_then(|raw: &str| raw.trim().parse::<i64>().ok())
-        .filter(|&secs: &i64| secs >= 0);
+    let age_secs: Option<i64> = age_raw.and_then(parse_nonneg_i64_ascii);
     let (cc_max_age, cc_no_store): (Option<i64>, bool) = cc_raw
         .map(parse_cache_control_hints)
         .unwrap_or((None, false));
@@ -610,7 +712,7 @@ pub(crate) fn validate_status_context(
     Ok(())
 }
 
-/// Formats an unsigned `u16` decimal integer into `buf` without heap allocation.
+/// Formats an unsigned `u16` decimal integer into `out` using a 2-digit pair LUT without heap allocation.
 ///
 /// # Arguments
 ///
@@ -621,20 +723,28 @@ pub(crate) fn validate_status_context(
 pub(crate) fn push_u16_decimal(mut val: u16, out: &mut StackCacheStatusBuf) {
     let mut digits: [u8; 5] = [0; 5];
     let mut pos: usize = digits.len();
-    loop {
+    while val >= 100 {
+        let pair: usize = ((val % 100) as usize) * 2;
+        val /= 100;
+        pos -= 2;
+        digits[pos] = DEC_PAIR_LUT[pair];
+        digits[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    }
+    if val >= 10 {
+        let pair: usize = (val as usize) * 2;
+        pos -= 2;
+        digits[pos] = DEC_PAIR_LUT[pair];
+        digits[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    } else {
         pos -= 1;
-        digits[pos] = b'0' + (val % 10) as u8;
-        val /= 10;
-        if val == 0 {
-            break;
-        }
+        digits[pos] = b'0' + (val as u8);
     }
     // SAFETY: `digits[pos..]` contains exclusively ASCII digits `'0'..='9'`.
     let text: &str = unsafe { from_utf8_unchecked(&digits[pos..]) };
     out.push_str(text);
 }
 
-/// Formats a signed `i64` decimal integer into `buf` without heap allocation.
+/// Formats a signed `i64` decimal integer into `out` using a 2-digit pair LUT without heap allocation.
 ///
 /// # Arguments
 ///
@@ -649,13 +759,21 @@ pub(crate) fn push_i64_decimal(val: i64, out: &mut StackCacheStatusBuf) {
     }
     let mut digits: [u8; 20] = [0; 20];
     let mut pos: usize = digits.len();
-    loop {
+    while mag >= 100 {
+        let pair: usize = ((mag % 100) as usize) * 2;
+        mag /= 100;
+        pos -= 2;
+        digits[pos] = DEC_PAIR_LUT[pair];
+        digits[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    }
+    if mag >= 10 {
+        let pair: usize = (mag as usize) * 2;
+        pos -= 2;
+        digits[pos] = DEC_PAIR_LUT[pair];
+        digits[pos + 1] = DEC_PAIR_LUT[pair + 1];
+    } else {
         pos -= 1;
-        digits[pos] = b'0' + (mag % 10) as u8;
-        mag /= 10;
-        if mag == 0 {
-            break;
-        }
+        digits[pos] = b'0' + (mag as u8);
     }
     // SAFETY: `digits[pos..]` contains exclusively ASCII digits `'0'..='9'`.
     let text: &str = unsafe { from_utf8_unchecked(&digits[pos..]) };
@@ -736,15 +854,12 @@ pub(crate) fn parse_cache_control_hints(value: &str) -> (Option<i64>, bool) {
         } else if part.len() > CC_S_MAXAGE_PREFIX.len()
             && part[..CC_S_MAXAGE_PREFIX.len()].eq_ignore_ascii_case(CC_S_MAXAGE_PREFIX)
         {
-            if let Ok(secs) = part[CC_S_MAXAGE_PREFIX.len()..].trim().parse::<i64>()
-                && secs >= 0
-            {
+            if let Some(secs) = parse_nonneg_i64_ascii(&part[CC_S_MAXAGE_PREFIX.len()..]) {
                 s_maxage = Some(secs);
             }
         } else if part.len() > CC_MAXAGE_PREFIX.len()
             && part[..CC_MAXAGE_PREFIX.len()].eq_ignore_ascii_case(CC_MAXAGE_PREFIX)
-            && let Ok(secs) = part[CC_MAXAGE_PREFIX.len()..].trim().parse::<i64>()
-            && secs >= 0
+            && let Some(secs) = parse_nonneg_i64_ascii(&part[CC_MAXAGE_PREFIX.len()..])
         {
             max_age = Some(secs);
         }
@@ -752,7 +867,7 @@ pub(crate) fn parse_cache_control_hints(value: &str) -> (Option<i64>, bool) {
     (s_maxage.or(max_age), no_store)
 }
 
-/// Replaces or inserts a single lowercase response header value in place, reusing existing storage.
+/// Replaces or inserts a single lowercase response header value in place, reusing existing storage without SipHash on compact maps.
 ///
 /// # Arguments
 ///
@@ -769,10 +884,39 @@ pub(crate) fn set_response_header_single(response: &mut Response, name: &str, va
         let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), list);
         return;
     }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut ci_key: Option<String> = None;
+        for (key, vals) in headers.iter_mut() {
+            if key.as_str() == name {
+                if let Some(first) = vals.front_mut() {
+                    if first.as_str() != value {
+                        first.clear();
+                        first.push_str(value);
+                    }
+                    vals.truncate(1);
+                    return;
+                }
+                vals.push_back(value.to_owned());
+                return;
+            }
+            if ci_key.is_none() && key.len() == name.len() && key.eq_ignore_ascii_case(name) {
+                ci_key = Some(key.clone());
+            }
+        }
+        if let Some(old_key) = ci_key {
+            let _: Option<VecDeque<String>> = headers.remove(&old_key);
+        }
+        let mut list: VecDeque<String> = VecDeque::with_capacity(1);
+        list.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), list);
+        return;
+    }
     if let Some(vals) = headers.get_mut(name) {
         if let Some(first) = vals.front_mut() {
-            first.clear();
-            first.push_str(value);
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
             vals.truncate(1);
             return;
         }
@@ -781,17 +925,17 @@ pub(crate) fn set_response_header_single(response: &mut Response, name: &str, va
     }
     let mut existing_key: Option<String> = None;
     for key in headers.keys() {
-        if key.eq_ignore_ascii_case(name) {
+        if key.len() == name.len() && key.eq_ignore_ascii_case(name) {
             existing_key = Some(key.clone());
             break;
         }
     }
     if let Some(old_key) = existing_key {
-        headers.remove(&old_key);
+        let _: Option<VecDeque<String>> = headers.remove(&old_key);
     }
     let mut list: VecDeque<String> = VecDeque::with_capacity(1);
     list.push_back(value.to_owned());
-    headers.insert(name.to_owned(), list);
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), list);
 }
 
 /// Reads and concatenates any existing upstream `Cache-Status` header values into `out`.

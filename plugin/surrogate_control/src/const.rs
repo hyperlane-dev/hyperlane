@@ -49,8 +49,8 @@ pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPE_COUNT - 1;
 /// Exact-entry count threshold above which an `XxHash3_64` set replaces linear deduplication.
 pub(crate) const DEDUP_SET_THRESHOLD: usize = 8;
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Preformatted `Context` attribute map key for [`SURROGATE_CAPABILITIES_ATTR`].
 pub(crate) const SURROGATE_CAPABILITIES_ATTR_MAP_KEY: &str = "External(\"surrogate_capabilities\")";
@@ -93,13 +93,17 @@ pub(crate) const CACHEABLE_STATUS_LUT: [bool; 512] = {
     lut
 };
 
-/// Response header names stripped when `strip_downstream_headers` is active.
-pub(crate) const STRIPPABLE_SURROGATE_HEADERS: [&str; 4] = [
-    SURROGATE_CONTROL_HEADER,
-    SURROGATE_KEY_HEADER,
-    CDN_CACHE_CONTROL_HEADER,
-    CACHE_TAG_HEADER,
-];
+/// Two-digit ASCII decimal lookup table for zero-`format!` directive serialization.
+pub(crate) const DEC_PAIR_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
 
 /// `Surrogate-Control` `max-age=` directive prefix.
 pub(crate) const DIR_MAX_AGE_PREFIX: &str = "max-age=";

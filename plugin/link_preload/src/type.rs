@@ -11,3 +11,9 @@ pub(crate) type ExactLinkMap = HashMap<Box<str>, CompiledLinkSet>;
 
 /// Type alias for the partitioned `(small, map)` exact-path link rule pair.
 pub(crate) type ExactLinkPartition = (ExactLinkSmall, ExactLinkMap);
+
+/// Type alias for `(second_byte_mask, min_prefix_len, has_root_prefix)` path prefilter metadata.
+pub(crate) type SecondBytePrefixFilter = ([u64; 4], usize, bool);
+
+/// Type alias for single-pass `(existing_link, content_type)` response header lookup.
+pub(crate) type ResponseLinkCtPair<'a> = (Option<&'a str>, Option<&'a str>);

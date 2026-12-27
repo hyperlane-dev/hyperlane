@@ -775,3 +775,65 @@ async fn test_global_plugin_hooks_and_enforce_wire_responses() {
     assert!(n2 > 0);
     assert_eq!(bad_h2_ctx.get_response().get_status_code(), 400);
 }
+
+#[test]
+fn b3_propagation_w15_prefilter_and_large_map_edges() {
+    assert!(path_matches_prefix("/anything", "/"));
+    assert!(!path_matches_prefix("/a", "/health"));
+    assert_eq!(normalize_route_path(concat!("/", "/")).unwrap(), ROOT_PATH);
+
+    let mut sm_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("1".to_owned());
+    let _: Option<VecDeque<String>> = sm_hdrs.insert("xx".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = sm_hdrs.insert("x-ten-char".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = sm_hdrs.insert("x-eleven-ch".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = sm_hdrs.insert(HEADER_TRACEPARENT.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = sm_hdrs.insert("x-twelve-chr".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = sm_hdrs.insert("x-seventeen-chars".to_owned(), dq.clone());
+    let ex_no_tp: ExtractedB3Headers<'_> = extract_b3_headers(&sm_hdrs, false);
+    assert!(ex_no_tp.traceparent.is_none());
+    let ex_tp: ExtractedB3Headers<'_> = extract_b3_headers(&sm_hdrs, true);
+    assert_eq!(ex_tp.traceparent, Some("1"));
+
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = big_hdrs.insert(format!("x-b3-k-{i}"), dq.clone());
+    }
+    let _: Option<VecDeque<String>> = big_hdrs.insert(B3_HEADER_SINGLE.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = big_hdrs.insert(B3_HEADER_TRACE_ID.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = big_hdrs.insert(B3_HEADER_SPAN_ID.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> =
+        big_hdrs.insert(B3_HEADER_PARENT_SPAN_ID.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = big_hdrs.insert(B3_HEADER_SAMPLED.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = big_hdrs.insert(B3_HEADER_FLAGS.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = big_hdrs.insert(HEADER_TRACEPARENT.to_owned(), dq);
+    let big_no_tp: ExtractedB3Headers<'_> = extract_b3_headers(&big_hdrs, false);
+    assert!(big_no_tp.traceparent.is_none());
+    assert_eq!(big_no_tp.single, Some("1"));
+    let big_tp: ExtractedB3Headers<'_> = extract_b3_headers(&big_hdrs, true);
+    assert_eq!(big_tp.traceparent, Some("1"));
+
+    let mut big_ctx: Context = make_ctx("/x", &[]);
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("b3-{i}"), i);
+    }
+    assert!(find_attr_ref(big_ctx.get_attributes(), ATTR_B3_CONTEXT_MAP_KEY).is_none());
+    assert!(find_attr_slot_mut(big_ctx.get_mut_attributes(), ATTR_B3_CONTEXT_MAP_KEY).is_none());
+
+    let mut big_resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        let mut v: VecDeque<String> = VecDeque::new();
+        v.push_back("v".to_owned());
+        let _: Option<VecDeque<String>> = big_resp_hdrs.insert(format!("x-r-{i}"), v);
+    }
+    set_header_reuse(&mut big_resp_hdrs, B3_HEADER_SINGLE, "abc");
+    set_header_reuse(&mut big_resp_hdrs, B3_HEADER_SINGLE, "def");
+
+    let pref_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default().with_exempt_prefixes(["/health", "/internal/metrics"]),
+    )
+    .unwrap();
+    assert!(!pref_eng.is_path_exempt("/"));
+    assert!(!pref_eng.is_path_exempt("/zzz/item"));
+}

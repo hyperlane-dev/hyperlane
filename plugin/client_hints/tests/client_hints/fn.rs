@@ -703,15 +703,12 @@ fn test_client_hints_large_maps_and_non_empty_response_coverage() {
         ctx.get_mut_response()
             .set_header(format!("x-resp-{i}"), "v");
     }
-    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
+    assert!(!is_request_https(ctx.get_request(), true));
     let _: Option<VecDeque<String>> = ctx.get_mut_request().get_mut_headers().insert(
         "x-forwarded-proto".to_owned(),
         VecDeque::from(["https".to_owned()]),
     );
-    assert_eq!(
-        request_header_back(ctx.get_request().get_headers(), "x-forwarded-proto"),
-        Some("https")
-    );
+    assert!(is_request_https(ctx.get_request(), true));
     assert!(get_snapshot_attr(&ctx).is_none());
     put_snapshot_attr(&mut ctx, ClientHintsSnapshot::default());
     put_snapshot_attr(&mut ctx, ClientHintsSnapshot::default());
@@ -799,4 +796,95 @@ fn test_client_hints_large_maps_and_non_empty_response_coverage() {
     overwrite_ctx.get_mut_response().set_header("x-pre", "1");
     overwrite_engine.apply_response(&mut overwrite_ctx);
     assert!(!overwrite_ctx.get_response().has_header(HEADER_ACCEPT_CH));
+}
+
+#[test]
+fn client_hints_w15_simd_prefilter_and_large_map_edges() {
+    assert!(is_valid_hint_token("Sec-CH-UA-Platform-V"));
+    assert!(is_valid_hint_token("Sec-CH-UA-Platform-Version-012345678"));
+    assert!(!is_valid_hint_token("Sec-CH-UA-Platfor m!"));
+    assert!(!is_valid_hint_token("Sec-CH-UA-Platform! "));
+
+    let mut req: Request = Request::default();
+    let _: Option<VecDeque<String>> = req
+        .get_mut_headers()
+        .insert("x-empty-val".to_owned(), VecDeque::new());
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("http".to_owned());
+    let _: Option<VecDeque<String>> = req
+        .get_mut_headers()
+        .insert("x-seventeen-chars".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = req
+        .get_mut_headers()
+        .insert("x-twelve-chr".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = req
+        .get_mut_headers()
+        .insert("x-fifteen-chars".to_owned(), dq.clone());
+    assert!(!is_request_https(&req, true));
+
+    let mut empty_name_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = empty_name_req
+        .get_mut_headers()
+        .insert(String::new(), dq.clone());
+    let _: Option<VecDeque<String>> = empty_name_req
+        .get_mut_headers()
+        .insert("sec-other-hint".to_owned(), dq);
+    let parse_eng: ClientHintsEngine =
+        ClientHintsEngine::compile(ClientHintsConfig::default()).unwrap();
+    assert!(parse_eng.parse_request(&empty_name_req).is_empty());
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        big_resp.set_header(format!("x-ch-{i}"), "v");
+    }
+    assert!(!response_contains_key_compact(
+        big_resp.get_headers(),
+        HEADER_ACCEPT_CH
+    ));
+    set_response_header_in_place(&mut big_resp, HEADER_ACCEPT_CH, "Sec-CH-UA");
+    assert!(response_contains_key_compact(
+        big_resp.get_headers(),
+        HEADER_ACCEPT_CH
+    ));
+    set_response_header_in_place(&mut big_resp, HEADER_ACCEPT_CH, "Sec-CH-UA");
+    set_response_header_in_place(&mut big_resp, HEADER_ACCEPT_CH, "Sec-CH-UA-Mobile");
+    big_resp
+        .get_mut_headers()
+        .get_mut(HEADER_ACCEPT_CH)
+        .unwrap()
+        .clear();
+    set_response_header_in_place(&mut big_resp, HEADER_ACCEPT_CH, "Sec-CH-UA");
+
+    let root_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::from_preset(ClientHintsPreset::Minimal)
+            .with_only_on_https(false)
+            .with_path_rule(ClientHintsPathRule::new(
+                "/assets/static",
+                vec![ClientHint::SecChUa],
+            ))
+            .with_path_rule(ClientHintsPathRule::new("/api", vec![ClientHint::SecChUa]))
+            .with_path_rule(ClientHintsPathRule::new("/", vec![ClientHint::SecChUa])),
+    )
+    .unwrap();
+    let mut ctx_root: Context = Context::default();
+    ctx_root.get_mut_request().set_path("/any".to_owned());
+    root_eng.apply_response(&mut ctx_root);
+
+    let non_root_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::from_preset(ClientHintsPreset::Minimal)
+            .with_only_on_https(false)
+            .with_path_rule(ClientHintsPathRule::new("/api", vec![ClientHint::SecChUa]))
+            .with_path_rule(ClientHintsPathRule::new("/app", vec![ClientHint::SecChUa]))
+            .with_path_rule(ClientHintsPathRule::new(
+                "/assets/static",
+                vec![ClientHint::SecChUa],
+            )),
+    )
+    .unwrap();
+    let mut ctx_short: Context = Context::default();
+    ctx_short.get_mut_request().set_path("/".to_owned());
+    non_root_eng.apply_response(&mut ctx_short);
+    let mut ctx_miss: Context = Context::default();
+    ctx_miss.get_mut_request().set_path("/zzz/item".to_owned());
+    non_root_eng.apply_response(&mut ctx_miss);
 }

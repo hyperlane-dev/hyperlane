@@ -799,3 +799,105 @@ fn cache_status_large_maps_lut_and_single_pass_edges() {
         inspect_response_headers_single_pass(&hdrs2, true, false);
     assert!(d3.is_some());
 }
+
+#[test]
+fn cache_status_w15_simd_prefilter_and_large_map_edges() {
+    assert!(is_valid_sf_token("A1234567890123456"));
+    assert!(is_valid_sf_token("A12345678901234567890"));
+    assert!(is_valid_sf_token("A12345678901234567890123456789012345"));
+    assert!(!is_valid_sf_token("A123456789012345678 0"));
+    assert!(!is_valid_sf_token("A123456789012345 7890"));
+
+    assert_eq!(parse_nonneg_i64_ascii(""), None);
+    assert_eq!(parse_nonneg_i64_ascii("   "), None);
+
+    let mut stack_buf: StackCacheStatusBuf = StackCacheStatusBuf::new();
+    push_u16_decimal(5, &mut stack_buf);
+    push_u16_decimal(42, &mut stack_buf);
+    push_u16_decimal(200, &mut stack_buf);
+    assert_eq!(stack_buf.as_str(), "542200");
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("cs-{i}"), i);
+    }
+    assert!(find_cache_status_ref(big_ctx.get_attributes()).is_none());
+    mutate_cache_status_slot(&mut big_ctx, &mut |s: &mut CacheStatusContext| {
+        let _: &mut CacheStatusContext = s.set_hit(true);
+    });
+    assert!(find_cache_status_ref(big_ctx.get_attributes()).is_some());
+    mutate_cache_status_slot(&mut big_ctx, &mut |s: &mut CacheStatusContext| {
+        let _: &mut CacheStatusContext = s.set_stored(true);
+    });
+
+    let mut sm_resp: Response = Response::default();
+    let _: Option<VecDeque<String>> = sm_resp
+        .get_mut_headers()
+        .insert(CACHE_STATUS_HEADER.to_owned(), VecDeque::new());
+    set_response_header_single(&mut sm_resp, CACHE_STATUS_HEADER, "edge; hit");
+    set_response_header_single(&mut sm_resp, CACHE_STATUS_HEADER, "edge; hit");
+    let mut sm_ci_resp: Response = Response::default();
+    sm_ci_resp.set_header("x-twelve-len", "v");
+    set_response_header_single(&mut sm_ci_resp, CACHE_STATUS_HEADER, "edge; hit");
+    let mut sm_ci_resp2: Response = Response::default();
+    sm_ci_resp2.set_header("Cache-Status", "old");
+    set_response_header_single(&mut sm_ci_resp2, CACHE_STATUS_HEADER, "edge; hit");
+
+    let mut big_resp: Response = Response::default();
+    for i in 0..20usize {
+        big_resp.set_header(format!("x-cs-{i}"), "v");
+    }
+    set_response_header_single(&mut big_resp, CACHE_STATUS_HEADER, "edge; hit");
+    set_response_header_single(&mut big_resp, CACHE_STATUS_HEADER, "edge; hit");
+    set_response_header_single(&mut big_resp, CACHE_STATUS_HEADER, "edge; fwd=miss");
+    big_resp
+        .get_mut_headers()
+        .get_mut(CACHE_STATUS_HEADER)
+        .unwrap()
+        .clear();
+    set_response_header_single(&mut big_resp, CACHE_STATUS_HEADER, "edge; hit");
+
+    let mut big_ci_resp: Response = Response::default();
+    for i in 0..20usize {
+        big_ci_resp.set_header(format!("x-ci-{i}"), "v");
+    }
+    big_ci_resp.set_header("x-twelve-len", "v");
+    set_response_header_single(&mut big_ci_resp, CACHE_STATUS_HEADER, "edge; hit");
+    let mut big_ci_resp2: Response = Response::default();
+    for i in 0..20usize {
+        big_ci_resp2.set_header(format!("x-ci2-{i}"), "v");
+    }
+    big_ci_resp2.set_header("Cache-Status", "old");
+    set_response_header_single(&mut big_ci_resp2, CACHE_STATUS_HEADER, "edge; hit");
+
+    let root_eng: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::new("edge")
+            .add_path_rule(CacheStatusPathRule::new("/assets/static"))
+            .add_path_rule(CacheStatusPathRule::new("/api"))
+            .add_path_rule(CacheStatusPathRule::new("/app"))
+            .add_path_rule(CacheStatusPathRule::new("/")),
+    )
+    .unwrap();
+    let mut ctx_root: Context = Context::default();
+    ctx_root.get_mut_request().set_path("/other".to_owned());
+    root_eng.apply_response(&mut ctx_root);
+
+    let non_root_eng: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::new("edge")
+            .add_path_rule(CacheStatusPathRule::new("/api"))
+            .add_path_rule(CacheStatusPathRule::new("/app"))
+            .add_path_rule(CacheStatusPathRule::new("/assets/static")),
+    )
+    .unwrap();
+    let mut ctx_short: Context = Context::default();
+    ctx_short.get_mut_request().set_path("/".to_owned());
+    non_root_eng.apply_response(&mut ctx_short);
+    let mut ctx_miss: Context = Context::default();
+    ctx_miss.get_mut_request().set_path("/zzz/item".to_owned());
+    non_root_eng.apply_response(&mut ctx_miss);
+    let mut ctx_loop_miss: Context = Context::default();
+    ctx_loop_miss
+        .get_mut_request()
+        .set_path("/apx/item".to_owned());
+    non_root_eng.apply_response(&mut ctx_loop_miss);
+}

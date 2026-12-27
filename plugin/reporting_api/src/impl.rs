@@ -605,12 +605,30 @@ impl ReportingApiEngine {
                 b.prefix.len().cmp(&a.prefix.len())
             },
         );
+        let mut path_rule_mask: [u64; 4] = [0u64; 4];
+        let mut path_rule_min_len: usize = usize::MAX;
+        let mut path_rule_has_root: bool = false;
+        for rule in &compiled_rules {
+            let bytes: &[u8] = rule.prefix.as_bytes();
+            if bytes.len() <= 1 {
+                path_rule_has_root = true;
+                continue;
+            }
+            let b: usize = usize::from(bytes[1]);
+            path_rule_mask[b >> 6] |= 1u64 << (b & 63);
+            if bytes.len() < path_rule_min_len {
+                path_rule_min_len = bytes.len();
+            }
+        }
         let telemetry: Box<[ReportingApiTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| ReportingApiTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(ReportingApiEngineInner {
                 default_policy,
                 path_rules: compiled_rules.into_boxed_slice(),
+                path_rule_mask,
+                path_rule_min_len,
+                path_rule_has_root,
                 ingest_path: compiled_ingest_path,
                 max_body_bytes,
                 max_stored_reports,
@@ -693,6 +711,19 @@ impl ReportingApiEngine {
     #[inline]
     fn resolve_policy(&self, path: &str) -> &CompiledReportingPolicy {
         let Self { inner } = self;
+        if inner.path_rules.is_empty() {
+            return &inner.default_policy;
+        }
+        if !inner.path_rule_has_root {
+            let bytes: &[u8] = path.as_bytes();
+            if bytes.len() < inner.path_rule_min_len {
+                return &inner.default_policy;
+            }
+            let b: usize = usize::from(bytes[1]);
+            if (inner.path_rule_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
+                return &inner.default_policy;
+            }
+        }
         for rule in inner.path_rules.iter() {
             if path_matches_prefix(path, &rule.prefix) {
                 return &rule.policy;
@@ -767,14 +798,15 @@ impl ReportingApiEngine {
             stripe.reports_rejected_size.fetch_add(1, Ordering::Relaxed);
             return IngestResponseKind::PayloadTooLarge413;
         }
-        if let Some(cl_raw) = get_request_header_last(request.get_headers(), CONTENT_LENGTH)
-            && let Ok(declared_len) = cl_raw.trim().parse::<usize>()
+        let (cl_opt, ct_opt): IngestHeaderPair<'_> = extract_ingest_headers(request.get_headers());
+        if let Some(cl_raw) = cl_opt
+            && let Some(declared_len) = parse_usize_ascii(cl_raw)
             && declared_len > inner.max_body_bytes
         {
             stripe.reports_rejected_size.fetch_add(1, Ordering::Relaxed);
             return IngestResponseKind::PayloadTooLarge413;
         }
-        let Some(raw_ct) = get_request_header_last(request.get_headers(), CONTENT_TYPE) else {
+        let Some(raw_ct) = ct_opt else {
             stripe.reports_rejected_type.fetch_add(1, Ordering::Relaxed);
             return IngestResponseKind::UnsupportedMediaType415;
         };
@@ -912,15 +944,18 @@ impl ReportingApiEngine {
             return;
         }
         if let Some(endpoints_hdr) = policy.endpoints_header.as_deref()
-            && (!skip_if_present || !resp.get_headers().contains_key(HEADER_REPORTING_ENDPOINTS))
+            && set_response_header_in_place(
+                resp,
+                HEADER_REPORTING_ENDPOINTS,
+                endpoints_hdr,
+                skip_if_present,
+            )
         {
-            resp.set_header(HEADER_REPORTING_ENDPOINTS, endpoints_hdr);
             stripe.endpoints_injected.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(nel_hdr) = policy.nel_header.as_deref()
-            && (!skip_if_present || !resp.get_headers().contains_key(HEADER_NEL))
+            && set_response_header_in_place(resp, HEADER_NEL, nel_hdr, skip_if_present)
         {
-            resp.set_header(HEADER_NEL, nel_hdr);
             stripe.nel_injected.fetch_add(1, Ordering::Relaxed);
         }
     }

@@ -22,8 +22,8 @@ pub(crate) const STACK_SERIALIZE_CAP: usize = 512;
 /// Preformatted `Context` attribute map key for [`CACHE_STATUS_ATTR`].
 pub(crate) const CACHE_STATUS_ATTR_MAP_KEY: &str = "External(\"cache_status_context\")";
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
@@ -155,6 +155,30 @@ pub(crate) const ASCII_QUOTE_BYTE: u8 = b'"';
 
 /// ASCII backslash byte (`0x5C`).
 pub(crate) const ASCII_BACKSLASH_BYTE: u8 = b'\\';
+
+/// Two-digit ASCII decimal lookup table for branch-light integer formatting.
+pub(crate) const DEC_PAIR_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact RFC 8941 structured-field token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_SF_TOKEN_LO_LUT: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3F, 0x15, 0x34, 0x15, 0x3D, 0x1D,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact RFC 8941 structured-field token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_SF_TOKEN_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// RFC 8941 structured-field token character lookup table (`tchar` plus `:` and `/`).
 pub(crate) const SF_TOKEN_TABLE: [bool; 256] = {

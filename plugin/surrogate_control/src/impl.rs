@@ -643,12 +643,30 @@ impl SurrogateControlEngine {
         compiled_rules.sort_by(|a: &CompiledSurrogateRule, b: &CompiledSurrogateRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let mut path_rule_mask: [u64; 4] = [0u64; 4];
+        let mut path_rule_min_len: usize = usize::MAX;
+        let mut path_rule_has_root: bool = false;
+        for rule in &compiled_rules {
+            let bytes: &[u8] = rule.prefix.as_bytes();
+            if bytes.len() <= 1 {
+                path_rule_has_root = true;
+                continue;
+            }
+            let b: usize = usize::from(bytes[1]);
+            path_rule_mask[b >> 6] |= 1u64 << (b & 63);
+            if bytes.len() < path_rule_min_len {
+                path_rule_min_len = bytes.len();
+            }
+        }
         let telemetry: Box<[SurrogateTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| SurrogateTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(SurrogateControlEngineInner {
                 default_rule,
                 path_rules: compiled_rules.into_boxed_slice(),
+                path_rule_mask,
+                path_rule_min_len,
+                path_rule_has_root,
                 emit_cache_tag,
                 skip_if_present: config.get_skip_if_present(),
                 only_cacheable_status: config.get_only_cacheable_status(),
@@ -671,6 +689,19 @@ impl SurrogateControlEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn resolve_rule(&self, path: &str) -> &CompiledSurrogateRule {
         let Self { inner } = self;
+        if inner.path_rules.is_empty() {
+            return &inner.default_rule;
+        }
+        if !inner.path_rule_has_root {
+            let bytes: &[u8] = path.as_bytes();
+            if bytes.len() < inner.path_rule_min_len {
+                return &inner.default_rule;
+            }
+            let b: usize = usize::from(bytes[1]);
+            if (inner.path_rule_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
+                return &inner.default_rule;
+            }
+        }
         for rule in inner.path_rules.iter() {
             if matches_segment_prefix(path, &rule.prefix) {
                 return rule;

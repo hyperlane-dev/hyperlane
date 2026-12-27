@@ -158,6 +158,12 @@ pub(crate) struct CacheStatusEngineInner {
     pub(crate) default_rule: CompiledCacheStatusRule,
     /// Path override rules sorted by descending prefix length for longest-prefix matching.
     pub(crate) path_rules: Box<[CompiledCacheStatusRule]>,
+    /// 256-bit second-byte prefilter mask for `path_rules` (`prefix[1]` after leading `'/'`).
+    pub(crate) path_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `path_rules`.
+    pub(crate) path_rule_min_len: usize,
+    /// Whether `path_rules` contains a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
     /// Whether unrecorded responses inspect `X-Cache`, `Age`, and `Cache-Control`.
     pub(crate) auto_derive_from_headers: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

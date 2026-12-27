@@ -99,8 +99,8 @@ pub(crate) const ATTR_DYNAMIC_MAP_KEY: &str = "External(\"clear_site_data_dynami
 /// Maximum exact-path bucket count stored in a flat linear array before falling back to `HashMap`.
 pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Lowercase `x-forwarded-proto` request header name checked for HTTPS behind reverse proxies.
 pub(crate) const HEADER_X_FORWARDED_PROTO: &str = "x-forwarded-proto";
@@ -259,21 +259,27 @@ pub(crate) const BYTE_LBRACKET: u8 = b'[';
 pub(crate) const BYTE_RBRACKET: u8 = b']';
 
 /// ASCII lowercase `'a'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_LOWER_A: u8 = b'a';
 
 /// ASCII lowercase `'z'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_LOWER_Z: u8 = b'z';
 
 /// ASCII uppercase `'A'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_UPPER_A: u8 = b'A';
 
 /// ASCII uppercase `'Z'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_UPPER_Z: u8 = b'Z';
 
 /// ASCII digit `'0'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DIGIT_0: u8 = b'0';
 
 /// ASCII digit `'9'` byte.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DIGIT_9: u8 = b'9';
 
 /// Minimum printable non-space ASCII byte (`0x21`).
@@ -285,6 +291,18 @@ pub(crate) const BYTE_PRINTABLE_MAX: u8 = 0x7E;
 /// ASCII DEL byte (`0x7F`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DEL: u8 = 0x7F;
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact `[A-Za-z0-9_-]` directive token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_DIRECTIVE_LO_LUT: [u8; 16] = [
+    0x05, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x06, 0x02, 0x02, 0x12, 0x02, 0x0A,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact `[A-Za-z0-9_-]` directive token validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_DIRECTIVE_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x10, 0x01, 0x02, 0x0C, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

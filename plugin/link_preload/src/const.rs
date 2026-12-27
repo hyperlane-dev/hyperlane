@@ -22,8 +22,8 @@ pub(crate) const ATTR_DYNAMIC_LINKS_MAP_KEY: &str = "External(\"link_preload_dyn
 /// Maximum exact-path rule count stored in a flat linear array before falling back to `HashMap`.
 pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Title-case `Content-Type` header name checked as fallback on response headers.
 pub(crate) const HEADER_CONTENT_TYPE_TITLE: &str = "Content-Type";
@@ -249,6 +249,18 @@ pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 
 /// ASCII `:` colon byte allowed in URI extension relation types.
 pub(crate) const BYTE_COLON: u8 = b':';
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact `[A-Za-z0-9-]` BCP 47 `hreflang` validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_HREFLANG_LO_LUT: [u8; 16] = [
+    0x05, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x06, 0x02, 0x02, 0x12, 0x02, 0x02,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact `[A-Za-z0-9-]` BCP 47 `hreflang` validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_HREFLANG_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x10, 0x01, 0x02, 0x04, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// SWAR low-bit broadcast constant for 8-byte parallel byte search.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
