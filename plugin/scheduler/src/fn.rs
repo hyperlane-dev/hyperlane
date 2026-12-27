@@ -1,5 +1,50 @@
 use super::*;
 
+/// Parses a 1-to-3 digit ASCII unsigned integer (`0..=255`) for cron fields without generic radix parsing.
+///
+/// # Arguments
+///
+/// - `&str` - Raw cron number token.
+///
+/// # Returns
+///
+/// - `Result<u8, SchedulerError>` - Parsed value or [`SchedulerError::InvalidCron`].
+#[inline(always)]
+pub(crate) fn parse_cron_u8(raw: &str) -> Result<u8, SchedulerError> {
+    let bytes: &[u8] = raw.as_bytes();
+    match bytes.len() {
+        1 => {
+            let d0: u8 = bytes[0].wrapping_sub(ASCII_ZERO);
+            if d0 <= 9 {
+                Ok(d0)
+            } else {
+                Err(SchedulerError::InvalidCron)
+            }
+        }
+        2 => {
+            let d0: u8 = bytes[0].wrapping_sub(ASCII_ZERO);
+            let d1: u8 = bytes[1].wrapping_sub(ASCII_ZERO);
+            if d0 <= 9 && d1 <= 9 {
+                Ok(d0 * 10 + d1)
+            } else {
+                Err(SchedulerError::InvalidCron)
+            }
+        }
+        3 => {
+            let d0: u8 = bytes[0].wrapping_sub(ASCII_ZERO);
+            let d1: u8 = bytes[1].wrapping_sub(ASCII_ZERO);
+            let d2: u8 = bytes[2].wrapping_sub(ASCII_ZERO);
+            if d0 <= 9 && d1 <= 9 && d2 <= 9 {
+                let val: u16 = u16::from(d0) * 100 + u16::from(d1) * 10 + u16::from(d2);
+                u8::try_from(val).map_err(|_| SchedulerError::InvalidCron)
+            } else {
+                Err(SchedulerError::InvalidCron)
+            }
+        }
+        _ => Err(SchedulerError::InvalidCron),
+    }
+}
+
 /// Parses a single cron field (`*`, `*/step`, `a-b`, `a-b/step`, `v1,v2`) into a bitmask.
 ///
 /// # Arguments
@@ -23,31 +68,25 @@ pub(crate) fn parse_cron_field(
     }
     let mut mask: u64 = 0;
     for part in raw.split(',') {
-        let (base, step): (&str, u8) = match part.split_once('/') {
+        let (base, step, has_step): (&str, u8, bool) = match part.split_once('/') {
             Some((b, s)) => {
-                let st: u8 = s.parse::<u8>().map_err(|_| SchedulerError::InvalidCron)?;
+                let st: u8 = parse_cron_u8(s)?;
                 if st == 0 {
                     return Err(SchedulerError::InvalidCron);
                 }
-                (b, st)
+                (b, st, true)
             }
-            None => (part, 1),
+            None => (part, 1, false),
         };
         let (start, end): (u8, u8) = if base == "*" {
             (min_val, max_val)
         } else if let Some((lo_s, hi_s)) = base.split_once('-') {
-            let lo: u8 = lo_s
-                .parse::<u8>()
-                .map_err(|_| SchedulerError::InvalidCron)?;
-            let hi: u8 = hi_s
-                .parse::<u8>()
-                .map_err(|_| SchedulerError::InvalidCron)?;
+            let lo: u8 = parse_cron_u8(lo_s)?;
+            let hi: u8 = parse_cron_u8(hi_s)?;
             (lo, hi)
         } else {
-            let single: u8 = base
-                .parse::<u8>()
-                .map_err(|_| SchedulerError::InvalidCron)?;
-            let hi: u8 = if part.contains('/') { max_val } else { single };
+            let single: u8 = parse_cron_u8(base)?;
+            let hi: u8 = if has_step { max_val } else { single };
             (single, hi)
         };
         let limit_hi: u8 = if wrap_seven { 7 } else { max_val };
@@ -132,19 +171,12 @@ pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 /// # Returns
 ///
 /// - `u8` - Days in the specified month (`28..=31`).
-#[inline]
+#[inline(always)]
 pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 31,
+    if month == 2 && ((year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) {
+        return 29;
     }
+    DAYS_IN_MONTH_LUT[usize::from(month)]
 }
 
 /// Returns current Unix epoch seconds using a process-wide monotonic anchor.
@@ -192,17 +224,17 @@ pub(crate) fn spawn_job_execution(job: &Arc<RegisteredJob>) -> Option<JoinHandle
     let job_owned: Arc<RegisteredJob> = Arc::clone(job);
     Some(spawn(async move {
         let mut guard: JobRunGuard = JobRunGuard {
-            job: Arc::clone(&job_owned),
+            job: job_owned,
             completed: false,
         };
-        let _: u64 = job_owned.metrics.runs.fetch_add(1, Ordering::Relaxed);
-        let outcome: Result<(), String> = job_owned.handler.run().await;
+        let _: u64 = guard.job.metrics.runs.fetch_add(1, Ordering::Relaxed);
+        let outcome: Result<(), String> = guard.job.handler.run().await;
         match outcome {
             Ok(()) => {
-                let _: u64 = job_owned.metrics.successes.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = guard.job.metrics.successes.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
-                let _: u64 = job_owned.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = guard.job.metrics.failures.fetch_add(1, Ordering::Relaxed);
             }
         }
         guard.completed = true;
@@ -280,12 +312,11 @@ pub(crate) fn pop_next_due(
     heap: &mut BinaryHeap<Reverse<(Instant, usize)>>,
     now: Instant,
 ) -> Option<usize> {
-    let Reverse((due, idx)): Reverse<(Instant, usize)> = heap.pop()?;
-    if due > now {
-        heap.push(Reverse((due, idx)));
+    if heap.peek()?.0.0 > now {
         return None;
     }
-    Some(idx)
+    heap.pop()
+        .map(|Reverse((_, idx)): Reverse<(Instant, usize)>| idx)
 }
 
 /// Drives all registered jobs from a single min-heap timer wheel reusing one pinned Tokio `Sleep`.

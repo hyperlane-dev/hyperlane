@@ -322,7 +322,7 @@ async fn test_maintenance_global_singleton_and_hook() {
             .with_bypass_tokens("x-bypass", ["0123456789abcdef012345"]),
     );
     let mut req_large_hit: Request = Request::default();
-    for i in 0..9usize {
+    for i in 0..20usize {
         req_large_hit
             .get_mut_headers()
             .insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
@@ -366,6 +366,29 @@ async fn test_maintenance_global_singleton_and_hook() {
     assert!(!pfx_only.is_path_exempt("/zzz"));
     assert!(!pfx_only.is_path_exempt("/help"));
     assert!(!pfx_only.is_path_exempt("/about"));
+    assert!(!pfx_only.is_path_exempt("/hellozz"));
+
+    let long_exempt: String = format!("/{}", "a".repeat(66));
+    let long_miss: String = format!("/{}", "b".repeat(66));
+    let len_mask_plugin: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_exempt_paths(["/a", "/abcdef", long_exempt.as_str()]),
+    );
+    assert!(len_mask_plugin.is_path_exempt(&long_exempt));
+    assert!(!len_mask_plugin.is_path_exempt(&long_miss));
+    assert!(!len_mask_plugin.is_path_exempt("/abc"));
+
+    let large_exempt_paths: Vec<String> =
+        (0..12usize).map(|i: usize| format!("/ex-{i:02}")).collect();
+    let large_ex_plugin: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_exempt_paths(large_exempt_paths),
+    );
+    assert!(large_ex_plugin.is_path_exempt("/ex-05"));
+    assert!(!large_ex_plugin.is_path_exempt("/ex-99"));
+    assert!(!large_ex_plugin.is_path_exempt("/zz-99"));
 
     let mut ctx_large: Context = Context::default();
     for i in 0..20usize {

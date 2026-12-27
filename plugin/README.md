@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**114 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**115 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (114)
+## Official Plugins (115)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-sticky-session`](./sticky_session/README.md)                 | `plugin/sticky_session`         | `-160` / `-6`           | Zero-alloc HMAC-SHA256 signed consistent-hash sticky upstream affinity cookies, precomputed midstates, `O(1)` key rotation, SIMD `Cookie` scan, health/drain failover & telemetry  |
 | [`hyperlane-plugin-bandwidth-limit`](./bandwidth_limit/README.md)               | `plugin/bandwidth_limit`        | `-158` / `-8`           | Lock-free 32-stripe GCRA token-bucket byte-rate limiter & response pacing, SIMD MIME filter, segment path rules, frozen `429`/`509` wire, keep-alive slot reuse & 32-stripe stats  |
 | [`hyperlane-plugin-replay-guard`](./replay_guard/README.md)                     | `plugin/replay_guard`           | `-157` / `-9`           | Zero-alloc anti-replay nonce & timestamp window defense, NEON/SSE2 nonce validation, SWAR timestamps, 64-shard WYHASH table, frozen `400`/`401`/`409` wire & 32-stripe telemetry   |
 | [`hyperlane-plugin-slowloris-guard`](./slowloris_guard/README.md)               | `plugin/slowloris_guard`        | `-156` / `-10`          | 64-shard lock-free per-IP Slowloris/Slow-POST & strike-ban guard, header/throughput caps, trusted-proxy SIMD XFF, frozen `408`/`429` (`Connection: close`) & 32-stripe telemetry   |

@@ -35,7 +35,7 @@ pub(crate) const GZIP_MAGIC_1: u8 = 0x8b;
 pub(crate) const GZIP_MIN_LEN: usize = 18;
 
 /// Maximum registered method count scanned linearly in [`GrpcRouter`] before hashing.
-pub(crate) const GRPC_SMALL_METHODS_LIMIT: usize = 4;
+pub(crate) const GRPC_SMALL_METHODS_LIMIT: usize = 16;
 
 /// Small-map linear scan capacity threshold avoiding hashing on compact HTTP request header maps.
 pub(crate) const GRPC_SMALL_HEADER_MAP_CAP: usize = 16;
@@ -73,6 +73,9 @@ pub(crate) const GRPC_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 /// Stack buffer capacity for formatting `usize` content-length values.
 pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;
 
+/// Prebuilt HTTP/1.1 gRPC `OK` (`grpc-status: 0`) response wire prefix up to `content-length`.
+pub(crate) const GRPC_WIRE_OK_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: application/grpc\r\ngrpc-status: 0\r\ncontent-length: ";
+
 /// Prebuilt HTTP/1.1 gRPC response wire prefix up to the `grpc-status` code.
 pub(crate) const GRPC_WIRE_PREFIX: &[u8] =
     b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: application/grpc\r\ngrpc-status: ";
@@ -82,9 +85,6 @@ pub(crate) const GRPC_WIRE_CL: &[u8] = b"\r\ncontent-length: ";
 
 /// HTTP/1.1 double-CRLF header terminator preceding the framed gRPC payload.
 pub(crate) const GRPC_WIRE_END: &[u8] = b"\r\n\r\n";
-
-/// Uppercase hexadecimal digits for RFC 3986 percent-encoding of `grpc-message`.
-pub(crate) const GRPC_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Two-character uppercase hexadecimal lookup table for fast percent-encoding.
 pub(crate) const GRPC_HEX_UPPER_PAIR_LUT: &[u8; 512] = b"\
@@ -170,3 +170,6 @@ pub(crate) const TIMEOUT_UNIT_MICROS: u8 = b'u';
 
 /// gRPC timeout unit byte for nanoseconds (`n`).
 pub(crate) const TIMEOUT_UNIT_NANOS: u8 = b'n';
+
+/// Inline storage capacity in 8-byte words (`128` bytes) for [`crate::InlineGrpcFuture`].
+pub(crate) const GRPC_INLINE_FUT_WORDS: usize = 16;

@@ -224,3 +224,15 @@ pub(crate) const BYTE_UPPER_E: u8 = b'E';
 
 /// Inline storage size in 8-byte words (`128` bytes) for [`crate::InlineRpcFuture`].
 pub(crate) const INLINE_FUT_WORDS: usize = 16;
+
+/// Maximum registered RPC methods scanned linearly before hashing.
+pub(crate) const RPC_SMALL_METHODS_LIMIT: usize = 16;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RPC_RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RPC_RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RPC_RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const RPC_FAST_DIV100_MAX: u64 = u32::MAX as u64;

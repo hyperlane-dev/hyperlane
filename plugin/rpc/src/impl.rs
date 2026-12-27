@@ -1089,6 +1089,7 @@ impl Default for RpcRouter {
     /// Constructs an empty [`RpcRouter`].
     fn default() -> Self {
         Self {
+            small_methods: Vec::new(),
             methods: HashMap::default(),
             interceptors: Vec::new(),
         }
@@ -1257,6 +1258,33 @@ impl RpcRouter {
         self
     }
 
+    /// Inserts a boxed RPC handler into the small-linear and hash tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - RPC method name.
+    /// - `RpcMethodHandler` - Boxed RPC handler.
+    fn register_inner(&mut self, key: String, wrapped: RpcMethodHandler) {
+        let Self {
+            small_methods,
+            methods,
+            ..
+        } = self;
+        let _: Option<RpcMethodHandler> = methods.insert(key.clone(), Arc::clone(&wrapped));
+        if methods.len() <= RPC_SMALL_METHODS_LIMIT {
+            if let Some((_, slot)) = small_methods
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, RpcMethodHandler)| existing == &key)
+            {
+                *slot = wrapped;
+            } else {
+                small_methods.push((key, wrapped));
+            }
+        } else {
+            small_methods.clear();
+        }
+    }
+
     /// Registers an async method handler under `name`.
     ///
     /// # Arguments
@@ -1273,11 +1301,42 @@ impl RpcRouter {
         F: Fn(Option<Value>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
     {
-        let Self { methods, .. } = self;
+        let key: String = name.into();
         let wrapped: RpcMethodHandler =
             Arc::new(move |params: Option<Value>| InlineRpcFuture::new(handler(params)));
-        methods.insert(name.into(), wrapped);
+        self.register_inner(key, wrapped);
         self
+    }
+
+    /// Looks up a registered method handler using linear scan on small routers and `FxHasher` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - RPC method name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&RpcMethodHandler>` - Registered handler if found.
+    #[inline(always)]
+    fn find_method(&self, name: &str) -> Option<&RpcMethodHandler> {
+        let Self {
+            small_methods,
+            methods,
+            ..
+        } = self;
+        if !small_methods.is_empty() {
+            let nbytes: &[u8] = name.as_bytes();
+            let nlen: usize = nbytes.len();
+            let last: u8 = if nlen > 0 { nbytes[nlen - 1] } else { 0 };
+            for (k, h) in small_methods {
+                let kb: &[u8] = k.as_bytes();
+                if kb.len() == nlen && (nlen == 0 || kb[nlen - 1] == last) && kb == nbytes {
+                    return Some(h);
+                }
+            }
+            return None;
+        }
+        methods.get(name)
     }
 
     /// Reports whether `name` is registered on this router.
@@ -1290,8 +1349,7 @@ impl RpcRouter {
     ///
     /// - `bool` - `true` when registered.
     pub fn has_method(&self, name: &str) -> bool {
-        let Self { methods, .. } = self;
-        methods.contains_key(name)
+        self.find_method(name).is_some()
     }
 
     /// Returns a list of all registered method names.
@@ -1314,10 +1372,7 @@ impl RpcRouter {
     ///
     /// - `PreparedRpcCall` - Executable handler tuple or immediate reply/notification skip.
     fn prepare_call(&self, raw: Value) -> PreparedRpcCall {
-        let Self {
-            methods,
-            interceptors,
-        } = self;
+        let Self { interceptors, .. } = self;
         let req: RpcRequest = match from_value(raw) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -1344,7 +1399,7 @@ impl RpcRouter {
                 return Err(id.map(|corr: RpcId| Box::new(RpcResponse::failure(corr, err))));
             }
         }
-        let Some(handler) = methods.get(method.as_str()) else {
+        let Some(handler) = self.find_method(method.as_str()) else {
             return Err(id.map(|corr: RpcId| {
                 Box::new(RpcResponse::failure(corr, RpcError::method_not_found()))
             }));
@@ -1363,10 +1418,7 @@ impl RpcRouter {
     /// - `PreparedBorrowedCall<'_>` - Ready call or unboxed short-circuit reply.
     #[inline]
     fn prepare_borrowed_call(&self, req: BorrowedRpcRequest<'_>) -> PreparedBorrowedCall<'_> {
-        let Self {
-            methods,
-            interceptors,
-        } = self;
+        let Self { interceptors, .. } = self;
         let BorrowedRpcRequest {
             jsonrpc,
             method,
@@ -1395,7 +1447,7 @@ impl RpcRouter {
                 return Err(id.map(|corr: RpcId| CompactRpcResponse::failure(corr, err)));
             }
         }
-        let Some(handler) = methods.get(method_str) else {
+        let Some(handler) = self.find_method(method_str) else {
             return Err(id.map(|corr: RpcId| {
                 CompactRpcResponse::static_error(corr, STATIC_ERR_METHOD_NOT_FOUND)
             }));
@@ -1455,46 +1507,74 @@ impl RpcRouter {
     ///
     /// # Returns
     ///
-    /// - `Result<Vec<Option<BatchDispatchSlot>>, StaticRpcErrorKind>` - Completed dispatch slots or static error kind.
+    /// - `Result<Pin<Box<[Option<BatchDispatchSlot>]>>, StaticRpcErrorKind>` - Completed dispatch slots or static error kind.
     async fn dispatch_batch_slots(
         &self,
         raw: &[u8],
         config: &RpcConfig,
-    ) -> Result<Vec<Option<BatchDispatchSlot>>, StaticRpcErrorKind> {
-        let items: Vec<BorrowedBatchItem<'_>> =
-            match parse_bounded_batch(raw, config.get_max_batch_size()) {
-                Ok(BatchParseOutcome::Items(parsed)) => parsed,
-                Ok(BatchParseOutcome::TooLarge) => return Err(StaticRpcErrorKind::BatchTooLarge),
-                Err(_) => return Err(StaticRpcErrorKind::ParseError),
-            };
-        if items.is_empty() {
-            return Err(StaticRpcErrorKind::InvalidRequest);
-        }
-        let mut slots: Vec<Option<BatchDispatchSlot>> = Vec::with_capacity(items.len());
-        let mut active: Vec<usize> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                BorrowedBatchItem::Request(req) => match self.prepare_borrowed_call(req) {
+    ) -> Result<Pin<Box<[Option<BatchDispatchSlot>]>>, StaticRpcErrorKind> {
+        let mut slots: Vec<Option<BatchDispatchSlot>>;
+        let mut active: Vec<usize>;
+        if let Some(fast_reqs) = try_parse_batch_rpc_fast(raw, config.get_max_batch_size()) {
+            slots = Vec::with_capacity(fast_reqs.len());
+            active = Vec::with_capacity(fast_reqs.len());
+            for req in fast_reqs {
+                match self.prepare_borrowed_call(req) {
                     Ok((handler, params, id)) => {
                         active.push(slots.len());
                         slots.push(Some(BatchDispatchSlot::Pending {
-                            future: Box::pin(handler(params)),
+                            future: handler(params),
                             id,
                         }));
                     }
                     Err(immediate) => {
                         slots.push(immediate.map(BatchDispatchSlot::Ready));
                     }
-                },
-                BorrowedBatchItem::Invalid => {
-                    slots.push(Some(BatchDispatchSlot::Ready(
-                        CompactRpcResponse::static_error(RpcId::Null, STATIC_ERR_INVALID_REQUEST),
-                    )));
+                }
+            }
+        } else {
+            let items: Vec<BorrowedBatchItem<'_>> =
+                match parse_bounded_batch(raw, config.get_max_batch_size()) {
+                    Ok(BatchParseOutcome::Items(parsed)) => parsed,
+                    Ok(BatchParseOutcome::TooLarge) => {
+                        return Err(StaticRpcErrorKind::BatchTooLarge);
+                    }
+                    Err(_) => return Err(StaticRpcErrorKind::ParseError),
+                };
+            if items.is_empty() {
+                return Err(StaticRpcErrorKind::InvalidRequest);
+            }
+            slots = Vec::with_capacity(items.len());
+            active = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    BorrowedBatchItem::Request(req) => match self.prepare_borrowed_call(req) {
+                        Ok((handler, params, id)) => {
+                            active.push(slots.len());
+                            slots.push(Some(BatchDispatchSlot::Pending {
+                                future: handler(params),
+                                id,
+                            }));
+                        }
+                        Err(immediate) => {
+                            slots.push(immediate.map(BatchDispatchSlot::Ready));
+                        }
+                    },
+                    BorrowedBatchItem::Invalid => {
+                        slots.push(Some(BatchDispatchSlot::Ready(
+                            CompactRpcResponse::static_error(
+                                RpcId::Null,
+                                STATIC_ERR_INVALID_REQUEST,
+                            ),
+                        )));
+                    }
                 }
             }
         }
-        poll_batch_slots(&mut slots, active).await;
-        Ok(slots)
+        let mut pinned_slots: Pin<Box<[Option<BatchDispatchSlot>]>> =
+            Pin::from(slots.into_boxed_slice());
+        poll_batch_slots(pinned_slots.as_mut(), active).await;
+        Ok(pinned_slots)
     }
 
     /// Dispatches one parsed JSON value representing a single JSON-RPC 2.0 call or notification.

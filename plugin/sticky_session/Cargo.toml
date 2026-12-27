@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-sticky-session"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation HMAC-SHA256-signed consistent-hash sticky upstream affinity cookie middleware plugin for Hyperlane with precomputed HMAC inner/outer midstates, O(1) dual-key rotation, constant-time SIMD MAC verification, ARM64 NEON/x86_64 SSE2 Cookie header scanning, O(1) steady-state consistent bucket table with weighted Rendezvous health/drain failover, sliding renewal windows, strict cookie hardening, Vary: Cookie merging, keep-alive Context slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "sticky-session", "affinity", "load-balancer", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

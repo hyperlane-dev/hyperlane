@@ -575,4 +575,91 @@ async fn test_mq_plugin_singleton_and_poisoned_locks() {
     let dlq_items: Vec<MqMessage> = batch_broker.drain_dlq("dlq_cap");
     assert_eq!(dlq_items[0].get_payload(), &[1u8]);
     assert_eq!(dlq_items[1].get_payload(), &[2u8]);
+
+    let multi_topic_broker: InMemoryBroker = InMemoryBroker::default();
+    for idx in 0..6usize {
+        let name: String = format!("tp{idx}");
+        let _: u64 = multi_topic_broker
+            .publish(MqMessage::new(name.as_str(), vec![idx as u8]))
+            .await
+            .unwrap();
+        let _: u64 = multi_topic_broker
+            .publish(MqMessage::new(name.as_str(), vec![idx as u8]))
+            .await
+            .unwrap();
+        let st: MqStats = multi_topic_broker
+            .stats(name.as_str(), DEFAULT_MQ_GROUP)
+            .await
+            .unwrap();
+        assert_eq!(st.get_queued(), 2);
+    }
+
+    let overflow_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_visibility_timeout_ms(20));
+    for idx in 0..86u8 {
+        let _: u64 = overflow_broker
+            .publish(MqMessage::new("ovf", vec![idx]))
+            .await
+            .unwrap();
+    }
+    let mut receipts: Vec<u64> = Vec::new();
+    for _ in 0..86usize {
+        let d: MqDelivery = overflow_broker
+            .consume("ovf", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        receipts.push(d.get_receipt_id());
+    }
+    for &rid in &receipts[5..84] {
+        overflow_broker.ack(rid).await.unwrap();
+    }
+    overflow_broker.ack(receipts[4]).await.unwrap();
+    overflow_broker.ack(receipts[84]).await.unwrap();
+    let _: Result<(), MqError> = overflow_broker.ack(receipts[84]).await;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let st_after: MqStats = overflow_broker
+        .stats("ovf", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap();
+    assert!(st_after.get_queued() >= 1);
+
+    let expire_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_visibility_timeout_ms(25));
+    for idx in 0..7u8 {
+        let _: u64 = expire_broker
+            .publish(MqMessage::new("exp", vec![idx]))
+            .await
+            .unwrap();
+    }
+    let mut exp_rids: Vec<u64> = Vec::new();
+    for _ in 0..6usize {
+        let d: MqDelivery = expire_broker
+            .consume("exp", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        exp_rids.push(d.get_receipt_id());
+    }
+    expire_broker.ack(exp_rids[4]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let d_late: MqDelivery = expire_broker
+        .consume("exp", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    let st_exp: MqStats = expire_broker.stats("exp", DEFAULT_MQ_GROUP).await.unwrap();
+    assert!(st_exp.get_in_flight() >= 1);
+    expire_broker.ack(d_late.get_receipt_id()).await.unwrap();
+    let mut rest_rids: Vec<u64> = Vec::new();
+    while let Some(d) = expire_broker
+        .consume("exp", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+    {
+        rest_rids.push(d.get_receipt_id());
+    }
+    for rid in rest_rids.into_iter().rev() {
+        expire_broker.ack(rid).await.unwrap();
+    }
 }

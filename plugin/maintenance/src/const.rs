@@ -33,6 +33,15 @@ pub(crate) const MODE_TAG_MAINTENANCE: u8 = 2;
 /// Root slash path constant.
 pub(crate) const ROOT_SLASH: &str = "/";
 
+/// Atomic pending rejection slot value indicating no rejection is queued.
+pub(crate) const PENDING_REJECT_NONE: u8 = 0;
+
+/// Atomic pending rejection slot value indicating read-only rejection.
+pub(crate) const PENDING_REJECT_READ_ONLY: u8 = 1;
+
+/// Atomic pending rejection slot value indicating full maintenance rejection.
+pub(crate) const PENDING_REJECT_MAINTENANCE: u8 = 2;
+
 /// Preformatted internal context attribute map key for zero-allocation rejection stashing.
 pub(crate) const ATTR_MAINTENANCE_REJECT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_maintenance_reject\")";

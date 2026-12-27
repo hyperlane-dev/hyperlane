@@ -165,7 +165,7 @@ pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
     (mask, has_root)
 }
 
-/// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing any existing unique attribute slot and bypassing SipHash on small maps.
+/// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing an atomic keep-alive slot and bypassing SipHash on small maps.
 ///
 /// # Arguments
 ///
@@ -174,11 +174,15 @@ pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDecision) {
+    let encoded: u8 = match decision {
+        MaintenanceDecision::RejectReadOnly => PENDING_REJECT_READ_ONLY,
+        _ => PENDING_REJECT_MAINTENANCE,
+    };
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if !attrs.is_empty() {
-        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-            let mut found: Option<&mut ArcAnySendSync> = None;
-            for (k, v) in attrs.iter_mut() {
+        let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut found: Option<&ArcAnySendSync> = None;
+            for (k, v) in attrs.iter() {
                 if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
                     found = Some(v);
                     break;
@@ -186,26 +190,24 @@ pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDeci
             }
             found
         } else {
-            attrs.get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)
+            attrs.get(ATTR_MAINTENANCE_REJECT_MAP_KEY)
         };
-        if let Some(slot) = slot_opt {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
-            {
-                *existing = Some(decision);
-                return;
-            }
-            *slot = Arc::new(Some(decision));
+        if let Some(slot) = slot_opt
+            && let Some(existing) = slot.downcast_ref::<PendingMaintenanceRejectSlot>()
+        {
+            existing.tag.store(encoded, Ordering::Relaxed);
             return;
         }
     }
     let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(),
-        Arc::new(Some(decision)),
+        Arc::new(PendingMaintenanceRejectSlot {
+            tag: AtomicU8::new(encoded),
+        }),
     );
 }
 
-/// Takes a stashed [`MaintenanceDecision`] from `ctx`, retaining the attribute slot and bypassing SipHash on small maps.
+/// Takes a stashed [`MaintenanceDecision`] from `ctx`, retaining the atomic attribute slot and bypassing SipHash on small maps.
 ///
 /// # Arguments
 ///
@@ -217,13 +219,13 @@ pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDeci
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_decision(ctx: &mut Context) -> Option<MaintenanceDecision> {
-    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
     if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-        let mut found: Option<&mut ArcAnySendSync> = None;
-        for (k, v) in attrs.iter_mut() {
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&ArcAnySendSync> = None;
+        for (k, v) in attrs.iter() {
             if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
                 found = Some(v);
                 break;
@@ -231,15 +233,15 @@ pub(crate) fn take_reject_decision(ctx: &mut Context) -> Option<MaintenanceDecis
         }
         found?
     } else {
-        attrs.get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)?
+        attrs.get(ATTR_MAINTENANCE_REJECT_MAP_KEY)?
     };
-    if let Some(any_mut) = Arc::get_mut(slot)
-        && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
-    {
-        return existing.take();
+    let existing: &PendingMaintenanceRejectSlot =
+        slot.downcast_ref::<PendingMaintenanceRejectSlot>()?;
+    match existing.tag.swap(PENDING_REJECT_NONE, Ordering::Relaxed) {
+        PENDING_REJECT_READ_ONLY => Some(MaintenanceDecision::RejectReadOnly),
+        PENDING_REJECT_MAINTENANCE => Some(MaintenanceDecision::RejectMaintenance),
+        _ => None,
     }
-    slot.downcast_ref::<Option<MaintenanceDecision>>()
-        .and_then(|opt: &Option<MaintenanceDecision>| *opt)
 }
 
 /// Reports whether `method` is a safe read-only HTTP method.

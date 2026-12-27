@@ -123,8 +123,10 @@ pub(crate) struct TopicBrokerState {
     pub(crate) explicit_groups: Vec<usize>,
     /// Dense slot index of [`DEFAULT_MQ_GROUP`] used when `explicit_groups` is empty, or [`MQ_GROUP_UNSET`].
     pub(crate) default_group_idx: usize,
-    /// Inline single-entry in-flight slot `(receipt_id, visible_after_ms, entry)` bypassing `in_flight` and `deadlines`.
-    pub(crate) fast_in_flight: Option<(u64, u64, InFlightEntry)>,
+    /// Inline small in-flight slots `(receipt_id, visible_after_ms, entry)` bypassing `in_flight` and `deadlines`.
+    pub(crate) fast_in_flight: [Option<(u64, u64, InFlightEntry)>; MQ_INLINE_IN_FLIGHT_SLOTS],
+    /// Bitmask of occupied slots in `fast_in_flight` (bits `0..MQ_INLINE_IN_FLIGHT_SLOTS`).
+    pub(crate) fast_in_flight_mask: u8,
     /// Active leased deliveries keyed by `receipt_id`.
     pub(crate) in_flight: FnvHashMap<u64, InFlightEntry>,
     /// Monotonic FIFO queue of `(visible_after_mono_ms, receipt_id)` for `O(1)` lease expiry and front-pruning.
@@ -157,8 +159,8 @@ pub(crate) struct InMemoryBrokerInner {
     pub(crate) next_msg_id: AtomicU64,
     /// Monotonic dense topic identifier allocator.
     pub(crate) next_topic_id: AtomicU32,
-    /// Inline lock-free cache of the first created topic avoiding an extra indirection on hot paths.
-    pub(crate) primary_topic: OnceLock<Arc<TopicBroker>>,
+    /// Lock-free inline cache of the first [`MQ_HOT_TOPIC_CACHE_SLOTS`] created topics avoiding shard locks.
+    pub(crate) hot_topics: [OnceLock<Arc<TopicBroker>>; MQ_HOT_TOPIC_CACHE_SLOTS],
     /// 64-way sharded topic table isolating contention per topic.
     pub(crate) topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]>,
     /// Lock-free O(1) topic lookup table indexed by `topic_id` for `ack`/`nack`.

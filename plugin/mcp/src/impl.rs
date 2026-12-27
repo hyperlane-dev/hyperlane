@@ -1336,21 +1336,13 @@ impl McpRegistry {
         }
     }
 
-    /// Registers an MCP tool and its async handler.
+    /// Inserts a boxed tool entry into the small-linear and hash tables.
     ///
     /// # Arguments
     ///
-    /// - `McpTool` - Tool metadata and JSON input schema.
-    /// - `F` - Async handler invoked on `tools/call`.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Self` - This registry for fluent chaining.
-    pub fn register_tool<F, Fut>(&mut self, meta: McpTool, handler: F) -> &mut Self
-    where
-        F: Fn(Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<McpToolResult, McpError>> + Send + 'static,
-    {
+    /// - `McpTool` - Tool metadata.
+    /// - `McpToolHandler` - Boxed tool handler.
+    fn register_tool_inner(&mut self, meta: McpTool, boxed: McpToolHandler) {
         let Self {
             small_tools,
             tools,
@@ -1358,7 +1350,6 @@ impl McpRegistry {
             ..
         } = self;
         let key: String = meta.get_name().clone();
-        let boxed: McpToolHandler = Arc::new(move |args: Value| Box::pin(handler(args)));
         let entry: RegisteredTool = RegisteredTool {
             meta,
             handler: boxed,
@@ -1377,24 +1368,15 @@ impl McpRegistry {
             small_tools.clear();
         }
         *tools_list_cache = Arc::new(OnceLock::new());
-        self
     }
 
-    /// Registers an MCP resource and its async content reader.
+    /// Inserts a boxed resource entry into the small-linear and hash tables.
     ///
     /// # Arguments
     ///
     /// - `McpResource` - Resource metadata.
-    /// - `F` - Async handler invoked on `resources/read`.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Self` - This registry for fluent chaining.
-    pub fn register_resource<F, Fut>(&mut self, meta: McpResource, handler: F) -> &mut Self
-    where
-        F: Fn(String) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<McpResourceContent, McpError>> + Send + 'static,
-    {
+    /// - `McpResourceHandler` - Boxed resource handler.
+    fn register_resource_inner(&mut self, meta: McpResource, boxed: McpResourceHandler) {
         let Self {
             small_resources,
             resources,
@@ -1402,7 +1384,6 @@ impl McpRegistry {
             ..
         } = self;
         let key: String = meta.get_uri().clone();
-        let boxed: McpResourceHandler = Arc::new(move |uri: String| Box::pin(handler(uri)));
         let entry: RegisteredResource = RegisteredResource {
             meta,
             handler: boxed,
@@ -1421,24 +1402,15 @@ impl McpRegistry {
             small_resources.clear();
         }
         *resources_list_cache = Arc::new(OnceLock::new());
-        self
     }
 
-    /// Registers an MCP prompt template and its async renderer.
+    /// Inserts a boxed prompt entry into the small-linear and hash tables.
     ///
     /// # Arguments
     ///
-    /// - `McpPrompt` - Prompt metadata and declared arguments.
-    /// - `F` - Async handler invoked on `prompts/get`.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Self` - This registry for fluent chaining.
-    pub fn register_prompt<F, Fut>(&mut self, meta: McpPrompt, handler: F) -> &mut Self
-    where
-        F: Fn(Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Value, McpError>> + Send + 'static,
-    {
+    /// - `McpPrompt` - Prompt metadata.
+    /// - `McpPromptHandler` - Boxed prompt handler.
+    fn register_prompt_inner(&mut self, meta: McpPrompt, boxed: McpPromptHandler) {
         let Self {
             small_prompts,
             prompts,
@@ -1446,7 +1418,6 @@ impl McpRegistry {
             ..
         } = self;
         let key: String = meta.get_name().clone();
-        let boxed: McpPromptHandler = Arc::new(move |args: Value| Box::pin(handler(args)));
         let entry: RegisteredPrompt = RegisteredPrompt {
             meta,
             handler: boxed,
@@ -1465,6 +1436,65 @@ impl McpRegistry {
             small_prompts.clear();
         }
         *prompts_list_cache = Arc::new(OnceLock::new());
+    }
+
+    /// Registers an MCP tool and its async handler.
+    ///
+    /// # Arguments
+    ///
+    /// - `McpTool` - Tool metadata and JSON input schema.
+    /// - `F` - Async handler invoked on `tools/call`.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self` - This registry for fluent chaining.
+    pub fn register_tool<F, Fut>(&mut self, meta: McpTool, handler: F) -> &mut Self
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<McpToolResult, McpError>> + Send + 'static,
+    {
+        let boxed: McpToolHandler = Arc::new(move |args: Value| Box::pin(handler(args)));
+        self.register_tool_inner(meta, boxed);
+        self
+    }
+
+    /// Registers an MCP resource and its async content reader.
+    ///
+    /// # Arguments
+    ///
+    /// - `McpResource` - Resource metadata.
+    /// - `F` - Async handler invoked on `resources/read`.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self` - This registry for fluent chaining.
+    pub fn register_resource<F, Fut>(&mut self, meta: McpResource, handler: F) -> &mut Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<McpResourceContent, McpError>> + Send + 'static,
+    {
+        let boxed: McpResourceHandler = Arc::new(move |uri: String| Box::pin(handler(uri)));
+        self.register_resource_inner(meta, boxed);
+        self
+    }
+
+    /// Registers an MCP prompt template and its async renderer.
+    ///
+    /// # Arguments
+    ///
+    /// - `McpPrompt` - Prompt metadata and declared arguments.
+    /// - `F` - Async handler invoked on `prompts/get`.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self` - This registry for fluent chaining.
+    pub fn register_prompt<F, Fut>(&mut self, meta: McpPrompt, handler: F) -> &mut Self
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, McpError>> + Send + 'static,
+    {
+        let boxed: McpPromptHandler = Arc::new(move |args: Value| Box::pin(handler(args)));
+        self.register_prompt_inner(meta, boxed);
         self
     }
 
@@ -2030,7 +2060,7 @@ impl McpRegistry {
             McpPreparedDispatch::Ready(outcome) => outcome,
             McpPreparedDispatch::ToolCall { id, fut } => {
                 let body: Vec<u8> = match fut.await {
-                    Ok(res) => mcp_json_success(&id, &res),
+                    Ok(res) => mcp_json_tool_result(&id, &res),
                     Err(McpError::InvalidParams(msg)) => {
                         mcp_json_error(&id, MCP_ERR_INVALID_PARAMS, &msg)
                     }

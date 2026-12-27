@@ -31,13 +31,21 @@ pub struct GrpcConfig {
     pub(crate) compression: Compress,
 }
 
+/// Inline-or-boxed async unary gRPC handler future eliminating per-call `Box::pin` allocations.
+pub(crate) struct InlineGrpcFuture {
+    /// Concrete inline or heap-boxed future storage.
+    pub(crate) storage: InlineGrpcFutureStorage,
+    /// Prevents moving the future after pinning.
+    pub(crate) _pinned: PhantomPinned,
+}
+
 /// Thread-safe registry mapping `/package.Service/Method` paths to unary async handlers.
 #[derive(Clone)]
 pub struct GrpcRouter {
     /// Small linear method cache used when `methods.len() <= GRPC_SMALL_METHODS_LIMIT` to bypass hashing.
-    pub(crate) small_methods: Vec<(String, GrpcHandler)>,
+    pub(crate) small_methods: Vec<(String, FastGrpcHandler)>,
     /// Registered unary handlers keyed by full gRPC path with `XxHash3_64`.
-    pub(crate) methods: HashMapXxHash3_64<String, GrpcHandler>,
+    pub(crate) methods: HashMapXxHash3_64<String, FastGrpcHandler>,
     /// Registered interceptors invoked before each gRPC call.
     pub(crate) interceptors: Vec<Arc<dyn GrpcInterceptor>>,
 }

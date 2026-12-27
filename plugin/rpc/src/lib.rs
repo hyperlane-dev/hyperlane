@@ -66,5 +66,5 @@ use {
         Deserialize, Deserializer, Serialize,
         de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
     },
-    serde_json::{self, Value, de::SliceRead, from_slice, from_value, to_writer},
+    serde_json::{self, Map, Value, de::SliceRead, from_slice, from_value, to_writer},
 };

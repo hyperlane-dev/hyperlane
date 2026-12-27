@@ -753,4 +753,39 @@ fn wave17_grpc_headers_encoding_and_large_len_coverage() {
     assert_eq!(parse_grpc_encoding(Some("lz4x")), Compress::Unknown);
     assert_eq!(parse_grpc_encoding(Some("snappyxx")), Compress::Unknown);
     assert_eq!(parse_grpc_encoding(Some("x-defla")), Compress::Unknown);
+
+    let mut stack: [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP] =
+        [const { MaybeUninit::uninit() }; GRPC_WIRE_STACK_CAP];
+    assert!(format_http11_grpc_wire_stack("13", b"err", &mut stack).is_some());
+    assert!(format_http11_grpc_wire_stack("13", &[0u8; 300], &mut stack).is_none());
+
+    let mut small_r: GrpcRouter = GrpcRouter::new();
+    small_r.register("", |p: Vec<u8>| async move { Ok(p) });
+    small_r.register("/a.B/foo", |p: Vec<u8>| async move { Ok(p) });
+    assert!(small_r.has_method(""));
+    assert!(!small_r.has_method("/a.B/foz"));
+    assert!(!small_r.has_method("/a.B/xoo"));
+
+    let mut big_r: GrpcRouter = GrpcRouter::new();
+    for idx in 0..18usize {
+        big_r.register(format!("/svc.S/m{idx}"), |p: Vec<u8>| async move { Ok(p) });
+    }
+    assert!(big_r.has_method("/svc.S/m17"));
+    assert!(!big_r.has_method("/svc.S/absent"));
+
+    let long_consec: String = format!("{}\n\n{}", "a".repeat(260), "b".repeat(10));
+    let enc_consec: String = GrpcError::new(GrpcStatus::Internal, long_consec).encoded_message();
+    assert!(enc_consec.contains("%0A%0A"));
+}
+
+#[tokio::test]
+async fn test_grpc_inline_future_heap_branches() {
+    let big: [u8; 256] = [5u8; 256];
+    let res_big: Result<Vec<u8>, GrpcError> =
+        InlineGrpcFuture::new(async move { Ok(vec![big[0]]) }).await;
+    assert_eq!(res_big.unwrap(), vec![5u8]);
+    let aligned: u128 = 42;
+    let res_aligned: Result<Vec<u8>, GrpcError> =
+        InlineGrpcFuture::new(async move { Ok(vec![aligned as u8]) }).await;
+    assert_eq!(res_aligned.unwrap(), vec![42u8]);
 }

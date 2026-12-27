@@ -207,7 +207,10 @@ impl GraphqlAstCache {
                     order: VecDeque::with_capacity(GRAPHQL_AST_SHARD_MAX_ENTRIES),
                 }),
             }));
-        Self { shards }
+        Self {
+            cache_id: NEXT_GRAPHQL_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            shards,
+        }
     }
 
     /// Inserts a parsed operation into `shard_idx`, returning any entry already cached under `query`.
@@ -228,7 +231,7 @@ impl GraphqlAstCache {
         query: &str,
         parsed: Arc<CachedOperation>,
     ) -> Arc<CachedOperation> {
-        let Self { shards } = self;
+        let Self { shards, .. } = self;
         let shard: &AstCacheShard = &shards[shard_idx];
         if let Ok(mut guard) = shard.state.write() {
             let state: &mut RwLockWriteGuard<'_, AstCacheShardState> = &mut guard;
@@ -266,18 +269,49 @@ impl GraphqlAstCache {
         max_depth: usize,
         max_fields: usize,
     ) -> Result<Arc<CachedOperation>, String> {
-        let Self { shards } = self;
+        let Self { cache_id, shards } = self;
+        let l1_hit: Option<Arc<CachedOperation>> =
+            GRAPHQL_AST_L1_CACHE.with(|cell: &RefCell<GraphqlAstL1Cache>| {
+                let cache: Ref<'_, GraphqlAstL1Cache> = cell.borrow();
+                for entry in cache.slots.iter().flatten() {
+                    if entry.cache_id == *cache_id
+                        && entry.max_depth == max_depth
+                        && entry.max_fields == max_fields
+                        && entry.query.len() == query.len()
+                        && entry.query.as_str() == query
+                    {
+                        return Some(Arc::clone(&entry.op));
+                    }
+                }
+                None
+            });
+        if let Some(hit) = l1_hit {
+            return Ok(hit);
+        }
         let shard_idx: usize = graphql_query_shard_index(query);
         let shard: &AstCacheShard = &shards[shard_idx];
-        if let Ok(guard) = shard.state.read() {
-            let guard_ref: &RwLockReadGuard<'_, AstCacheShardState> = &guard;
-            if let Some(hit) = guard_ref.map.get(query) {
-                return Ok(Arc::clone(hit));
-            }
-        }
-        let parsed: Arc<CachedOperation> =
-            Arc::new(parse_cached_graphql_document(query, max_depth, max_fields)?);
-        Ok(self.insert_cached_operation(shard_idx, query, parsed))
+        let op: Arc<CachedOperation> = if let Ok(guard) = shard.state.read()
+            && let Some(hit) = guard.map.get(query)
+        {
+            Arc::clone(hit)
+        } else {
+            let parsed: Arc<CachedOperation> =
+                Arc::new(parse_cached_graphql_document(query, max_depth, max_fields)?);
+            self.insert_cached_operation(shard_idx, query, parsed)
+        };
+        GRAPHQL_AST_L1_CACHE.with(|cell: &RefCell<GraphqlAstL1Cache>| {
+            let mut cache: RefMut<'_, GraphqlAstL1Cache> = cell.borrow_mut();
+            let slot: usize = cache.next_slot;
+            cache.next_slot = (slot + 1) & (GRAPHQL_AST_L1_SLOTS - 1);
+            cache.slots[slot] = Some(GraphqlAstL1Entry {
+                cache_id: *cache_id,
+                max_depth,
+                max_fields,
+                query: query.to_owned(),
+                op: Arc::clone(&op),
+            });
+        });
+        Ok(op)
     }
 }
 
@@ -317,9 +351,65 @@ impl GraphqlPlugin {
     pub fn new(config: GraphqlConfig) -> Self {
         Self {
             config,
+            small_queries: Vec::new(),
+            small_mutations: Vec::new(),
             queries: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             mutations: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             ast_cache: GraphqlAstCache::new(),
+        }
+    }
+
+    /// Inserts a boxed root `Query` resolver into the small-linear and hash tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Field name.
+    /// - `Arc<dyn GraphqlResolver>` - Boxed resolver implementation.
+    fn insert_query_resolver(&mut self, key: String, boxed: Arc<dyn GraphqlResolver>) {
+        let Self {
+            small_queries,
+            queries,
+            ..
+        } = self;
+        let _: Option<Arc<dyn GraphqlResolver>> = queries.insert(key.clone(), Arc::clone(&boxed));
+        if queries.len() <= GRAPHQL_SMALL_RESOLVER_LIMIT {
+            if let Some((_, slot)) = small_queries
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, Arc<dyn GraphqlResolver>)| existing == &key)
+            {
+                *slot = boxed;
+            } else {
+                small_queries.push((key, boxed));
+            }
+        } else {
+            small_queries.clear();
+        }
+    }
+
+    /// Inserts a boxed root `Mutation` resolver into the small-linear and hash tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Field name.
+    /// - `Arc<dyn GraphqlResolver>` - Boxed resolver implementation.
+    fn insert_mutation_resolver(&mut self, key: String, boxed: Arc<dyn GraphqlResolver>) {
+        let Self {
+            small_mutations,
+            mutations,
+            ..
+        } = self;
+        let _: Option<Arc<dyn GraphqlResolver>> = mutations.insert(key.clone(), Arc::clone(&boxed));
+        if mutations.len() <= GRAPHQL_SMALL_RESOLVER_LIMIT {
+            if let Some((_, slot)) = small_mutations
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, Arc<dyn GraphqlResolver>)| existing == &key)
+            {
+                *slot = boxed;
+            } else {
+                small_mutations.push((key, boxed));
+            }
+        } else {
+            small_mutations.clear();
         }
     }
 
@@ -338,11 +428,9 @@ impl GraphqlPlugin {
         N: Into<String>,
         F: Fn(&GraphqlFieldArgs) -> Result<Value, String> + Send + Sync + 'static,
     {
-        let Self { queries, .. } = &mut self;
-        let _: Option<Arc<dyn GraphqlResolver>> = queries.insert(
-            field_name.into(),
-            Arc::new(FnGraphqlResolver { func: resolver }),
-        );
+        let key: String = field_name.into();
+        let boxed: Arc<dyn GraphqlResolver> = Arc::new(FnGraphqlResolver { func: resolver });
+        self.insert_query_resolver(key, boxed);
         self
     }
 
@@ -361,12 +449,57 @@ impl GraphqlPlugin {
         N: Into<String>,
         F: Fn(&GraphqlFieldArgs) -> Result<Value, String> + Send + Sync + 'static,
     {
-        let Self { mutations, .. } = &mut self;
-        let _: Option<Arc<dyn GraphqlResolver>> = mutations.insert(
-            field_name.into(),
-            Arc::new(FnGraphqlResolver { func: resolver }),
-        );
+        let key: String = field_name.into();
+        let boxed: Arc<dyn GraphqlResolver> = Arc::new(FnGraphqlResolver { func: resolver });
+        self.insert_mutation_resolver(key, boxed);
         self
+    }
+
+    /// Looks up a root resolver for `(kind, field_name)` via linear scan on compact schemas or `XxHash3_64` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `OperationKind` - Operation kind (`Query` or `Mutation`).
+    /// - `&str` - Schema field name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Arc<dyn GraphqlResolver>>` - Registered resolver if found.
+    #[inline(always)]
+    fn find_resolver(&self, kind: OperationKind, name: &str) -> Option<&Arc<dyn GraphqlResolver>> {
+        let Self {
+            small_queries,
+            small_mutations,
+            queries,
+            mutations,
+            ..
+        } = self;
+        match kind {
+            OperationKind::Query => {
+                if !small_queries.is_empty() {
+                    let nlen: usize = name.len();
+                    for (k, r) in small_queries {
+                        if k.len() == nlen && k.as_str() == name {
+                            return Some(r);
+                        }
+                    }
+                    return None;
+                }
+                queries.get(name)
+            }
+            OperationKind::Mutation => {
+                if !small_mutations.is_empty() {
+                    let nlen: usize = name.len();
+                    for (k, r) in small_mutations {
+                        if k.len() == nlen && k.as_str() == name {
+                            return Some(r);
+                        }
+                    }
+                    return None;
+                }
+                mutations.get(name)
+            }
+        }
     }
 
     /// Installs `plugin` as the global [`GraphqlPlugin`] singleton once.
@@ -421,10 +554,7 @@ impl GraphqlPlugin {
         allow_mutation: bool,
     ) -> GraphqlResponse {
         let Self {
-            config,
-            queries,
-            mutations,
-            ast_cache,
+            config, ast_cache, ..
         } = self;
         if query.len() > config.get_max_query_bytes() {
             return GraphqlResponse::from_error(ERR_QUERY_TOO_LARGE);
@@ -437,15 +567,11 @@ impl GraphqlPlugin {
         if op.kind == OperationKind::Mutation && !allow_mutation {
             return GraphqlResponse::from_error(ERR_GET_MUTATION);
         }
-        let registry: &HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>> = match op.kind {
-            OperationKind::Query => queries,
-            OperationKind::Mutation => mutations,
-        };
         let mut data_map: Map<String, Value> = Map::with_capacity(op.selections.len());
         let mut errors: Vec<GraphqlError> = Vec::new();
         for sel in &op.selections {
             let out_key: String = sel.response_key.clone();
-            if let Some(resolver) = registry.get(sel.name.as_str()) {
+            if let Some(resolver) = self.find_resolver(op.kind, sel.name.as_str()) {
                 let arguments: Arc<BTreeMap<String, Value>> = if sel.dynamic_arguments.is_empty() {
                     Arc::clone(&sel.static_arguments)
                 } else {
@@ -508,10 +634,7 @@ impl GraphqlPlugin {
         out: &mut Vec<u8>,
     ) {
         let Self {
-            config,
-            queries,
-            mutations,
-            ast_cache,
+            config, ast_cache, ..
         } = self;
         if query.len() <= config.get_max_query_bytes()
             && let Ok(op) =
@@ -520,20 +643,14 @@ impl GraphqlPlugin {
             && !op.selections.is_empty()
             && op.has_unique_response_keys
         {
-            let registry: &HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>> = match op.kind {
-                OperationKind::Query => queries,
-                OperationKind::Mutation => mutations,
-            };
             let mut errors: Vec<GraphqlError> = Vec::new();
             out.extend_from_slice(GRAPHQL_DATA_OPEN);
             for (idx, sel) in op.selections.iter().enumerate() {
                 if idx > 0 {
                     out.push(b',');
                 }
-                out.push(b'"');
-                out.extend_from_slice(sel.response_key.as_bytes());
-                out.extend_from_slice(GRAPHQL_KEY_COLON);
-                if let Some(resolver) = registry.get(sel.name.as_str()) {
+                out.extend_from_slice(&sel.key_json_prefix);
+                if let Some(resolver) = self.find_resolver(op.kind, sel.name.as_str()) {
                     let arguments: Arc<BTreeMap<String, Value>> =
                         if sel.dynamic_arguments.is_empty() {
                             Arc::clone(&sel.static_arguments)
@@ -1229,10 +1346,15 @@ impl GraphqlAstBuilder for CachedGraphqlBuilder {
             Some(a) => a,
             None => name.clone(),
         };
+        let mut key_prefix: Vec<u8> = Vec::with_capacity(response_key.len() + 3);
+        key_prefix.push(b'"');
+        key_prefix.extend_from_slice(response_key.as_bytes());
+        key_prefix.extend_from_slice(GRAPHQL_KEY_COLON);
         let has_unique_sub_response_keys: bool = has_unique_response_keys(&sub_fields);
         CachedFieldSelection {
             name,
             response_key,
+            key_json_prefix: key_prefix.into_boxed_slice(),
             static_arguments,
             dynamic_arguments,
             sub_fields,
