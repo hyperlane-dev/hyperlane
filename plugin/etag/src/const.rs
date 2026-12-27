@@ -51,3 +51,10 @@ pub(crate) const ROOT_SLASH: &str = "/";
 /// Preformatted context attribute map key marking a synchronous `If-Match` precondition rejection.
 pub(crate) const ATTR_MAP_KEY_IF_MATCH_REJECT: &str =
     "External(\"hyperlane_plugin_etag_if_match_reject\")";
+
+/// Maximum map capacity scanned linearly to avoid SipHash on small header/attribute tables.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Signed byte just above ASCII space (`0x21`) for SSE2 entity-tag validation.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BYTE_AFTER_SPACE_I8: i8 = 0x21;

@@ -97,6 +97,12 @@ pub(crate) const BYTE_TAB: u8 = b'\t';
 /// ASCII DEL byte (`0x7F`).
 pub(crate) const BYTE_DEL: u8 = 0x7F;
 
+/// Maximum map capacity scanned linearly to avoid hashing on small header and attribute tables.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum shard entry count scanned linearly to avoid `XxHash3_64` on lightly populated shards.
+pub(crate) const SHARD_LINEAR_SCAN_LIMIT: usize = 4;
+
 /// HTTP/1.1 status line prefix (`HTTP/1.1 `).
 pub(crate) const CACHE_WIRE_HTTP11_PREFIX: &[u8] = b"HTTP/1.1 ";
 

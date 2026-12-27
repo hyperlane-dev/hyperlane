@@ -180,6 +180,78 @@ pub(crate) fn build_429_wire_uninit(
     }
 }
 
+/// Builds a 256-bit first-segment byte prefilter mask and root flag over normalized paths/prefixes.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Path or prefix strings starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
+pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for &entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit first-segment byte prefilter mask.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `bool` - Whether a root `"/"` entry is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match one of the guarded entries.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Updates an existing response header in place on small response maps, avoiding SipHash and reallocation.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Header value to assign.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_response_header_fast(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == name {
+                if let Some(slot) = vals.back_mut() {
+                    slot.clear();
+                    slot.push_str(value);
+                } else {
+                    vals.push_back(value.to_owned());
+                }
+                return;
+            }
+        }
+    }
+    response.set_header(name, value);
+}
+
 /// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
 ///
 /// # Arguments
@@ -199,7 +271,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -312,7 +384,10 @@ pub(crate) fn find_attr_mut<'a>(
     attrs: &'a mut HashMap<String, ArcAnySendSync>,
     map_key: &str,
 ) -> Option<&'a mut ArcAnySendSync> {
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter_mut() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -423,7 +498,7 @@ pub(crate) fn store_quota_state_in_place(
 /// - `u64` - `Retry-After` seconds.
 #[inline(always)]
 pub(crate) fn store_quota_reject(ctx: &mut Context, retry_after_secs: u64) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_QUOTA_REJECT_MAP_KEY)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_QUOTA_REJECT_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<QuotaRejectSlot>()
     {
@@ -451,12 +526,8 @@ pub(crate) fn store_quota_reject(ctx: &mut Context, retry_after_secs: u64) {
 /// - `Option<u64>` - Pending `Retry-After` seconds when staged, or `None`.
 #[inline(always)]
 pub(crate) fn take_quota_reject(ctx: &mut Context) -> Option<u64> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    let slot: &mut ArcAnySendSync = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_QUOTA_REJECT_MAP_KEY)?;
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), ATTR_QUOTA_REJECT_MAP_KEY)?;
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<QuotaRejectSlot>()
         && existing.pending

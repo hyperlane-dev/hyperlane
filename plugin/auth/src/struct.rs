@@ -175,6 +175,10 @@ pub struct AuthPlugin {
     pub(crate) authenticator: Arc<dyn Authenticator>,
     /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` exempt path is configured.
+    pub(crate) has_root_exempt: bool,
     /// Cached flag indicating whether any exempt paths are configured.
     pub(crate) has_exempt_paths: bool,
     /// Cached flag indicating whether RBAC role checks are configured.

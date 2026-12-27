@@ -80,3 +80,6 @@ pub(crate) const DEBUG_BREAKER_RULE: &str = "BreakerRule";
 
 /// ASCII forward-slash byte (`/`).
 pub(crate) const ASCII_SLASH: u8 = b'/';
+
+/// Maximum attribute map capacity scanned linearly to avoid SipHash overhead.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;

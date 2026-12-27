@@ -901,11 +901,31 @@ impl CircuitBreakerEngine {
             .filter(|r: &&BreakerRule| !r.get_prefix().trim().is_empty())
             .map(|r: &BreakerRule| CompiledBreaker::compile(r.clone()))
             .collect();
-        compiled.sort_by_key(|b: &CompiledBreaker| Reverse(b.prefix.len()));
+        compiled.sort_by_key(|b: &CompiledBreaker| (b.is_catch_all, Reverse(b.prefix.len())));
         let single_catch_all: bool = compiled.len() == 1 && compiled[0].is_catch_all;
+        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut non_root_count: usize = 0;
+        let mut catch_all_slot: Option<usize> = None;
+        for (idx, breaker) in compiled.iter().enumerate() {
+            if breaker.is_catch_all {
+                if catch_all_slot.is_none() {
+                    catch_all_slot = Some(idx);
+                }
+            } else {
+                non_root_count = idx + 1;
+                let bytes: &[u8] = breaker.prefix.as_bytes();
+                if bytes.len() >= 2 {
+                    let b: u8 = bytes[1];
+                    prefix_first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+        }
         Self {
             breakers: Arc::from(compiled),
             single_catch_all,
+            prefix_first_mask,
+            non_root_count,
+            catch_all_slot,
         }
     }
 
@@ -920,6 +940,7 @@ impl CircuitBreakerEngine {
         let Self {
             breakers,
             single_catch_all,
+            ..
         } = self;
         if *single_catch_all {
             return breakers[0]
@@ -947,19 +968,22 @@ impl CircuitBreakerEngine {
         let Self {
             breakers,
             single_catch_all,
+            prefix_first_mask,
+            non_root_count,
+            catch_all_slot,
         } = self;
         if *single_catch_all {
             return Some(0);
         }
         let path_bytes: &[u8] = path.as_bytes();
-        for (idx, breaker) in breakers.iter().enumerate() {
-            if breaker.is_catch_all
-                || path_matches_non_root_prefix(path_bytes, breaker.prefix.as_bytes())
-            {
-                return Some(idx);
+        if *non_root_count > 0 && prefix_mask_may_match(path_bytes, prefix_first_mask) {
+            for (idx, breaker) in breakers[..*non_root_count].iter().enumerate() {
+                if path_matches_non_root_prefix(path_bytes, breaker.prefix.as_bytes()) {
+                    return Some(idx);
+                }
             }
         }
-        None
+        *catch_all_slot
     }
 
     /// Evaluates breaker admission returning either an admitted permit or the rejected breaker slot index.

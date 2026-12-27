@@ -272,10 +272,22 @@ pub(crate) struct CompiledQuota {
     pub(crate) default_plan_idx: usize,
     /// `O(1)` exact-path route cost lookup table.
     pub(crate) exact_routes: HashMapXxHash3_64<String, Box<[CompiledRouteCost]>>,
+    /// 256-bit prefilter mask over byte 1 of non-root exact routes.
+    pub(crate) exact_first_mask: [u64; 4],
+    /// Whether a root `"/"` exact route is configured.
+    pub(crate) has_root_exact: bool,
     /// Longest-first sorted segment-bounded prefix route cost list.
     pub(crate) prefix_routes: Box<[CompiledRouteCost]>,
+    /// 256-bit prefilter mask over byte 1 of non-root prefix routes.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Whether a root `"/"` prefix route is configured.
+    pub(crate) has_root_prefix: bool,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` exempt prefix is configured.
+    pub(crate) has_root_exempt: bool,
     /// Enforcement mode (`Block` or `Monitor`).
     pub(crate) mode: QuotaMode,
     /// Lowercased request header name carrying the partition key.

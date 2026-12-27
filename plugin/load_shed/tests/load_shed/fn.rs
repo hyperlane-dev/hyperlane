@@ -705,3 +705,34 @@ async fn hooks_wire_rejection_h1_h2_head_and_e2e_server() {
     let _: usize = client_h2_head.read_to_end(&mut h2_head_buf).await.unwrap();
     assert!(!h2_head_buf.is_empty());
 }
+
+#[test]
+fn load_shed_wave15_large_maps_and_mask_edges() {
+    let (mask, no_root): ([u64; 4], bool) = build_path_first_mask(&["/payments"]);
+    assert!(!no_root);
+    assert!(!path_mask_may_match("/", &mask, no_root));
+
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        let _: Option<VecDeque<String>> = big_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from([format!("v-{i}")]));
+    }
+    assert_eq!(
+        find_req_header_front(big_req.get_headers(), "x-h-3"),
+        Some("v-3")
+    );
+    assert_eq!(
+        find_req_header_front(big_req.get_headers(), "x-missing"),
+        None
+    );
+
+    let eng: LoadShedEngine = LoadShedEngine::new(LoadShedConfig::default());
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    assert!(!take_load_shed_rejected(&mut big_ctx));
+    mark_load_shed_rejected(&mut big_ctx, &eng.inner);
+    assert!(take_load_shed_rejected(&mut big_ctx));
+}

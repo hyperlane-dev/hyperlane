@@ -836,3 +836,96 @@ async fn test_csrf_hooks_wire_h1_h2_head_monitor_and_auto_cookie() {
     drop(stream);
     drop(client);
 }
+
+#[test]
+fn test_csrf_wave15_large_maps_and_prefilter_edges() {
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        let _: Option<VecDeque<String>> = big_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from([format!("v-{i}")]));
+    }
+    let _: Option<VecDeque<String>> = big_req.get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([concat!("https:", "/", "/", "app.test").to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_req.get_mut_headers().insert(
+        "x-custom-hdr".to_owned(),
+        VecDeque::from(["tok".to_owned()]),
+    );
+    assert_eq!(get_request_header_back_ref(&big_req, "x-h-2"), Some("v-2"));
+    assert_eq!(
+        get_request_header_back_ref(&big_req, "X-Custom-Hdr"),
+        Some("tok")
+    );
+    assert_eq!(get_request_header_back_ref(&big_req, "x-missing"), None);
+    let long_hdr_name: String = format!("X-{}", "A".repeat(70));
+    assert_eq!(get_request_header_back_ref(&big_req, &long_hdr_name), None);
+    let extracted_big: CsrfRequestHeaders<'_> =
+        extract_csrf_request_headers(&big_req, "x-custom-hdr");
+    assert_eq!(
+        extracted_big.origin,
+        Some(concat!("https:", "/", "/", "app.test"))
+    );
+    assert_eq!(extracted_big.token_header, Some("tok"));
+
+    let mut small_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = small_req
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = small_req
+        .get_mut_headers()
+        .insert("x-unrelated".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = small_req
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["   ".to_owned()]));
+    let _: Option<VecDeque<String>> = small_req.get_mut_headers().insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    let extracted_small: CsrfRequestHeaders<'_> =
+        extract_csrf_request_headers(&small_req, "x-csrf-token");
+    assert!(extracted_small.origin.is_none());
+    assert_eq!(extracted_small.content_type, Some("text/plain"));
+
+    let (root_mask, has_root): ([u64; 4], bool) = build_exempt_mask(&["/".to_owned()]);
+    assert!(has_root);
+    assert!(exempt_mask_may_match("/any", &root_mask, has_root));
+    let (mask, no_root): ([u64; 4], bool) = build_exempt_mask(&["/webhooks".to_owned()]);
+    assert!(!no_root);
+    assert!(!exempt_mask_may_match("/", &mask, no_root));
+    assert!(!exempt_mask_may_match("/api", &mask, no_root));
+
+    let mut cfg: CsrfConfig = CsrfConfig::new(b"secret-wave15");
+    cfg.set_exempt_prefixes(vec!["/webhooks".to_owned()]);
+    let plugin: CsrfPlugin = CsrfPlugin::new(cfg);
+    let mut post_req: Request = Request::default();
+    post_req.set_method(Method::Post);
+    post_req.set_path("/api/items".to_owned());
+    assert_eq!(plugin.evaluate(&post_req), CsrfOutcome::BlockedMissing);
+    post_req.set_path("/w_other".to_owned());
+    assert_eq!(plugin.evaluate(&post_req), CsrfOutcome::BlockedMissing);
+
+    let mut empty_ctx: Context = Context::default();
+    assert!(CsrfPlugin::get_outcome(&empty_ctx).is_none());
+    empty_ctx.set_attribute("unrelated", 1u8);
+    assert!(CsrfPlugin::get_outcome(&empty_ctx).is_none());
+    CsrfPlugin::put_outcome(&mut empty_ctx, CsrfOutcome::AllowSafe);
+    CsrfPlugin::put_outcome(&mut empty_ctx, CsrfOutcome::AllowToken);
+    assert_eq!(
+        CsrfPlugin::get_outcome(&empty_ctx),
+        Some(CsrfOutcome::AllowToken)
+    );
+
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    assert!(CsrfPlugin::get_outcome(&big_ctx).is_none());
+    CsrfPlugin::put_outcome(&mut big_ctx, CsrfOutcome::BlockedOrigin);
+    CsrfPlugin::put_outcome(&mut big_ctx, CsrfOutcome::AllowExempt);
+    assert_eq!(
+        CsrfPlugin::get_outcome(&big_ctx),
+        Some(CsrfOutcome::AllowExempt)
+    );
+}

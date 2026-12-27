@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-open-redirect-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise OWASP Open Redirect Prevention middleware for Hyperlane validating request redirect query parameters, optional headers, and 3xx Location response headers with 16-byte NEON/SSE2 percent-decoding and CTL/CRLF/backslash/userinfo smuggling detection, exact and wildcard host allowlists, same-origin Host checks, segment-bounded path rules, Block/SanitizeFallback/MonitorOnly enforcement modes, frozen HTTP/1.1 400/403 wire frames with H2/H3 fallback, keep-alive Context slot reuse, optional stack MaybeUninit X-Open-Redirect-Guard diagnostic headers, zero-future sync hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "security", "redirect", "owasp", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

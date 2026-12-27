@@ -1685,6 +1685,8 @@ impl AuthPlugin {
     pub(crate) fn new_plugin(config: AuthConfig, authenticator: Arc<dyn Authenticator>) -> Self {
         let has_exempt_paths: bool = !config.get_exempt_paths().is_empty();
         let has_required_roles: bool = !config.get_required_roles().is_empty();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_exempt_mask(config.get_exempt_paths());
         let exempt_set: Option<HashSetXxHash3_64<String>> =
             if config.get_exempt_paths().len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -1711,6 +1713,8 @@ impl AuthPlugin {
             config,
             authenticator,
             exempt_set,
+            exempt_first_mask,
+            has_root_exempt,
             has_exempt_paths,
             has_required_roles,
             prebuilt_401_wire,
@@ -1776,10 +1780,12 @@ impl AuthPlugin {
         let Self {
             config,
             exempt_set,
+            exempt_first_mask,
+            has_root_exempt,
             has_exempt_paths,
             ..
         } = self;
-        if !*has_exempt_paths {
+        if !*has_exempt_paths || !exempt_mask_may_match(path, exempt_first_mask, *has_root_exempt) {
             return false;
         }
         if let Some(set) = exempt_set {

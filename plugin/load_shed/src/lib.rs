@@ -24,6 +24,7 @@ pub(crate) use {r#fn::*, r#static::*};
 use std::{
     array::from_fn,
     cell::Cell,
+    collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
     sync::{
         Arc, OnceLock,
@@ -36,7 +37,8 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
-        HttpStatus, RETRY_AFTER, Request, Response, ResponseError, ServerHook, Status, Stream,
+        HttpStatus, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError, ServerHook,
+        Status, Stream,
     },
     lombok_macros::*,
 };

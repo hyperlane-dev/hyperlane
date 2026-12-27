@@ -728,3 +728,68 @@ async fn edge_cases_for_full_line_and_branch_coverage() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn bulkhead_wave15_lut_large_maps_and_mask_edges() {
+    let mut buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+    assert_eq!(format_usize_stack(5, &mut buf), "5");
+    assert_eq!(format_usize_stack(42, &mut buf), "42");
+    assert_eq!(format_usize_stack(12345, &mut buf), "12345");
+
+    let (mask, no_root): ([u64; 4], bool) = build_path_first_mask(&["/payments"]);
+    assert!(!no_root);
+    assert!(!path_mask_may_match("/", &mask, no_root));
+
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        let _: Option<VecDeque<String>> = big_req
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from([format!("v-{i}")]));
+    }
+    assert_eq!(
+        find_req_header_front(big_req.get_headers(), "x-h-3"),
+        Some("v-3")
+    );
+    assert_eq!(
+        find_req_header_front(big_req.get_headers(), "x-missing"),
+        None
+    );
+
+    let mut big_ctx: Context = Context::default();
+    assert!(!take_reject_pending(&mut big_ctx));
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("k{i}"), i);
+    }
+    assert!(!take_reject_pending(&mut big_ctx));
+    mark_reject_pending(&mut big_ctx);
+    assert!(take_reject_pending(&mut big_ctx));
+
+    let mut small_ctx: Context = Context::default();
+    small_ctx.set_attribute("other", 1u8);
+    assert!(BulkheadPermit::from_context(&small_ctx).is_none());
+
+    let engine: BulkheadEngine = BulkheadEngine::new(
+        BulkheadConfig::default()
+            .with_partition(BulkheadPartitionConfig::new("pay", 4).with_path_prefix("/payments")),
+    );
+    let req_miss: Request = make_request("/other", None);
+    assert_eq!(
+        engine.resolve_partition_name(&req_miss),
+        DEFAULT_PARTITION_NAME
+    );
+    let req_same_b1: Request = make_request("/p_other", None);
+    assert_eq!(
+        engine.resolve_partition_name(&req_same_b1),
+        DEFAULT_PARTITION_NAME
+    );
+
+    let tenant_only: BulkheadEngine = BulkheadEngine::new(
+        BulkheadConfig::default()
+            .with_tenant_header("x-tenant")
+            .with_partition(BulkheadPartitionConfig::new("vip", 4).with_tenant_value("v1")),
+    );
+    assert_eq!(
+        tenant_only.resolve_partition_name(&req_miss),
+        DEFAULT_PARTITION_NAME
+    );
+}

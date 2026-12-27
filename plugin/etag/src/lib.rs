@@ -29,8 +29,8 @@ use std::arch::aarch64::{
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
-    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+    _mm_or_si128, _mm_set1_epi8,
 };
 
 use std::{
@@ -45,7 +45,8 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, ETAG, HttpStatus, IF_MATCH, IF_NONE_MATCH, Method,
-        Request, Response, ResponseError, ServerHook, Status, Stream, XxHash3_64,
+        Request, RequestHeaders, Response, ResponseError, ResponseHeaders, ServerHook, Status,
+        Stream, XxHash3_64,
     },
     lombok_macros::*,
 };

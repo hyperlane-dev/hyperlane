@@ -575,7 +575,8 @@ impl BulkheadPermit {
     /// - `Option<Self>` - Permit handle when present.
     #[inline]
     pub fn from_context(ctx: &Context) -> Option<Self> {
-        ctx.try_get_attribute::<Self, _>(ATTR_BULKHEAD_PERMIT)
+        find_attr_ref(ctx.get_attributes(), ATTR_BULKHEAD_PERMIT_MAP_KEY)
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Self>().cloned())
     }
 }
 
@@ -625,12 +626,21 @@ impl BulkheadEngine {
         prefix_routes_vec.sort_by(|a: &CompiledPrefixRoute, b: &CompiledPrefixRoute| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let prefix_refs: Vec<&str> = prefix_routes_vec
+            .iter()
+            .map(|r: &CompiledPrefixRoute| r.prefix.as_str())
+            .collect();
+        let (prefix_first_mask, has_root_prefix): ([u64; 4], bool) =
+            build_path_first_mask(&prefix_refs);
         let tenant_header_lower: Option<String> = config
             .try_get_tenant_header()
             .map(|h: String| h.trim().to_ascii_lowercase())
             .filter(|h: &String| !h.is_empty());
         let raw_exempt: &Vec<String> = config.get_exempt_paths();
         let has_exempt_paths: bool = !raw_exempt.is_empty();
+        let exempt_refs: Vec<&str> = raw_exempt.iter().map(String::as_str).collect();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_path_first_mask(&exempt_refs);
         let single_default: bool = prefix_routes_vec.is_empty()
             && (tenant_header_lower.is_none() || tenant_routes.is_empty());
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
@@ -656,8 +666,12 @@ impl BulkheadEngine {
                 tenant_header_lower,
                 tenant_routes,
                 prefix_routes: prefix_routes_vec.into_boxed_slice(),
+                prefix_first_mask,
+                has_root_prefix,
                 exempt_small,
                 exempt_set,
+                exempt_first_mask,
+                has_root_exempt,
                 prebuilt_reject_wire,
                 prebuilt_reject_head_wire,
                 retry_after_header,
@@ -691,7 +705,9 @@ impl BulkheadEngine {
     #[inline]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
-        if !inner.has_exempt_paths {
+        if !inner.has_exempt_paths
+            || !path_mask_may_match(path, &inner.exempt_first_mask, inner.has_root_exempt)
+        {
             return false;
         }
         if let Some(ref set) = inner.exempt_set {
@@ -721,17 +737,19 @@ impl BulkheadEngine {
         }
         if let Some(ref header_name) = inner.tenant_header_lower
             && !inner.tenant_routes.is_empty()
-            && !request.get_headers().is_empty()
-            && let Some(values) = request.get_headers().get(header_name)
-            && let Some(tenant_val) = values.front()
-            && let Some(&idx) = inner.tenant_routes.get(tenant_val.as_str())
+            && let Some(tenant_val) = find_req_header_front(request.get_headers(), header_name)
+            && let Some(&idx) = inner.tenant_routes.get(tenant_val)
         {
             return idx;
         }
-        let path: &str = request.get_path().as_str();
-        for route in inner.prefix_routes.iter() {
-            if prefix_matches(path, &route.prefix) {
-                return route.partition_idx;
+        if !inner.prefix_routes.is_empty() {
+            let path: &str = request.get_path().as_str();
+            if path_mask_may_match(path, &inner.prefix_first_mask, inner.has_root_prefix) {
+                for route in inner.prefix_routes.iter() {
+                    if prefix_matches(path, &route.prefix) {
+                        return route.partition_idx;
+                    }
+                }
             }
         }
         0

@@ -40,7 +40,19 @@ pub(crate) fn cache_now_ms() -> u64 {
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    req.get_headers()
+    let headers: &'a RequestHeaders = req.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
@@ -58,10 +70,61 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn response_header_back<'a>(resp: &'a Response, lower_key: &str) -> Option<&'a str> {
-    resp.get_headers()
+    let headers: &'a ResponseHeaders = resp.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
+}
+
+/// Evaluates whether request headers require bypassing HTTP response caching in a single pass on small maps.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `bool` - Whether authenticated (`Authorization`/`Cookie`) requests bypass caching.
+///
+/// # Returns
+///
+/// - `bool` - `true` when caching must be bypassed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn should_bypass_request_cache(req: &Request, bypass_authenticated: bool) -> bool {
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
+        return false;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut cc_val: Option<&str> = None;
+        for (k, vals) in headers.iter() {
+            let name: &str = k.as_str();
+            if bypass_authenticated && (name == AUTHORIZATION || name == COOKIE) {
+                return true;
+            }
+            if name == CACHE_CONTROL {
+                cc_val = vals.back().map(String::as_str);
+            }
+        }
+        let (ok, _): (bool, Option<u64>) = parse_cache_control(cc_val);
+        return !ok;
+    }
+    if bypass_authenticated && (headers.contains_key(AUTHORIZATION) || headers.contains_key(COOKIE))
+    {
+        return true;
+    }
+    let (ok, _): (bool, Option<u64>) = parse_cache_control(request_header_back(req, CACHE_CONTROL));
+    !ok
 }
 
 /// Formats a `u64` into a caller-provided 20-byte uninitialized stack buffer with zero heap allocations.
@@ -147,7 +210,7 @@ pub(crate) fn shard_map_get<'a>(
     map: &'a HashMapXxHash3_64<String, Arc<CacheEntry>>,
     key: &str,
 ) -> Option<&'a Arc<CacheEntry>> {
-    if map.len() == 1 {
+    if map.len() <= SHARD_LINEAR_SCAN_LIMIT {
         for (k, v) in map {
             if k.as_str() == key {
                 return Some(v);
@@ -271,9 +334,52 @@ pub(crate) fn is_valid_cache_header_name(name: &str) -> bool {
 /// - `bool` - `true` when safe for direct HTTP/1.1 wire emission.
 #[inline(always)]
 pub(crate) fn is_valid_cache_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b: u8| b == BYTE_TAB || (b >= BYTE_SPACE && b != BYTE_DEL))
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+        let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+            if vmaxvq_u8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vzero: __m128i = _mm_set1_epi8(0);
+        let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+        let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let is_low: __m128i =
+                _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+            let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+            let bad: __m128i = _mm_or_si128(bad_low, _mm_cmpeq_epi8(chunk, vdel));
+            if _mm_movemask_epi8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }
 
 /// Lazily builds pre-formatted HTTP/1.1 `GET`, `HEAD`, and `304 Not Modified` wire fragments directly without `Response::build()`.
@@ -562,8 +668,13 @@ pub(crate) fn parse_cache_control(header: Option<&str>) -> (bool, Option<u64>) {
     };
     let mut s_maxage_secs: Option<u64> = None;
     let mut max_age_secs: Option<u64> = None;
-    for directive in raw.split(',') {
-        let trimmed: &str = directive.trim_ascii();
+    let mut rest: &[u8] = raw.as_bytes();
+    loop {
+        let (part, next): (&[u8], &[u8]) = match find_comma_simd(rest) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &str = unsafe { from_utf8_unchecked(part.trim_ascii()) };
         if trimmed.eq_ignore_ascii_case(CC_NO_STORE)
             || trimmed.eq_ignore_ascii_case(CC_NO_CACHE)
             || trimmed.eq_ignore_ascii_case(CC_PRIVATE)
@@ -579,6 +690,10 @@ pub(crate) fn parse_cache_control(header: Option<&str>) -> (bool, Option<u64>) {
         {
             max_age_secs = Some(secs);
         }
+        if next.is_empty() {
+            break;
+        }
+        rest = next;
     }
     let chosen: Option<u64> = s_maxage_secs.or(max_age_secs);
     if chosen == Some(0) {
@@ -700,6 +815,36 @@ pub(crate) fn build_http_cache_key_cow<'a>(ctx: &'a Context) -> Cow<'a, str> {
     Cow::Owned(key)
 }
 
+/// Borrows a mutable attribute slot from `attrs`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
 /// Stashes a local cache hit into `ctx` reusing any existing unique attribute slot in place.
 ///
 /// # Arguments
@@ -708,10 +853,7 @@ pub(crate) fn build_http_cache_key_cow<'a>(ctx: &'a Context) -> Cow<'a, str> {
 /// - `StashedCacheHit` - Resolved cache entry, timestamp, and method metadata.
 #[inline(always)]
 pub(crate) fn stash_cache_hit(ctx: &mut Context, hit: StashedCacheHit) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_HTTP_CACHE_HIT_MAP_KEY)
-    {
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_HIT_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<Option<StashedCacheHit>>()
         {
@@ -736,12 +878,7 @@ pub(crate) fn stash_cache_hit(ctx: &mut Context, hit: StashedCacheHit) {
 /// - `Option<StashedCacheHit>` - Stashed cache hit if `try_handle_sync` already resolved it.
 #[inline(always)]
 pub(crate) fn take_stashed_cache_hit(ctx: &mut Context) -> Option<StashedCacheHit> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_HTTP_CACHE_HIT_MAP_KEY)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_HIT_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<Option<StashedCacheHit>>()
     {
@@ -758,10 +895,7 @@ pub(crate) fn take_stashed_cache_hit(ctx: &mut Context) -> Option<StashedCacheHi
 /// - `Cow<'_, str>` - Computed cache key.
 #[inline(always)]
 pub(crate) fn put_cache_key(ctx: &mut Context, key: Cow<'_, str>) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_HTTP_CACHE_KEY_MAP_KEY)
-    {
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_KEY_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<Option<String>>()
         {
@@ -796,13 +930,7 @@ pub(crate) fn put_cache_key(ctx: &mut Context, key: Cow<'_, str>) {
 /// - `Option<String>` - Owned cache key if set by [`CacheRequestHook`].
 #[inline(always)]
 pub(crate) fn take_cache_key(ctx: &mut Context) -> Option<String> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_HTTP_CACHE_KEY_MAP_KEY)
-    {
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HTTP_CACHE_KEY_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<Option<String>>()
         {

@@ -37,14 +37,14 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread_local,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
-        HttpStatus, Method, Request, RequestHeaders, Response, ResponseError, ServerHook, Status,
-        Stream,
+        HttpStatus, Method, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

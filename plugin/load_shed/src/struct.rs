@@ -163,10 +163,18 @@ pub(crate) struct LoadShedEngineInner {
     pub(crate) priority_header_lower: String,
     /// Normalized longest-prefix-first route priority rules.
     pub(crate) route_rules: Box<[CompiledPriorityRule]>,
+    /// 256-bit prefilter mask over byte 1 of non-root route priority rules.
+    pub(crate) route_first_mask: [u64; 4],
+    /// Whether a root `"/"` route priority rule is configured.
+    pub(crate) has_root_route: bool,
     /// Small linear exempt path slice when `len <= EXEMPT_HASH_THRESHOLD`.
     pub(crate) exempt_small: Box<[String]>,
     /// `O(1)` hash set of exact exempt paths when `len > EXEMPT_HASH_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether a root `"/"` exempt path is configured.
+    pub(crate) has_root_exempt: bool,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` `HEAD` wire bytes (headers only).
