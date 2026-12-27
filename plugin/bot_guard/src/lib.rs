@@ -25,18 +25,24 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
-    vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+    uint8x16_t, vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
 };
+
+#[cfg(all(target_arch = "aarch64", test))]
+use std::arch::aarch64::{vceqq_u8, vmaxvq_u8, vorrq_u8};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::{
     is_x86_feature_detected,
     x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
     },
 };
+
+#[cfg(all(target_arch = "x86_64", test))]
+use std::arch::x86_64::_mm_or_si128;
 
 use std::{
     array::from_fn,
@@ -49,12 +55,12 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
     hyperlane::{
-        ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, Context, HashSetXxHash3_64,
+        ACCEPT, ACCEPT_LANGUAGE, ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64,
         HashSetXxHash3_64Factory, HttpStatus, Method, RETRY_AFTER, Request, RequestHeaders,
         Response, ResponseError, ServerHook, Status, Stream, USER_AGENT, X_FORWARDED_FOR,
         X_REAL_IP, request_middleware,

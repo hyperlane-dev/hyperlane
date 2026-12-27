@@ -519,6 +519,7 @@ jobs:
             "hyperlane-plugin-health"
             "hyperlane-plugin-hsts"
             "hyperlane-plugin-http-digest"
+            "hyperlane-plugin-http-signatures"
             "hyperlane-plugin-i18n"
             "hyperlane-plugin-idempotency"
             "hyperlane-plugin-ip-filter"

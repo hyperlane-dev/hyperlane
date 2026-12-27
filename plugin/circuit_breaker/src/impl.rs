@@ -427,6 +427,7 @@ impl CompiledBreaker {
             .set_header(CONTENT_TYPE, rule.get_reject_content_type())
             .set_body(rule.get_reject_body().clone());
         let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
+        let prebuilt_reject_head_wire: Box<[u8]> = reject_resp.build_head().into_boxed_slice();
         Self {
             state: AtomicU8::new(STATE_CLOSED),
             is_catch_all,
@@ -448,6 +449,7 @@ impl CompiledBreaker {
             rule,
             retry_after_header,
             prebuilt_reject_wire,
+            prebuilt_reject_head_wire,
         }
     }
 
@@ -499,10 +501,11 @@ impl CompiledBreaker {
     /// # Returns
     ///
     /// - `bool` - `true` when the status code is classified as a failure.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn is_failure_status(&self, status_code: usize) -> bool {
         let Self { rule, .. } = self;
-        match rule.try_get_failure_predicate() {
+        match rule.failure_predicate.as_deref() {
             Some(pred) => pred(status_code),
             None => is_default_failure_status(status_code),
         }
@@ -768,11 +771,10 @@ impl CompiledBreaker {
         self.record_window_sample_slot(current_slot, is_failure);
         if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
             let (total, failures): (u64, u64) = self.read_window_totals_for_slot(current_slot);
-            if total >= rule.get_minimum_requests() {
-                let ratio: f64 = (failures as f64) / (total as f64);
-                if ratio >= rule.get_failure_rate_threshold() {
-                    self.trip_open(STATE_CLOSED, self.now_ms());
-                }
+            if total >= rule.get_minimum_requests()
+                && (failures as f64) >= (total as f64) * rule.get_failure_rate_threshold()
+            {
+                self.trip_open(STATE_CLOSED, self.now_ms());
             }
         }
     }
@@ -860,17 +862,23 @@ impl CompiledBreaker {
             rule,
             retry_after_header,
             prebuilt_reject_wire,
+            prebuilt_reject_head_wire,
             ..
         } = self;
         if ctx.get_request().get_version().is_http1_1() {
-            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            let wire: &[u8] = if ctx.get_request().get_method().is_head() {
+                prebuilt_reject_head_wire.as_ref()
+            } else {
+                prebuilt_reject_wire.as_slice()
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         ctx.get_mut_response()
             .set_status_code(HttpStatus::ServiceUnavailable.code())
             .set_header(RETRY_AFTER, retry_after_header)
             .set_header(CONTENT_TYPE, rule.get_reject_content_type())
-            .set_body(rule.get_reject_body().clone());
+            .set_body(rule.get_reject_body().as_slice());
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
     }
 }
@@ -899,6 +907,30 @@ impl CircuitBreakerEngine {
             breakers: Arc::from(compiled),
             single_catch_all,
         }
+    }
+
+    /// Reports whether any compiled breaker currently has an active `HalfOpen` probe in flight.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one `HalfOpen` probe is in flight across the engine.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn has_active_half_open_probes(&self) -> bool {
+        let Self {
+            breakers,
+            single_catch_all,
+        } = self;
+        if *single_catch_all {
+            return breakers[0]
+                .counters
+                .half_open_in_flight
+                .load(Ordering::Relaxed)
+                != 0;
+        }
+        breakers
+            .iter()
+            .any(|b: &CompiledBreaker| b.counters.half_open_in_flight.load(Ordering::Relaxed) != 0)
     }
 
     /// Finds the index of the longest matching route breaker for `path`.
@@ -1040,6 +1072,72 @@ impl CircuitBreakerEngine {
         }
     }
 
+    /// Synchronously evaluates the request fast path on this engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when admitted, or `None` when short-circuited.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
+        let Self {
+            single_catch_all, ..
+        } = self;
+        let path: &str = if *single_catch_all {
+            ""
+        } else {
+            ctx.get_request().get_path()
+        };
+        match self.before_request_slot(path) {
+            Ok(Some(BreakerPermit::Closed { .. })) | Ok(None) => Some(Status::Continue),
+            Ok(Some(permit)) => {
+                ctx.get_mut_attributes().insert(
+                    ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY.to_owned(),
+                    Arc::new(permit),
+                );
+                Some(Status::Continue)
+            }
+            Err(slot_idx) => {
+                stash_rejected_slot(ctx, slot_idx);
+                None
+            }
+        }
+    }
+
+    /// Synchronously observes the response status code on this engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_handle_response_sync(&self, ctx: &mut Context) {
+        let status_code: usize = ctx.get_response().get_status_code();
+        if self.has_active_half_open_probes()
+            && !ctx.get_attributes().is_empty()
+            && let Some(raw_token) = ctx
+                .get_mut_attributes()
+                .remove(ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY)
+            && let Some(permit) = raw_token.downcast_ref::<BreakerPermit>()
+        {
+            self.after_response(permit, status_code);
+            return;
+        }
+        let Self {
+            single_catch_all, ..
+        } = self;
+        let path: &str = if *single_catch_all {
+            ""
+        } else {
+            ctx.get_request().get_path()
+        };
+        self.record_closed_for_path(path, status_code);
+    }
+
     /// Returns a diagnostic [`BreakerSnapshot`] for the rule matching `prefix`.
     ///
     /// # Arguments
@@ -1132,21 +1230,7 @@ impl ServerHook for CircuitBreakerRequestHook {
         let Some(plugin) = CircuitBreakerPlugin::get() else {
             return Some(Status::Continue);
         };
-        let path: &str = ctx.get_request().get_path();
-        match plugin.get_engine().before_request_slot(path) {
-            Ok(Some(BreakerPermit::Closed { .. })) | Ok(None) => Some(Status::Continue),
-            Ok(Some(permit)) => {
-                ctx.get_mut_attributes().insert(
-                    ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY.to_owned(),
-                    Arc::new(permit),
-                );
-                Some(Status::Continue)
-            }
-            Err(slot_idx) => {
-                stash_rejected_slot(ctx, slot_idx);
-                None
-            }
-        }
+        plugin.get_engine().try_handle_request_sync(ctx)
     }
 
     /// Gates incoming requests against the matched breaker, short-circuiting open circuits with `503`.
@@ -1220,18 +1304,7 @@ impl ServerHook for CircuitBreakerResponseHook {
         let Some(plugin) = CircuitBreakerPlugin::get() else {
             return Some(Status::Continue);
         };
-        let status_code: usize = ctx.get_response().get_status_code();
-        let engine: &CircuitBreakerEngine = plugin.get_engine();
-        if !ctx.get_attributes().is_empty()
-            && let Some(raw_token) = ctx
-                .get_mut_attributes()
-                .remove(ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY)
-            && let Some(permit) = raw_token.downcast_ref::<BreakerPermit>()
-        {
-            engine.after_response(permit, status_code);
-            return Some(Status::Continue);
-        }
-        engine.record_closed_for_path(ctx.get_request().get_path(), status_code);
+        plugin.get_engine().try_handle_response_sync(ctx);
         Some(Status::Continue)
     }
 

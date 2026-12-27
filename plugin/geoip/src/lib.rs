@@ -41,19 +41,22 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    str::{FromStr, from_utf8},
+    str::{FromStr, from_utf8_unchecked},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
+#[cfg(test)]
+use std::str::from_utf8;
+
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, FORWARDED, HashMapXxHash3_64, HashMapXxHash3_64Factory,
-        HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method, Request, RequestHeaders,
-        Response, ResponseError, ServerHook, Status, Stream, X_FORWARDED_FOR, X_REAL_IP,
-        request_middleware,
+        ArcAnySendSync, CONTENT_TYPE, Context, FORWARDED, HashMapXxHash3_64,
+        HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method,
+        Request, RequestHeaders, Response, ResponseError, ServerHook, Status, Stream,
+        X_FORWARDED_FOR, X_REAL_IP, request_middleware,
     },
     lombok_macros::*,
 };

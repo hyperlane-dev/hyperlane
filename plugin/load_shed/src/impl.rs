@@ -29,23 +29,33 @@ impl LoadPriority {
     /// - `Option<Self>` - Parsed [`LoadPriority`], or `None` when unrecognized.
     #[inline]
     pub fn from_header_value(raw: &str) -> Option<Self> {
-        let trimmed: &str = raw.trim();
-        if trimmed.eq_ignore_ascii_case(PRIORITY_CRITICAL) || trimmed == "4" {
-            return Some(Self::Critical);
+        let trimmed: &str = raw.trim_ascii();
+        match trimmed.len() {
+            1 => match trimmed.as_bytes()[0] {
+                b'4' => Some(Self::Critical),
+                b'3' => Some(Self::High),
+                b'2' => Some(Self::Normal),
+                b'1' => Some(Self::Low),
+                b'0' => Some(Self::Background),
+                _ => None,
+            },
+            3 => trimmed
+                .eq_ignore_ascii_case(PRIORITY_LOW)
+                .then_some(Self::Low),
+            4 => trimmed
+                .eq_ignore_ascii_case(PRIORITY_HIGH)
+                .then_some(Self::High),
+            6 => trimmed
+                .eq_ignore_ascii_case(PRIORITY_NORMAL)
+                .then_some(Self::Normal),
+            8 => trimmed
+                .eq_ignore_ascii_case(PRIORITY_CRITICAL)
+                .then_some(Self::Critical),
+            10 => trimmed
+                .eq_ignore_ascii_case(PRIORITY_BACKGROUND)
+                .then_some(Self::Background),
+            _ => None,
         }
-        if trimmed.eq_ignore_ascii_case(PRIORITY_HIGH) || trimmed == "3" {
-            return Some(Self::High);
-        }
-        if trimmed.eq_ignore_ascii_case(PRIORITY_NORMAL) || trimmed == "2" {
-            return Some(Self::Normal);
-        }
-        if trimmed.eq_ignore_ascii_case(PRIORITY_LOW) || trimmed == "1" {
-            return Some(Self::Low);
-        }
-        if trimmed.eq_ignore_ascii_case(PRIORITY_BACKGROUND) || trimmed == "0" {
-            return Some(Self::Background);
-        }
-        None
     }
 }
 
@@ -385,9 +395,8 @@ impl Default for CoDelState {
         Self {
             first_above_us: AtomicU64::new(0),
             drop_next_us: AtomicU64::new(0),
-            dropping: AtomicBool::new(false),
-            drop_count: AtomicU32::new(0),
             ewma_sojourn_us: AtomicU64::new(0),
+            drop_state: CoDelDropState::default(),
         }
     }
 }
@@ -405,7 +414,8 @@ impl CoDelState {
     /// - `u64` - Monotonic timestamp in microseconds since engine epoch.
     /// - `u64` - Configured CoDel target sojourn latency in microseconds.
     /// - `u64` - Configured CoDel observation interval in microseconds.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn record_sojourn_at(
         &self,
         sojourn_us: u64,
@@ -416,9 +426,8 @@ impl CoDelState {
         let Self {
             first_above_us,
             drop_next_us,
-            dropping,
-            drop_count,
             ewma_sojourn_us,
+            drop_state,
         } = self;
         let prev_ewma: u64 = ewma_sojourn_us.load(Ordering::Relaxed);
         let next_ewma: u64 = if prev_ewma == 0 {
@@ -426,11 +435,15 @@ impl CoDelState {
         } else {
             (prev_ewma.saturating_mul(7).saturating_add(sojourn_us)) >> 3
         };
-        ewma_sojourn_us.store(next_ewma, Ordering::Relaxed);
+        if next_ewma != prev_ewma {
+            ewma_sojourn_us.store(next_ewma, Ordering::Relaxed);
+        }
         if sojourn_us < target_us {
-            first_above_us.store(0, Ordering::Relaxed);
-            if dropping.load(Ordering::Acquire) {
-                dropping.store(false, Ordering::Release);
+            if first_above_us.load(Ordering::Relaxed) != 0 {
+                first_above_us.store(0, Ordering::Relaxed);
+            }
+            if drop_state.dropping.load(Ordering::Acquire) {
+                drop_state.dropping.store(false, Ordering::Release);
             }
             return;
         }
@@ -444,8 +457,8 @@ impl CoDelState {
         if now_us < first_above {
             return;
         }
-        if !dropping.load(Ordering::Acquire) {
-            let prev_count: u32 = drop_count.load(Ordering::Relaxed);
+        if !drop_state.dropping.load(Ordering::Acquire) {
+            let prev_count: u32 = drop_state.drop_count.load(Ordering::Relaxed);
             let prev_next: u64 = drop_next_us.load(Ordering::Relaxed);
             let restarted: u32 = if prev_count > 2
                 && now_us.saturating_sub(prev_next) < interval_us.saturating_mul(8)
@@ -454,15 +467,16 @@ impl CoDelState {
             } else {
                 1
             };
-            drop_count.store(restarted, Ordering::Release);
+            drop_state.drop_count.store(restarted, Ordering::Release);
             let step: u64 = (interval_us / u64::from(restarted.isqrt().max(1))).max(1);
             drop_next_us.store(now_us.saturating_add(step), Ordering::Release);
-            dropping.store(true, Ordering::Release);
+            drop_state.dropping.store(true, Ordering::Release);
             return;
         }
         let next_drop: u64 = drop_next_us.load(Ordering::Acquire);
         if now_us >= next_drop {
-            let new_count: u32 = drop_count
+            let new_count: u32 = drop_state
+                .drop_count
                 .fetch_add(1, Ordering::AcqRel)
                 .saturating_add(1)
                 .max(1);
@@ -498,13 +512,18 @@ impl LoadShedEngineInner {
     /// # Returns
     ///
     /// - `bool` - `true` when `path` bypasses load shedding.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn is_exempt(&self, path: &str) -> bool {
         let Self {
             exempt_small,
             exempt_set,
+            has_exempt_paths,
             ..
         } = self;
+        if !*has_exempt_paths {
+            return false;
+        }
         if let Some(set) = exempt_set {
             return set.contains(path);
         }
@@ -522,18 +541,22 @@ impl LoadShedEngineInner {
     /// # Returns
     ///
     /// - `LoadPriority` - Effective priority class.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn classify_priority(&self, request: &Request) -> LoadPriority {
         let Self {
             config,
             priority_header_lower,
             route_rules,
+            has_route_rules,
             ..
         } = self;
-        let path: &str = request.get_path().as_str();
-        for rule in route_rules.iter() {
-            if prefix_matches(path, rule.prefix.as_str()) {
-                return rule.priority;
+        if *has_route_rules {
+            let path: &str = request.get_path().as_str();
+            for rule in route_rules.iter() {
+                if prefix_matches(path, rule.prefix.as_str()) {
+                    return rule.priority;
+                }
             }
         }
         if config.get_honor_priority_header()
@@ -547,21 +570,22 @@ impl LoadShedEngineInner {
         config.get_default_priority()
     }
 
-    /// Evaluates admission for `priority` using a caller-supplied RED roll (`0..RED_BASIS_POINTS`).
+    /// Evaluates admission for `priority` with an optional caller-supplied RED roll (`None` draws lazily on pressure).
     ///
     /// # Arguments
     ///
     /// - `LoadPriority` - Classified request priority.
-    /// - `u64` - Deterministic RED roll in `0..RED_BASIS_POINTS`.
+    /// - `Option<u64>` - Optional explicit RED roll in `0..RED_BASIS_POINTS`.
     ///
     /// # Returns
     ///
     /// - `LoadShedDecision` - Admission or shedding decision with reason.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn evaluate_with_roll(
         &self,
         priority: LoadPriority,
-        roll_bp: u64,
+        roll_bp_opt: Option<u64>,
     ) -> LoadShedDecision {
         let Self {
             config,
@@ -584,8 +608,8 @@ impl LoadShedEngineInner {
                 reason: LoadShedReason::Overload,
             };
         }
-        if codel.dropping.load(Ordering::Acquire) {
-            let drop_count: u32 = codel.drop_count.load(Ordering::Acquire).max(1);
+        if codel.drop_state.dropping.load(Ordering::Acquire) {
+            let drop_count: u32 = codel.drop_state.drop_count.load(Ordering::Acquire).max(1);
             if priority == LoadPriority::Critical && protect_critical {
                 return LoadShedDecision::Admit {
                     priority,
@@ -614,6 +638,7 @@ impl LoadShedEngineInner {
                 priority,
                 protect_critical,
             );
+            let roll_bp: u64 = roll_bp_opt.unwrap_or_else(next_red_roll_bp);
             if roll_bp < drop_bp {
                 return LoadShedDecision::Shed {
                     priority,
@@ -627,7 +652,7 @@ impl LoadShedEngineInner {
         }
     }
 
-    /// Sends a `503 Service Unavailable` rejection using prebuilt HTTP/1.1 wire bytes or H2/H3/HEAD fallback.
+    /// Sends a `503 Service Unavailable` rejection using prebuilt HTTP/1.1 wire bytes or H2/H3 fallback.
     ///
     /// # Arguments
     ///
@@ -637,27 +662,65 @@ impl LoadShedEngineInner {
         let Self {
             config,
             prebuilt_reject_wire,
+            prebuilt_reject_head_wire,
             retry_after_header,
             ..
         } = self;
         let is_head: bool = ctx.get_request().get_method().is_head();
-        if !is_head
-            && ctx.get_request().get_version().is_http1_1()
+        if ctx.get_request().get_version().is_http1_1()
             && ctx.get_response().get_headers().is_empty()
         {
-            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            let wire: &[u8] = if is_head {
+                prebuilt_reject_head_wire.as_ref()
+            } else {
+                prebuilt_reject_wire.as_slice()
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         ctx.get_mut_response()
             .set_status_code(HttpStatus::ServiceUnavailable.code())
             .set_header(RETRY_AFTER, retry_after_header.as_str())
             .set_header(CONTENT_TYPE, config.get_reject_content_type())
-            .set_body(config.get_reject_body().clone());
+            .set_body(config.get_reject_body().as_slice());
         if is_head {
             let _: Result<(), ResponseError> =
                 stream.try_send_response_head(ctx.get_mut_response()).await;
         } else {
             let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+        }
+    }
+}
+
+/// Inherent helpers for keep-alive [`ContextLoadShedSlot`].
+impl ContextLoadShedSlot {
+    /// Releases the active in-flight slot and records sojourn latency into CoDel.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn release_active(&mut self) {
+        let Self {
+            engine,
+            started_at_us,
+            active,
+            ..
+        } = self;
+        *active = false;
+        let now_us: u64 = engine.now_us();
+        let sojourn_us: u64 = now_us.saturating_sub(*started_at_us);
+        engine.in_flight.count.fetch_sub(1, Ordering::Relaxed);
+        engine
+            .codel
+            .record_sojourn_at(sojourn_us, now_us, engine.target_us, engine.interval_us);
+    }
+}
+
+/// Ensures dropped keep-alive slots always release in-flight accounting on panic or connection close.
+impl Drop for ContextLoadShedSlot {
+    /// Releases the active load-shedding slot if still active.
+    fn drop(&mut self) {
+        let Self { active, .. } = self;
+        if *active {
+            self.release_active();
         }
     }
 }
@@ -692,7 +755,10 @@ impl LoadShedTicketInner {
 impl Drop for LoadShedTicketInner {
     /// Releases the active load-shedding slot if not already explicitly released.
     fn drop(&mut self) {
-        self.release_once();
+        let Self { released, .. } = self;
+        if !*released.get_mut() {
+            self.release_once();
+        }
     }
 }
 
@@ -756,6 +822,8 @@ impl LoadShedEngine {
             .map(|p: &String| p.trim().to_owned())
             .filter(|p: &String| !p.is_empty())
             .collect();
+        let has_exempt_paths: bool = !exempt_clean.is_empty();
+        let has_route_rules: bool = !route_rules.is_empty();
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_clean.len() > EXEMPT_HASH_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -768,7 +836,8 @@ impl LoadShedEngine {
                 (exempt_clean.into_boxed_slice(), None)
             };
         let retry_after_header: String = config.get_retry_after_secs().max(1).to_string();
-        let prebuilt_reject_wire: Vec<u8> = build_reject_wire(&config, retry_after_header.as_str());
+        let (prebuilt_reject_wire, prebuilt_reject_head_wire): (Vec<u8>, Box<[u8]>) =
+            build_reject_wires(&config, retry_after_header.as_str());
         Self {
             inner: Arc::new(LoadShedEngineInner {
                 config,
@@ -780,7 +849,10 @@ impl LoadShedEngine {
                 exempt_small,
                 exempt_set,
                 prebuilt_reject_wire,
+                prebuilt_reject_head_wire,
                 retry_after_header,
+                has_exempt_paths,
+                has_route_rules,
                 in_flight: PaddedInFlight::default(),
                 codel: CoDelState::default(),
                 metrics: LoadShedMetrics::default(),
@@ -869,7 +941,7 @@ impl LoadShedEngine {
     /// - `Result<LoadShedTicket, LoadShedDecision>` - Active RAII ticket on admission, or shedding decision.
     #[inline]
     pub fn try_admit(&self, request: &Request) -> Result<LoadShedTicket, LoadShedDecision> {
-        self.try_admit_with_roll(request, next_red_roll_bp())
+        self.try_admit_with_optional_roll(request, None)
     }
 
     /// Evaluates admission using an explicit RED roll (`0..RED_BASIS_POINTS`).
@@ -882,15 +954,68 @@ impl LoadShedEngine {
     /// # Returns
     ///
     /// - `Result<LoadShedTicket, LoadShedDecision>` - Active RAII ticket on admission, or shedding decision.
-    #[inline]
+    #[cfg(test)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn try_admit_with_roll(
         &self,
         request: &Request,
         roll_bp: u64,
     ) -> Result<LoadShedTicket, LoadShedDecision> {
+        self.try_admit_with_optional_roll(request, Some(roll_bp))
+    }
+
+    /// Evaluates admission with an optional deterministic RED roll (drawing lazily only under pressure).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    /// - `Option<u64>` - Optional explicit RED roll in `0..RED_BASIS_POINTS`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<LoadShedTicket, LoadShedDecision>` - Active RAII ticket on admission, or shedding decision.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn try_admit_with_optional_roll(
+        &self,
+        request: &Request,
+        roll_bp_opt: Option<u64>,
+    ) -> Result<LoadShedTicket, LoadShedDecision> {
+        let Self { inner } = self;
+        match self.admit_decision_internal(request, roll_bp_opt) {
+            Ok((admitted_prio, started_at_us)) => Ok(LoadShedTicket {
+                inner: Arc::new(LoadShedTicketInner {
+                    engine: Arc::clone(inner),
+                    priority: admitted_prio,
+                    started_at_us,
+                    released: AtomicBool::new(false),
+                }),
+            }),
+            Err(decision) => Err(decision),
+        }
+    }
+
+    /// Evaluates admission, increments `in_flight` & telemetry, and returns `(priority, started_at_us)` without allocating a ticket.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    /// - `Option<u64>` - Optional explicit RED roll.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(LoadPriority, u64), LoadShedDecision>` - Admitted metadata or shedding decision.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn admit_decision_internal(
+        &self,
+        request: &Request,
+        roll_bp_opt: Option<u64>,
+    ) -> Result<(LoadPriority, u64), LoadShedDecision> {
         let Self { inner } = self;
         let priority: LoadPriority = inner.classify_priority(request);
-        let decision: LoadShedDecision = inner.evaluate_with_roll(priority, roll_bp);
+        let decision: LoadShedDecision = inner.evaluate_with_roll(priority, roll_bp_opt);
         let stripe: &LoadShedMetricStripe = inner.metrics.stripe();
         match decision {
             LoadShedDecision::Admit {
@@ -903,14 +1028,7 @@ impl LoadShedEngine {
                     stripe.protected_critical.fetch_add(1, Ordering::Relaxed);
                 }
                 let started_at_us: u64 = inner.now_us();
-                Ok(LoadShedTicket {
-                    inner: Arc::new(LoadShedTicketInner {
-                        engine: Arc::clone(inner),
-                        priority: admitted_prio,
-                        started_at_us,
-                        released: AtomicBool::new(false),
-                    }),
-                })
+                Ok((admitted_prio, started_at_us))
             }
             LoadShedDecision::Shed { reason, .. } => {
                 match reason {
@@ -951,13 +1069,13 @@ impl LoadShedEngine {
             shed_overload,
             protected_critical,
             in_flight: inner.in_flight.count.load(Ordering::Relaxed),
-            codel_dropping: inner.codel.dropping.load(Ordering::Acquire),
-            codel_drop_count: inner.codel.drop_count.load(Ordering::Acquire),
+            codel_dropping: inner.codel.drop_state.dropping.load(Ordering::Acquire),
+            codel_drop_count: inner.codel.drop_state.drop_count.load(Ordering::Acquire),
             ewma_sojourn_us: inner.codel.ewma_sojourn_us.load(Ordering::Relaxed),
         }
     }
 
-    /// Synchronously evaluates request admission and attaches a [`LoadShedTicket`] to `ctx`.
+    /// Synchronously evaluates request admission and updates the keep-alive [`ContextLoadShedSlot`] in place.
     ///
     /// # Arguments
     ///
@@ -966,44 +1084,57 @@ impl LoadShedEngine {
     /// # Returns
     ///
     /// - `bool` - `true` when exempt or admitted; `false` when shed.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn try_admit_context_sync(&self, ctx: &mut Context) -> bool {
-        let path: &str = ctx.get_request().get_path().as_str();
-        if self.is_exempt(path) {
+        let Self { inner } = self;
+        if inner.has_exempt_paths && inner.is_exempt(ctx.get_request().get_path().as_str()) {
             return true;
         }
-        match self.try_admit(ctx.get_request()) {
-            Ok(ticket) => {
-                put_load_shed_ticket(ctx, ticket);
+        match self.admit_decision_internal(ctx.get_request(), None) {
+            Ok((priority, started_at_us)) => {
+                store_context_load_shed_admitted(ctx, inner, priority, started_at_us);
                 true
             }
             Err(_) => false,
         }
     }
 
-    /// Releases any attached [`LoadShedTicket`] and emits optional diagnostic headers on response.
+    /// Releases any active keep-alive [`ContextLoadShedSlot`] and emits optional diagnostic headers on response.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active request/response context.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn complete_context_sync(&self, ctx: &mut Context) {
-        let Some(ticket) = take_load_shed_ticket(ctx) else {
+        if ctx.get_attributes().is_empty() {
+            return;
+        }
+        let Self { inner } = self;
+        let is_dropping: bool = inner.codel.drop_state.dropping.load(Ordering::Acquire);
+        let priority: LoadPriority = if let Some(slot) =
+            ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
+            && existing.active
+        {
+            let prio: LoadPriority = existing.priority;
+            existing.release_active();
+            prio
+        } else {
             return;
         };
-        let Self { inner } = self;
-        let is_dropping: bool = inner.codel.dropping.load(Ordering::Acquire);
-        let priority: LoadPriority = ticket.priority();
-        ticket.release();
         if inner.config.get_emit_headers() {
             let state_label: &str = if is_dropping {
                 STATE_LABEL_DROPPING
             } else {
                 STATE_LABEL_NORMAL
             };
-            ctx.get_mut_response()
-                .set_header(HEADER_X_LOAD_PRIORITY, priority.as_str())
-                .set_header(HEADER_X_LOAD_SHED_STATE, state_label);
+            ctx.get_mut_response().set_headers_batch(&[
+                (HEADER_X_LOAD_PRIORITY, priority.as_str()),
+                (HEADER_X_LOAD_SHED_STATE, state_label),
+            ]);
         }
     }
 
@@ -1092,7 +1223,7 @@ impl ServerHook for LoadShedRequestHook {
         if plugin.get_engine().try_admit_context_sync(ctx) {
             return Some(Status::Continue);
         }
-        mark_load_shed_rejected(ctx);
+        mark_load_shed_rejected(ctx, &plugin.get_engine().inner);
         None
     }
 

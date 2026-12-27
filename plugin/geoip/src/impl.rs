@@ -190,7 +190,8 @@ impl GeoRecord {
         let code: [u8; 2] = self.get_country();
         let _: usize = country_bit_index(code)?;
         let Self { country, .. } = self;
-        from_utf8(country).ok()
+        // SAFETY: `country_bit_index` verified both bytes are in `b'A'..=b'Z'`.
+        Some(unsafe { from_utf8_unchecked(country) })
     }
 
     /// Returns the continent code as a `&str` when recognized (`AF`, `AN`, `AS`, `EU`, `NA`, `OC`, `SA`).
@@ -206,7 +207,8 @@ impl GeoRecord {
             return None;
         }
         let Self { continent, .. } = self;
-        from_utf8(continent).ok()
+        // SAFETY: `continent_mask_for_code` verified both bytes match an ASCII continent code.
+        Some(unsafe { from_utf8_unchecked(continent) })
     }
 
     /// Returns the single-bit [`CONTINENT_MASK_*`](crate) value for this record.
@@ -851,10 +853,14 @@ impl GeoIpEngineInner {
             exempt_prefixes,
             include_prefixes,
             allowed_methods,
+            has_exemption_rules,
             ..
         } = self;
         if (*allowed_methods & method_bit(method)) == 0 {
             return true;
+        }
+        if !*has_exemption_rules {
+            return false;
         }
         if !include_prefixes.is_empty()
             && !include_prefixes
@@ -890,12 +896,14 @@ impl GeoIpEngineInner {
     /// # Returns
     ///
     /// - `Option<GeoBlockReason>` - `Some(reason)` on policy violation, or `None` when allowed.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn check_policy(&self, record: Option<GeoRecord>) -> Option<GeoBlockReason> {
         let Self {
             allow_countries,
             has_allow_countries,
             deny_countries,
+            has_deny_countries,
             allow_continents,
             deny_continents,
             allow_asns,
@@ -915,7 +923,7 @@ impl GeoIpEngineInner {
             return Some(GeoBlockReason::RiskFlagDenied);
         }
         let country: [u8; 2] = rec.get_country();
-        if deny_countries.contains_bytes(country) {
+        if *has_deny_countries && deny_countries.contains_bytes(country) {
             return Some(GeoBlockReason::CountryDenied);
         }
         if *has_allow_countries && !allow_countries.contains_bytes(country) {
@@ -953,6 +961,8 @@ impl GeoIpEngineInner {
     /// # Returns
     ///
     /// - `bool` - `true` when at least one enrichment header was written.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn apply_enrichment(&self, ctx: &mut Context, rec: GeoRecord) -> bool {
         let Self {
             enrich_request_headers,
@@ -961,57 +971,82 @@ impl GeoIpEngineInner {
             continent_header,
             asn_header,
             flags_header,
+            country_header_lower,
+            continent_header_lower,
+            asn_header_lower,
+            flags_header_lower,
             ..
         } = self;
         if !*enrich_request_headers && !*enrich_response_headers {
             return false;
         }
         let mut wrote: bool = false;
+        let mut resp_pairs: [(&str, &str); 4] = [("", ""); 4];
+        let mut resp_count: usize = 0;
         if let Some(country) = rec.country_str() {
             if *enrich_request_headers {
-                set_request_header(ctx.get_mut_request(), country_header.as_str(), country);
+                set_request_header_lower_reused(
+                    ctx.get_mut_request(),
+                    country_header_lower.as_str(),
+                    country,
+                );
             }
             if *enrich_response_headers {
-                ctx.get_mut_response()
-                    .set_header(country_header.as_str(), country);
+                resp_pairs[resp_count] = (country_header.as_str(), country);
+                resp_count += 1;
             }
             wrote = true;
         }
         if let Some(continent) = rec.continent_str() {
             if *enrich_request_headers {
-                set_request_header(ctx.get_mut_request(), continent_header.as_str(), continent);
+                set_request_header_lower_reused(
+                    ctx.get_mut_request(),
+                    continent_header_lower.as_str(),
+                    continent,
+                );
             }
             if *enrich_response_headers {
-                ctx.get_mut_response()
-                    .set_header(continent_header.as_str(), continent);
+                resp_pairs[resp_count] = (continent_header.as_str(), continent);
+                resp_count += 1;
             }
             wrote = true;
         }
         let asn: u32 = rec.get_asn();
+        let mut asn_buf: [u8; 16] = [0; 16];
         if asn != 0 {
-            let mut asn_buf: [u8; 16] = [0; 16];
             let asn_str: &str = format_asn_stack(asn, &mut asn_buf);
             if *enrich_request_headers {
-                set_request_header(ctx.get_mut_request(), asn_header.as_str(), asn_str);
+                set_request_header_lower_reused(
+                    ctx.get_mut_request(),
+                    asn_header_lower.as_str(),
+                    asn_str,
+                );
             }
             if *enrich_response_headers {
-                ctx.get_mut_response()
-                    .set_header(asn_header.as_str(), asn_str);
+                resp_pairs[resp_count] = (asn_header.as_str(), asn_str);
+                resp_count += 1;
             }
             wrote = true;
         }
         let flags: u8 = rec.get_flags() & GEO_FLAG_KNOWN_MASK;
         if flags != GEO_FLAG_NONE {
-            let mut flags_buf: [u8; 32] = [0; 32];
-            let flags_str: &str = format_flags_stack(flags, &mut flags_buf);
+            let flags_str: &str = flags_label(flags);
             if *enrich_request_headers {
-                set_request_header(ctx.get_mut_request(), flags_header.as_str(), flags_str);
+                set_request_header_lower_reused(
+                    ctx.get_mut_request(),
+                    flags_header_lower.as_str(),
+                    flags_str,
+                );
             }
             if *enrich_response_headers {
-                ctx.get_mut_response()
-                    .set_header(flags_header.as_str(), flags_str);
+                resp_pairs[resp_count] = (flags_header.as_str(), flags_str);
+                resp_count += 1;
             }
             wrote = true;
+        }
+        if resp_count > 0 {
+            ctx.get_mut_response()
+                .set_headers_batch(&resp_pairs[..resp_count]);
         }
         wrote
     }
@@ -1104,6 +1139,9 @@ impl GeoIpEngine {
             }
             Some(set)
         };
+        let has_exemption_rules: bool = !normalized_exempt_paths.is_empty()
+            || !normalized_exempt_prefixes.is_empty()
+            || !normalized_include_prefixes.is_empty();
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if normalized_exempt_paths.len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -1123,6 +1161,8 @@ impl GeoIpEngine {
             );
         let allow_countries: CountryBitset = config.get_allow_countries();
         let has_allow_countries: bool = !allow_countries.is_empty();
+        let deny_countries: CountryBitset = config.get_deny_countries();
+        let has_deny_countries: bool = !deny_countries.is_empty();
         let telemetry: Box<[GeoTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| GeoTelemetryStripe::default()));
         Ok(Self {
@@ -1131,7 +1171,8 @@ impl GeoIpEngine {
                 db,
                 allow_countries,
                 has_allow_countries,
-                deny_countries: config.get_deny_countries(),
+                deny_countries,
+                has_deny_countries,
                 allow_continents: config.get_allow_continents(),
                 deny_continents: config.get_deny_continents(),
                 allow_asns,
@@ -1151,6 +1192,11 @@ impl GeoIpEngine {
                 continent_header: config.get_continent_header().clone(),
                 asn_header: config.get_asn_header().clone(),
                 flags_header: config.get_flags_header().clone(),
+                country_header_lower: config.get_country_header().to_ascii_lowercase(),
+                continent_header_lower: config.get_continent_header().to_ascii_lowercase(),
+                asn_header_lower: config.get_asn_header().to_ascii_lowercase(),
+                flags_header_lower: config.get_flags_header().to_ascii_lowercase(),
+                has_exemption_rules,
                 exempt_small,
                 exempt_set,
                 exempt_prefixes: normalized_exempt_prefixes.into_boxed_slice(),
@@ -1236,7 +1282,7 @@ impl GeoIpEngine {
                 record: None,
                 decision,
             };
-            ctx.set_attribute(ATTR_GEO_INFO, lookup);
+            store_geo_lookup(ctx, lookup);
             return lookup;
         };
         let record: Option<GeoRecord> = inner.db.lookup(ip);
@@ -1276,7 +1322,7 @@ impl GeoIpEngine {
             record,
             decision,
         };
-        ctx.set_attribute(ATTR_GEO_INFO, lookup);
+        store_geo_lookup(ctx, lookup);
         lookup
     }
 

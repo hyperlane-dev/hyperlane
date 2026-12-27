@@ -5,10 +5,15 @@ use super::*;
 /// # Returns
 ///
 /// - `u64` - Monotonic elapsed milliseconds (never calls `SystemTime::now()`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn monotonic_millis() -> u64 {
     let anchor: &Instant = CLOCK_ANCHOR.get_or_init(Instant::now);
-    anchor.elapsed().as_millis() as u64
+    let elapsed: Duration = anchor.elapsed();
+    elapsed
+        .as_secs()
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(elapsed.subsec_millis()))
 }
 
 /// Returns the worker-local cache-line-aligned telemetry stripe.
@@ -174,6 +179,12 @@ pub(crate) fn has_x86_ssse3() -> bool {
 ///
 /// - `UaDfa` - Immutable flat-table DFA executing `O(n)` scans with zero heap allocation.
 pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
+    let hint_tokens: [(&[u8], u8); 4] = [
+        (TOKEN_MOZILLA5, UA_HINT_MOZILLA5),
+        (TOKEN_CHROME, UA_HINT_CHROME_EDGE),
+        (TOKEN_EDGE, UA_HINT_CHROME_EDGE),
+        (TOKEN_FIREFOX, UA_HINT_FIREFOX),
+    ];
     let mut class_map: [u8; 256] = [0; 256];
     let mut next_class: u8 = 1;
     for (pat, _) in patterns {
@@ -186,9 +197,20 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
             }
         }
     }
+    for &(tok, _) in &hint_tokens {
+        for &raw in tok {
+            let lower: u8 = raw.to_ascii_lowercase();
+            if class_map[lower as usize] == 0 {
+                class_map[lower as usize] = next_class;
+                class_map[lower.to_ascii_uppercase() as usize] = next_class;
+                next_class += 1;
+            }
+        }
+    }
     let stride: usize = next_class as usize;
     let mut trie_next: Vec<Vec<u32>> = vec![vec![0; stride]];
     let mut outputs: Vec<u8> = vec![DFA_CLASS_NONE];
+    let mut hints: Vec<u8> = vec![0u8];
     for (pat, class_code) in patterns {
         let mut state: usize = 0;
         for &raw in pat.as_bytes() {
@@ -198,6 +220,7 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
                 let new_state: u32 = trie_next.len() as u32;
                 trie_next.push(vec![0; stride]);
                 outputs.push(DFA_CLASS_NONE);
+                hints.push(0u8);
                 trie_next[state][sym] = new_state;
                 state = new_state as usize;
             } else {
@@ -207,6 +230,24 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         if *class_code > outputs[state] {
             outputs[state] = *class_code;
         }
+    }
+    for &(tok, hint_bit) in &hint_tokens {
+        let mut state: usize = 0;
+        for &raw in tok {
+            let sym: usize = class_map[raw as usize] as usize;
+            let existing: u32 = trie_next[state][sym];
+            if existing == 0 {
+                let new_state: u32 = trie_next.len() as u32;
+                trie_next.push(vec![0; stride]);
+                outputs.push(DFA_CLASS_NONE);
+                hints.push(0u8);
+                trie_next[state][sym] = new_state;
+                state = new_state as usize;
+            } else {
+                state = existing as usize;
+            }
+        }
+        hints[state] |= hint_bit;
     }
     let state_count: usize = trie_next.len();
     let mut fail: Vec<usize> = vec![0; state_count];
@@ -222,6 +263,7 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         if outputs[curr_fail] > outputs[curr] {
             outputs[curr] = outputs[curr_fail];
         }
+        hints[curr] |= hints[curr_fail];
         let mut sym: usize = 0;
         while sym < stride {
             let target: u32 = trie_next[curr][sym];
@@ -240,8 +282,9 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         for &next_raw in row {
             let next_state: usize = next_raw as usize;
             let out_bits: u32 = u32::from(outputs[next_state]) << DFA_CLASS_SHIFT;
+            let hint_bits: u32 = u32::from(hints[next_state]) << DFA_HINT_SHIFT;
             let row_offset: u32 = (next_state * stride) as u32;
-            transitions.push(row_offset | out_bits);
+            transitions.push((row_offset | hint_bits) | out_bits);
         }
     }
     let mut root_start_lo: [u8; 16] = [0u8; 16];
@@ -277,7 +320,9 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
 /// # Returns
 ///
 /// - `bool` - `true` when `needle` occurs inside `haystack` case-insensitively.
-#[inline(always)]
+#[cfg(test)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     let n_len: usize = needle.len();
     if haystack.len() < n_len {
@@ -365,48 +410,52 @@ pub(crate) fn first_header_value<'a>(headers: &'a RequestHeaders, name: &str) ->
         .map(String::as_str)
 }
 
-/// Evaluates header-anomaly and browser-fingerprint signals in `O(1)` without heap allocation.
+/// Evaluates header-anomaly and browser-fingerprint signals in `O(1)` using pre-collected DFA browser hints.
 ///
 /// # Arguments
 ///
 /// - `&Request` - Incoming HTTP request.
 /// - `Option<&str>` - Extracted `User-Agent` value slice, if present.
 /// - `usize` - Maximum accepted `User-Agent` byte length.
+/// - `u8` - Browser-hint bitmask collected during the single-pass `UaDfa` scan.
 ///
 /// # Returns
 ///
 /// - `u16` - Bitmask of triggered [`ANOMALY_*`](crate) flags.
-#[inline(always)]
-pub(crate) fn compute_header_anomalies(
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn compute_header_anomalies_with_hints(
     request: &Request,
     ua: Option<&str>,
     max_ua_len: usize,
+    ua_hints: u8,
 ) -> u16 {
     let headers: &RequestHeaders = request.get_headers();
     let mut mask: u16 = ANOMALY_NONE;
-    let ua_bytes: &[u8] = match ua {
-        Some(value) if !value.trim().is_empty() => {
+    let has_ua: bool = match ua {
+        Some(value) if !value.trim_ascii().is_empty() => {
             if value.len() > max_ua_len {
                 mask |= ANOMALY_OVERSIZED_UA;
             }
-            value.as_bytes()
+            true
         }
         _ => {
             mask |= ANOMALY_MISSING_UA;
-            &[]
+            false
         }
     };
+    if headers.is_empty() {
+        return (mask | ANOMALY_MISSING_ACCEPT) | ANOMALY_MISSING_ACCEPT_LANGUAGE;
+    }
     if first_header_value(headers, ACCEPT).is_none() {
         mask |= ANOMALY_MISSING_ACCEPT;
     }
     if first_header_value(headers, ACCEPT_LANGUAGE).is_none() {
         mask |= ANOMALY_MISSING_ACCEPT_LANGUAGE;
     }
-    if !ua_bytes.is_empty() && contains_ascii_case_insensitive(ua_bytes, TOKEN_MOZILLA5) {
-        let is_chrome_like: bool = contains_ascii_case_insensitive(ua_bytes, TOKEN_CHROME)
-            || contains_ascii_case_insensitive(ua_bytes, TOKEN_EDGE);
-        let is_modern_browser: bool =
-            is_chrome_like || contains_ascii_case_insensitive(ua_bytes, TOKEN_FIREFOX);
+    if has_ua && (ua_hints & UA_HINT_MOZILLA5) != 0 {
+        let is_chrome_like: bool = (ua_hints & UA_HINT_CHROME_EDGE) != 0;
+        let is_modern_browser: bool = is_chrome_like || (ua_hints & UA_HINT_FIREFOX) != 0;
         if is_modern_browser {
             let has_sec_fetch: bool = first_header_value(headers, HEADER_SEC_FETCH_MODE).is_some()
                 || first_header_value(headers, HEADER_SEC_FETCH_SITE).is_some();
@@ -424,7 +473,24 @@ pub(crate) fn compute_header_anomalies(
     mask
 }
 
-/// Computes a non-zero 64-bit `XxHash3_64` behavioral rate key from proxy headers or peer IP.
+/// Mixes a 64-bit integer into a non-zero uniform hash via SplitMix64 avalanche.
+///
+/// # Arguments
+///
+/// - `u64` - Input word.
+///
+/// # Returns
+///
+/// - `u64` - Non-zero mixed 64-bit digest.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mix_u64_nonzero(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(IP_MIX_MUL1);
+    z = (z ^ (z >> 27)).wrapping_mul(IP_MIX_MUL2);
+    (z ^ (z >> 31)).max(1)
+}
+
+/// Computes a non-zero 64-bit behavioral rate key from proxy headers or peer IP.
 ///
 /// # Arguments
 ///
@@ -435,7 +501,8 @@ pub(crate) fn compute_header_anomalies(
 /// # Returns
 ///
 /// - `u64` - Non-zero 64-bit key digest identifying the client for rate-anomaly tracking.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn compute_client_key_hash(
     peer_addr: Option<SocketAddr>,
     headers: &RequestHeaders,
@@ -444,25 +511,61 @@ pub(crate) fn compute_client_key_hash(
     if trust_proxy_headers {
         if let Some(xff) = first_header_value(headers, X_FORWARDED_FOR) {
             let first: &str = match xff.find(BYTE_COMMA as char) {
-                Some(idx) => xff[..idx].trim(),
-                None => xff.trim(),
+                Some(idx) => xff[..idx].trim_ascii(),
+                None => xff.trim_ascii(),
             };
             if !first.is_empty() {
                 return XxHash3_64::oneshot(first.as_bytes()).max(1);
             }
         }
         if let Some(real_ip) = first_header_value(headers, X_REAL_IP) {
-            let trimmed: &str = real_ip.trim();
+            let trimmed: &str = real_ip.trim_ascii();
             if !trimmed.is_empty() {
                 return XxHash3_64::oneshot(trimmed.as_bytes()).max(1);
             }
         }
     }
     match peer_addr.map(|addr: SocketAddr| addr.ip()) {
-        Some(IpAddr::V4(v4)) => XxHash3_64::oneshot(&v4.octets()).max(1),
-        Some(IpAddr::V6(v6)) => XxHash3_64::oneshot(&v6.octets()).max(1),
+        Some(IpAddr::V4(v4)) => mix_u64_nonzero(u64::from(u32::from(v4)) | (1u64 << 32)),
+        Some(IpAddr::V6(v6)) => {
+            let raw: u128 = u128::from(v6);
+            mix_u64_nonzero((raw as u64) ^ ((raw >> 64) as u64).rotate_left(17))
+        }
         None => 1,
     }
+}
+
+/// Writes a single header value into `request` under pre-lowercased `lower_name`, reusing existing slot capacity in place.
+///
+/// # Arguments
+///
+/// - `&mut Request` - Mutable Hyperlane request.
+/// - `&str` - Pre-lowercased header name.
+/// - `&str` - Header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_request_header_lower_reused(
+    request: &mut Request,
+    lower_name: &str,
+    value: &str,
+) {
+    let headers: &mut RequestHeaders = request.get_mut_headers();
+    if let Some(existing) = headers.get_mut(lower_name) {
+        if existing.len() == 1 {
+            let slot: &mut String = &mut existing[0];
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
+            return;
+        }
+        existing.clear();
+        existing.push_back(value.to_owned());
+        return;
+    }
+    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+    values.push_back(value.to_owned());
+    headers.insert(lower_name.to_owned(), values);
 }
 
 /// Writes a single header value into `request` under lowercase `name`.
@@ -472,12 +575,24 @@ pub(crate) fn compute_client_key_hash(
 /// - `&mut Request` - Mutable Hyperlane request.
 /// - `&str` - Header name (lowercased in place).
 /// - `&str` - Header value.
+#[cfg(test)]
 pub(crate) fn set_request_header(request: &mut Request, name: &str, value: &str) {
-    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
-    values.push_back(value.to_owned());
-    request
-        .get_mut_headers()
-        .insert(name.to_ascii_lowercase(), values);
+    set_request_header_lower_reused(request, &name.to_ascii_lowercase(), value);
+}
+
+/// Returns the static decimal ASCII label for a clamped risk score (`0..=100`).
+///
+/// # Arguments
+///
+/// - `u16` - Risk score value.
+///
+/// # Returns
+///
+/// - `&'static str` - Precomputed decimal ASCII label.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn score_label(value: u16) -> &'static str {
+    SCORE_LABELS[usize::from(value.min(MAX_RISK_SCORE))]
 }
 
 /// Formats a `u16` score (`0..=100`) into a caller stack buffer without heap allocation.
@@ -490,7 +605,9 @@ pub(crate) fn set_request_header(request: &mut Request, name: &str, value: &str)
 /// # Returns
 ///
 /// - `&str` - Borrowed decimal ASCII slice.
-#[inline(always)]
+#[cfg(test)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_score_stack(mut value: u16, buf: &mut [u8; 8]) -> &str {
     if value == 0 {
         buf[0] = BYTE_ZERO;

@@ -404,7 +404,7 @@ impl CompiledPartition {
             max_wait_queue: cfg.get_max_wait_queue(),
             max_wait_duration: Duration::from_millis(cfg.get_max_wait_ms()),
             adaptive: cfg.try_get_adaptive(),
-            active_permits: AtomicUsize::new(0),
+            active_permits: PaddedActivePermits::default(),
             queued_waiters: AtomicUsize::new(0),
             effective_limit: AtomicUsize::new(initial_effective),
             ewma_latency_us: AtomicU64::new(0),
@@ -495,7 +495,10 @@ impl BulkheadPermitInner {
             return;
         }
         let partition: &CompiledPartition = &engine.partitions[*partition_idx];
-        let _: usize = partition.active_permits.fetch_sub(1, Ordering::AcqRel);
+        let _: usize = partition
+            .active_permits
+            .count
+            .fetch_sub(1, Ordering::AcqRel);
         let _: u64 = engine.metrics.stripes[current_bulkhead_stripe()]
             .released
             .fetch_add(1, Ordering::Relaxed);
@@ -512,7 +515,10 @@ impl Drop for BulkheadPermitInner {
     /// Releases the held permit if it was not explicitly released earlier.
     #[inline]
     fn drop(&mut self) {
-        self.release_once();
+        let Self { released, .. } = self;
+        if !*released.get_mut() {
+            self.release_once();
+        }
     }
 }
 
@@ -624,6 +630,9 @@ impl BulkheadEngine {
             .map(|h: String| h.trim().to_ascii_lowercase())
             .filter(|h: &String| !h.is_empty());
         let raw_exempt: &Vec<String> = config.get_exempt_paths();
+        let has_exempt_paths: bool = !raw_exempt.is_empty();
+        let single_default: bool = prefix_routes_vec.is_empty()
+            && (tenant_header_lower.is_none() || tenant_routes.is_empty());
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if raw_exempt.len() > EXEMPT_HASH_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -636,7 +645,8 @@ impl BulkheadEngine {
                 (raw_exempt.clone().into_boxed_slice(), None)
             };
         let retry_after_header: String = config.get_retry_after_secs().max(1).to_string();
-        let prebuilt_reject_wire: Vec<u8> = build_reject_wire(&config, &retry_after_header);
+        let (prebuilt_reject_wire, prebuilt_reject_head_wire): (Vec<u8>, Box<[u8]>) =
+            build_reject_wires(&config, &retry_after_header);
         Self {
             inner: Arc::new(BulkheadEngineInner {
                 config,
@@ -649,7 +659,10 @@ impl BulkheadEngine {
                 exempt_small,
                 exempt_set,
                 prebuilt_reject_wire,
+                prebuilt_reject_head_wire,
                 retry_after_header,
+                has_exempt_paths,
+                single_default,
                 metrics: BulkheadMetrics::default(),
             }),
         }
@@ -678,6 +691,9 @@ impl BulkheadEngine {
     #[inline]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
+        if !inner.has_exempt_paths {
+            return false;
+        }
         if let Some(ref set) = inner.exempt_set {
             return set.contains(path);
         }
@@ -696,11 +712,16 @@ impl BulkheadEngine {
     /// # Returns
     ///
     /// - `usize` - Index into `self.inner.partitions` (`0` = default partition).
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn resolve_partition_index(&self, request: &Request) -> usize {
         let Self { inner } = self;
+        if inner.single_default {
+            return 0;
+        }
         if let Some(ref header_name) = inner.tenant_header_lower
             && !inner.tenant_routes.is_empty()
+            && !request.get_headers().is_empty()
             && let Some(values) = request.get_headers().get(header_name)
             && let Some(tenant_val) = values.front()
             && let Some(&idx) = inner.tenant_routes.get(tenant_val.as_str())
@@ -796,7 +817,7 @@ impl BulkheadEngine {
         let Self { inner } = self;
         let partition: &CompiledPartition = &inner.partitions[idx];
         let limit: usize = partition.effective_limit.load(Ordering::Relaxed);
-        if let Some(inflight) = try_cas_inc_bounded(&partition.active_permits, limit) {
+        if let Some(inflight) = try_cas_inc_bounded(&partition.active_permits.count, limit) {
             let _: u64 = inner.metrics.stripes[current_bulkhead_stripe()]
                 .acquired_immediate
                 .fetch_add(1, Ordering::Relaxed);
@@ -874,7 +895,7 @@ impl BulkheadEngine {
                 guard.push_back(Arc::clone(&waiter));
             }
             let limit: usize = partition.effective_limit.load(Ordering::Relaxed);
-            if let Some(inflight) = try_cas_inc_bounded(&partition.active_permits, limit) {
+            if let Some(inflight) = try_cas_inc_bounded(&partition.active_permits.count, limit) {
                 queue_guard.active = false;
                 let _: bool = partition.remove_waiter(&waiter);
                 let _: usize = partition.queued_waiters.fetch_sub(1, Ordering::AcqRel);
@@ -939,7 +960,7 @@ impl BulkheadEngine {
         let partition: &CompiledPartition = &inner.partitions[idx];
         Some(BulkheadPartitionSnapshot {
             name: partition.name.clone(),
-            active_permits: partition.active_permits.load(Ordering::Relaxed),
+            active_permits: partition.active_permits.count.load(Ordering::Relaxed),
             queued_waiters: partition.queued_waiters.load(Ordering::Relaxed),
             effective_limit: partition.effective_limit.load(Ordering::Relaxed),
             max_concurrent: partition.max_concurrent,
@@ -957,15 +978,20 @@ impl BulkheadEngine {
     pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
         let Self { inner } = self;
         let req: &Request = ctx.get_request();
-        if req.get_version().is_http1_1() && !req.get_method().is_head() {
-            let _: Result<(), ResponseError> = stream.try_send(&inner.prebuilt_reject_wire).await;
+        if req.get_version().is_http1_1() {
+            let wire: &[u8] = if req.get_method().is_head() {
+                inner.prebuilt_reject_head_wire.as_ref()
+            } else {
+                inner.prebuilt_reject_wire.as_slice()
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         ctx.get_mut_response()
             .set_status_code(HttpStatus::ServiceUnavailable.code())
             .set_header(CONTENT_TYPE, inner.config.get_reject_content_type())
             .set_header(RETRY_AFTER, &inner.retry_after_header)
-            .set_body(inner.config.get_reject_body().clone());
+            .set_body(inner.config.get_reject_body().as_slice());
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
     }
 
@@ -975,17 +1001,20 @@ impl BulkheadEngine {
     ///
     /// - `&mut Context` - Active request context.
     /// - `&BulkheadPermit` - Permit whose partition and in-flight count are reported.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn apply_diagnostic_headers(&self, ctx: &mut Context, permit: &BulkheadPermit) {
         let Self { inner } = self;
         if !inner.config.get_emit_headers() {
             return;
         }
         let partition_name: &str = permit.partition_name();
-        let inflight_str: String = permit.observed_inflight().to_string();
-        ctx.get_mut_response()
-            .set_header(HEADER_BULKHEAD_PARTITION, partition_name)
-            .set_header(HEADER_BULKHEAD_INFLIGHT, inflight_str);
+        let mut inflight_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+        let inflight_str: &str = format_usize_stack(permit.observed_inflight(), &mut inflight_buf);
+        ctx.get_mut_response().set_headers_batch(&[
+            (HEADER_BULKHEAD_PARTITION, partition_name),
+            (HEADER_BULKHEAD_INFLIGHT, inflight_str),
+        ]);
     }
 }
 
@@ -1093,7 +1122,9 @@ impl ServerHook for BulkheadRequestHook {
             partition.max_wait_queue == 0 || partition.max_wait_duration.is_zero();
         match engine.try_acquire_index(idx, fail_fast) {
             Ok(permit) => {
-                ctx.set_attribute(ATTR_BULKHEAD_PERMIT, permit);
+                let _: Option<ArcAnySendSync> = ctx
+                    .get_mut_attributes()
+                    .insert(ATTR_BULKHEAD_PERMIT_MAP_KEY.to_owned(), Arc::new(permit));
                 Some(Status::Continue)
             }
             Err(_) => {
@@ -1173,10 +1204,14 @@ impl ServerHook for BulkheadResponseHook {
         let Some(plugin) = BulkheadPlugin::get() else {
             return Some(Status::Continue);
         };
-        if let Some(permit) = BulkheadPermit::from_context(ctx) {
-            plugin.get_engine().apply_diagnostic_headers(ctx, &permit);
+        if !ctx.get_attributes().is_empty()
+            && let Some(raw) = ctx
+                .get_mut_attributes()
+                .remove(ATTR_BULKHEAD_PERMIT_MAP_KEY)
+            && let Some(permit) = raw.downcast_ref::<BulkheadPermit>()
+        {
+            plugin.get_engine().apply_diagnostic_headers(ctx, permit);
             permit.release();
-            ctx.remove_attribute(ATTR_BULKHEAD_PERMIT);
         }
         Some(Status::Continue)
     }

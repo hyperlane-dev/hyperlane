@@ -37,6 +37,16 @@ pub(crate) const FEATURE_FLAGS_METRIC_STRIPES: usize = 32;
 /// Internal context attribute key storing a staged route gate index for async wire flush.
 pub(crate) const ATTR_FEATURE_FLAGS_GATE_PENDING: &str = "hyperlane.feature_flags.gate_pending";
 
+/// Preformatted `Context` map key matching `Context::set_attribute(ATTR_FEATURE_FLAGS, ...)`.
+pub(crate) const ATTR_FEATURE_FLAGS_MAP_KEY: &str =
+    "External(\"hyperlane.feature_flags.evaluations\")";
+
+/// Stack buffer size in bytes for single-shot `XxHash3_64` rollout/variant bucketing.
+pub(crate) const STACK_HASH_BUF_CAP: usize = 128;
+
+/// Stack buffer size in bytes for zero-allocation feature-flags summary response header formatting.
+pub(crate) const STACK_HEADER_BUF_CAP: usize = 512;
+
 /// Canonical `FlagReason` label for global kill-switch overrides.
 pub(crate) const REASON_KILL_SWITCH: &str = "kill_switch";
 

@@ -1200,5 +1200,85 @@ fn test_global_plugin_hook_and_wire_responses() {
         let _: usize = client_h2.read_to_end(&mut h2_wire).await.expect("read h2");
         assert!(String::from_utf8_lossy(&h2_wire).contains("451"));
         assert!(GeoIpPlugin::metrics().expect("metrics").get_evaluated() >= 4);
+        assert!(find_header_values(&RequestHeaders::default(), X_FORWARDED_FOR).is_none());
+        let empty_hdrs: RequestHeaders = RequestHeaders::default();
+        assert!(
+            resolve_client_ip(
+                Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)),
+                &empty_hdrs,
+                &engine.inner,
+            )
+            .is_some()
+        );
+        let mut non_empty_hdrs: RequestHeaders = RequestHeaders::default();
+        non_empty_hdrs.insert(
+            X_FORWARDED_FOR.to_owned(),
+            VecDeque::from(["203.0.113.9".to_owned()]),
+        );
+        assert_eq!(
+            resolve_client_ip(
+                Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+                    8080,
+                )),
+                &non_empty_hdrs,
+                &engine.inner,
+            ),
+            Some((IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), false))
+        );
+        let mut req_reuse: Request = Request::default();
+        set_request_header_lower_reused(&mut req_reuse, "x-geo-country", "US");
+        set_request_header_lower_reused(&mut req_reuse, "x-geo-country", "US");
+        set_request_header_lower_reused(&mut req_reuse, "x-geo-country", "DE");
+        req_reuse
+            .get_mut_headers()
+            .get_mut("x-geo-country")
+            .unwrap()
+            .push_back("extra".to_owned());
+        set_request_header_lower_reused(&mut req_reuse, "x-geo-country", "FR");
+        let mut ctx_reuse: Context = Context::default();
+        set_request_header(ctx_reuse.get_mut_request(), X_FORWARDED_FOR, "198.51.100.1");
+        let _: GeoLookup = engine.evaluate(&mut stream, &mut ctx_reuse);
+        let _: GeoLookup = engine.evaluate(&mut stream, &mut ctx_reuse);
+        let shared_geo: ArcAnySendSync = Arc::clone(
+            ctx_reuse
+                .get_attributes()
+                .get(ATTR_GEO_INFO_MAP_KEY)
+                .unwrap(),
+        );
+        let _: GeoLookup = engine.evaluate(&mut stream, &mut ctx_reuse);
+        drop(shared_geo);
+        let _: Option<ArcAnySendSync> = ctx_reuse
+            .get_mut_attributes()
+            .insert(ATTR_GEO_INFO_MAP_KEY.to_owned(), Arc::new(1u8));
+        let _: GeoLookup = engine.evaluate(&mut stream, &mut ctx_reuse);
+        let pref_only_cfg: GeoIpConfig = GeoIpConfig {
+            exempt_prefixes: vec!["/health".to_owned()],
+            ..GeoIpConfig::default()
+        };
+        let pref_only_geo: GeoIpEngine = GeoIpEngine::compile(pref_only_cfg).unwrap();
+        let dup_v6_cfg: GeoIpConfig = GeoIpConfig::default()
+            .with_cidr_record("10.0.0.0/8", GeoRecord::new(*b"US", *b"NA", 1, 0))
+            .unwrap()
+            .with_cidr_record("11.0.0.0/8", GeoRecord::new(*b"CA", *b"NA", 2, 0))
+            .unwrap()
+            .with_cidr_record("2001:db8::/32", GeoRecord::new(*b"US", *b"NA", 1, 0))
+            .unwrap()
+            .with_cidr_record("2001:db8::/32", GeoRecord::new(*b"CA", *b"NA", 2, 0))
+            .unwrap();
+        let _: GeoIpEngine = GeoIpEngine::compile(dup_v6_cfg).unwrap();
+        let mut ctx_pref: Context = Context::default();
+        ctx_pref
+            .get_mut_request()
+            .set_path("/health/live".to_owned());
+        assert_eq!(
+            pref_only_geo
+                .evaluate(&mut stream, &mut ctx_pref)
+                .get_decision(),
+            GeoDecision::Exempted
+        );
+        let mut bad_geo_cfg: GeoIpConfig = GeoIpConfig::default();
+        bad_geo_cfg.set_country_header("invalid\r\nheader".to_owned());
+        assert!(GeoIpPlugin::init(bad_geo_cfg).is_err());
     });
 }

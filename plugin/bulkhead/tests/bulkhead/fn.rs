@@ -661,4 +661,70 @@ async fn edge_cases_for_full_line_and_branch_coverage() {
     let mut wire_head: Vec<u8> = Vec::new();
     let _: usize = client_head.read_to_end(&mut wire_head).await.unwrap();
     assert!(String::from_utf8_lossy(&wire_head).contains("503"));
+    let mut stack_digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+    assert_eq!(format_usize_stack(42, &mut stack_digits), "42");
+    assert_eq!(format_usize_stack(0, &mut stack_digits), "0");
+    let mut ctx_mark: Context = Context::default();
+    mark_reject_pending(&mut ctx_mark);
+    mark_reject_pending(&mut ctx_mark);
+    assert!(take_reject_pending(&mut ctx_mark));
+    let eng_no_exempt: BulkheadEngine = BulkheadEngine::new(BulkheadConfig::new(2));
+    assert!(!eng_no_exempt.is_path_exempt("/any"));
+    let cfg_t_only: BulkheadConfig = BulkheadConfig::new(2)
+        .with_partition(BulkheadPartitionConfig::new("p1", 1).with_path_prefix("/p1"))
+        .with_tenant_header("x-tenant-id");
+    let eng_t_only: BulkheadEngine = BulkheadEngine::new(cfg_t_only);
+    assert_eq!(
+        eng_t_only.resolve_partition_name(&make_request("/any", Some("vip"))),
+        DEFAULT_PARTITION_NAME
+    );
+    let cfg_t_routes: BulkheadConfig = BulkheadConfig::new(2)
+        .with_partition(
+            BulkheadPartitionConfig::new("vip-part", 1)
+                .with_path_prefix("/vip")
+                .with_tenant_value("vip"),
+        )
+        .with_tenant_header("x-tenant-id");
+    let eng_t_routes: BulkheadEngine = BulkheadEngine::new(cfg_t_routes);
+    let mut req_no_tenant: Request = make_request("/any", None);
+    req_no_tenant
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        eng_t_routes.resolve_partition_name(&req_no_tenant),
+        DEFAULT_PARTITION_NAME
+    );
+    let mut ctx_wrong_attr: Context = Context::default();
+    ctx_wrong_attr.set_attribute("other", 1u8);
+    let (mut stream_wa, _client_wa): (Stream, TcpStream) = make_stream_pair().await;
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_wa, &mut ctx_wrong_attr),
+        Some(Status::Continue)
+    );
+    ctx_wrong_attr
+        .get_mut_attributes()
+        .insert(ATTR_BULKHEAD_PERMIT_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_wa, &mut ctx_wrong_attr),
+        Some(Status::Continue)
+    );
+    let counter: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut race_handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let c: Arc<AtomicUsize> = Arc::clone(&counter);
+        let b: Arc<Barrier> = Arc::clone(&barrier);
+        race_handles.push(thread::spawn(move || {
+            for _ in 0..2000usize {
+                let _: BarrierWaitResult = b.wait();
+                if try_cas_inc_bounded(&c, 1).is_some() {
+                    let _: usize = c.fetch_sub(1, Ordering::AcqRel);
+                }
+                let _: BarrierWaitResult = b.wait();
+            }
+        }));
+    }
+    for h in race_handles {
+        h.join().unwrap();
+    }
 }

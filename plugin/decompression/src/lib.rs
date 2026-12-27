@@ -27,16 +27,20 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
+    cell::{RefCell, RefMut},
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
     io::{self, Read},
-    str::from_utf8,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+#[cfg(test)]
+use std::str::from_utf8;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
@@ -53,7 +57,7 @@ use {
     brotli::Decompressor,
     flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder},
     hyperlane::{
-        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Context, HashSetXxHash3_64,
+        ArcAnySendSync, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Context, HashSetXxHash3_64,
         HashSetXxHash3_64Factory, HttpStatus, Method, Request, RequestHeaders, Response,
         ResponseError, ServerHook, Status, Stream, request_middleware,
     },

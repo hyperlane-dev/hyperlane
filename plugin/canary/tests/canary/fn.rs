@@ -376,4 +376,39 @@ fn test_canary_single_and_multi_header_subject_resolution() {
         resolve_canary_subject(&req_multi_none, "/p", None, "", None),
         ("/p", false)
     );
+    let long_subject: String = "s".repeat(160);
+    let _: u16 = bucket_basis_points_prefixed(b"exp:", &long_subject);
+    let mut ctx_resp_reuse: Context = Context::default();
+    let reuse_plugin: CanaryPlugin = CanaryPlugin::new(
+        CanaryConfig::default()
+            .with_sticky_header("x-uid")
+            .with_experiment(ExperimentRule::new("e1", "/", "v1").with_variant("v2", 10_000)),
+    );
+    ctx_resp_reuse
+        .get_mut_request()
+        .set_path("/home".to_owned());
+    reuse_plugin.evaluate_into_context(&mut ctx_resp_reuse);
+    reuse_plugin.apply_response_headers(&mut ctx_resp_reuse);
+    reuse_plugin.apply_response_headers(&mut ctx_resp_reuse);
+    set_response_header_reused(ctx_resp_reuse.get_mut_response(), "x-variant", "v3");
+    ctx_resp_reuse
+        .get_mut_response()
+        .get_mut_headers()
+        .get_mut("x-variant")
+        .unwrap()
+        .push_back("extra".to_owned());
+    set_response_header_reused(ctx_resp_reuse.get_mut_response(), "x-variant", "v2");
+    ctx_resp_reuse.get_mut_response().set_header("x-other", "1");
+    ctx_resp_reuse
+        .get_mut_response()
+        .get_mut_headers()
+        .remove(VARY);
+    reuse_plugin.apply_response_headers(&mut ctx_resp_reuse);
+    ctx_resp_reuse
+        .get_mut_response()
+        .get_mut_headers()
+        .get_mut(VARY)
+        .unwrap()
+        .push_back("accept-encoding".to_owned());
+    merge_vary_header(ctx_resp_reuse.get_mut_response(), "x-uid");
 }

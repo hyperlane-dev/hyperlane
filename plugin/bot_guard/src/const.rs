@@ -142,11 +142,47 @@ pub(crate) const DFA_CLASS_HEADLESS: u8 = 2;
 /// DFA output code for a malicious scanner or abusive scraper signature.
 pub(crate) const DFA_CLASS_MALICIOUS: u8 = 3;
 
+/// Preformatted `Context` attribute map key for [`ATTR_BOT_GUARD_ASSESSMENT`].
+pub(crate) const ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_bot_guard_assessment\")";
+
+/// Bitmask hint indicating `User-Agent` matched `mozilla/5.0` during single-pass DFA scanning.
+pub(crate) const UA_HINT_MOZILLA5: u8 = 1 << 0;
+
+/// Bitmask hint indicating `User-Agent` matched `chrome/` or `edg/` during single-pass DFA scanning.
+pub(crate) const UA_HINT_CHROME_EDGE: u8 = 1 << 1;
+
+/// Bitmask hint indicating `User-Agent` matched `firefox/` during single-pass DFA scanning.
+pub(crate) const UA_HINT_FIREFOX: u8 = 1 << 2;
+
+/// Bit shift packing the 3-bit [`UA_HINT_*`](crate) mask into each pre-multiplied DFA transition entry.
+pub(crate) const DFA_HINT_SHIFT: u32 = 27;
+
+/// Bitmask extracting the 3-bit [`UA_HINT_*`](crate) mask after shifting right by [`DFA_HINT_SHIFT`].
+pub(crate) const DFA_HINT_MASK: u32 = 0x07;
+
 /// Bit shift packing the 2-bit [`DFA_CLASS_*`](crate) output code into the top bits of each pre-multiplied DFA transition entry.
 pub(crate) const DFA_CLASS_SHIFT: u32 = 30;
 
 /// Bitmask extracting the pre-multiplied state row offset from a packed DFA transition entry.
-pub(crate) const DFA_STATE_OFFSET_MASK: u32 = (1u32 << DFA_CLASS_SHIFT) - 1;
+pub(crate) const DFA_STATE_OFFSET_MASK: u32 = (1u32 << DFA_HINT_SHIFT) - 1;
+
+/// SplitMix64 mixing multiplier 1 for fast IP-to-hash mixing.
+pub(crate) const IP_MIX_MUL1: u64 = 0xbf58_476d_1ce4_e5b9;
+
+/// SplitMix64 mixing multiplier 2 for fast IP-to-hash mixing.
+pub(crate) const IP_MIX_MUL2: u64 = 0x94d0_49bb_1331_11eb;
+
+/// Precomputed decimal labels for risk scores `0..=100` eliminating division loops on tag headers.
+pub(crate) const SCORE_LABELS: [&str; 101] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99", "100",
+];
 
 /// Maximum risk score cap (`100`).
 pub(crate) const MAX_RISK_SCORE: u16 = 100;
@@ -262,6 +298,7 @@ pub(crate) const ROOT_PATH: &str = "/";
 pub(crate) const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
 /// ASCII `'0'` byte offset for stack decimal score formatting.
+#[cfg(test)]
 pub(crate) const BYTE_ZERO: u8 = b'0';
 
 /// ASCII horizontal tab byte (`0x09`).

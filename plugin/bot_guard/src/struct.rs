@@ -257,6 +257,14 @@ pub(crate) struct BotGuardEngineInner {
     pub(crate) score_header: String,
     /// Configured anomalies tag header name.
     pub(crate) anomalies_header: String,
+    /// Pre-lowercased category tag header name for zero-allocation request header updates.
+    pub(crate) category_header_lower: String,
+    /// Pre-lowercased score tag header name for zero-allocation request header updates.
+    pub(crate) score_header_lower: String,
+    /// Pre-lowercased anomalies tag header name for zero-allocation request header updates.
+    pub(crate) anomalies_header_lower: String,
+    /// Fast flag indicating whether any path/prefix include or exempt filters are configured.
+    pub(crate) has_exemption_rules: bool,
     /// Linear small exact exempt path table.
     pub(crate) exempt_small: Box<[String]>,
     /// Optional `XxHash3_64` exact exempt path set when count exceeds [`EXEMPT_SET_THRESHOLD`].

@@ -64,11 +64,8 @@ pub(crate) const CODEL_SHED_HIGH_COUNT: u32 = 8;
 /// CoDel drop-count threshold at which unprotected `Critical` requests begin shedding.
 pub(crate) const CODEL_SHED_CRITICAL_COUNT: u32 = 16;
 
-/// Private context attribute key storing the active RAII [`crate::LoadShedTicket`].
+/// Private context attribute key storing the active keep-alive load-shedding slot.
 pub(crate) const ATTR_LOAD_SHED_TICKET: &str = "__hyperlane_plugin_load_shed_ticket";
-
-/// Private context attribute key marking a synchronous rejection across `try_handle_sync -> handle`.
-pub(crate) const ATTR_LOAD_SHED_REJECT: &str = "__hyperlane_plugin_load_shed_reject";
 
 /// Root path slash literal.
 pub(crate) const PATH_SLASH: &str = "/";

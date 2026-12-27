@@ -1199,5 +1199,79 @@ fn decompression_wire_responses_h1_head_h2_and_global_plugin_hook() {
             Status::Continue
         );
         assert!(installed.metrics().get_decompressed() >= 1);
+        let all_on: (bool, bool, bool, bool) = (true, true, true, true);
+        let all_off: (bool, bool, bool, bool) = (false, false, false, false);
+        assert!(parse_encoding_token("xx", all_on).is_err());
+        assert!(parse_encoding_token("bx", all_on).is_err());
+        assert!(parse_encoding_token("abcd", all_on).is_err());
+        assert!(parse_encoding_token("xxxxxx", all_on).is_err());
+        assert!(parse_encoding_token("x-gzip", all_off).is_err());
+        assert!(parse_encoding_token("xxxxxxx", all_on).is_err());
+        assert!(parse_encoding_token("xxxxxxxx", all_on).is_err());
+        assert!(decompress_deflate(&[0x78], 64).is_err());
+        assert!(decompress_deflate(&[0x78, 0x9C, 0xFF], 64).is_err());
+        let bomb_raw: Vec<u8> = encode_raw_deflate(&vec![b'A'; 512]);
+        assert_eq!(
+            decompress_deflate(&bomb_raw, 100),
+            Err(DecompressionRejectReason::ZipBomb)
+        );
+        let mut ctx_no_hdrs: Context = Context::default();
+        ctx_no_hdrs
+            .get_mut_request()
+            .set_method(Method::Post)
+            .set_path("/upload".to_owned())
+            .set_body(b"nonempty".to_vec());
+        assert_eq!(
+            installed.evaluate_request(&mut ctx_no_hdrs),
+            DecompressionDecision::Skipped
+        );
+        let mut ctx_mixed_same_len: Context = make_ctx(
+            Method::Post,
+            "/upload",
+            &[("x-custom-hdr-123", "1"), ("Content-Encoding", "gzip")],
+            encode_gzip(b"hello"),
+            HttpVersion::Http1_1,
+        );
+        assert!(matches!(
+            installed.evaluate_request(&mut ctx_mixed_same_len),
+            DecompressionDecision::Decompressed
+        ));
+        let mut ctx_ka: Context = make_ctx(
+            Method::Post,
+            "/upload",
+            &[("content-encoding", "gzip")],
+            encode_gzip(b"first"),
+            HttpVersion::Http1_1,
+        );
+        let _: DecompressionDecision = installed.evaluate_request(&mut ctx_ka);
+        ctx_ka.get_mut_request().set_body(encode_gzip(b"second"));
+        ctx_ka.get_mut_request().get_mut_headers().insert(
+            CONTENT_ENCODING.to_owned(),
+            VecDeque::from(["gzip".to_owned()]),
+        );
+        let _: DecompressionDecision = installed.evaluate_request(&mut ctx_ka);
+        let shared_dec: ArcAnySendSync = Arc::clone(
+            ctx_ka
+                .get_attributes()
+                .get(ATTR_DECOMPRESSION_DECISION_MAP_KEY)
+                .unwrap(),
+        );
+        ctx_ka.get_mut_request().set_body(encode_gzip(b"third"));
+        ctx_ka.get_mut_request().get_mut_headers().insert(
+            CONTENT_ENCODING.to_owned(),
+            VecDeque::from(["gzip".to_owned()]),
+        );
+        let _: DecompressionDecision = installed.evaluate_request(&mut ctx_ka);
+        drop(shared_dec);
+        let _: Option<ArcAnySendSync> = ctx_ka.get_mut_attributes().insert(
+            ATTR_DECOMPRESSION_DECISION_MAP_KEY.to_owned(),
+            Arc::new(1u8),
+        );
+        ctx_ka.get_mut_request().set_body(encode_gzip(b"fourth"));
+        ctx_ka.get_mut_request().get_mut_headers().insert(
+            CONTENT_ENCODING.to_owned(),
+            VecDeque::from(["gzip".to_owned()]),
+        );
+        let _: DecompressionDecision = installed.evaluate_request(&mut ctx_ka);
     });
 }

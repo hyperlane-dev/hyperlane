@@ -496,4 +496,174 @@ async fn edge_cases_full_line_and_branch_coverage() {
     let mut wire_h2: Vec<u8> = Vec::new();
     let _: io::Result<usize> = client_h2.read_to_end(&mut wire_h2).await;
     assert!(!wire_h2.is_empty());
+    let long_subj: String = "u".repeat(160);
+    let _: u16 = compute_rollout_bucket_prefixed(b"rollout:flag:", &long_subj);
+    let _: u32 = compute_variant_point_prefixed(b"variant:flag:", &long_subj, 10_000);
+    let req_single_diff_len: Request = req_with(Method::Get, "/", &[("x-a", "1")], &[]);
+    assert!(get_request_header_back_ref(&req_single_diff_len, "x-user-id").is_none());
+    let req_single_same_len: Request = req_with(Method::Get, "/", &[("x-user-xx", "1")], &[]);
+    assert!(get_request_header_back_ref(&req_single_same_len, "x-user-id").is_none());
+    let req_multi_same_len_miss: Request = req_with(
+        Method::Get,
+        "/",
+        &[("x-user-xx", "1"), ("x-user-yy", "2")],
+        &[],
+    );
+    assert!(get_request_header_back_ref(&req_multi_same_len_miss, "x-user-id").is_none());
+    let req_multi_same_len: Request = req_with(
+        Method::Get,
+        "/",
+        &[("x-user-xx", "1"), ("X-User-Id", "bob")],
+        &[],
+    );
+    assert_eq!(
+        get_request_header_back_ref(&req_multi_same_len, "x-user-id"),
+        Some("bob")
+    );
+    let mut big_cfg: FeatureFlagsConfig = FeatureFlagsConfig::default()
+        .with_emit_response_header(true)
+        .with_subject_header("x-user-id");
+    for idx in 0..40usize {
+        big_cfg = big_cfg.with_flag(
+            FlagDefinition::new(format!("very_long_feature_flag_name_{idx:02}"))
+                .with_enabled(idx % 2 == 0)
+                .with_rollout_bps(10_000)
+                .with_default_variant(format!("treatment_variant_{idx:02}")),
+        );
+    }
+    let big_plugin: FeatureFlagsPlugin = FeatureFlagsPlugin::new(big_cfg);
+    let mut ctx_ka: Context = Context::default();
+    *ctx_ka.get_mut_request() = req_with(Method::Get, "/items", &[("x-user-id", "u1")], &[]);
+    assert_eq!(
+        big_plugin.handle_request_sync(&mut ctx_ka),
+        Some(Status::Continue)
+    );
+    big_plugin.maybe_emit_response_header(&mut ctx_ka);
+    big_plugin.maybe_emit_response_header(&mut ctx_ka);
+    assert_eq!(
+        big_plugin.handle_request_sync(&mut ctx_ka),
+        Some(Status::Continue)
+    );
+    *ctx_ka.get_mut_request() = req_with(Method::Get, "/items", &[("x-user-id", "u2")], &[]);
+    assert_eq!(
+        big_plugin.handle_request_sync(&mut ctx_ka),
+        Some(Status::Continue)
+    );
+    let small_cfg: FeatureFlagsConfig = FeatureFlagsConfig::default()
+        .with_emit_response_header(true)
+        .with_subject_header("x-user-id")
+        .with_flag(
+            FlagDefinition::new("f1")
+                .with_enabled(true)
+                .with_rollout_bps(10_000)
+                .with_default_variant("v1"),
+        )
+        .with_flag(
+            FlagDefinition::new("f2")
+                .with_enabled(false)
+                .with_rollout_bps(0),
+        );
+    big_plugin.reload(small_cfg);
+    assert_eq!(
+        big_plugin.handle_request_sync(&mut ctx_ka),
+        Some(Status::Continue)
+    );
+    big_plugin.maybe_emit_response_header(&mut ctx_ka);
+    let updated_same_len_cfg: FeatureFlagsConfig = FeatureFlagsConfig::default()
+        .with_emit_response_header(true)
+        .with_subject_header("x-user-id")
+        .with_flag(
+            FlagDefinition::new("f1")
+                .with_enabled(true)
+                .with_rollout_bps(10_000)
+                .with_default_variant("v2"),
+        )
+        .with_flag(
+            FlagDefinition::new("f2")
+                .with_enabled(false)
+                .with_rollout_bps(0),
+        );
+    let variant_change_plugin: FeatureFlagsPlugin =
+        FeatureFlagsPlugin::new(updated_same_len_cfg.clone());
+    assert_eq!(
+        variant_change_plugin.handle_request_sync(&mut ctx_ka),
+        Some(Status::Continue)
+    );
+    let mut ctx_flip: Context = Context::default();
+    let flip_cfg: FeatureFlagsConfig = FeatureFlagsConfig::default()
+        .with_emit_response_header(true)
+        .with_subject_header("x-user-id")
+        .with_flag(
+            FlagDefinition::new("f1")
+                .with_enabled(true)
+                .with_rollout_bps(10_000)
+                .with_variants([FlagVariant::new("a", 5_000), FlagVariant::new("b", 5_000)]),
+        )
+        .with_flag(
+            FlagDefinition::new("f2")
+                .with_enabled(false)
+                .with_rollout_bps(0),
+        );
+    let flip_plugin: FeatureFlagsPlugin = FeatureFlagsPlugin::new(flip_cfg);
+    *ctx_flip.get_mut_request() = req_with(Method::Get, "/", &[("x-user-id", "arm-user-0")], &[]);
+    assert_eq!(
+        flip_plugin.handle_request_sync(&mut ctx_flip),
+        Some(Status::Continue)
+    );
+    flip_plugin.maybe_emit_response_header(&mut ctx_flip);
+    for idx in 1..20usize {
+        let u: String = format!("arm-user-{idx}");
+        *ctx_flip.get_mut_request() = req_with(Method::Get, "/", &[("x-user-id", &u)], &[]);
+        assert_eq!(
+            flip_plugin.handle_request_sync(&mut ctx_flip),
+            Some(Status::Continue)
+        );
+        flip_plugin.maybe_emit_response_header(&mut ctx_flip);
+    }
+    ctx_flip
+        .get_mut_response()
+        .get_mut_headers()
+        .get_mut(DEFAULT_FEATURE_FLAGS_HEADER)
+        .unwrap()
+        .push_back("extra".to_owned());
+    flip_plugin.maybe_emit_response_header(&mut ctx_flip);
+    let shared_ff: ArcAnySendSync = Arc::clone(
+        ctx_flip
+            .get_attributes()
+            .get(ATTR_FEATURE_FLAGS_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        flip_plugin.handle_request_sync(&mut ctx_flip),
+        Some(Status::Continue)
+    );
+    drop(shared_ff);
+    let _: Option<ArcAnySendSync> = ctx_flip
+        .get_mut_attributes()
+        .insert(ATTR_FEATURE_FLAGS_MAP_KEY.to_owned(), Arc::new(1u8));
+    flip_plugin.maybe_emit_response_header(&mut ctx_flip);
+    assert_eq!(
+        flip_plugin.handle_request_sync(&mut ctx_flip),
+        Some(Status::Continue)
+    );
+    let mut ctx_empty_stored: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_empty_stored.get_mut_attributes().insert(
+        ATTR_FEATURE_FLAGS_MAP_KEY.to_owned(),
+        Arc::new(FeatureFlagEvaluations {
+            subject: "s".to_owned(),
+            generation: 1,
+            entries: Vec::new(),
+        }),
+    );
+    flip_plugin.maybe_emit_response_header(&mut ctx_empty_stored);
+    let mut ctx_gate_slot: Context = Context::default();
+    store_gate_rejection_index(&mut ctx_gate_slot, 0);
+    store_gate_rejection_index(&mut ctx_gate_slot, 99);
+    let (mut stream_oob, _client_oob): (Stream, TcpStream) = make_connected_streams().await;
+    assert_eq!(
+        flip_plugin
+            .handle_request_async(&mut stream_oob, &mut ctx_gate_slot)
+            .await,
+        Status::Continue
+    );
 }

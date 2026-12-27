@@ -28,6 +28,12 @@ pub const DEFAULT_BULKHEAD_REJECT_BODY: &[u8] = b"Service Unavailable: bulkhead 
 /// Internal context attribute key flagging a synchronous immediate rejection staged by `try_handle_sync`.
 pub(crate) const ATTR_BULKHEAD_REJECT_PENDING: &str = "hyperlane.bulkhead.reject_pending";
 
+/// Preformatted `Context` attribute map key matching `Context::set_attribute(ATTR_BULKHEAD_PERMIT, ...)`.
+pub(crate) const ATTR_BULKHEAD_PERMIT_MAP_KEY: &str = "External(\"hyperlane.bulkhead.permit\")";
+
+/// ASCII `'0'` byte used for zero-allocation stack integer formatting.
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
 /// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
 pub(crate) const BULKHEAD_METRIC_STRIPES: usize = 32;
 

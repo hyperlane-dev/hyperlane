@@ -107,6 +107,16 @@ pub(crate) struct LoadShedMetrics {
     pub(crate) stripes: Box<[LoadShedMetricStripe; LOAD_SHED_METRIC_STRIPES]>,
 }
 
+/// Read-mostly cache-line-isolated CoDel drop status read on every incoming request.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct CoDelDropState {
+    /// Whether CoDel is actively shedding congested traffic.
+    pub(crate) dropping: AtomicBool,
+    /// CoDel drop escalation count driving `1 / sqrt(count)` control law and priority thresholds.
+    pub(crate) drop_count: AtomicU32,
+}
+
 /// Cache-line-isolated lock-free Nichols-Jacobson CoDel sojourn-time state machine.
 #[repr(align(128))]
 #[derive(Debug)]
@@ -115,12 +125,10 @@ pub(crate) struct CoDelState {
     pub(crate) first_above_us: AtomicU64,
     /// Monotonic microsecond timestamp of the next scheduled `interval / sqrt(count)` escalation.
     pub(crate) drop_next_us: AtomicU64,
-    /// Whether CoDel is actively shedding congested traffic.
-    pub(crate) dropping: AtomicBool,
-    /// CoDel drop escalation count driving `1 / sqrt(count)` control law and priority thresholds.
-    pub(crate) drop_count: AtomicU32,
     /// EWMA request sojourn latency in microseconds (`(ewma * 7 + sample) >> 3`).
     pub(crate) ewma_sojourn_us: AtomicU64,
+    /// Separate cache-line read-mostly drop state avoiding false sharing with response sojourn updates.
+    pub(crate) drop_state: CoDelDropState,
 }
 
 /// Cache-line-isolated active in-flight concurrency counter preventing false sharing with CoDel state.
@@ -161,8 +169,14 @@ pub(crate) struct LoadShedEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Prebuilt HTTP/1.1 `503 Service Unavailable` `HEAD` wire bytes (headers only).
+    pub(crate) prebuilt_reject_head_wire: Box<[u8]>,
     /// Preformatted `Retry-After` decimal string for HTTP/2 and HTTP/3 fallback responses.
     pub(crate) retry_after_header: String,
+    /// Fast flag indicating whether any exempt paths are configured.
+    pub(crate) has_exempt_paths: bool,
+    /// Fast flag indicating whether any route priority rules are configured.
+    pub(crate) has_route_rules: bool,
     /// Cache-line-isolated active in-flight request counter.
     pub(crate) in_flight: PaddedInFlight,
     /// Cache-line-isolated lock-free CoDel sojourn-time state machine.
@@ -189,6 +203,21 @@ pub(crate) struct LoadShedTicketInner {
     pub(crate) started_at_us: u64,
     /// Atomic single-release guard preventing double accounting across hooks and `Drop`.
     pub(crate) released: AtomicBool,
+}
+
+/// Keep-alive reusable panic-safe middleware slot avoiding per-request ticket allocations and removals.
+#[derive(Debug)]
+pub(crate) struct ContextLoadShedSlot {
+    /// Owning engine state for RAII release on drop.
+    pub(crate) engine: Arc<LoadShedEngineInner>,
+    /// Classified priority of the active request.
+    pub(crate) priority: LoadPriority,
+    /// Monotonic admission timestamp in microseconds since `engine.epoch`.
+    pub(crate) started_at_us: u64,
+    /// Whether an in-flight slot is currently active and must be released on completion or drop.
+    pub(crate) active: bool,
+    /// Whether `try_handle_sync` staged a rejection pending async flush in `handle`.
+    pub(crate) rejected: bool,
 }
 
 /// Panic- and cancellation-safe RAII ticket tracking an admitted request's in-flight slot and sojourn time.

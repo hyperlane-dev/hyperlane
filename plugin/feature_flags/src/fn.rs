@@ -5,9 +5,45 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Cache-line-isolated metric stripe index.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn current_feature_flags_stripe() -> usize {
     FEATURE_FLAGS_THREAD_STRIPE.with(|idx: &usize| *idx)
+}
+
+/// Computes `XxHash3_64` over `prefix || subject` using a 128-byte stack buffer for single-shot hashing.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Pre-concatenated `<flag_name>:<domain>:` prefix bytes.
+/// - `&str` - Sticky subject key.
+///
+/// # Returns
+///
+/// - `u64` - Deterministic 64-bit `XxHash3_64` digest.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn hash_prefix_and_subject(prefix: &[u8], subject: &str) -> u64 {
+    let subj: &[u8] = subject.as_bytes();
+    let total: usize = prefix.len() + subj.len();
+    if total <= STACK_HASH_BUF_CAP {
+        let mut stack: [MaybeUninit<u8>; STACK_HASH_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_HASH_BUF_CAP];
+        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total <= STACK_HASH_BUF_CAP` guarantees non-overlapping in-bounds writes.
+        unsafe {
+            copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+            copy_nonoverlapping(subj.as_ptr(), dst.add(prefix.len()), subj.len());
+            let slice_bytes: &[u8] = slice::from_raw_parts(dst, total);
+            let mut hasher: XxHash3_64 = XxHash3_64::default();
+            hasher.write(slice_bytes);
+            return hasher.finish();
+        }
+    }
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(prefix);
+    hasher.write(subj);
+    hasher.finish()
 }
 
 /// Computes a deterministic basis-point bucket in `0..10_000` for `(flag_name, subject)`.
@@ -20,7 +56,9 @@ pub(crate) fn current_feature_flags_stripe() -> usize {
 /// # Returns
 ///
 /// - `u16` - Deterministic bucket in `0..10_000`.
-#[inline(always)]
+#[cfg(test)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn compute_rollout_bucket(flag_name: &str, subject: &str) -> u16 {
     let mut hasher: XxHash3_64 = XxHash3_64::default();
     hasher.write(flag_name.as_bytes());
@@ -29,24 +67,41 @@ pub(crate) fn compute_rollout_bucket(flag_name: &str, subject: &str) -> u16 {
     (hasher.finish() % u64::from(ROLLOUT_BASIS_POINTS)) as u16
 }
 
-/// Computes an independent deterministic variant point in `0..total_weight` for `(flag_name, subject)`.
+/// Computes a deterministic basis-point bucket in `0..10_000` for pre-concatenated `rollout_prefix` and `subject`.
 ///
 /// # Arguments
 ///
-/// - `&str` - Feature flag name.
+/// - `&[u8]` - Pre-concatenated `<flag_name>:rollout:` prefix bytes.
+/// - `&str` - Sticky subject key.
+///
+/// # Returns
+///
+/// - `u16` - Deterministic bucket in `0..10_000`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn compute_rollout_bucket_prefixed(rollout_prefix: &[u8], subject: &str) -> u16 {
+    (hash_prefix_and_subject(rollout_prefix, subject) % u64::from(ROLLOUT_BASIS_POINTS)) as u16
+}
+
+/// Computes an independent deterministic variant point in `0..total_weight` for pre-concatenated `variant_prefix` and `subject`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Pre-concatenated `<flag_name>:variant:` prefix bytes.
 /// - `&str` - Sticky subject key.
 /// - `u32` - Positive sum of configured variant weights.
 ///
 /// # Returns
 ///
 /// - `u32` - Deterministic variant selector in `0..total_weight`.
-#[inline(always)]
-pub(crate) fn compute_variant_point(flag_name: &str, subject: &str, total_weight: u32) -> u32 {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(flag_name.as_bytes());
-    hasher.write(VARIANT_HASH_SEP);
-    hasher.write(subject.as_bytes());
-    (hasher.finish() % u64::from(total_weight)) as u32
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn compute_variant_point_prefixed(
+    variant_prefix: &[u8],
+    subject: &str,
+    total_weight: u32,
+) -> u32 {
+    (hash_prefix_and_subject(variant_prefix, subject) % u64::from(total_weight)) as u32
 }
 
 /// Normalizes a path prefix into canonical leading-slash, no-trailing-slash form.
@@ -105,20 +160,31 @@ pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed header value when present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn get_request_header_back_ref<'a>(
     request: &'a Request,
     lower_key: &str,
 ) -> Option<&'a str> {
     let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
-    if headers.is_empty() {
+    let len: usize = headers.len();
+    if len == 0 {
+        return None;
+    }
+    if len == 1 {
+        for (name, values) in headers {
+            if name.len() == lower_key.len() && name.eq_ignore_ascii_case(lower_key) {
+                return values.back().map(String::as_str);
+            }
+        }
         return None;
     }
     if let Some(values) = headers.get(lower_key) {
         return values.back().map(String::as_str);
     }
+    let key_len: usize = lower_key.len();
     for (name, values) in headers {
-        if name.eq_ignore_ascii_case(lower_key) {
+        if name.len() == key_len && name.eq_ignore_ascii_case(lower_key) {
             return values.back().map(String::as_str);
         }
     }
@@ -169,7 +235,7 @@ pub(crate) fn find_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -
     None
 }
 
-/// Builds a preformatted HTTP/1.1 wire rejection response for a [`RouteFlagGate`].
+/// Builds preformatted HTTP/1.1 full and `HEAD` wire rejection responses for a [`RouteFlagGate`].
 ///
 /// # Arguments
 ///
@@ -179,24 +245,23 @@ pub(crate) fn find_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -
 ///
 /// # Returns
 ///
-/// - `Arc<[u8]>` - Immutable prebuilt HTTP/1.1 wire bytes.
-pub(crate) fn build_prebuilt_gate_wire(
+/// - `(Arc<[u8]>, Arc<[u8]>)` - `(full_wire, head_wire)` immutable prebuilt HTTP/1.1 wire bytes.
+pub(crate) fn build_prebuilt_gate_wires(
     status: usize,
     content_type: &str,
     body: &[u8],
-) -> Arc<[u8]> {
+) -> (Arc<[u8]>, Arc<[u8]>) {
     let phrase: &'static str = HttpStatus::phrase_ref(status);
     let len_str: String = body.len().to_string();
-    let cap: usize = HTTP11_WIRE_PREFIX.len()
+    let head_cap: usize = HTTP11_WIRE_PREFIX.len()
         + 4
         + phrase.len()
         + WIRE_HEADER_CONTENT_TYPE.len()
         + content_type.len()
         + WIRE_HEADER_CONTENT_LENGTH.len()
         + len_str.len()
-        + WIRE_HEADER_TAIL.len()
-        + body.len();
-    let mut out: Vec<u8> = Vec::with_capacity(cap);
+        + WIRE_HEADER_TAIL.len();
+    let mut out: Vec<u8> = Vec::with_capacity(head_cap + body.len());
     out.extend_from_slice(HTTP11_WIRE_PREFIX.as_bytes());
     out.extend_from_slice(status.to_string().as_bytes());
     out.push(b' ');
@@ -206,8 +271,9 @@ pub(crate) fn build_prebuilt_gate_wire(
     out.extend_from_slice(WIRE_HEADER_CONTENT_LENGTH.as_bytes());
     out.extend_from_slice(len_str.as_bytes());
     out.extend_from_slice(WIRE_HEADER_TAIL.as_bytes());
+    let head_wire: Arc<[u8]> = Arc::from(out.as_slice());
     out.extend_from_slice(body);
-    Arc::from(out)
+    (Arc::from(out), head_wire)
 }
 
 /// Compiles one [`FlagDefinition`] into an immutable read-optimized [`CompiledFlag`].
@@ -264,8 +330,17 @@ pub(crate) fn compile_flag(def: &FlagDefinition) -> CompiledFlag {
             variant_thresholds.push((cumulative, Arc::from(arm.get_name().as_str())));
         }
     }
+    let name_bytes: &[u8] = def.get_name().as_bytes();
+    let mut rollout_prefix: Vec<u8> = Vec::with_capacity(name_bytes.len() + ROLLOUT_HASH_SEP.len());
+    rollout_prefix.extend_from_slice(name_bytes);
+    rollout_prefix.extend_from_slice(ROLLOUT_HASH_SEP);
+    let mut variant_prefix: Vec<u8> = Vec::with_capacity(name_bytes.len() + VARIANT_HASH_SEP.len());
+    variant_prefix.extend_from_slice(name_bytes);
+    variant_prefix.extend_from_slice(VARIANT_HASH_SEP);
     CompiledFlag {
         name: Arc::from(def.get_name().as_str()),
+        rollout_hash_prefix: rollout_prefix.into_boxed_slice(),
+        variant_hash_prefix: variant_prefix.into_boxed_slice(),
         enabled: def.get_enabled(),
         kill_switch: def.get_kill_switch(),
         rollout_bps: def.get_rollout_bps().min(ROLLOUT_BASIS_POINTS),
@@ -302,11 +377,12 @@ pub(crate) fn compile_snapshot(config: FeatureFlagsConfig, generation: u64) -> F
         .get_gates()
         .iter()
         .map(|gate: &RouteFlagGate| -> CompiledGate {
-            let prebuilt_wire: Arc<[u8]> = build_prebuilt_gate_wire(
-                gate.get_status(),
-                gate.get_content_type(),
-                gate.get_body(),
-            );
+            let (prebuilt_wire, prebuilt_head_wire): (Arc<[u8]>, Arc<[u8]>) =
+                build_prebuilt_gate_wires(
+                    gate.get_status(),
+                    gate.get_content_type(),
+                    gate.get_body(),
+                );
             CompiledGate {
                 path_prefix: normalize_prefix(gate.get_path_prefix()),
                 flag_index: flag_index
@@ -317,6 +393,7 @@ pub(crate) fn compile_snapshot(config: FeatureFlagsConfig, generation: u64) -> F
                 content_type: Arc::from(gate.get_content_type().as_str()),
                 body: Arc::from(gate.get_body().as_slice()),
                 prebuilt_wire,
+                prebuilt_head_wire,
             }
         })
         .collect::<Vec<CompiledGate>>()
@@ -351,6 +428,51 @@ pub(crate) fn load_snapshot(lock: &RwLock<Arc<FlagSnapshot>>) -> Arc<FlagSnapsho
     Arc::clone(&guard)
 }
 
+/// Formats evaluated flags into a stack `MaybeUninit` buffer without heap allocation when `<= 512` bytes.
+///
+/// # Arguments
+///
+/// - `&FeatureFlagEvaluations` - Evaluated flags for the current request.
+/// - `&'a mut [MaybeUninit<u8>; STACK_HEADER_BUF_CAP]` - Uninitialized 512-byte stack buffer.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Formatted slice on stack (`Some("")` when empty), or `None` when exceeding 512 bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn format_response_header_stack<'a>(
+    evaluations: &FeatureFlagEvaluations,
+    dst: &'a mut [MaybeUninit<u8>; STACK_HEADER_BUF_CAP],
+) -> Option<&'a str> {
+    let entries: &[FlagEvaluation] = evaluations.get_entries().as_slice();
+    let ptr: *mut u8 = dst.as_mut_ptr().cast::<u8>();
+    let mut pos: usize = 0;
+    for (idx, item) in entries.iter().enumerate() {
+        let name: &[u8] = item.get_name().as_bytes();
+        let variant: &[u8] = item.get_variant().as_bytes();
+        let sep_len: usize = usize::from(idx > 0);
+        let needed: usize = sep_len + name.len() + 1 + variant.len();
+        if pos + needed > STACK_HEADER_BUF_CAP {
+            return None;
+        }
+        // SAFETY: `pos + needed <= STACK_HEADER_BUF_CAP` guarantees in-bounds non-overlapping writes.
+        unsafe {
+            if sep_len == 1 {
+                *ptr.add(pos) = b',';
+                pos += 1;
+            }
+            copy_nonoverlapping(name.as_ptr(), ptr.add(pos), name.len());
+            pos += name.len();
+            *ptr.add(pos) = b'=';
+            pos += 1;
+            copy_nonoverlapping(variant.as_ptr(), ptr.add(pos), variant.len());
+            pos += variant.len();
+        }
+    }
+    // SAFETY: Every byte written into `dst[..pos]` came from valid UTF-8 `&str` slices and ASCII `,`/`=`.
+    unsafe { Some(from_utf8_unchecked(slice::from_raw_parts(ptr, pos))) }
+}
+
 /// Formats evaluated flags into a compact comma-separated `name=variant` header string.
 ///
 /// # Arguments
@@ -377,35 +499,47 @@ pub(crate) fn format_response_header(evaluations: &FeatureFlagEvaluations) -> St
     out
 }
 
-/// Stores a staged route gate rejection inside `ctx` for asynchronous wire emission.
+/// Stores a staged route gate index inside a keep-alive reusable attribute slot on `ctx`.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `CompiledGate` - Gate metadata to emit.
-#[inline]
-pub(crate) fn store_gate_rejection(ctx: &mut Context, gate: CompiledGate) {
-    let _: &mut Context = ctx.set_attribute(
-        ATTR_FEATURE_FLAGS_GATE_PENDING,
-        PendingGateRejection { gate },
+/// - `usize` - Triggered gate index into `FlagSnapshot::gates`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_gate_rejection_index(ctx: &mut Context, gate_index: usize) {
+    if let Some(existing) = ctx
+        .get_attributes()
+        .get(ATTR_FEATURE_FLAGS_GATE_PENDING)
+        .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<PendingGateRejectionSlot>())
+    {
+        existing.gate_index.store(gate_index, Ordering::Relaxed);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_FEATURE_FLAGS_GATE_PENDING.to_owned(),
+        Arc::new(PendingGateRejectionSlot {
+            gate_index: AtomicUsize::new(gate_index),
+        }),
     );
 }
 
-/// Takes and clears a staged route gate rejection from `ctx`, if present.
+/// Consumes any staged route gate index from `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
-/// - `&mut Context` - Active request context.
+/// - `&Context` - Active request context.
 ///
 /// # Returns
 ///
-/// - `Option<CompiledGate>` - Staged gate metadata, if any.
-#[inline]
-pub(crate) fn take_gate_rejection(ctx: &mut Context) -> Option<CompiledGate> {
-    let pending: Option<PendingGateRejection> =
-        ctx.try_get_attribute::<PendingGateRejection, _>(ATTR_FEATURE_FLAGS_GATE_PENDING);
-    if pending.is_some() {
-        let _: &mut Context = ctx.remove_attribute(ATTR_FEATURE_FLAGS_GATE_PENDING);
-    }
-    pending.map(|item: PendingGateRejection| item.gate)
+/// - `Option<usize>` - Staged gate index into `FlagSnapshot::gates`, if any.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_gate_rejection_index(ctx: &Context) -> Option<usize> {
+    let slot: &PendingGateRejectionSlot = ctx
+        .get_attributes()
+        .get(ATTR_FEATURE_FLAGS_GATE_PENDING)
+        .and_then(|entry: &ArcAnySendSync| entry.downcast_ref::<PendingGateRejectionSlot>())?;
+    let idx: usize = slot.gate_index.swap(usize::MAX, Ordering::Relaxed);
+    (idx != usize::MAX).then_some(idx)
 }

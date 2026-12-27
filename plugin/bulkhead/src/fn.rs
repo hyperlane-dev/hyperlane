@@ -66,8 +66,12 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<usize>` - New incremented value on success, or `None` when saturated.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn try_cas_inc_bounded(counter: &AtomicUsize, limit: usize) -> Option<usize> {
+    if counter.load(Ordering::Relaxed) >= limit {
+        return None;
+    }
     let prev: usize = counter.fetch_add(1, Ordering::AcqRel);
     if prev < limit {
         return Some(prev + 1);
@@ -76,7 +80,7 @@ pub(crate) fn try_cas_inc_bounded(counter: &AtomicUsize, limit: usize) -> Option
     None
 }
 
-/// Computes elapsed microseconds since `epoch`, saturating to `u64::MAX`.
+/// Computes elapsed microseconds since `epoch`, avoiding `u128` division.
 ///
 /// # Arguments
 ///
@@ -85,10 +89,43 @@ pub(crate) fn try_cas_inc_bounded(counter: &AtomicUsize, limit: usize) -> Option
 /// # Returns
 ///
 /// - `u64` - Elapsed microseconds.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn elapsed_micros_u64(epoch: Instant) -> u64 {
-    let micros: u128 = epoch.elapsed().as_micros();
-    u64::try_from(micros).unwrap_or(u64::MAX)
+    let elapsed: Duration = epoch.elapsed();
+    elapsed
+        .as_secs()
+        .saturating_mul(1_000_000)
+        .saturating_add(u64::from(elapsed.subsec_micros()))
+}
+
+/// Formats a `usize` into decimal ASCII inside a 20-byte stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Integer value to format.
+/// - `&mut [MaybeUninit<u8>; 20]` - Uninitialized 20-byte stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed decimal ASCII string slice backed by `dst`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn format_usize_stack(mut value: usize, dst: &mut [MaybeUninit<u8>; 20]) -> &str {
+    let mut pos: usize = 20;
+    loop {
+        pos -= 1;
+        dst[pos].write(ASCII_ZERO + (value % 10) as u8);
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: `dst[pos..20]` was initialized with ASCII digits above.
+    unsafe {
+        let ptr: *const u8 = dst.as_ptr().cast::<u8>().add(pos);
+        from_utf8_unchecked(slice::from_raw_parts(ptr, 20 - pos))
+    }
 }
 
 /// Updates EWMA latency and applies AIMD adaptive concurrency adjustment on `partition`.
@@ -157,7 +194,7 @@ pub(crate) fn backoff_on_rejection(partition: &CompiledPartition) {
     }
 }
 
-/// Prebuilds the canonical HTTP/1.1 `503 Service Unavailable` wire response with `Retry-After`.
+/// Prebuilds canonical HTTP/1.1 `503 Service Unavailable` full and `HEAD` wire responses with `Retry-After`.
 ///
 /// # Arguments
 ///
@@ -166,30 +203,47 @@ pub(crate) fn backoff_on_rejection(partition: &CompiledPartition) {
 ///
 /// # Returns
 ///
-/// - `Vec<u8>` - Pre-serialized HTTP/1.1 wire bytes.
-pub(crate) fn build_reject_wire(config: &BulkheadConfig, retry_after: &str) -> Vec<u8> {
+/// - `(Vec<u8>, Box<[u8]>)` - `(full_wire, head_wire)` pre-serialized HTTP/1.1 wire bytes.
+pub(crate) fn build_reject_wires(
+    config: &BulkheadConfig,
+    retry_after: &str,
+) -> (Vec<u8>, Box<[u8]>) {
     let mut resp: Response = Response::default();
     resp.set_status_code(HttpStatus::ServiceUnavailable.code())
         .set_header(CONTENT_TYPE, config.get_reject_content_type())
         .set_header(RETRY_AFTER, retry_after)
         .set_body(config.get_reject_body().clone());
-    resp.build()
+    let full: Vec<u8> = resp.build();
+    let head_len: usize = full.len().saturating_sub(config.get_reject_body().len());
+    let head: Box<[u8]> = full[..head_len].to_vec().into_boxed_slice();
+    (full, head)
 }
 
-/// Stashes a synchronous immediate rejection marker in `ctx` for async wire flushing.
+/// Stashes a synchronous immediate rejection marker in a keep-alive reusable slot on `ctx`.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn mark_reject_pending(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(BULKHEAD_REJECT_MARKER.get_or_init(|| Arc::new(true)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_BULKHEAD_REJECT_PENDING.to_owned(), marker);
+    if let Some(flag) = ctx
+        .get_attributes()
+        .get(ATTR_BULKHEAD_REJECT_PENDING)
+        .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<PendingRejectFlag>())
+    {
+        flag.pending.store(true, Ordering::Relaxed);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_BULKHEAD_REJECT_PENDING.to_owned(),
+        Arc::new(PendingRejectFlag {
+            pending: AtomicBool::new(true),
+        }),
+    );
 }
 
-/// Consumes a previously stashed synchronous immediate rejection marker from `ctx`.
+/// Consumes a previously stashed synchronous immediate rejection marker from `ctx`, retaining the slot.
 ///
 /// # Arguments
 ///
@@ -198,9 +252,14 @@ pub(crate) fn mark_reject_pending(ctx: &mut Context) {
 /// # Returns
 ///
 /// - `bool` - `true` when an immediate rejection had been staged.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_pending(ctx: &mut Context) -> bool {
-    ctx.get_mut_attributes()
-        .remove(ATTR_BULKHEAD_REJECT_PENDING)
-        .is_some()
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
+    ctx.get_attributes()
+        .get(ATTR_BULKHEAD_REJECT_PENDING)
+        .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<PendingRejectFlag>())
+        .is_some_and(|flag: &PendingRejectFlag| flag.pending.swap(false, Ordering::Relaxed))
 }

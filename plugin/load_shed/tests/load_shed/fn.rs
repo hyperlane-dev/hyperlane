@@ -629,4 +629,79 @@ async fn hooks_wire_rejection_h1_h2_head_and_e2e_server() {
     assert!(reply_text.ends_with("ok"));
     control.shutdown().await;
     control.wait().await;
+    assert_eq!(LoadPriority::from_header_value("vip"), None);
+    assert_eq!(LoadPriority::from_header_value("9"), None);
+    let eng_no_ex: LoadShedEngine = LoadShedEngine::new(
+        LoadShedConfig::new(20, 100)
+            .with_inflight_thresholds(1, 3)
+            .with_emit_headers(true),
+    );
+    assert!(!eng_no_ex.is_exempt("/work"));
+    let t_hold: LoadShedTicket = eng_no_ex.try_admit(&Request::default()).unwrap();
+    let _: Result<LoadShedTicket, LoadShedDecision> = eng_no_ex.try_admit(&Request::default());
+    drop(t_hold);
+    let mut ctx_ka: Context = Context::default();
+    ctx_ka.get_mut_request().set_path("/work".to_owned());
+    assert!(eng_no_ex.try_admit_context_sync(&mut ctx_ka));
+    eng_no_ex.complete_context_sync(&mut ctx_ka);
+    eng_no_ex.complete_context_sync(&mut ctx_ka);
+    assert!(eng_no_ex.try_admit_context_sync(&mut ctx_ka));
+    assert!(eng_no_ex.try_admit_context_sync(&mut ctx_ka));
+    let other_eng: LoadShedEngine = LoadShedEngine::new(LoadShedConfig::new(20, 100));
+    assert!(other_eng.try_admit_context_sync(&mut ctx_ka));
+    let shared_slot: ArcAnySendSync =
+        Arc::clone(ctx_ka.get_attributes().get(ATTR_LOAD_SHED_TICKET).unwrap());
+    assert!(other_eng.try_admit_context_sync(&mut ctx_ka));
+    other_eng.complete_context_sync(&mut ctx_ka);
+    let shared_slot2: ArcAnySendSync =
+        Arc::clone(ctx_ka.get_attributes().get(ATTR_LOAD_SHED_TICKET).unwrap());
+    other_eng.complete_context_sync(&mut ctx_ka);
+    mark_load_shed_rejected(&mut ctx_ka, &other_eng.inner);
+    drop(shared_slot);
+    drop(shared_slot2);
+    let shared_slot_rej: ArcAnySendSync =
+        Arc::clone(ctx_ka.get_attributes().get(ATTR_LOAD_SHED_TICKET).unwrap());
+    assert!(!take_load_shed_rejected(&mut ctx_ka));
+    drop(shared_slot_rej);
+    assert!(take_load_shed_rejected(&mut ctx_ka));
+    assert!(!take_load_shed_rejected(&mut ctx_ka));
+    other_eng.complete_context_sync(&mut ctx_ka);
+    mark_load_shed_rejected(&mut ctx_ka, &other_eng.inner);
+    assert!(take_load_shed_rejected(&mut ctx_ka));
+    let mut ctx_drop_active: Context = Context::default();
+    assert!(other_eng.try_admit_context_sync(&mut ctx_drop_active));
+    drop(ctx_drop_active);
+    let mut ctx_other_attr: Context = Context::default();
+    ctx_other_attr.set_attribute("unrelated", 1u8);
+    assert!(!take_load_shed_rejected(&mut ctx_other_attr));
+    other_eng.complete_context_sync(&mut ctx_other_attr);
+    let mut ctx_wrong: Context = Context::default();
+    assert!(!take_load_shed_rejected(&mut ctx_wrong));
+    other_eng.complete_context_sync(&mut ctx_wrong);
+    ctx_wrong
+        .get_mut_attributes()
+        .insert(ATTR_LOAD_SHED_TICKET.to_owned(), Arc::new(1u8));
+    other_eng.complete_context_sync(&mut ctx_wrong);
+    assert!(!take_load_shed_rejected(&mut ctx_wrong));
+    assert!(other_eng.try_admit_context_sync(&mut ctx_wrong));
+    other_eng.complete_context_sync(&mut ctx_wrong);
+    ctx_wrong
+        .get_mut_attributes()
+        .insert(ATTR_LOAD_SHED_TICKET.to_owned(), Arc::new(1u8));
+    mark_load_shed_rejected(&mut ctx_wrong, &other_eng.inner);
+    assert!(take_load_shed_rejected(&mut ctx_wrong));
+    let (mut stream_h2_head, mut client_h2_head): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx_h2_head: Context = Context::default();
+    ctx_h2_head
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_version(HttpVersion::Http2);
+    other_eng
+        .inner
+        .send_reject(&mut stream_h2_head, &mut ctx_h2_head)
+        .await;
+    drop(stream_h2_head);
+    let mut h2_head_buf: Vec<u8> = Vec::new();
+    let _: usize = client_h2_head.read_to_end(&mut h2_head_buf).await.unwrap();
+    assert!(!h2_head_buf.is_empty());
 }
