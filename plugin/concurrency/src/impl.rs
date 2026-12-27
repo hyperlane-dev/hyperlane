@@ -1099,10 +1099,7 @@ impl ConcurrencyRequestHook {
                 Some(Status::Continue)
             }
             HookAcquireOutcome::Shed => {
-                ctx.get_mut_attributes().insert(
-                    ATTR_CONCURRENCY_SHED_MAP_KEY.to_owned(),
-                    concurrency_shed_token(),
-                );
+                stash_concurrency_shed(ctx);
                 None
             }
             HookAcquireOutcome::NeedsWaitQueue => None,

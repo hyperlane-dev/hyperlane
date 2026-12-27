@@ -95,7 +95,7 @@ impl ProxyProtocolParser {
             return Err(ProxyProtocolError::InvalidSignature);
         }
         let scan_limit: usize = input.len().min(PROXY_V1_MAX_LEN);
-        let lf_pos: usize = match input[..scan_limit].iter().position(|b: &u8| *b == b'\n') {
+        let lf_pos: usize = match find_byte_simd(&input[..scan_limit], b'\n') {
             Some(pos) => pos,
             None => {
                 if input.len() >= PROXY_V1_MAX_LEN {
@@ -155,14 +155,10 @@ impl ProxyProtocolParser {
         parts[4] = &body[start..];
         let (family, src_ip, dst_ip): (ProxyAddressFamily, IpAddr, IpAddr) = match parts[0] {
             PROXY_V1_TCP4 => {
-                let src: Ipv4Addr = from_utf8(parts[1])
-                    .ok()
-                    .and_then(|s: &str| s.parse::<Ipv4Addr>().ok())
-                    .ok_or(ProxyProtocolError::InvalidAddress)?;
-                let dst: Ipv4Addr = from_utf8(parts[2])
-                    .ok()
-                    .and_then(|s: &str| s.parse::<Ipv4Addr>().ok())
-                    .ok_or(ProxyProtocolError::InvalidAddress)?;
+                let src: Ipv4Addr =
+                    parse_ipv4_strict_bytes(parts[1]).ok_or(ProxyProtocolError::InvalidAddress)?;
+                let dst: Ipv4Addr =
+                    parse_ipv4_strict_bytes(parts[2]).ok_or(ProxyProtocolError::InvalidAddress)?;
                 (ProxyAddressFamily::Inet, IpAddr::V4(src), IpAddr::V4(dst))
             }
             PROXY_V1_TCP6 => {
@@ -1452,8 +1448,7 @@ impl ProxyProtocolPlugin {
     /// - `Option<ProxyClientInfo>` - Attached client info.
     #[inline]
     pub fn client_info_from_context(ctx: &Context) -> Option<ProxyClientInfo> {
-        ctx.get_attributes()
-            .get(ATTR_PROXY_CLIENT_INFO)
+        find_attr_ref(ctx.get_attributes(), ATTR_PROXY_CLIENT_INFO)
             .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<ProxyClientInfo>().cloned())
     }
 

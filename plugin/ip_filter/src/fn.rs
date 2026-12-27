@@ -269,7 +269,8 @@ pub(crate) fn parse_rfc7239_element_for(element: &str) -> Option<IpAddr> {
 /// # Returns
 ///
 /// - `Option<&'a VecDeque<String>>` - Borrowed header value queue if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_values<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
@@ -277,7 +278,70 @@ pub(crate) fn find_header_values<'a>(
     if headers.is_empty() {
         return None;
     }
+    if headers.len() == 1 {
+        let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
+        if key.as_str() == lower_name {
+            return Some(vals);
+        }
+        return None;
+    }
     headers.get(lower_name)
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 {
+        return attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 {
+        return attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, slot): (&String, &ArcAnySendSync)| slot);
+    }
+    attrs.get(map_key)
 }
 
 /// Peels trusted proxy hops right-to-left from `X-Forwarded-For` header values without allocating.
@@ -308,7 +372,7 @@ pub(crate) fn peel_xff_right_to_left(
                 return last_valid;
             };
             last_valid = Some(ip);
-            if trusted_proxies.contains(ip) && peeled < max_hops {
+            if trusted_proxies.contains_canonical(ip) && peeled < max_hops {
                 peeled += 1;
                 continue;
             }
@@ -346,7 +410,7 @@ pub(crate) fn peel_forwarded_right_to_left(
                 return last_valid;
             };
             last_valid = Some(ip);
-            if trusted_proxies.contains(ip) && peeled < max_hops {
+            if trusted_proxies.contains_canonical(ip) && peeled < max_hops {
                 peeled += 1;
                 continue;
             }

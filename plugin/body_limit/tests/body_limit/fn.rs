@@ -186,3 +186,69 @@ async fn test_body_limit_hook_uninitialized_and_initialized() {
     drop(client);
     drop(listener);
 }
+
+#[test]
+fn test_body_limit_wave10_fast_paths_and_slot_reuse() {
+    let mut ctx: Context = Context::default();
+    ctx.set_attribute("other", "1".to_owned());
+    stash_body_limit_reject(&mut ctx);
+    stash_body_limit_reject(&mut ctx);
+    assert!(
+        ctx.get_mut_attributes()
+            .remove(ATTR_BODY_LIMIT_REJECT_MAP_KEY)
+            .is_some()
+    );
+
+    let mut req_long: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_long.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["1000000000000000000".to_owned()]),
+    );
+    assert_eq!(
+        parse_content_length(&req_long),
+        Some(1_000_000_000_000_000_000)
+    );
+
+    let mut req_long_bad: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_long_bad.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["100000000000000000a".to_owned()]),
+    );
+    assert_eq!(parse_content_length(&req_long_bad), None);
+
+    let mut req_three: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_three
+        .get_mut_headers()
+        .insert("a".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = req_three
+        .get_mut_headers()
+        .insert("b".to_owned(), VecDeque::from(["2".to_owned()]));
+    let _: Option<VecDeque<String>> = req_three
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), VecDeque::from(["42".to_owned()]));
+    assert_eq!(parse_content_length(&req_three), Some(42));
+
+    let mime_only: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_mime_limit("text/plain", 64)
+            .with_mime_limit("application/json", 128),
+    );
+    let mut req_mime: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_mime.get_mut_headers().insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    assert_eq!(mime_only.effective_limit(&req_mime), 64);
+
+    let prefix_only: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_prefix_limit("/upload", 256)
+            .with_prefix_limit("/upload/large", 512),
+    );
+    let mut req_nomatch: Request = Request::default();
+    req_nomatch.set_path("/other".to_owned());
+    assert_eq!(
+        prefix_only.effective_limit(&req_nomatch),
+        DEFAULT_MAX_BODY_BYTES
+    );
+}

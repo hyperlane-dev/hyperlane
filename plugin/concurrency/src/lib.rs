@@ -24,6 +24,7 @@ use std::{
     array::from_fn,
     cell::{Cell, RefCell, RefMut},
     cmp::Reverse,
+    collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},

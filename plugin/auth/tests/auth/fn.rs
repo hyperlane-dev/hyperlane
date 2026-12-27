@@ -862,3 +862,37 @@ async fn test_auth_jwt_codec_authenticators_and_plugin_hook_matrix() {
     drop(client);
     drop(listener);
 }
+
+#[test]
+fn test_auth_wave10_small_and_large_map_helpers() {
+    let mut req_two: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_two
+        .get_mut_headers()
+        .insert("host".to_owned(), VecDeque::from(["a".to_owned()]));
+    let _: Option<VecDeque<String>> = req_two
+        .get_mut_headers()
+        .insert("x-api-key".to_owned(), VecDeque::from(["k1".to_owned()]));
+    assert_eq!(request_header_back(&req_two, "x-api-key"), Some("k1"));
+    assert_eq!(request_header_back(&req_two, "missing"), None);
+
+    let mut ctx: Context = Context::default();
+    assert!(AuthPlugin::principal(&ctx).is_none());
+    ctx.set_attribute("a", "1".to_owned());
+    ctx.set_attribute("b", "2".to_owned());
+    ctx.set_attribute("c", "3".to_owned());
+    let principal: AuthPrincipal = AuthPrincipal {
+        subject: "s".to_owned(),
+        roles: Vec::new(),
+        scheme: AuthScheme::ApiKey,
+        claims: None,
+    };
+    AuthPlugin::put_principal(&mut ctx, principal.clone());
+    AuthPlugin::put_principal(&mut ctx, principal);
+    assert!(AuthPlugin::principal(&ctx).is_some());
+    AuthPlugin::stash_reject(&mut ctx, AuthRejectKind::Unauthorized);
+    AuthPlugin::stash_reject(&mut ctx, AuthRejectKind::Forbidden);
+    assert_eq!(
+        AuthPlugin::take_stashed_reject(&mut ctx),
+        Some(AuthRejectKind::Forbidden)
+    );
+}

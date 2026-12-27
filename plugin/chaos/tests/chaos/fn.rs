@@ -834,7 +834,7 @@ fn chaos_plugin_global_lifecycle_and_server_hooks() {
         );
         let (mut stream4, _client4): (Stream, TcpStream) = make_connected_stream_pair().await;
         let mut ctx4: Context = make_ctx(Method::Get, "/delay-attr", &[], HttpVersion::Http1_1);
-        ctx4.set_attribute(ATTR_CHAOS_PENDING_REQ, ChaosPendingRequest::Delay(2));
+        put_pending_req(&mut ctx4, ChaosPendingRequest::Delay(2));
         let t0: Instant = Instant::now();
         let req_h4: ChaosRequestHook = ChaosRequestHook::new(&mut stream4, &mut ctx4).await;
         assert_eq!(
@@ -842,8 +842,8 @@ fn chaos_plugin_global_lifecycle_and_server_hooks() {
             Status::Continue
         );
         assert!(t0.elapsed() >= Duration::from_millis(1));
-        ctx4.set_attribute(
-            ATTR_CHAOS_PENDING_RESP,
+        put_pending_resp(
+            &mut ctx4,
             ChaosPendingResponse::Corrupt(ChaosCorruptKind::XorMask(0x11)),
         );
         ctx4.get_mut_response().set_body(vec![0x11, 0x22]);
@@ -864,4 +864,126 @@ fn chaos_plugin_global_lifecycle_and_server_hooks() {
         assert!(ChaosPlugin::is_enabled());
         assert!(ChaosPlugin::metrics().unwrap().get_injected_abort() >= 2);
     });
+}
+
+#[test]
+fn test_chaos_wave10_simd_xor_slot_reuse_and_headers() {
+    for sz in [0usize, 10usize, 20usize, 128usize, 147usize] {
+        let mut body: Vec<u8> = vec![0x5Au8; sz];
+        apply_body_corruption(&mut body, ChaosCorruptKind::XorMask(0xFF));
+        assert!(body.iter().all(|&b: &u8| b == 0xA5));
+    }
+
+    let mut ctx: Context = Context::default();
+    let rec1: ChaosDecisionRecord = ChaosDecisionRecord {
+        decision: ChaosDecision::Monitored,
+        fault_bps: 100,
+    };
+    let rec2: ChaosDecisionRecord = ChaosDecisionRecord {
+        decision: ChaosDecision::Monitored,
+        fault_bps: 200,
+    };
+    put_chaos_decision(&mut ctx, rec1);
+    put_chaos_decision(&mut ctx, rec2);
+    let shared_dec: ArcAnySendSync = Arc::new(rec1);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_DECISION_MAP_KEY.to_owned(),
+        Arc::clone(&shared_dec),
+    );
+    put_chaos_decision(&mut ctx, rec2);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CHAOS_DECISION_MAP_KEY.to_owned(), Arc::new(7u32));
+    put_chaos_decision(&mut ctx, rec2);
+    drop(shared_dec);
+
+    put_pending_resp(&mut ctx, ChaosPendingResponse::HeadersOnly);
+    put_pending_resp(
+        &mut ctx,
+        ChaosPendingResponse::Corrupt(ChaosCorruptKind::XorMask(1)),
+    );
+    assert_eq!(
+        take_pending_resp(&mut ctx),
+        ChaosPendingResponse::Corrupt(ChaosCorruptKind::XorMask(1))
+    );
+    assert_eq!(take_pending_resp(&mut ctx), ChaosPendingResponse::Idle);
+    let shared_resp: ArcAnySendSync = Arc::new(ChaosPendingResponse::HeadersOnly);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_PENDING_RESP_MAP_KEY.to_owned(),
+        Arc::clone(&shared_resp),
+    );
+    put_pending_resp(&mut ctx, ChaosPendingResponse::HeadersOnly);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_PENDING_RESP_MAP_KEY.to_owned(),
+        Arc::clone(&shared_resp),
+    );
+    assert_eq!(
+        take_pending_resp(&mut ctx),
+        ChaosPendingResponse::HeadersOnly
+    );
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CHAOS_PENDING_RESP_MAP_KEY.to_owned(), Arc::new(9u32));
+    put_pending_resp(&mut ctx, ChaosPendingResponse::HeadersOnly);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CHAOS_PENDING_RESP_MAP_KEY.to_owned(), Arc::new(9u32));
+    assert_eq!(take_pending_resp(&mut ctx), ChaosPendingResponse::Idle);
+    let shared_wrong: ArcAnySendSync = Arc::new(9u32);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_PENDING_RESP_MAP_KEY.to_owned(),
+        Arc::clone(&shared_wrong),
+    );
+    assert_eq!(take_pending_resp(&mut ctx), ChaosPendingResponse::Idle);
+    drop(shared_resp);
+
+    put_pending_req(&mut ctx, ChaosPendingRequest::Abort);
+    put_pending_req(&mut ctx, ChaosPendingRequest::Delay(5));
+    assert_eq!(take_pending_req(&mut ctx), ChaosPendingRequest::Delay(5));
+    assert_eq!(take_pending_req(&mut ctx), ChaosPendingRequest::Idle);
+    let shared_req: ArcAnySendSync = Arc::new(ChaosPendingRequest::Abort);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_PENDING_REQ_MAP_KEY.to_owned(),
+        Arc::clone(&shared_req),
+    );
+    put_pending_req(&mut ctx, ChaosPendingRequest::Abort);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_PENDING_REQ_MAP_KEY.to_owned(),
+        Arc::clone(&shared_req),
+    );
+    assert_eq!(take_pending_req(&mut ctx), ChaosPendingRequest::Abort);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CHAOS_PENDING_REQ_MAP_KEY.to_owned(), Arc::new(9u32));
+    assert_eq!(take_pending_req(&mut ctx), ChaosPendingRequest::Idle);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CHAOS_PENDING_REQ_MAP_KEY.to_owned(),
+        Arc::clone(&shared_wrong),
+    );
+    assert_eq!(take_pending_req(&mut ctx), ChaosPendingRequest::Idle);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CHAOS_PENDING_REQ_MAP_KEY.to_owned(), Arc::new(9u32));
+    put_pending_req(&mut ctx, ChaosPendingRequest::Abort);
+    drop(shared_req);
+    drop(shared_wrong);
+
+    ctx.set_attribute("k1", "1".to_owned());
+    ctx.set_attribute("k2", "2".to_owned());
+    ctx.set_attribute("k3", "3".to_owned());
+    put_chaos_decision(&mut ctx, rec1);
+
+    let mut resp: Response = Response::default();
+    set_response_header_in_place(&mut resp, "x-chaos", "a");
+    set_response_header_in_place(&mut resp, "x-chaos", "a");
+    set_response_header_in_place(&mut resp, "x-chaos", "b");
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("1".to_owned());
+    dq.push_back("2".to_owned());
+    let _: Option<VecDeque<String>> = resp.get_mut_headers().insert("x-chaos".to_owned(), dq);
+    set_response_header_in_place(&mut resp, "x-chaos", "c");
+    assert_eq!(
+        resp.get_headers().get("x-chaos").unwrap().front().unwrap(),
+        "c"
+    );
 }

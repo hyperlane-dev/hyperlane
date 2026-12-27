@@ -10,12 +10,80 @@ use super::*;
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    req.get_headers()
+    let headers: &'a HashMapXxHash3_64<String, VecDeque<String>> = req.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() == 1 {
+        let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
+        if key.as_str() == lower_key {
+            return vals.back().map(String::as_str);
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 {
+        return attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 {
+        return attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, slot): (&String, &ArcAnySendSync)| slot);
+    }
+    attrs.get(map_key)
 }
 
 /// Converts eight 32-bit big-endian SHA-256 state words into a 32-byte digest.
@@ -1025,7 +1093,8 @@ pub(crate) fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
 /// # Returns
 ///
 /// - `Option<(&[u8], usize)>` - Borrowed raw ASCII slice and next offset past closing `"`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_json_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&[u8], usize)> {
     if *bytes.get(pos)? != ASCII_QUOTE {
         return None;

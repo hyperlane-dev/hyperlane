@@ -21,14 +21,14 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     cmp::Reverse,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, OnceLock},
 };
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_LENGTH, CONTENT_TYPE, Context, HttpStatus, Request, Response,
-        ResponseError, ServerHook, Status, Stream,
+        ArcAnySendSync, CONTENT_LENGTH, CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders,
+        Response, ResponseError, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

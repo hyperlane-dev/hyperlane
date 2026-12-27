@@ -27,6 +27,7 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::{
     array::from_fn,
     cell::Cell,
+    collections::HashMap,
     error::Error,
     fmt::{self, Display, Formatter},
     str::from_utf8_unchecked,
@@ -49,8 +50,8 @@ use std::arch::x86_64::{
 
 use {
     hyperlane::{
-        Context, HashSetXxHash3_64, HashSetXxHash3_64Factory, Method, Request, RequestHeaders,
-        RequestQuerys, ServerHook, Status, Stream, request_middleware,
+        ArcAnySendSync, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory, Method, Request,
+        RequestHeaders, RequestQuerys, ServerHook, Status, Stream, request_middleware,
         tokio::sync::mpsc::{self, Receiver, Sender},
     },
     lombok_macros::*,

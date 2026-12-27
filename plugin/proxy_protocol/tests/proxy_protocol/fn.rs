@@ -1137,3 +1137,61 @@ async fn test_proxy_protocol_edge_branches_full_coverage() {
     let n_u2: usize = client_u.read(&mut buf_u).await.unwrap();
     assert!(n_u2 > 0);
 }
+
+#[test]
+fn test_proxy_protocol_wave10_fast_parsers_and_simd_scan() {
+    assert_eq!(parse_ipv4_opt_port_bytes(b"1.2.3"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"a.2.3.4"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"01.2.3.4"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"1234.2.3.4"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"256.2.3.4"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"1.2.3a4"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"1.2.3.4/80"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"10.0.0."), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"123.123"), None);
+    assert_eq!(parse_ipv4_opt_port_bytes(b"10.0.0.1."), None);
+    assert_eq!(parse_ipv4_strict_bytes(b"10.0.0.1:80"), None);
+    assert_eq!(
+        parse_ipv4_strict_bytes(b"0.0.0.0"),
+        Some(Ipv4Addr::new(0, 0, 0, 0))
+    );
+    assert_eq!(
+        parse_forwarded_ip_port("2001:db8::1"),
+        Some((IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()), None))
+    );
+    assert_eq!(
+        parse_forwarded_ip_port("198.51.100.1:443"),
+        Some((IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), Some(443)))
+    );
+
+    assert_eq!(find_byte_simd(b"0123456789abcdef\nrest", b'\n'), Some(16));
+    assert_eq!(find_byte_simd(b"0123456789\nabcdef", b'\n'), Some(10));
+    assert_eq!(
+        find_byte_simd(b"0123456789abcdef0123456789abcdef", b'\n'),
+        None
+    );
+
+    let mut ctx: Context = Context::default();
+    assert!(ProxyProtocolPlugin::client_info_from_context(&ctx).is_none());
+    ctx.set_attribute("k1", "1".to_owned());
+    ctx.set_attribute("k2", "2".to_owned());
+    ctx.set_attribute("k3", "3".to_owned());
+    let info: ProxyClientInfo = ProxyClientInfo {
+        client_ip: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+        client_port: None,
+        peer_ip: None,
+        scheme: None,
+        authority: None,
+        source: ProxySource::Peer,
+        verified_by_trusted_proxy: false,
+    };
+    store_client_info(&mut ctx, info.clone());
+    store_client_info(&mut ctx, info);
+    assert!(ProxyProtocolPlugin::client_info_from_context(&ctx).is_some());
+    stage_reject(&mut ctx, PendingRejectKind::Malformed);
+    stage_reject(&mut ctx, PendingRejectKind::Untrusted);
+    assert_eq!(
+        take_staged_reject(&mut ctx),
+        Some(PendingRejectKind::Untrusted)
+    );
+}

@@ -207,6 +207,25 @@ pub(crate) fn recycle_permit_inner(arc: Arc<ConcurrencyPermitInner>) {
     }
 }
 
+/// Stashes the synchronous shed marker in `ctx`, reusing any existing map slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_concurrency_shed(ctx: &mut Context) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let token: ArcAnySendSync = concurrency_shed_token();
+    if !attrs.is_empty()
+        && let Some(slot) = attrs.get_mut(ATTR_CONCURRENCY_SHED_MAP_KEY)
+    {
+        *slot = token;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_CONCURRENCY_SHED_MAP_KEY.to_owned(), token);
+}
+
 /// Inserts a concurrency permit into `ctx` reusing a pooled `(String, Arc<ConcurrencyPermit>)` slot when available.
 ///
 /// # Arguments
@@ -216,7 +235,8 @@ pub(crate) fn recycle_permit_inner(arc: Arc<ConcurrencyPermitInner>) {
 /// - `Option<Box<Mutex<Option<HeldSemaphorePermits>>>>` - Optional held semaphore permits.
 /// - `u64` - Adaptive acquisition timestamp plus one, or `0`.
 /// - `u32` - Matched prefix slot index or [`NO_PREFIX_SLOT`].
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn insert_hook_permit(
     ctx: &mut Context,
     limiter: LimiterRef,
@@ -224,14 +244,19 @@ pub(crate) fn insert_hook_permit(
     acquired_at_us_plus_one: u64,
     prefix_slot: u32,
 ) {
-    let recycled: Option<(String, Arc<ConcurrencyPermit>)> = PERMIT_ATTR_POOL
-        .try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
-            cell.try_borrow_mut()
-                .ok()
-                .and_then(|mut v: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>>| v.pop())
-        })
-        .ok()
-        .flatten();
+    let fast_recycled: Option<(String, Arc<ConcurrencyPermit>)> = PERMIT_ATTR_FAST.with(Cell::take);
+    let recycled: Option<(String, Arc<ConcurrencyPermit>)> = if fast_recycled.is_some() {
+        fast_recycled
+    } else {
+        PERMIT_ATTR_POOL
+            .try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut v: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>>| v.pop())
+            })
+            .ok()
+            .flatten()
+    };
     if let Some((key_str, mut permit_arc)) = recycled
         && let Some(permit_mut) = Arc::get_mut(&mut permit_arc)
         && let Some(ref mut inner_arc) = permit_mut.inner
@@ -259,15 +284,27 @@ pub(crate) fn insert_hook_permit(
 /// # Arguments
 ///
 /// - `&mut Context` - Completed request/response context.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn release_and_recycle_hook_permit(ctx: &mut Context) {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return;
     }
-    let Some((key_str, raw_arc)) = ctx
-        .get_mut_attributes()
-        .remove_entry(ATTR_CONCURRENCY_PERMIT_MAP_KEY)
-    else {
+    let removed: Option<(String, ArcAnySendSync)> = if attrs.len() == 1 {
+        let matches_sole: bool = attrs
+            .keys()
+            .next()
+            .is_some_and(|k: &String| k.as_str() == ATTR_CONCURRENCY_PERMIT_MAP_KEY);
+        if matches_sole {
+            attrs.drain().next()
+        } else {
+            None
+        }
+    } else {
+        attrs.remove_entry(ATTR_CONCURRENCY_PERMIT_MAP_KEY)
+    };
+    let Some((key_str, raw_arc)) = removed else {
         return;
     };
     let Ok(mut permit_arc) = raw_arc.downcast::<ConcurrencyPermit>() else {
@@ -282,14 +319,21 @@ pub(crate) fn release_and_recycle_hook_permit(ctx: &mut Context) {
         inner_mut.sem_permits = None;
         inner_mut.acquired_at_us_plus_one = 0;
         inner_mut.prefix_slot = NO_PREFIX_SLOT;
-        let _: Result<(), AccessError> =
-            PERMIT_ATTR_POOL.try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
-                if let Ok(mut pool) = cell.try_borrow_mut()
-                    && pool.len() < ATTR_ENTRY_POOL_CAP
-                {
-                    pool.push((key_str, permit_arc));
-                }
-            });
+        if let Some(spilled) =
+            PERMIT_ATTR_FAST.with(|slot: &Cell<Option<(String, Arc<ConcurrencyPermit>)>>| {
+                slot.replace(Some((key_str, permit_arc)))
+            })
+        {
+            let _: Result<(), AccessError> = PERMIT_ATTR_POOL.try_with(
+                |cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+                    if let Ok(mut pool) = cell.try_borrow_mut()
+                        && pool.len() < ATTR_ENTRY_POOL_CAP
+                    {
+                        pool.push(spilled);
+                    }
+                },
+            );
+        }
     }
 }
 

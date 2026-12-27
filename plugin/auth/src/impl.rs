@@ -1807,7 +1807,8 @@ impl AuthPlugin {
     ///
     /// - `Option<AuthPrincipal>` - Verified caller principal, if authenticated.
     pub fn principal(ctx: &Context) -> Option<AuthPrincipal> {
-        ctx.try_get_attribute(ATTR_AUTH_PRINCIPAL)
+        find_attr_ref(ctx.get_attributes(), ATTR_AUTH_PRINCIPAL_MAP_KEY)
+            .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<AuthPrincipal>().cloned())
     }
 
     /// Stores [`AuthPrincipal`] in `ctx`, reusing any unique existing `Arc` slot in place.
@@ -1818,10 +1819,8 @@ impl AuthPlugin {
     /// - `AuthPrincipal` - Verified principal.
     #[inline(always)]
     pub(crate) fn put_principal(ctx: &mut Context, principal: AuthPrincipal) {
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_AUTH_PRINCIPAL_MAP_KEY)
-        {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_AUTH_PRINCIPAL_MAP_KEY) {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<AuthPrincipal>()
             {
@@ -1831,8 +1830,7 @@ impl AuthPlugin {
             *slot = Arc::new(principal);
             return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTR_AUTH_PRINCIPAL_MAP_KEY.to_owned(), Arc::new(principal));
+        attrs.insert(ATTR_AUTH_PRINCIPAL_MAP_KEY.to_owned(), Arc::new(principal));
     }
 
     /// Checks whether `principal` satisfies the configured RBAC role requirements.
@@ -1874,8 +1872,13 @@ impl AuthPlugin {
     /// - `AuthRejectKind` - Rejection category (`401` or `403`).
     #[inline(always)]
     pub(crate) fn stash_reject(ctx: &mut Context, kind: AuthRejectKind) {
-        ctx.get_mut_attributes()
-            .insert(ATTR_AUTH_REJECT_MAP_KEY.to_owned(), auth_reject_token(kind));
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        let token: ArcAnySendSync = auth_reject_token(kind);
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_AUTH_REJECT_MAP_KEY) {
+            *slot = token;
+            return;
+        }
+        attrs.insert(ATTR_AUTH_REJECT_MAP_KEY.to_owned(), token);
     }
 
     /// Consumes a previously stashed synchronous rejection category from `ctx`, if present.

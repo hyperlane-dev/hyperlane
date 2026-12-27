@@ -76,6 +76,9 @@ pub const DEFAULT_STRIP_HEADERS: &[&str] = &[
     "x-api-key",
 ];
 
+/// Preformatted internal [`Context`](hyperlane::Context) map key for zero-allocation reuse of [`ShadowDecisionRecord`](crate::ShadowDecisionRecord).
+pub(crate) const ATTR_SHADOW_DECISION_MAP_KEY: &str = "External(\"hyperlane.shadow.decision\")";
+
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 

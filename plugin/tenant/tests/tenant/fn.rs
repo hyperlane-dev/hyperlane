@@ -513,3 +513,15 @@ async fn test_tenant_hook_uninitialized_and_initialized() {
     drop(stream);
     drop(client);
 }
+
+#[test]
+fn test_tenant_wave10_simd_validation_and_prefix_mismatch() {
+    assert!(TenantPlugin::is_valid_tenant_id("0123456789abcdef"));
+    assert!(TenantPlugin::is_valid_tenant_id(
+        "tenant-enterprise-prod-us-east-1"
+    ));
+    assert!(TenantPlugin::is_valid_tenant_id("tenant-enterprise-24ch"));
+    assert!(!TenantPlugin::is_valid_tenant_id("0123456789abcde!"));
+    assert!(!TenantPlugin::is_valid_tenant_id("tenant-enterprise-24c!"));
+    assert!(!path_matches_prefix("/ax", "/ab"));
+}
