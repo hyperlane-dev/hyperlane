@@ -27,6 +27,8 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
+    borrow::Cow,
+    collections::HashMap,
     error::Error,
     fmt::{self, Display, Formatter},
     hash::Hasher,

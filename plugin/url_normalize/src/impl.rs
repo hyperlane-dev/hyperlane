@@ -842,35 +842,19 @@ impl UrlNormalizeEngine {
             );
             return (UrlNormalizeOutcome::Bypassed, None);
         }
-        let (path_scan, excluded, query_unsafe, query_changed, method_bit, is_h1, is_head): (
-            PathScanStatus,
-            bool,
-            bool,
-            bool,
-            u16,
-            bool,
-            bool,
-        ) = {
+        let (path_scan, excluded, query_unsafe, query_changed): (PathScanStatus, bool, bool, bool) = {
             let req: &Request = ctx.get_request();
             let path: &str = req.get_path();
             if inner.is_excluded(path) {
-                (
-                    PathScanStatus::Canonical,
-                    true,
-                    false,
-                    false,
-                    0,
-                    false,
-                    false,
-                )
+                (PathScanStatus::Canonical, true, false, false)
             } else {
                 let ps: PathScanStatus = scan_path_canonical_fast(path.as_bytes(), inner);
-                let (q_unsafe, q_changed): (bool, bool) =
-                    inspect_request_querys(req.get_querys(), inner);
-                let mb: u16 = method_to_bit(req.get_method());
-                let h1: bool = req.get_version().is_http1_1();
-                let head: bool = req.get_method().is_head();
-                (ps, false, q_unsafe, q_changed, mb, h1, head)
+                let (q_unsafe, q_changed): (bool, bool) = if req.get_querys().is_empty() {
+                    (false, false)
+                } else {
+                    inspect_request_querys(req.get_querys(), inner)
+                };
+                (ps, false, q_unsafe, q_changed)
             }
         };
         if excluded {
@@ -882,6 +866,18 @@ impl UrlNormalizeEngine {
             );
             return (UrlNormalizeOutcome::Bypassed, None);
         }
+        if path_scan == PathScanStatus::Canonical && !query_changed && !query_unsafe {
+            let _: u64 = stripe.already_canonical.fetch_add(1, Ordering::Relaxed);
+            set_context_attr_reuse(
+                ctx,
+                ATTR_MAP_KEY_SUMMARY,
+                Arc::clone(&inner.canonical_slot_attr),
+            );
+            return (UrlNormalizeOutcome::AlreadyCanonical, None);
+        }
+        let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
+        let is_h1: bool = ctx.get_request().get_version().is_http1_1();
+        let is_head: bool = ctx.get_request().get_method().is_head();
         if path_scan == PathScanStatus::Unsafe || query_unsafe {
             let _: u64 = stripe.rejected_unsafe.fetch_add(1, Ordering::Relaxed);
             set_context_attr_reuse(
@@ -907,15 +903,6 @@ impl UrlNormalizeEngine {
                 None
             };
             return (UrlNormalizeOutcome::RejectedUnsafe, wire);
-        }
-        if path_scan == PathScanStatus::Canonical && !query_changed {
-            let _: u64 = stripe.already_canonical.fetch_add(1, Ordering::Relaxed);
-            set_context_attr_reuse(
-                ctx,
-                ATTR_MAP_KEY_SUMMARY,
-                Arc::clone(&inner.canonical_slot_attr),
-            );
-            return (UrlNormalizeOutcome::AlreadyCanonical, None);
         }
         let normalized_path: String = if path_scan == PathScanStatus::NeedsNormalize {
             let Some(norm) = normalize_path_full(ctx.get_request().get_path(), inner) else {

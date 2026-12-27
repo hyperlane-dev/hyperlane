@@ -664,19 +664,20 @@ impl AhoCorasickDfa {
         Ok(None)
     }
 
-    /// Scans `input` using 2-byte 8-bucket Teddy SIMD (`aarch64` NEON) fused with single-pass URL-decode detection.
+    /// Scans `input` using 2-byte 8-bucket Teddy SIMD (`aarch64` NEON) fused with URL-decode detection.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Input byte slice to inspect.
-    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming URL-decode fallback.
-    /// - `bool` - Whether `+` is decoded as ASCII space.
+    /// - `bool` - Whether percent-decoding triggers fallback to streaming decoder.
+    /// - `bool` - Whether `+` decodes as ASCII space.
     ///
     /// # Returns
     ///
     /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
     #[cfg(target_arch = "aarch64")]
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn find_teddy_aarch64(
         &self,
         input: &[u8],
@@ -791,15 +792,16 @@ impl AhoCorasickDfa {
     /// # Arguments
     ///
     /// - `&[u8]` - Input byte slice to inspect.
-    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
-    /// - `bool` - Whether `+` is decoded as ASCII space.
+    /// - `bool` - Whether percent-decoding triggers fallback to streaming decoder.
+    /// - `bool` - Whether `+` decodes as ASCII space.
     ///
     /// # Returns
     ///
     /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
     #[cfg(not(target_arch = "aarch64"))]
-    #[inline]
-    fn find_teddy_scalar(
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn find_teddy_scalar(
         &self,
         input: &[u8],
         check_decode: bool,
@@ -849,15 +851,16 @@ impl AhoCorasickDfa {
     /// # Arguments
     ///
     /// - `&[u8]` - Input byte slice to inspect.
-    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
-    /// - `bool` - Whether `+` is decoded as ASCII space.
+    /// - `bool` - Whether percent-decoding triggers fallback to streaming decoder.
+    /// - `bool` - Whether `+` decodes as ASCII space.
     ///
     /// # Returns
     ///
     /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn find_teddy_ssse3(
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn find_teddy_ssse3(
         &self,
         input: &[u8],
         check_decode: bool,
@@ -938,34 +941,6 @@ impl AhoCorasickDfa {
         self.find_teddy_scalar(input, check_decode, decode_plus)
     }
 
-    /// Dispatches 2-byte Teddy scanning between `x86_64` SSSE3 and scalar paths.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Input byte slice to inspect.
-    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
-    /// - `bool` - Whether `+` is decoded as ASCII space.
-    /// - `bool` - Whether to execute the SSSE3 kernel (`true`) or scalar fallback (`false`).
-    ///
-    /// # Returns
-    ///
-    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    pub(crate) fn find_teddy_x86_or_scalar(
-        &self,
-        input: &[u8],
-        check_decode: bool,
-        decode_plus: bool,
-        use_ssse3: bool,
-    ) -> Option<&CompiledRuleMeta> {
-        if use_ssse3 {
-            unsafe { self.find_teddy_ssse3(input, check_decode, decode_plus) }
-        } else {
-            self.find_teddy_scalar(input, check_decode, decode_plus)
-        }
-    }
-
     /// Scans `input` in a single zero-allocation `O(n)` pass fusing 2-byte Teddy SIMD with streaming percent-decoding.
     ///
     /// # Arguments
@@ -991,11 +966,12 @@ impl AhoCorasickDfa {
             {
                 return self.find_teddy_aarch64(input, true, decode_plus);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
             {
-                return self.find_teddy_x86_or_scalar(input, true, decode_plus, has_x86_ssse3());
+                return self.find_teddy_ssse3(input, true, decode_plus);
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
             {
                 return self.find_teddy_scalar(input, true, decode_plus);
             }
@@ -1076,9 +1052,9 @@ impl AhoCorasickDfa {
     /// # Returns
     ///
     /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "ssse3")]
-    pub(crate) unsafe fn find_raw_ssse3(&self, input: &[u8]) -> Option<&CompiledRuleMeta> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline]
+    pub(crate) fn find_raw_ssse3(&self, input: &[u8]) -> Option<&CompiledRuleMeta> {
         let Self {
             class_map,
             stride,
@@ -1150,30 +1126,6 @@ impl AhoCorasickDfa {
         None
     }
 
-    /// Dispatches raw scanning on `x86_64` between SSSE3 `pshufb` and portable scalar kernels.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Raw byte slice to inspect.
-    /// - `bool` - Whether SSSE3 acceleration should be used.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub(crate) fn find_raw_x86_or_scalar(
-        &self,
-        input: &[u8],
-        use_ssse3: bool,
-    ) -> Option<&CompiledRuleMeta> {
-        if use_ssse3 {
-            unsafe { self.find_raw_ssse3(input) }
-        } else {
-            self.find_raw_scalar(input)
-        }
-    }
-
     /// Scans raw `input` bytes using exact 16-byte SIMD root-state skipping and zero-allocation DFA transitions.
     ///
     /// # Arguments
@@ -1194,11 +1146,12 @@ impl AhoCorasickDfa {
             {
                 return self.find_teddy_aarch64(input, false, false);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
             {
-                return self.find_teddy_x86_or_scalar(input, false, false, has_x86_ssse3());
+                return self.find_teddy_ssse3(input, false, false);
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
             {
                 return self.find_teddy_scalar(input, false, false);
             }
@@ -1292,11 +1245,12 @@ impl AhoCorasickDfa {
                 None
             }
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         {
-            self.find_raw_x86_or_scalar(input, has_x86_ssse3())
+            self.find_raw_ssse3(input)
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
         {
             self.find_raw_scalar(input)
         }

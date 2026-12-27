@@ -1098,10 +1098,17 @@ async fn tus_disabled_extensions_monitor_kill_switch_http2_and_plugin_global() {
         .get_mut_attributes()
         .insert(ATTR_TUS_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
     store_tus_decision(&mut ka_ctx, rec);
+    let mut big_hdrs: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+        empty_pending_headers();
+    big_hdrs[0] = (
+        HEADER_UPLOAD_METADATA,
+        Cow::Owned("a".repeat(TUS_WIRE_STACK_CAP + 32)),
+    );
     let big_pend: TusPendingResponse = TusPendingResponse {
         status_code: HttpStatus::Ok.code(),
         reason_phrase: None,
-        headers: vec![(HEADER_UPLOAD_METADATA, "a".repeat(TUS_WIRE_STACK_CAP + 32))],
+        headers: big_hdrs,
+        headers_len: 1,
         body: &[],
         frozen_wire: None,
     };
@@ -1268,4 +1275,17 @@ async fn tus_wave17_headers_base64_format_and_expiry_coverage() {
     );
     let (_, w201): (Status, String) = run_engine_wire(&engine, &mut create_ctx).await;
     assert!(w201.contains("201 Created"));
+    let mut small_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    let _: Option<ArcAnySendSync> = small_attrs.insert("unrelated".to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = small_attrs.insert("missinX".to_owned(), Arc::new(1u8));
+    assert!(find_attr_mut(&mut small_attrs, "missing").is_none());
+    let _: Option<ArcAnySendSync> = small_attrs.insert("target".to_owned(), Arc::new(2u8));
+    assert!(find_attr_mut(&mut small_attrs, "target").is_some());
+    let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::with_capacity(32);
+    let _: Option<ArcAnySendSync> = large_attrs.insert("target".to_owned(), Arc::new(3u8));
+    assert!(find_attr_mut(&mut large_attrs, "target").is_some());
+    assert!(find_attr_mut(&mut large_attrs, "absent").is_none());
+    assert!(match_tus_route("/f", "/files").is_none());
+    assert!(match_tus_route("/x", "/").is_none());
+    assert_eq!(match_tus_route("/", "/"), Some(None));
 }

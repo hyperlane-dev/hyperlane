@@ -1021,4 +1021,26 @@ fn test_wave14_branch_coverage() {
         .set_method(Method::Get)
         .set_path("/h_short".to_owned());
     assert_eq!(nr_plugin.validate_request(&r_bp_sm_len), Ok(false));
+    let utf8_schema: ValidationPlugin = ValidationPlugin::new(
+        ValidationConfig::default().with_route(
+            RouteSchema::exact("/utf8")
+                .with_methods(vec![Method::Post])
+                .with_json_body(
+                    JsonBodySchema::object()
+                        .with_property(JsonPropertyRule::new("note", JsonValueType::String)),
+                ),
+        ),
+    );
+    let mut r_utf8_ok: Request = Request::default();
+    r_utf8_ok
+        .set_method(Method::Post)
+        .set_path("/utf8".to_owned())
+        .set_body(r#"{"note":"line1\ncafé_0123456789abcdef_world"}"#.as_bytes().to_vec());
+    assert_eq!(utf8_schema.validate_request(&r_utf8_ok), Ok(true));
+    let mut r_utf8_bad: Request = Request::default();
+    r_utf8_bad
+        .set_method(Method::Post)
+        .set_path("/utf8".to_owned())
+        .set_body(b"{\"note\":\"line1\\n\xff\xfe\"}".to_vec());
+    assert!(utf8_schema.validate_request(&r_utf8_bad).is_err());
 }

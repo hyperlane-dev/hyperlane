@@ -250,11 +250,11 @@ fn test_redirect_status_presets_and_path_canonicalization() {
     ));
     assert!(matches!(
         evaluate_path_canonical("/", TrailingSlashMode::Strip, true, true),
-        PathEvalKind::Canonical("/")
+        PathEvalKind::Canonical
     ));
     assert!(matches!(
         evaluate_path_canonical("/", TrailingSlashMode::Append, true, true),
-        PathEvalKind::Canonical("/")
+        PathEvalKind::Canonical
     ));
     let evil_smuggle: String = [ROOT_PATH, ROOT_PATH, "evil.com/"].concat();
     assert!(matches!(
@@ -294,7 +294,7 @@ fn test_redirect_status_presets_and_path_canonicalization() {
     ));
     assert!(matches!(
         evaluate_path_canonical("/docs/", TrailingSlashMode::Append, true, true),
-        PathEvalKind::Canonical("/docs/")
+        PathEvalKind::Canonical
     ));
     assert!(matches!(
         evaluate_path_canonical("/docs", TrailingSlashMode::Append, true, true),
@@ -302,11 +302,11 @@ fn test_redirect_status_presets_and_path_canonicalization() {
     ));
     assert!(matches!(
         evaluate_path_canonical("/app.js", TrailingSlashMode::Append, true, true),
-        PathEvalKind::SkippedExtension("/app.js")
+        PathEvalKind::SkippedExtension
     ));
     assert!(matches!(
         evaluate_path_canonical("/docs", TrailingSlashMode::Disabled, true, true),
-        PathEvalKind::Canonical("/docs")
+        PathEvalKind::Canonical
     ));
 }
 
@@ -764,4 +764,165 @@ fn trailing_slash_full_branch_edge_cases() {
         Status::Continue
     );
     assert_eq!(header_only.apply_response_headers(&mut ctx_hdr), 1);
+    assert_eq!(
+        format_canonical_link(None, "/clean"),
+        "</clean>; rel=\"canonical\""
+    );
+    assert_eq!(
+        format_canonical_link(Some("https://ex.com"), "/clean"),
+        "<https://ex.com/clean>; rel=\"canonical\""
+    );
+    assert!(matches_segment_prefix("/anything", "/"));
+    let mut h_large: ResponseHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+    h_large.reserve(32);
+    let long_path: String = format!("/{}", "a".repeat(520));
+    assert!(write_canonical_link_header(
+        &mut h_large,
+        Some("https://ex.com"),
+        &long_path,
+        false
+    ));
+    assert!(write_canonical_link_header(
+        &mut h_large,
+        Some("https://ex.com"),
+        "/short",
+        false
+    ));
+    assert!(write_response_header(
+        &mut h_large,
+        HEADER_X_CANONICAL_PATH,
+        "/same",
+        false
+    ));
+    assert!(write_response_header(
+        &mut h_large,
+        HEADER_X_CANONICAL_PATH,
+        "/same",
+        false
+    ));
+    assert!(write_response_header(
+        &mut h_large,
+        HEADER_X_CANONICAL_PATH,
+        "/diff",
+        false
+    ));
+    h_large.get_mut(HEADER_X_CANONICAL_PATH).unwrap().clear();
+    assert!(write_response_header(
+        &mut h_large,
+        HEADER_X_CANONICAL_PATH,
+        "/refill",
+        false
+    ));
+    let mut h_small: ResponseHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+    let _: Option<VecDeque<String>> =
+        h_small.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        h_small.insert("xxxx".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(write_response_header(
+        &mut h_small,
+        HEADER_LINK,
+        "</x>; rel=\"canonical\"",
+        false
+    ));
+    assert!(write_response_header(
+        &mut h_small,
+        HEADER_LINK,
+        "</x>; rel=\"canonical\"",
+        false
+    ));
+    let mut ctx_attr: Context = make_ctx(Method::Get, "/a", HttpVersion::Http1_1);
+    let _: Option<ArcAnySendSync> = ctx_attr
+        .get_mut_attributes()
+        .insert("unrelated".to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_attr
+        .get_mut_attributes()
+        .insert("missinX".to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_attr
+        .get_mut_attributes()
+        .insert("kX".to_owned(), Arc::new(1u8));
+    assert!(find_attr_ref(ctx_attr.get_attributes(), "missing").is_none());
+    let shared_arc: ArcAnySendSync = Arc::new(2u8);
+    set_context_attr_reusing_slot(&mut ctx_attr, "k1", Arc::clone(&shared_arc));
+    set_context_attr_reusing_slot(&mut ctx_attr, "k1", Arc::clone(&shared_arc));
+    set_context_attr_reusing_slot(&mut ctx_attr, "k1", Arc::new(3u8));
+    ctx_attr.get_mut_attributes().reserve(32);
+    assert!(find_attr_ref(ctx_attr.get_attributes(), "k1").is_some());
+    assert!(find_attr_ref(ctx_attr.get_attributes(), "nope").is_none());
+    set_context_attr_reusing_slot(&mut ctx_attr, "k1", Arc::clone(&shared_arc));
+    set_context_attr_reusing_slot(&mut ctx_attr, "k1", Arc::clone(&shared_arc));
+    set_context_attr_reusing_slot(&mut ctx_attr, "k2", Arc::new(4u8));
+    let no_hdr_eng: TrailingSlashEngine = TrailingSlashEngine::compile(
+        TrailingSlashConfig::default().with_default_policy(
+            TrailingSlashPolicy::default()
+                .with_emit_canonical_link(false)
+                .with_emit_canonical_header(false),
+        ),
+    )
+    .unwrap();
+    let mut ctx_no_hdr: Context = make_ctx(Method::Get, "/plain", HttpVersion::Http1_1);
+    assert_eq!(
+        no_hdr_eng.inner.evaluate_internal(&mut ctx_no_hdr).unwrap(),
+        Status::Continue
+    );
+    assert_eq!(no_hdr_eng.apply_response_headers(&mut ctx_no_hdr), 0);
+    let mut ctx_long_resp: Context = make_ctx(Method::Get, &long_path, HttpVersion::Http1_1);
+    assert_eq!(
+        link_only
+            .inner
+            .evaluate_internal(&mut ctx_long_resp)
+            .unwrap(),
+        Status::Continue
+    );
+    assert_eq!(link_only.apply_response_headers(&mut ctx_long_resp), 1);
+    let root_rules_eng: TrailingSlashEngine = TrailingSlashEngine::compile(
+        TrailingSlashConfig::default()
+            .with_rule(TrailingSlashPathRule::exact(
+                "/",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::exact(
+                "/ab",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::exact(
+                "/cd",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::exact(
+                "/abcdef",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::prefix(
+                "/",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::prefix(
+                "/api",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::prefix(
+                "/app",
+                TrailingSlashPolicy::default(),
+            ))
+            .with_rule(TrailingSlashPathRule::prefix(
+                "/api/v2/long",
+                TrailingSlashPolicy::default(),
+            )),
+    )
+    .unwrap();
+    assert_eq!(root_rules_eng.inner.resolve_policy_idx("/"), (1, true));
+    assert_eq!(root_rules_eng.inner.resolve_policy_idx("/ab"), (2, true));
+    assert_eq!(root_rules_eng.inner.resolve_policy_idx("/cd"), (3, true));
+    assert_eq!(root_rules_eng.inner.resolve_policy_idx("/ax"), (5, true));
+    assert_eq!(
+        root_rules_eng.inner.resolve_policy_idx("/abcdef"),
+        (4, true)
+    );
+    assert_eq!(
+        root_rules_eng
+            .inner
+            .resolve_policy_idx("/longer-than-any-exact-rule"),
+        (5, true)
+    );
+    assert_eq!(root_rules_eng.inner.resolve_policy_idx("/zzzz"), (5, true));
 }

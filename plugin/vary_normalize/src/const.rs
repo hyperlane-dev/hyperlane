@@ -52,6 +52,13 @@ pub const ENCODING_DEFLATE: &str = "deflate";
 /// Canonical identity content-coding token (`identity`).
 pub const ENCODING_IDENTITY: &str = "identity";
 
+/// Preformatted internal attribute map key for [`VARY_NORMALIZE_ATTR`].
+pub(crate) const VARY_NORMALIZE_ATTR_MAP_KEY: &str =
+    "External(\"hyperlane_vary_normalize_context\")";
+
+/// Capacity threshold below which attribute/header maps scan linearly without SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Legacy alias for `gzip` (`x-gzip`) normalized to `gzip`.
 pub(crate) const ENCODING_X_GZIP: &str = "x-gzip";
 
@@ -171,9 +178,6 @@ pub(crate) const VARY_STACK_BYTES: usize = 512;
 /// Maximum byte length of a single lowercase language tag buffered on the stack.
 pub(crate) const LANG_STACK_CAP: usize = 64;
 
-/// Maximum byte length of a `User-Agent` snippet lowercased on the stack for device-class bucketing.
-pub(crate) const UA_STACK_CAP: usize = 256;
-
 /// Number of cache-line-aligned atomic telemetry stripes (power of two).
 pub(crate) const TELEMETRY_STRIPES: usize = 32;
 
@@ -186,37 +190,74 @@ pub(crate) const ASCII_VCHAR_MIN: u8 = 0x21;
 /// ASCII `DEL` byte (`0x7F`).
 pub(crate) const ASCII_DEL: u8 = 0x7F;
 
-/// Substrings classifying a lowercased `User-Agent` as [`DeviceClass::Bot`].
-pub(crate) const BOT_PATTERNS: &[&[u8]] = &[
-    b"bot",
-    b"crawler",
-    b"spider",
-    b"slurp",
-    b"bingpreview",
-    b"curl/",
-    b"wget/",
-    b"python-requests",
-    b"headlesschrome",
-    b"lighthouse",
-];
+/// Lowercase byte pattern for `bot` User-Agent classification.
+pub(crate) const UA_PAT_BOT: &[u8] = b"bot";
 
-/// Substrings classifying a lowercased `User-Agent` as [`DeviceClass::Tablet`].
-pub(crate) const TABLET_PATTERNS: &[&[u8]] =
-    &[b"ipad", b"tablet", b"playbook", b"silk/", b"kindle"];
+/// Lowercase byte pattern for `bingpreview` User-Agent classification.
+pub(crate) const UA_PAT_BINGPREVIEW: &[u8] = b"bingpreview";
 
-/// Substrings classifying a lowercased `User-Agent` as [`DeviceClass::Mobile`].
-pub(crate) const MOBILE_PATTERNS: &[&[u8]] = &[
-    b"mobile",
-    b"iphone",
-    b"ipod",
-    b"windows phone",
-    b"blackberry",
-    b"opera mini",
-    b"iemobile",
-];
+/// Lowercase byte pattern for `crawler` User-Agent classification.
+pub(crate) const UA_PAT_CRAWLER: &[u8] = b"crawler";
 
-/// Substring matching Android `User-Agent` tokens (classified as `Tablet` without `mobile`).
-pub(crate) const ANDROID_PATTERN: &[u8] = b"android";
+/// Lowercase byte pattern for `curl/` User-Agent classification.
+pub(crate) const UA_PAT_CURL: &[u8] = b"curl/";
+
+/// Lowercase byte pattern for `spider` User-Agent classification.
+pub(crate) const UA_PAT_SPIDER: &[u8] = b"spider";
+
+/// Lowercase byte pattern for `slurp` User-Agent classification.
+pub(crate) const UA_PAT_SLURP: &[u8] = b"slurp";
+
+/// Lowercase byte pattern for `wget/` User-Agent classification.
+pub(crate) const UA_PAT_WGET: &[u8] = b"wget/";
+
+/// Lowercase byte pattern for `python-requests` User-Agent classification.
+pub(crate) const UA_PAT_PYTHON_REQUESTS: &[u8] = b"python-requests";
+
+/// Lowercase byte pattern for `headlesschrome` User-Agent classification.
+pub(crate) const UA_PAT_HEADLESSCHROME: &[u8] = b"headlesschrome";
+
+/// Lowercase byte pattern for `lighthouse` User-Agent classification.
+pub(crate) const UA_PAT_LIGHTHOUSE: &[u8] = b"lighthouse";
+
+/// Lowercase byte pattern for `ipad` User-Agent classification.
+pub(crate) const UA_PAT_IPAD: &[u8] = b"ipad";
+
+/// Lowercase byte pattern for `tablet` User-Agent classification.
+pub(crate) const UA_PAT_TABLET: &[u8] = b"tablet";
+
+/// Lowercase byte pattern for `playbook` User-Agent classification.
+pub(crate) const UA_PAT_PLAYBOOK: &[u8] = b"playbook";
+
+/// Lowercase byte pattern for `silk/` User-Agent classification.
+pub(crate) const UA_PAT_SILK: &[u8] = b"silk/";
+
+/// Lowercase byte pattern for `kindle` User-Agent classification.
+pub(crate) const UA_PAT_KINDLE: &[u8] = b"kindle";
+
+/// Lowercase byte pattern for `mobile` User-Agent classification.
+pub(crate) const UA_PAT_MOBILE: &[u8] = b"mobile";
+
+/// Lowercase byte pattern for `iphone` User-Agent classification.
+pub(crate) const UA_PAT_IPHONE: &[u8] = b"iphone";
+
+/// Lowercase byte pattern for `ipod` User-Agent classification.
+pub(crate) const UA_PAT_IPOD: &[u8] = b"ipod";
+
+/// Lowercase byte pattern for `windows phone` User-Agent classification.
+pub(crate) const UA_PAT_WINDOWS_PHONE: &[u8] = b"windows phone";
+
+/// Lowercase byte pattern for `blackberry` User-Agent classification.
+pub(crate) const UA_PAT_BLACKBERRY: &[u8] = b"blackberry";
+
+/// Lowercase byte pattern for `opera mini` User-Agent classification.
+pub(crate) const UA_PAT_OPERA_MINI: &[u8] = b"opera mini";
+
+/// Lowercase byte pattern for `iemobile` User-Agent classification.
+pub(crate) const UA_PAT_IEMOBILE: &[u8] = b"iemobile";
+
+/// Lowercase byte pattern for `android` User-Agent classification.
+pub(crate) const UA_PAT_ANDROID: &[u8] = b"android";
 
 /// Error message prefix for invalid path rules.
 pub(crate) const ERR_INVALID_PATH_RULE: &str = "invalid vary-normalize path rule: ";

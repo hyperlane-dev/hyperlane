@@ -1087,4 +1087,101 @@ fn surrogate_control_w15_simd_prefilter_and_large_map_edges() {
     assert!(pref_eng.apply_response(&mut ctx_miss));
     let mut ctx_loop_miss: Context = make_context("/apx/item", 200);
     assert!(pref_eng.apply_response(&mut ctx_loop_miss));
+    let mut h_check: ResponseHeaders = ResponseHeaders::default();
+    assert!(!has_response_header_ci(&h_check, SURROGATE_CONTROL_HEADER));
+    assert!(!has_any_managed_surrogate_header(&h_check));
+    let _: Option<VecDeque<String>> =
+        h_check.insert("x-custom".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        h_check.insert("x-nine-ch".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        h_check.insert("x-thirteen-ch".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(!has_any_managed_surrogate_header(&h_check));
+    assert!(!has_response_header_ci(&h_check, CACHE_TAG_HEADER));
+    let _: Option<VecDeque<String>> = h_check.insert(CACHE_TAG_HEADER.to_owned(), VecDeque::new());
+    assert!(has_any_managed_surrogate_header(&h_check));
+    assert!(!has_response_header_ci(&h_check, CACHE_TAG_HEADER));
+    let _: Option<VecDeque<String>> = h_check.remove(CACHE_TAG_HEADER);
+    let _: Option<VecDeque<String>> = h_check.insert(
+        SURROGATE_KEY_HEADER.to_owned(),
+        VecDeque::from(["k".to_owned()]),
+    );
+    assert!(has_any_managed_surrogate_header(&h_check));
+    let _: Option<VecDeque<String>> = h_check.remove(SURROGATE_KEY_HEADER);
+    let _: Option<VecDeque<String>> = h_check.insert(
+        CACHE_CONTROL_HEADER.to_owned(),
+        VecDeque::from(["no-store".to_owned()]),
+    );
+    assert!(has_any_managed_surrogate_header(&h_check));
+    let _: Option<VecDeque<String>> = h_check.remove(CACHE_CONTROL_HEADER);
+    let _: Option<VecDeque<String>> = h_check.insert(
+        CDN_CACHE_CONTROL_HEADER.to_owned(),
+        VecDeque::from(["max-age=5".to_owned()]),
+    );
+    assert!(has_any_managed_surrogate_header(&h_check));
+    let full_managed_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_skip_if_present(false)
+        .with_surrogate_key("static-key")
+        .with_emit_cache_tag(true)
+        .with_cdn_cache_control("max-age=60")
+        .with_browser_cache_control("public, max-age=10")
+        .with_default_policy(SurrogatePolicy::default().with_max_age_secs(120))
+        .build()
+        .unwrap();
+    let mut ctx_slow_static: Context = make_context("/slow-static", 200);
+    ctx_slow_static
+        .get_mut_response()
+        .set_header(CACHE_CONTROL_HEADER, "old");
+    assert!(full_managed_eng.apply_response(&mut ctx_slow_static));
+    let mut ctx_slow_dyn: Context = make_context("/slow-dyn", 200);
+    ctx_slow_dyn
+        .get_mut_response()
+        .set_header(SURROGATE_CONTROL_HEADER, "max-age=1");
+    SurrogateControlPlugin::add_keys(&mut ctx_slow_dyn, &["dyn-1"]);
+    assert!(full_managed_eng.apply_response(&mut ctx_slow_dyn));
+    let no_ct_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_skip_if_present(false)
+        .with_surrogate_key("only-sk")
+        .with_emit_cache_tag(false)
+        .with_default_policy(SurrogatePolicy::default().with_max_age_secs(30))
+        .build()
+        .unwrap();
+    let mut ctx_slow_noct_static: Context = make_context("/noct-s", 200);
+    ctx_slow_noct_static
+        .get_mut_response()
+        .set_header(SURROGATE_KEY_HEADER, "old");
+    assert!(no_ct_eng.apply_response(&mut ctx_slow_noct_static));
+    let mut ctx_slow_noct_dyn: Context = make_context("/noct-d", 200);
+    ctx_slow_noct_dyn
+        .get_mut_response()
+        .set_header(SURROGATE_KEY_HEADER, "old");
+    SurrogateControlPlugin::add_keys(&mut ctx_slow_noct_dyn, &["dyn-2"]);
+    assert!(no_ct_eng.apply_response(&mut ctx_slow_noct_dyn));
+    let skip_managed_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .with_skip_if_present(true)
+        .without_browser_cache_control()
+        .with_default_policy(SurrogatePolicy::default().with_max_age_secs(30))
+        .build()
+        .unwrap();
+    let mut ctx_skip_present: Context = make_context("/skip-p", 200);
+    ctx_skip_present
+        .get_mut_response()
+        .set_header(SURROGATE_CONTROL_HEADER, "max-age=5");
+    assert!(!skip_managed_eng.apply_response(&mut ctx_skip_present));
+    let mut ctx_bad_dyn_only: Context = make_context("/bad-dyn", 200);
+    ctx_bad_dyn_only
+        .get_mut_response()
+        .set_header(CACHE_CONTROL_HEADER, "no-cache");
+    SurrogateControlPlugin::add_keys(&mut ctx_bad_dyn_only, &["bad key"]);
+    assert!(skip_managed_eng.apply_response(&mut ctx_bad_dyn_only));
+    let empty_pol_eng: SurrogateControlEngine = SurrogateControlConfig::default()
+        .without_browser_cache_control()
+        .with_default_policy(SurrogatePolicy::default())
+        .build()
+        .unwrap();
+    let mut ctx_empty_pol: Context = make_context("/empty-pol", 200);
+    ctx_empty_pol
+        .get_mut_response()
+        .set_header(CACHE_CONTROL_HEADER, "no-store");
+    assert!(!empty_pol_eng.apply_response(&mut ctx_empty_pol));
 }

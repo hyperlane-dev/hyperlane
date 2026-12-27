@@ -477,6 +477,8 @@ pub(crate) fn scan_path_canonical_fast(
 /// # Returns
 ///
 /// - `Option<String>` - Normalized canonical path, or `None` when unsafe bytes or malformed `%XX` are rejected.
+#[cold]
+#[inline(never)]
 pub(crate) fn normalize_path_full(path: &str, inner: &UrlNormalizeEngineInner) -> Option<String> {
     let bytes: &[u8] = path.as_bytes();
     if bytes.is_empty() || bytes[0] != BYTE_SLASH || has_unsafe_url_byte_simd(bytes) {
@@ -658,6 +660,8 @@ pub(crate) fn inspect_request_querys(
 ///
 /// - `&mut RequestQuerys` - Mutable request query map.
 /// - `&UrlNormalizeEngineInner` - Compiled normalization configuration.
+#[cold]
+#[inline(never)]
 pub(crate) fn normalize_request_querys_in_place(
     querys: &mut RequestQuerys,
     inner: &UrlNormalizeEngineInner,
@@ -691,6 +695,8 @@ pub(crate) fn normalize_request_querys_in_place(
 /// # Returns
 ///
 /// - `String` - Canonical `Location` target ready for HTTP headers or wire emission.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_canonical_location(
     normalized_path: &str,
     querys: &RequestQuerys,
@@ -926,6 +932,8 @@ unsafe fn push_wire_slice(base: *mut u8, pos: &mut usize, src: &[u8]) {
 /// # Returns
 ///
 /// - `Arc<[u8]>` - Complete HTTP/1.1 redirect wire response ready for one stream write.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_redirect_wire_h1(inner: &UrlNormalizeEngineInner, location: &str) -> Arc<[u8]> {
     let status_line: &[u8] = inner.redirect_status.status_line().as_bytes();
     let loc_bytes: &[u8] = location.as_bytes();
@@ -1027,12 +1035,16 @@ pub(crate) fn set_context_attr_reuse(ctx: &mut Context, map_key: &str, value: Ar
         let klen: usize = kb.len();
         for (k, slot) in attrs.iter_mut() {
             if k.len() == klen && k.as_bytes() == kb {
-                *slot = value;
+                if !Arc::ptr_eq(slot, &value) {
+                    *slot = value;
+                }
                 return;
             }
         }
     } else if let Some(slot) = attrs.get_mut(map_key) {
-        *slot = value;
+        if !Arc::ptr_eq(slot, &value) {
+            *slot = value;
+        }
         return;
     }
     let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
@@ -1095,8 +1107,10 @@ pub(crate) fn write_response_header_reuse(headers: &mut ResponseHeaders, name: &
     };
     if let Some(existing) = slot_opt {
         if let Some(first) = existing.front_mut() {
-            first.clear();
-            first.push_str(value);
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
             existing.truncate(1);
         } else {
             existing.push_back(value.to_owned());

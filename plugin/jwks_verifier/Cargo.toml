@@ -1,0 +1,25 @@
+[package]
+name = "hyperlane-plugin-jwks-verifier"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead enterprise JWT and JWKS verification middleware for Hyperlane featuring a 64-shard cache-line-aligned JWKS keyset and verified-token cache with XxHash3_64 lookup, zero-allocation NEON/SSE2/SWAR 3-part dot splitting, stack Base64URL decoding, HS256/RS256/PS256/ES256/EdDSA verification with alg=none and key-confusion guards, live kid key rotation with grace-window fallback, iss/aud/sub/exp/nbf/iat clock-skew and scope/claim enforcement, Bearer/header/cookie extraction, segment-bounded path/method bypasses with 256-bit prefilters, keep-alive Context slot reuse, WWW-Authenticate and diagnostic headers, monitor-only audit mode, frozen HTTP/1.1 401/403 full and HEAD wire frames, zero-future synchronous hooks (-171 / -78), 5 enterprise presets, and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "jwt", "jwks", "security", "middleware"]
+categories = ["authentication", "cryptography", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+twox-hash = { workspace = true }
+serde_json = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

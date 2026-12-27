@@ -254,8 +254,10 @@ pub(crate) struct TusPendingResponse {
     pub(crate) status_code: usize,
     /// Optional custom reason phrase (e.g., `"Checksum Mismatch"` for `460`).
     pub(crate) reason_phrase: Option<&'static str>,
-    /// Response headers as `(name, value)` pairs.
-    pub(crate) headers: Vec<(&'static str, String)>,
+    /// Stack-allocated response headers as `(name, value)` pairs (`0..headers_len`).
+    pub(crate) headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS],
+    /// Active count of headers stored in `headers`.
+    pub(crate) headers_len: usize,
     /// Response body bytes (empty for `204`/`HEAD`/success responses).
     pub(crate) body: &'static [u8],
     /// Optional prebuilt frozen HTTP/1.1 wire bytes for zero-alloc emission.

@@ -523,10 +523,7 @@ fn accept_language_save_data_and_device_class_full_coverage() {
     );
 
     let mut ctx_long_ua: Context = make_ctx_with_path("/");
-    let long_ua: String = format!(
-        "Mozilla/5.0 ({}) Safari/537.36",
-        "A".repeat(UA_STACK_CAP + 32)
-    );
+    let long_ua: String = format!("Mozilla/5.0 ({}) Safari/537.36", "A".repeat(256 + 32));
     set_req_hdr(&mut ctx_long_ua, USER_AGENT_HEADER, &long_ua);
     assert!(primary_engine.normalize_request(&mut ctx_long_ua));
     assert_eq!(
@@ -950,7 +947,7 @@ fn edge_branches_and_full_branch_coverage() {
     assert_eq!(extract_qvalue_millis("x=1;"), 1000);
     assert_eq!(extract_qvalue_millis("a;q=0.5"), 500);
     assert_eq!(extract_qvalue_millis("qx=1;q=0.4"), 400);
-    assert!(!contains_bytes(b"a", b"bot"));
+    assert_eq!(classify_user_agent("a"), DeviceClass::Desktop);
 
     let mut primary_lang_cfg: VaryNormalizeConfig =
         VaryNormalizeConfig::from_preset(VaryNormalizePreset::Disabled);
@@ -1088,4 +1085,234 @@ fn edge_branches_and_full_branch_coverage() {
     let spilled_val: String = get_resp_vary(&ctx_byte_spill).unwrap();
     assert!(spilled_val.contains("X-0-"));
     assert!(spilled_val.contains("X-5-"));
+
+    assert_eq!(
+        classify_user_agent("Mozilla BingPreview/1.0"),
+        DeviceClass::Bot
+    );
+    assert_eq!(classify_user_agent("BlackBerry9700"), DeviceClass::Mobile);
+    assert_eq!(classify_user_agent("MyCrawler/1.0"), DeviceClass::Bot);
+    assert_eq!(classify_user_agent("curl/8.4.0"), DeviceClass::Bot);
+    assert_eq!(classify_user_agent("SuperSpider/2.0"), DeviceClass::Bot);
+    assert_eq!(classify_user_agent("Yahoo! Slurp"), DeviceClass::Bot);
+    assert_eq!(classify_user_agent("Mozilla Silk/3.0"), DeviceClass::Tablet);
+    assert_eq!(classify_user_agent("Wget/1.21"), DeviceClass::Bot);
+    assert_eq!(
+        classify_user_agent("Mozilla Windows Phone 10"),
+        DeviceClass::Mobile
+    );
+    assert_eq!(
+        classify_user_agent("python-requests/2.31"),
+        DeviceClass::Bot
+    );
+    assert_eq!(classify_user_agent("Mozilla PlayBook"), DeviceClass::Tablet);
+    assert_eq!(classify_user_agent("HeadlessChrome/120"), DeviceClass::Bot);
+    assert_eq!(classify_user_agent("Chrome-Lighthouse"), DeviceClass::Bot);
+    assert_eq!(classify_user_agent("Mozilla iPad"), DeviceClass::Tablet);
+    assert_eq!(classify_user_agent("Mozilla iPhone"), DeviceClass::Mobile);
+    assert_eq!(classify_user_agent("Mozilla iPod"), DeviceClass::Mobile);
+    assert_eq!(
+        classify_user_agent("Mozilla IEMobile/11"),
+        DeviceClass::Mobile
+    );
+    assert_eq!(classify_user_agent("Generic Tablet"), DeviceClass::Tablet);
+    assert_eq!(classify_user_agent("Amazon Kindle"), DeviceClass::Tablet);
+    assert_eq!(classify_user_agent("Generic Mobile"), DeviceClass::Mobile);
+    assert_eq!(classify_user_agent("Opera Mini/7"), DeviceClass::Mobile);
+    assert_eq!(
+        classify_user_agent("Mozilla Android 14"),
+        DeviceClass::Tablet
+    );
+    assert_eq!(
+        classify_user_agent("bcswphlitkmoa desktop"),
+        DeviceClass::Desktop
+    );
+
+    let mut req_h_lg: RequestHeaders = RequestHeaders::default();
+    req_h_lg.reserve(32);
+    let _: Option<VecDeque<String>> =
+        req_h_lg.insert("accept".to_owned(), VecDeque::from(["*/*".to_owned()]));
+    assert!(find_request_header_ref(&req_h_lg, "accept").is_some());
+    assert!(find_request_header_ref(&req_h_lg, "missing").is_none());
+    set_request_header_in_place(&mut req_h_lg, "accept", "*/*");
+    set_request_header_in_place(&mut req_h_lg, "accept", "text/html");
+    req_h_lg.get_mut("accept").unwrap().clear();
+    set_request_header_in_place(&mut req_h_lg, "accept", "application/json");
+    set_request_header_in_place(&mut req_h_lg, "x-new", "v");
+
+    let mut ctx_va: Context = make_ctx_with_path("/");
+    let same_len_va_key: String = "x".repeat(VARY_NORMALIZE_ATTR_MAP_KEY.len());
+    let _: Option<ArcAnySendSync> = ctx_va
+        .get_mut_attributes()
+        .insert(same_len_va_key, Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = ctx_va
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1u8));
+    assert!(find_attr_ref(ctx_va.get_attributes(), VARY_NORMALIZE_ATTR_MAP_KEY).is_none());
+    assert!(find_attr_mut(ctx_va.get_mut_attributes(), VARY_NORMALIZE_ATTR_MAP_KEY).is_none());
+    let _: Option<ArcAnySendSync> = ctx_va
+        .get_mut_attributes()
+        .insert(VARY_NORMALIZE_ATTR_MAP_KEY.to_owned(), Arc::new(9u8));
+    update_vary_context_in_place(
+        &mut ctx_va,
+        Some(DeviceClass::Desktop),
+        Some("gzip"),
+        Some("en"),
+        false,
+    );
+    update_vary_context_in_place(
+        &mut ctx_va,
+        Some(DeviceClass::Desktop),
+        Some("gzip"),
+        Some("en"),
+        false,
+    );
+    update_vary_context_in_place(
+        &mut ctx_va,
+        Some(DeviceClass::Mobile),
+        Some("br"),
+        Some("fr"),
+        true,
+    );
+    update_vary_context_in_place(&mut ctx_va, None, None, None, false);
+    update_vary_context_in_place(
+        &mut ctx_va,
+        Some(DeviceClass::Bot),
+        Some("gzip"),
+        Some("de"),
+        false,
+    );
+    let held_v: ArcAnySendSync = Arc::clone(
+        ctx_va
+            .get_attributes()
+            .get(VARY_NORMALIZE_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    update_vary_context_in_place(
+        &mut ctx_va,
+        Some(DeviceClass::Tablet),
+        Some("br"),
+        None,
+        true,
+    );
+    drop(held_v);
+    ctx_va.get_mut_attributes().reserve(32);
+    assert!(find_attr_ref(ctx_va.get_attributes(), VARY_NORMALIZE_ATTR_MAP_KEY).is_some());
+    assert!(find_attr_mut(ctx_va.get_mut_attributes(), VARY_NORMALIZE_ATTR_MAP_KEY).is_some());
+
+    let mut resp_vary: Response = Response::default();
+    let _: Option<VecDeque<String>> = resp_vary.get_mut_headers().insert(
+        VARY_HEADER_NAME.to_owned(),
+        VecDeque::from(["Accept-Encoding".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = resp_vary
+        .get_mut_headers()
+        .insert("VARY".to_owned(), VecDeque::from(["User-Agent".to_owned()]));
+    replace_response_vary(&mut resp_vary, Some("Accept-Encoding"));
+    resp_vary
+        .get_mut_headers()
+        .get_mut(VARY_HEADER_NAME)
+        .unwrap()
+        .clear();
+    replace_response_vary(&mut resp_vary, Some("Accept-Language"));
+    let mut resp_vary_empty: Response = Response::default();
+    replace_response_vary(&mut resp_vary_empty, Some("Accept-Encoding"));
+    let _: Option<VecDeque<String>> = resp_vary_empty
+        .get_mut_headers()
+        .insert("etag".to_owned(), VecDeque::from(["\"1\"".to_owned()]));
+    let _: Option<VecDeque<String>> = resp_vary_empty
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    replace_response_vary(&mut resp_vary_empty, None);
+
+    let mut root_path_cfg: VaryNormalizeConfig = VaryNormalizeConfig::default();
+    let _: &mut VaryNormalizeConfig = root_path_cfg
+        .add_path_rule(VaryNormalizePathRule::exact(
+            "/",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::exact(
+            "/aa",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::exact(
+            "/bb",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::exact(
+            "/aabbcc",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::exact(
+            "/ccddee",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::prefix(
+            "/",
+            VaryNormalizePathAction::Normalize,
+        ))
+        .add_path_rule(VaryNormalizePathRule::prefix(
+            "/api",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::prefix(
+            "/api/v2/items",
+            VaryNormalizePathAction::Bypass,
+        ));
+    let root_path_eng: VaryNormalizeEngine = VaryNormalizeEngine::compile(root_path_cfg).unwrap();
+    assert_eq!(
+        root_path_eng.resolve_action_for_path("/"),
+        VaryNormalizePathAction::Bypass
+    );
+    assert_eq!(
+        root_path_eng.resolve_action_for_path("/aa"),
+        VaryNormalizePathAction::Bypass
+    );
+    assert_eq!(
+        root_path_eng.resolve_action_for_path("/ax"),
+        VaryNormalizePathAction::Normalize
+    );
+    assert_eq!(
+        root_path_eng.resolve_action_for_path("/aabbcc"),
+        VaryNormalizePathAction::Bypass
+    );
+    assert_eq!(
+        root_path_eng.resolve_action_for_path("/longer-than-any-exact-rule"),
+        VaryNormalizePathAction::Normalize
+    );
+    assert_eq!(
+        root_path_eng.resolve_action_for_path("/zzz"),
+        VaryNormalizePathAction::Normalize
+    );
+    let mut prefix_only_cfg: VaryNormalizeConfig = VaryNormalizeConfig::default();
+    let _: &mut VaryNormalizeConfig = prefix_only_cfg.add_path_rule(VaryNormalizePathRule::prefix(
+        "/api",
+        VaryNormalizePathAction::Bypass,
+    ));
+    let prefix_only_eng: VaryNormalizeEngine =
+        VaryNormalizeEngine::compile(prefix_only_cfg).unwrap();
+    assert_eq!(
+        prefix_only_eng.resolve_action_for_path("/api/x"),
+        VaryNormalizePathAction::Bypass
+    );
+    let mut non_root_pref_cfg: VaryNormalizeConfig = VaryNormalizeConfig::default();
+    let _: &mut VaryNormalizeConfig = non_root_pref_cfg
+        .add_path_rule(VaryNormalizePathRule::exact(
+            "/ab",
+            VaryNormalizePathAction::Bypass,
+        ))
+        .add_path_rule(VaryNormalizePathRule::prefix(
+            "/api",
+            VaryNormalizePathAction::Bypass,
+        ));
+    let non_root_pref_eng: VaryNormalizeEngine =
+        VaryNormalizeEngine::compile(non_root_pref_cfg).unwrap();
+    assert_eq!(
+        non_root_pref_eng.resolve_action_for_path("/"),
+        VaryNormalizePathAction::Normalize
+    );
+    assert_eq!(
+        non_root_pref_eng.resolve_action_for_path("/zz"),
+        VaryNormalizePathAction::Normalize
+    );
 }

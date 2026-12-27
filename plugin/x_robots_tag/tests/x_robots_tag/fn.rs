@@ -850,5 +850,131 @@ fn test_plugin_lifecycle_and_hooks() {
         assert_eq!(metrics.get_responses_checked(), 2);
         assert_eq!(metrics.get_headers_applied(), 2);
         assert_eq!(installed.metrics().get_headers_applied(), 2);
+
+        let mut req_mixed_host: Request = Request::default();
+        let _: Option<VecDeque<String>> = req_mixed_host.get_mut_headers().insert(
+            "Host".to_owned(),
+            VecDeque::from(["example.com".to_owned()]),
+        );
+        assert_eq!(
+            find_request_host(req_mixed_host.get_headers()),
+            Some("example.com")
+        );
+
+        let mut resp_ops: Response = Response::default();
+        stamp_frozen_robots_headers(&mut resp_ops, &[]);
+        let vals_two: [Box<str>; 2] = [Box::from("noindex"), Box::from("googlebot: nofollow")];
+        let vals_one: [Box<str>; 1] = [Box::from("noindex")];
+        let same_len_robots_hdr: String = "x".repeat(HEADER_X_ROBOTS_TAG.len());
+        let _: Option<VecDeque<String>> = resp_ops
+            .get_mut_headers()
+            .insert(same_len_robots_hdr, VecDeque::from(["1".to_owned()]));
+        let _: Option<VecDeque<String>> = resp_ops
+            .get_mut_headers()
+            .insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+        stamp_frozen_robots_headers(&mut resp_ops, &vals_one);
+        stamp_frozen_robots_headers(&mut resp_ops, &vals_one);
+        stamp_frozen_robots_headers(&mut resp_ops, &vals_two);
+        stamp_frozen_robots_headers(&mut resp_ops, &vals_one);
+        resp_ops.get_mut_headers().reserve(32);
+        stamp_frozen_robots_headers(&mut resp_ops, &vals_two);
+        write_response_header_reuse(resp_ops.get_mut_headers(), HEADER_X_ROBOTS_RULE, "r1");
+        write_response_header_reuse(resp_ops.get_mut_headers(), HEADER_X_ROBOTS_RULE, "r1");
+        write_response_header_reuse(resp_ops.get_mut_headers(), HEADER_X_ROBOTS_RULE, "r2");
+        resp_ops
+            .get_mut_headers()
+            .get_mut(HEADER_X_ROBOTS_RULE)
+            .unwrap()
+            .clear();
+        write_response_header_reuse(resp_ops.get_mut_headers(), HEADER_X_ROBOTS_RULE, "r3");
+        let mut h_small_wr: ResponseHeaders = ResponseHeaders::default();
+        let same_len_rule_hdr: String = "x".repeat(HEADER_X_ROBOTS_RULE.len());
+        let _: Option<VecDeque<String>> =
+            h_small_wr.insert(same_len_rule_hdr, VecDeque::from(["1".to_owned()]));
+        let _: Option<VecDeque<String>> =
+            h_small_wr.insert("x-a".to_owned(), VecDeque::from(["1".to_owned()]));
+        write_response_header_reuse(&mut h_small_wr, HEADER_X_ROBOTS_RULE, "r1");
+        write_response_header_reuse(&mut h_small_wr, HEADER_X_ROBOTS_RULE, "r1");
+
+        let diag_eng: XRobotsTagEngine = XRobotsTagEngine::compile(
+            XRobotsTagConfig::default()
+                .with_emit_diagnostic_header(true)
+                .with_policy(XRobotsTagPolicy::new(vec![XRobotsDirective::NoIndex]))
+                .with_status_filter(XRobotsStatusFilter::SuccessOnly)
+                .with_overwrite_existing(false),
+        )
+        .unwrap();
+        let nodiag_eng: XRobotsTagEngine = XRobotsTagEngine::compile(
+            XRobotsTagConfig::default()
+                .with_emit_diagnostic_header(false)
+                .with_policy(XRobotsTagPolicy::new(vec![XRobotsDirective::NoIndex]))
+                .with_status_filter(XRobotsStatusFilter::SuccessOnly)
+                .with_overwrite_existing(false),
+        )
+        .unwrap();
+
+        let mut ctx_sum: Context = make_ctx("/sum", None, 200);
+        let same_len_attr_key: String = "x".repeat(ATTR_X_ROBOTS_SUMMARY_MAP_KEY.len());
+        let _: Option<ArcAnySendSync> = ctx_sum
+            .get_mut_attributes()
+            .insert(same_len_attr_key, Arc::new(1u8));
+        let _: Option<ArcAnySendSync> = ctx_sum
+            .get_mut_attributes()
+            .insert("unrelated".to_owned(), Arc::new(1u8));
+        assert!(load_summary(&ctx_sum).is_none());
+        let _: XRobotsTagSummary = diag_eng.process_response_sync(&mut ctx_sum);
+        let held_arc: ArcAnySendSync = Arc::clone(
+            ctx_sum
+                .get_attributes()
+                .get(ATTR_X_ROBOTS_SUMMARY_MAP_KEY)
+                .unwrap(),
+        );
+        let _: XRobotsTagSummary = diag_eng.process_response_sync(&mut ctx_sum);
+        drop(held_arc);
+        let _: Option<ArcAnySendSync> = ctx_sum
+            .get_mut_attributes()
+            .insert(ATTR_X_ROBOTS_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+        let _: XRobotsTagSummary = diag_eng.process_response_sync(&mut ctx_sum);
+        ctx_sum.get_mut_attributes().reserve(32);
+        let _: XRobotsTagSummary = diag_eng.process_response_sync(&mut ctx_sum);
+
+        let mut ctx_sf: Context = make_ctx("/sf", None, 500);
+        assert_eq!(
+            diag_eng.process_response_sync(&mut ctx_sf).get_outcome(),
+            XRobotsOutcome::StatusFiltered
+        );
+        assert_eq!(
+            ctx_sf.get_response().get_header(HEADER_X_ROBOTS_RULE)[0],
+            RULE_LABEL_STATUS_FILTERED
+        );
+        let mut ctx_sf_nd: Context = make_ctx("/sf", None, 500);
+        assert_eq!(
+            nodiag_eng
+                .process_response_sync(&mut ctx_sf_nd)
+                .get_outcome(),
+            XRobotsOutcome::StatusFiltered
+        );
+        let mut ctx_pres: Context = make_ctx("/pres", None, 200);
+        ctx_pres
+            .get_mut_response()
+            .set_header(HEADER_X_ROBOTS_TAG, "all");
+        assert_eq!(
+            diag_eng.process_response_sync(&mut ctx_pres).get_outcome(),
+            XRobotsOutcome::PreservedExisting
+        );
+        assert_eq!(
+            ctx_pres.get_response().get_header(HEADER_X_ROBOTS_RULE)[0],
+            RULE_LABEL_PRESERVED
+        );
+        let mut ctx_pres_nd: Context = make_ctx("/pres", None, 200);
+        ctx_pres_nd
+            .get_mut_response()
+            .set_header(HEADER_X_ROBOTS_TAG, "all");
+        assert_eq!(
+            nodiag_eng
+                .process_response_sync(&mut ctx_pres_nd)
+                .get_outcome(),
+            XRobotsOutcome::PreservedExisting
+        );
     });
 }
