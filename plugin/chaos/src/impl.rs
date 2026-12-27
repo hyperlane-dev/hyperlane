@@ -137,36 +137,62 @@ impl ChaosEngineInner {
             exclude_set,
             exclude_prefixes,
             exclude_first_mask,
+            exclude_min_len,
+            exclude_exact_len_mask,
             has_root_exclude,
             has_exclusions,
             ..
         } = self;
         let pb: &[u8] = path.as_bytes();
-        if *has_exclusions
-            && (*has_root_exclude || (pb.len() >= 2 && mask256_contains(exclude_first_mask, pb[1])))
-        {
-            if !exclude_small.is_empty() {
-                for exact in exclude_small.iter() {
-                    if exact == path {
+        let plen: usize = pb.len();
+        if *has_exclusions {
+            let exact_len_hit: bool = (*exclude_exact_len_mask & (1u64 << plen.min(63))) != 0;
+            if exclude_prefixes.is_empty() {
+                if exact_len_hit {
+                    if let Some(set) = exclude_set {
+                        if set.contains(path) {
+                            return false;
+                        }
+                    } else {
+                        for exact in exclude_small.iter() {
+                            if exact.as_bytes() == pb {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } else if *has_root_exclude
+                || (plen >= *exclude_min_len
+                    && mask256_contains(exclude_first_mask, path_mix_byte(pb, *exclude_min_len)))
+            {
+                if exact_len_hit {
+                    if let Some(set) = exclude_set {
+                        if set.contains(path) {
+                            return false;
+                        }
+                    } else {
+                        for exact in exclude_small.iter() {
+                            if exact.as_bytes() == pb {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                for prefix in exclude_prefixes.iter() {
+                    if path_matches_prefix(path, prefix) {
                         return false;
                     }
                 }
-            } else if let Some(set) = exclude_set
-                && set.contains(path)
-            {
-                return false;
-            }
-            for prefix in exclude_prefixes.iter() {
-                if path_matches_prefix(path, prefix) {
-                    return false;
-                }
             }
         }
-        if include_prefixes.is_empty() {
+        if include_prefixes.is_empty() || *has_root_include {
             return true;
         }
-        if pb.len() < *include_min_len
-            || (!*has_root_include && !mask256_contains(include_first_mask, pb[1]))
+        if include_prefixes.len() == 1 {
+            return path_matches_prefix(path, &include_prefixes[0]);
+        }
+        if plen < *include_min_len
+            || !mask256_contains(include_first_mask, path_mix_byte(pb, *include_min_len))
         {
             return false;
         }
@@ -243,9 +269,16 @@ impl ChaosEngineInner {
     /// - `Option<u64>` - Sampled 64-bit value when triggered, or `None` when skipped.
     #[inline(always)]
     pub(crate) fn check_probability(&self, request: &Request) -> Option<u64> {
-        let Self { fault_bps, .. } = self;
+        let Self {
+            fault_bps,
+            needs_sample_at_full_bps,
+            ..
+        } = self;
         if *fault_bps == 0 {
             return None;
+        }
+        if *fault_bps >= MAX_FAULT_BPS && !*needs_sample_at_full_bps {
+            return Some(0);
         }
         let sample: u64 = self.draw_sample_u64(request);
         if *fault_bps >= MAX_FAULT_BPS || u64_to_bps_bucket(sample) < *fault_bps {
@@ -253,6 +286,24 @@ impl ChaosEngineInner {
         } else {
             None
         }
+    }
+
+    /// Outlined cold path delivering a [`ChaosEvent`] to a registered [`ChaosObserver`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&dyn ChaosObserver` - Registered non-blocking observer.
+    /// - `ChaosDecision` - Triggered decision.
+    /// - `&Request` - Active HTTP request.
+    #[cold]
+    #[inline(never)]
+    fn dispatch_observer_cold(obs: &dyn ChaosObserver, decision: ChaosDecision, request: &Request) {
+        let event: ChaosEvent = ChaosEvent {
+            decision,
+            path: request.get_path().clone(),
+            method: request.get_method().clone(),
+        };
+        obs.on_chaos_event(&event);
     }
 
     /// Emits a non-blocking [`ChaosEvent`] to the registered [`ChaosObserver`], if any.
@@ -265,12 +316,7 @@ impl ChaosEngineInner {
     pub(crate) fn notify_observer(&self, decision: ChaosDecision, request: &Request) {
         let Self { observer, .. } = self;
         if let Some(obs) = observer {
-            let event: ChaosEvent = ChaosEvent {
-                decision,
-                path: request.get_path().clone(),
-                method: request.get_method().clone(),
-            };
-            obs.on_chaos_event(&event);
+            Self::dispatch_observer_cold(obs.as_ref(), decision, request);
         }
     }
 
@@ -382,12 +428,20 @@ impl ChaosEngine {
         let exclude_prefixes: Box<[String]> = compile_prefixes(config.get_exclude_prefixes())?;
         let mut all_excl: Vec<String> =
             Vec::with_capacity(config.get_exclude_paths().len() + exclude_prefixes.len());
-        all_excl.extend(config.get_exclude_paths().iter().cloned());
+        let mut exclude_exact_len_mask: u64 = 0;
+        for path in config.get_exclude_paths() {
+            exclude_exact_len_mask |= 1u64 << path.len().min(63);
+            all_excl.push(path.clone());
+        }
         all_excl.extend(exclude_prefixes.iter().cloned());
-        let (exclude_first_mask, has_root_exclude, _): ([u64; 4], bool, usize) =
+        let (exclude_first_mask, has_root_exclude, exclude_min_len): ([u64; 4], bool, usize) =
             build_prefix_filter_meta(&all_excl);
         let has_exclusions: bool =
             !exclude_small.is_empty() || exclude_set.is_some() || !exclude_prefixes.is_empty();
+        let needs_sample_at_full_bps: bool = matches!(
+            config.get_fault(),
+            ChaosFault::Delay { min_ms, max_ms } if min_ms < max_ms
+        );
         if config.get_abort_content_type().is_empty()
             || !is_valid_header_value_simd(config.get_abort_content_type())
         {
@@ -458,8 +512,11 @@ impl ChaosEngine {
                 exclude_set,
                 exclude_prefixes,
                 exclude_first_mask,
+                exclude_min_len,
+                exclude_exact_len_mask,
                 has_root_exclude,
                 has_exclusions,
+                needs_sample_at_full_bps,
                 abort_content_type: config.get_abort_content_type().clone(),
                 abort_body,
                 diagnostic_header,
@@ -516,7 +573,9 @@ impl ChaosEngine {
             return ChaosDecision::BypassedKillSwitch;
         }
         let request: &Request = ctx.get_request();
-        if (inner.allowed_methods & method_to_bit(request.get_method())) == 0 {
+        if inner.allowed_methods != METHOD_MASK_ALL
+            && (inner.allowed_methods & method_to_bit(request.get_method())) == 0
+        {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return ChaosDecision::SkippedMethod;
         }

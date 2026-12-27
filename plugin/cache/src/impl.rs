@@ -35,6 +35,33 @@ impl CachedValue {
         Self::new(HttpStatus::Ok.code(), Vec::new(), body)
     }
 
+    /// Constructs a [`CachedValue`] with a pre-captured millisecond timestamp, avoiding duplicate clock reads.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - HTTP status code.
+    /// - `Vec<(String, String)>` - Response headers.
+    /// - `Vec<u8>` - Payload bytes.
+    /// - `u64` - Pre-captured Unix epoch millisecond timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed cached value.
+    #[inline(always)]
+    pub(crate) fn new_with_timestamp(
+        status_code: usize,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        stored_at_ms: u64,
+    ) -> Self {
+        Self {
+            status_code,
+            headers,
+            body,
+            stored_at_ms,
+        }
+    }
+
     /// Computes elapsed age in whole seconds since this entry was stored.
     ///
     /// # Returns
@@ -337,6 +364,7 @@ impl ShardTable {
     }
 }
 
+/// Inherent implementation of [`ShardedMemoryCache`].
 impl ShardedMemoryCache {
     /// Creates a 64-way sharded bounded [`ShardedMemoryCache`] governed by `config`.
     ///
@@ -452,6 +480,9 @@ impl ShardedMemoryCache {
     pub(crate) fn get_entry_sync(&self, key: &str) -> Option<(Arc<CacheEntry>, u64)> {
         let Self { inner } = self;
         let (idx, key_hash): (usize, u64) = cache_shard_hash(key);
+        if (inner.counters.non_empty_shards.load(Ordering::Acquire) & (1u64 << idx)) == 0 {
+            return None;
+        }
         let shard: &CacheShard = &inner.shards[idx];
         let entry: Arc<CacheEntry> = {
             let guard: RwLockReadGuard<'_, ShardTable> = shard.map.read().ok()?;
@@ -478,6 +509,9 @@ impl ShardedMemoryCache {
     pub fn get_sync(&self, key: &str) -> Option<CachedValue> {
         let Self { inner } = self;
         let (idx, key_hash): (usize, u64) = cache_shard_hash(key);
+        if (inner.counters.non_empty_shards.load(Ordering::Acquire) & (1u64 << idx)) == 0 {
+            return None;
+        }
         let shard: &CacheShard = &inner.shards[idx];
         let expired_now_ms: u64 = {
             let guard: RwLockReadGuard<'_, ShardTable> = shard.map.read().ok()?;
@@ -492,15 +526,22 @@ impl ShardedMemoryCache {
         None
     }
 
-    /// Synchronous insert from a borrowed key avoiding `String` allocation when updating an existing entry.
+    /// Synchronous insert from a borrowed key using a pre-captured timestamp to avoid a second clock read.
     ///
     /// # Arguments
     ///
     /// - `&str` - Borrowed cache key.
     /// - `CachedValue` - Value to store.
     /// - `u64` - TTL in milliseconds.
-    pub(crate) fn put_sync_ref(&self, key: &str, value: CachedValue, ttl_ms: u64) {
-        self.put_sync_cow(Cow::Borrowed(key), value, ttl_ms);
+    /// - `u64` - Pre-captured Unix epoch millisecond timestamp.
+    pub(crate) fn put_sync_ref_with_now(
+        &self,
+        key: &str,
+        value: CachedValue,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) {
+        self.put_sync_cow(Cow::Borrowed(key), value, ttl_ms, now_ms);
     }
 
     /// Synchronous insert enforcing entry-count and byte-budget caps via expired & oldest eviction.
@@ -511,7 +552,8 @@ impl ShardedMemoryCache {
     /// - `CachedValue` - Value to store.
     /// - `u64` - TTL in milliseconds.
     pub fn put_sync(&self, key: String, value: CachedValue, ttl_ms: u64) {
-        self.put_sync_cow(Cow::Owned(key), value, ttl_ms);
+        let now_ms: u64 = cache_now_ms();
+        self.put_sync_cow(Cow::Owned(key), value, ttl_ms, now_ms);
     }
 
     /// Internal shared synchronous insert accepting borrowed or owned keys.
@@ -521,7 +563,8 @@ impl ShardedMemoryCache {
     /// - `Cow<'_, str>` - Cache key.
     /// - `CachedValue` - Value to store.
     /// - `u64` - TTL in milliseconds.
-    fn put_sync_cow(&self, key: Cow<'_, str>, value: CachedValue, ttl_ms: u64) {
+    /// - `u64` - Observed Unix epoch millisecond timestamp.
+    fn put_sync_cow(&self, key: Cow<'_, str>, value: CachedValue, ttl_ms: u64, now_ms: u64) {
         if ttl_ms == 0 {
             return;
         }
@@ -533,7 +576,6 @@ impl ShardedMemoryCache {
         if footprint > max_bytes {
             return;
         }
-        let now_ms: u64 = cache_now_ms();
         let expires_at_ms: u64 = now_ms.saturating_add(ttl_ms);
         if (inner.counters.entry_count.load(Ordering::Relaxed) >= max_entries
             || inner.counters.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes)
@@ -631,7 +673,7 @@ impl ShardedMemoryCache {
             inner
                 .counters
                 .non_empty_shards
-                .fetch_or(1u64 << idx, Ordering::Relaxed);
+                .fetch_or(1u64 << idx, Ordering::Release);
         }
         inner.counters.entry_count.fetch_add(1, Ordering::Relaxed);
         inner
@@ -1474,12 +1516,17 @@ impl CacheResponseHook {
                                 headers.push((name.clone(), last.clone()));
                             }
                         }
-                        let cached: CachedValue =
-                            CachedValue::new(status, headers, resp.get_body().clone());
+                        let now_ms: u64 = cache_now_ms();
+                        let cached: CachedValue = CachedValue::new_with_timestamp(
+                            status,
+                            headers,
+                            resp.get_body().clone(),
+                            now_ms,
+                        );
                         // SAFETY: `ctx` attributes are not mutated while `resp` is borrowed; `key_ptr..key_len` points into the live `CacheKeySlot::key`.
                         let key_slice: &str =
                             unsafe { from_utf8_unchecked(from_raw_parts(key_ptr, key_len)) };
-                        local.put_sync_ref(key_slice, cached, ttl_ms);
+                        local.put_sync_ref_with_now(key_slice, cached, ttl_ms, now_ms);
                     }
                 }
             }

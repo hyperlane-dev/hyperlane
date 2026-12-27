@@ -131,3 +131,15 @@ pub(crate) const ASCII_BEFORE_UPPER_A: i8 = (b'A' - 1) as i8;
 /// Signed byte just above `'Z'` for SSE2 signed range comparison.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_AFTER_UPPER_Z: i8 = (b'Z' + 1) as i8;
+
+/// SWAR broadcast constant with the lowest bit set in every byte lane (`0x01`).
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant with the highest bit set in every byte lane (`0x80`).
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast constant with ASCII space (`0x20`) in every byte lane.
+pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast constant with ASCII DEL (`0x7F`) in every byte lane.
+pub(crate) const SWAR_DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;

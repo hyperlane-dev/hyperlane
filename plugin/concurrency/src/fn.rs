@@ -22,19 +22,50 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
     }
 }
 
-/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+/// Computes a 256-bit mixed prefilter byte for a non-root `/`-anchored path (`len >= min_len`).
 ///
 /// # Arguments
 ///
-/// - `u8` - Byte value to map.
+/// - `&[u8]` - Path bytes starting with `'/'`.
+/// - `usize` - Minimum byte length across non-root entries (`>= 2`).
 ///
 /// # Returns
 ///
-/// - `u64` - Single-bit 64-bit mask.
+/// - `u8` - Mixed prefilter byte index in `0..=255`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn mask64_bit(byte: u8) -> u64 {
-    1u64 << (byte & 63)
+pub(crate) fn path_mix_byte(bytes: &[u8], min_len: usize) -> u8 {
+    if min_len >= 3 {
+        bytes[1].wrapping_mul(31).wrapping_add(bytes[2])
+    } else {
+        bytes[1]
+    }
+}
+
+/// Sets the bit for `byte` in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to mark.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
 }
 
 /// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
@@ -112,7 +143,9 @@ pub(crate) fn try_increment_bounded_from(
     limit: usize,
     current: usize,
 ) -> bool {
-    let _: usize = current;
+    if current >= limit {
+        return false;
+    }
     let prev: usize = counter.fetch_add(1, Ordering::Relaxed);
     if prev < limit {
         return true;
@@ -133,7 +166,8 @@ pub(crate) fn try_increment_bounded_from(
 /// - `bool` - `true` when incremented; `false` when already at or above `limit`.
 #[inline(always)]
 pub(crate) fn try_increment_bounded(counter: &AtomicUsize, limit: usize) -> bool {
-    try_increment_bounded_from(counter, limit, 0)
+    let current: usize = counter.load(Ordering::Relaxed);
+    try_increment_bounded_from(counter, limit, current)
 }
 
 /// Returns monotonic elapsed microseconds since `epoch` using 64-bit arithmetic.

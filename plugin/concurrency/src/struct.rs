@@ -109,18 +109,24 @@ pub(crate) struct ConcurrencyLimiterInner {
     pub(crate) is_adaptive: bool,
     /// `true` when global or any prefix rule has bounded wait queuing enabled.
     pub(crate) has_wait_queue: bool,
+    /// `true` when at least one prefix rule or exempt path requires inspecting the request path.
+    pub(crate) needs_path: bool,
     /// Whether a root `"/"` prefix rule exists.
     pub(crate) has_root_prefix: bool,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root prefix rules.
-    pub(crate) prefix_first_mask: u64,
-    /// Minimum byte length among configured prefix rules (`usize::MAX` when empty).
+    /// 256-bit mixed prefilter mask over non-root prefix rules.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum byte length among non-root prefix rules (`usize::MAX` when empty).
     pub(crate) min_prefix_len: usize,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exempt paths.
-    pub(crate) exempt_first_mask: u64,
-    /// Minimum byte length among exact exempt paths (`usize::MAX` when empty).
+    /// 256-bit mixed prefilter mask over non-root exact exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// 64-bit length prefilter mask over exact exempt paths (`1 << len.min(63)`).
+    pub(crate) exempt_len_mask: u64,
+    /// Minimum byte length among non-root exact exempt paths (`usize::MAX` when empty).
     pub(crate) min_exempt_len: usize,
     /// Maximum byte length among exact exempt paths.
     pub(crate) max_exempt_len: usize,
+    /// Whether exact `"/"` is configured in `exempt_paths`.
+    pub(crate) has_root_exempt: bool,
     /// Optional global Tokio semaphore created only when `wait_timeout_ms > 0`.
     pub(crate) global_semaphore: Option<Arc<Semaphore>>,
     /// Compiled prefix rules sorted from longest prefix to shortest prefix.

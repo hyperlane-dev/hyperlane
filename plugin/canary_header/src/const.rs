@@ -185,12 +185,117 @@ pub(crate) const HTTP_TCHAR_LUT: [bool; 256] = {
 };
 
 /// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// XXH3 64-bit prime 1.
+pub(crate) const XXH3_PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+
+/// XXH3 64-bit prime 2.
+pub(crate) const XXH3_PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+
+/// XXH3 64-bit prime 3.
+pub(crate) const XXH3_PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+
+/// XXH3 primary avalanche mixing multiplier.
+pub(crate) const XXH3_PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
+
+/// XXH3 rrmxmx avalanche mixing multiplier.
+pub(crate) const XXH3_PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25;
+
+/// First 136 bytes of the official XXH3 default secret required for `0..=128` byte oneshot hashing.
+pub(crate) const XXH3_DEFAULT_SECRET: [u8; 136] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3,
+];
+
+/// Pre-XORed XXH3 secret constant for `1..=3` byte inputs.
+pub(crate) const XXH3_BITFLIP_1_3: u64 = (u32::from_le_bytes([
+    XXH3_DEFAULT_SECRET[0],
+    XXH3_DEFAULT_SECRET[1],
+    XXH3_DEFAULT_SECRET[2],
+    XXH3_DEFAULT_SECRET[3],
+]) ^ u32::from_le_bytes([
+    XXH3_DEFAULT_SECRET[4],
+    XXH3_DEFAULT_SECRET[5],
+    XXH3_DEFAULT_SECRET[6],
+    XXH3_DEFAULT_SECRET[7],
+])) as u64;
+
+/// Pre-XORed XXH3 secret constant for `4..=8` byte inputs.
+pub(crate) const XXH3_BITFLIP_4_8: u64 = u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[8],
+    XXH3_DEFAULT_SECRET[9],
+    XXH3_DEFAULT_SECRET[10],
+    XXH3_DEFAULT_SECRET[11],
+    XXH3_DEFAULT_SECRET[12],
+    XXH3_DEFAULT_SECRET[13],
+    XXH3_DEFAULT_SECRET[14],
+    XXH3_DEFAULT_SECRET[15],
+]) ^ u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[16],
+    XXH3_DEFAULT_SECRET[17],
+    XXH3_DEFAULT_SECRET[18],
+    XXH3_DEFAULT_SECRET[19],
+    XXH3_DEFAULT_SECRET[20],
+    XXH3_DEFAULT_SECRET[21],
+    XXH3_DEFAULT_SECRET[22],
+    XXH3_DEFAULT_SECRET[23],
+]);
+
+/// Pre-XORed XXH3 secret constant 1 for `9..=16` byte inputs.
+pub(crate) const XXH3_BITFLIP_9_16_LO: u64 = u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[24],
+    XXH3_DEFAULT_SECRET[25],
+    XXH3_DEFAULT_SECRET[26],
+    XXH3_DEFAULT_SECRET[27],
+    XXH3_DEFAULT_SECRET[28],
+    XXH3_DEFAULT_SECRET[29],
+    XXH3_DEFAULT_SECRET[30],
+    XXH3_DEFAULT_SECRET[31],
+]) ^ u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[32],
+    XXH3_DEFAULT_SECRET[33],
+    XXH3_DEFAULT_SECRET[34],
+    XXH3_DEFAULT_SECRET[35],
+    XXH3_DEFAULT_SECRET[36],
+    XXH3_DEFAULT_SECRET[37],
+    XXH3_DEFAULT_SECRET[38],
+    XXH3_DEFAULT_SECRET[39],
+]);
+
+/// Pre-XORed XXH3 secret constant 2 for `9..=16` byte inputs.
+pub(crate) const XXH3_BITFLIP_9_16_HI: u64 = u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[40],
+    XXH3_DEFAULT_SECRET[41],
+    XXH3_DEFAULT_SECRET[42],
+    XXH3_DEFAULT_SECRET[43],
+    XXH3_DEFAULT_SECRET[44],
+    XXH3_DEFAULT_SECRET[45],
+    XXH3_DEFAULT_SECRET[46],
+    XXH3_DEFAULT_SECRET[47],
+]) ^ u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[48],
+    XXH3_DEFAULT_SECRET[49],
+    XXH3_DEFAULT_SECRET[50],
+    XXH3_DEFAULT_SECRET[51],
+    XXH3_DEFAULT_SECRET[52],
+    XXH3_DEFAULT_SECRET[53],
+    XXH3_DEFAULT_SECRET[54],
+    XXH3_DEFAULT_SECRET[55],
+]);
+
+/// Maximum stack concatenation length for inline `xxh3_64_short_oneshot` bucketing.
+pub(crate) const XXH3_SHORT_STACK_CAP: usize = 128;
 
 /// Error message when a cohort name is empty.
 pub(crate) const ERR_EMPTY_COHORT: &str = "canary cohort name must not be empty";

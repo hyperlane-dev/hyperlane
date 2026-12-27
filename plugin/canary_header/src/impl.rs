@@ -994,11 +994,15 @@ impl CompiledCanaryHeader {
             CompiledPathScope::compile(config.get_include_paths());
         let exclude_scope: CompiledPathScope =
             CompiledPathScope::compile(config.get_exclude_paths());
+        let salt_bytes: &[u8] = salt_trimmed.as_bytes();
+        let mut hash_prefix_vec: Vec<u8> = Vec::with_capacity(salt_bytes.len() + 1);
+        hash_prefix_vec.extend_from_slice(salt_bytes);
+        hash_prefix_vec.push(HASH_DOMAIN_SEP);
         Ok(Self {
             weighted_cohorts: weighted_vec.into_boxed_slice(),
             all_cohorts: all_vec.into_boxed_slice(),
             fallback_idx,
-            hash_salt: Box::from(salt_trimmed.as_bytes()),
+            hash_prefix: hash_prefix_vec.into_boxed_slice(),
             hash_key_source: config.get_hash_key_source(),
             key_header_lower: key_header_lower.into_boxed_str(),
             key_cookie_name: Box::from(key_cookie_name),
@@ -1085,7 +1089,7 @@ impl CompiledCanaryHeader {
         let Self {
             all_cohorts,
             fallback_idx,
-            hash_salt,
+            hash_prefix,
             hash_key_source,
             key_header_lower,
             key_cookie_name,
@@ -1129,9 +1133,25 @@ impl CompiledCanaryHeader {
         {
             let req: &Request = ctx.get_request();
             let headers: &RequestHeaders = req.get_headers();
-            if *allow_override_header
-                && let Some(raw_override) = find_req_header_back(headers, override_header_lower)
-            {
+            let need_cookie: bool =
+                *honor_cohort_cookie || *hash_key_source == CanaryHashKeySource::Cookie;
+            let key_hdr_opt: Option<&str> = match *hash_key_source {
+                CanaryHashKeySource::Header | CanaryHashKeySource::HeaderOrIp => {
+                    Some(key_header_lower.as_ref())
+                }
+                _ => None,
+            };
+            let ov_hdr_opt: Option<&str> = if *allow_override_header {
+                Some(override_header_lower.as_ref())
+            } else {
+                None
+            };
+            let (raw_override_opt, cookie_vals_opt, raw_key_opt): (
+                Option<&str>,
+                Option<&VecDeque<String>>,
+                Option<&str>,
+            ) = scan_canary_request_headers(headers, ov_hdr_opt, need_cookie, key_hdr_opt);
+            if let Some(raw_override) = raw_override_opt {
                 if let Some(idx) = self.lookup_cohort_idx(raw_override) {
                     chosen_idx = idx;
                     source = CanarySource::OverrideHeader;
@@ -1142,7 +1162,8 @@ impl CompiledCanaryHeader {
             }
             if !overridden
                 && *honor_cohort_cookie
-                && let Some(raw_cookie) = extract_cookie_value(headers, cohort_cookie_name)
+                && let Some(cookie_vals) = cookie_vals_opt
+                && let Some(raw_cookie) = extract_cookie_from_vals(cookie_vals, cohort_cookie_name)
                 && let Some(idx) = self.lookup_cohort_idx(raw_cookie)
             {
                 chosen_idx = idx;
@@ -1152,10 +1173,13 @@ impl CompiledCanaryHeader {
             if !overridden && !from_cookie {
                 let mut ip_buf: IpStackBuf = [MaybeUninit::uninit(); IP_STACK_BUF_LEN];
                 let key_bytes_opt: Option<&[u8]> = match *hash_key_source {
-                    CanaryHashKeySource::Header => find_req_header_back(headers, key_header_lower)
+                    CanaryHashKeySource::Header => raw_key_opt
                         .map(|v: &str| trim_ows(v.as_bytes()))
                         .filter(|b: &&[u8]| !b.is_empty()),
-                    CanaryHashKeySource::Cookie => extract_cookie_value(headers, key_cookie_name)
+                    CanaryHashKeySource::Cookie => cookie_vals_opt
+                        .and_then(|vals: &VecDeque<String>| {
+                            extract_cookie_from_vals(vals, key_cookie_name)
+                        })
                         .map(|v: &str| trim_ows(v.as_bytes()))
                         .filter(|b: &&[u8]| !b.is_empty()),
                     CanaryHashKeySource::RemoteIp => {
@@ -1166,7 +1190,7 @@ impl CompiledCanaryHeader {
                         if pb.is_empty() { None } else { Some(pb) }
                     }
                     CanaryHashKeySource::HeaderOrIp => {
-                        if let Some(val) = find_req_header_back(headers, key_header_lower)
+                        if let Some(val) = raw_key_opt
                             .map(|v: &str| trim_ows(v.as_bytes()))
                             .filter(|b: &&[u8]| !b.is_empty())
                         {
@@ -1177,7 +1201,7 @@ impl CompiledCanaryHeader {
                     }
                 };
                 if let Some(key_bytes) = key_bytes_opt {
-                    bucket_bps = compute_bucket_bps(hash_salt, key_bytes);
+                    bucket_bps = compute_bucket_bps_prefixed(hash_prefix, key_bytes);
                     if let Some(idx) = self.cohort_for_bucket(bucket_bps) {
                         chosen_idx = idx;
                         source = CanarySource::ConsistentHash;
@@ -1209,11 +1233,18 @@ impl CompiledCanaryHeader {
         let applied: bool = !*monitor_only;
         if applied {
             let req_mut: &mut Request = ctx.get_mut_request();
-            upsert_request_header_fast(req_mut, cohort_header_lower, cohort_name);
             if *emit_bucket_header {
                 let mut bbuf: BucketStackBuf = [MaybeUninit::uninit(); BUCKET_STACK_BUF_LEN];
                 let bstr: &str = format_bucket_bps_stack(bucket_bps, &mut bbuf);
-                upsert_request_header_fast(req_mut, bucket_header_lower, bstr);
+                upsert_two_request_headers_fast(
+                    req_mut,
+                    cohort_header_lower,
+                    cohort_name,
+                    bucket_header_lower,
+                    bstr,
+                );
+            } else {
+                upsert_request_header_fast(req_mut, cohort_header_lower, cohort_name);
             }
         }
         let resp_state: CanaryResponseState = CanaryResponseState {
@@ -1256,6 +1287,71 @@ impl CompiledCanaryHeader {
         } = self;
         let stripe: &CanaryStatsStripe = stats.stripe();
         let resp: &mut Response = ctx.get_mut_response();
+        if resp.get_headers().is_empty() {
+            let mut tbuf: TraceStackBuf = [MaybeUninit::uninit(); TRACE_STACK_BUF_LEN];
+            let mut batch: [(&str, &str); 3] = [("", ""); 3];
+            let mut batch_len: usize = 0;
+            if *merge_vary_headers && !vary_tokens.is_empty() {
+                batch[batch_len] = (VARY, vary_joined.as_ref());
+                batch_len += 1;
+                stripe.vary_headers_merged.fetch_add(1, Ordering::Relaxed);
+            }
+            if state.emit_sticky_cookie {
+                let cookie_val: &str = all_cohorts[state.cohort_idx].sticky_cookie_header.as_ref();
+                batch[batch_len] = (SET_COOKIE, cookie_val);
+                batch_len += 1;
+                stripe.sticky_cookies_set.fetch_add(1, Ordering::Relaxed);
+            }
+            if *emit_trace_header {
+                let cohort_name: &str = all_cohorts[state.cohort_idx].name.as_ref();
+                let trace_val: &str = format_trace_header_stack(
+                    cohort_name,
+                    state.bucket_bps,
+                    state.source,
+                    &mut tbuf,
+                );
+                batch[batch_len] = (trace_header_lower.as_ref(), trace_val);
+                batch_len += 1;
+            }
+            if batch_len > 0 {
+                resp.set_headers_batch(&batch[..batch_len]);
+            }
+            return;
+        }
+        if resp.get_headers().capacity() <= SMALL_MAP_CAP_LIMIT {
+            let cookie_opt: Option<&str> = if state.emit_sticky_cookie {
+                Some(all_cohorts[state.cohort_idx].sticky_cookie_header.as_ref())
+            } else {
+                None
+            };
+            let mut tbuf: TraceStackBuf = [MaybeUninit::uninit(); TRACE_STACK_BUF_LEN];
+            let trace_opt: Option<(&str, &str)> = if *emit_trace_header {
+                let cohort_name: &str = all_cohorts[state.cohort_idx].name.as_ref();
+                let trace_val: &str = format_trace_header_stack(
+                    cohort_name,
+                    state.bucket_bps,
+                    state.source,
+                    &mut tbuf,
+                );
+                Some((trace_header_lower.as_ref(), trace_val))
+            } else {
+                None
+            };
+            if apply_response_headers_small(
+                resp,
+                *merge_vary_headers,
+                vary_tokens,
+                vary_joined,
+                cookie_opt,
+                trace_opt,
+            ) {
+                stripe.vary_headers_merged.fetch_add(1, Ordering::Relaxed);
+            }
+            if state.emit_sticky_cookie {
+                stripe.sticky_cookies_set.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         if *merge_vary_headers && merge_vary_header_fast(resp, vary_tokens, vary_joined) {
             stripe.vary_headers_merged.fetch_add(1, Ordering::Relaxed);
         }

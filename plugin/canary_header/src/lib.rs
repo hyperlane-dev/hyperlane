@@ -48,6 +48,7 @@ use std::{
     hash::Hasher,
     mem::MaybeUninit,
     net::{IpAddr, SocketAddr},
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{

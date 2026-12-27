@@ -973,3 +973,239 @@ fn test_canary_header_wave19_edge_branches() {
         CanarySource::DefaultFallback
     );
 }
+
+#[test]
+fn test_canary_header_wave27_xxh3_and_large_map_coverage() {
+    for len in [1usize, 3, 4, 8, 9, 16, 17, 32, 33, 64, 65, 96, 97, 128] {
+        let data: Vec<u8> = (0..len)
+            .map(|i: usize| (i as u8).wrapping_mul(17))
+            .collect();
+        let _: u64 = xxh3_64_short_oneshot(&data);
+    }
+    let long_key: Vec<u8> = vec![b'k'; 140];
+    let _: u16 = compute_bucket_bps_prefixed(b"salt\0", &long_key);
+    assert!(find_attr_mut(&mut HashMap::new(), ATTR_CANARY_STATE_MAP_KEY).is_none());
+    let mut small_attrs_miss: HashMap<String, ArcAnySendSync> = HashMap::new();
+    let _: Option<ArcAnySendSync> = small_attrs_miss.insert("other".to_owned(), Arc::new(1u8));
+    assert!(find_attr_mut(&mut small_attrs_miss, ATTR_CANARY_STATE_MAP_KEY).is_none());
+    let mut large_req: Request = Request::default();
+    for i in 0..20usize {
+        large_req
+            .get_mut_headers()
+            .insert(format!("x-hdr-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    large_req
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["canary".to_owned()]));
+    large_req
+        .get_mut_headers()
+        .insert("x-kh".to_owned(), VecDeque::from(["u1".to_owned()]));
+    assert_eq!(
+        scan_canary_request_headers(large_req.get_headers(), None, false, None),
+        (None, None, None)
+    );
+    assert_eq!(
+        scan_canary_request_headers(large_req.get_headers(), Some("x-ov"), true, Some("x-kh")),
+        (Some("canary"), None, Some("u1"))
+    );
+    upsert_two_request_headers_fast(&mut large_req, "x-c", "a", "x-b", "1");
+    upsert_two_request_headers_fast(&mut large_req, "x-c", "b", "x-b", "2");
+    upsert_request_header_fast(&mut large_req, "x-single", "1");
+    upsert_request_header_fast(&mut large_req, "x-single", "2");
+    let mut small_req: Request = Request::default();
+    upsert_two_request_headers_fast(&mut small_req, "x-c", "a", "x-b", "1");
+    upsert_two_request_headers_fast(&mut small_req, "x-c", "a", "x-b", "2");
+    upsert_request_header_fast(&mut small_req, "x-single", "1");
+    let mut blank_resp_hdr: Response = Response::default();
+    upsert_response_header_fast(&mut blank_resp_hdr, "x-tr", "v0");
+    let mut blank_resp_ck: Response = Response::default();
+    append_set_cookie_fast(&mut blank_resp_ck, "c=0");
+    let mut empty_resp: Response = Response::default();
+    empty_resp.set_header("x-other", "1");
+    upsert_response_header_fast(&mut empty_resp, "x-tr", "v1");
+    upsert_response_header_fast(&mut empty_resp, "x-tr", "v2");
+    let mut empty_cookie_resp: Response = Response::default();
+    empty_cookie_resp.set_header("x-other", "1");
+    append_set_cookie_fast(&mut empty_cookie_resp, "c=1");
+    let mut large_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_resp.set_header(format!("x-rh-{i}"), "1");
+    }
+    upsert_response_header_fast(&mut large_resp, "x-tr", "v1");
+    upsert_response_header_fast(&mut large_resp, "x-tr", "v2");
+    let vary_toks: Vec<Box<str>> = vec![Box::from("x-user-id")];
+    assert!(!merge_vary_header_fast(&mut empty_resp, &[], ""));
+    assert!(merge_vary_header_fast(
+        &mut empty_resp,
+        &vary_toks,
+        "x-user-id"
+    ));
+    let mut fresh_vary_resp: Response = Response::default();
+    assert!(merge_vary_header_fast(
+        &mut fresh_vary_resp,
+        &vary_toks,
+        "x-user-id"
+    ));
+    assert!(!merge_vary_header_fast(
+        &mut fresh_vary_resp,
+        &vary_toks,
+        "x-user-id"
+    ));
+    assert!(merge_vary_header_fast(
+        &mut large_resp,
+        &vary_toks,
+        "x-user-id"
+    ));
+    assert!(!merge_vary_header_fast(
+        &mut large_resp,
+        &vary_toks,
+        "x-user-id"
+    ));
+    let mut small_resp: Response = Response::default();
+    small_resp.set_header("content-type", "application/json");
+    small_resp.add_header(SET_COOKIE, "existing=1");
+    assert!(!apply_response_headers_small(
+        &mut small_resp,
+        false,
+        &[],
+        "",
+        Some("sticky=1"),
+        None,
+    ));
+    assert!(apply_response_headers_small(
+        &mut small_resp,
+        true,
+        &vary_toks,
+        "x-user-id",
+        None,
+        Some(("x-trace", "t1")),
+    ));
+    assert!(!apply_response_headers_small(
+        &mut small_resp,
+        true,
+        &vary_toks,
+        "x-user-id",
+        None,
+        Some(("x-trace", "t2")),
+    ));
+    let mut large_attr_ctx: Context = Context::default();
+    for i in 0..20usize {
+        large_attr_ctx.set_attribute(format!("k{i}"), i);
+    }
+    let st: CanaryResponseState = CanaryResponseState {
+        active: true,
+        cohort_idx: 0,
+        bucket_bps: 100,
+        source: CanarySource::ConsistentHash,
+        emit_sticky_cookie: false,
+    };
+    store_context_canary_slots(
+        &mut large_attr_ctx,
+        "stable",
+        100,
+        CanarySource::ConsistentHash,
+        false,
+        true,
+        st,
+    );
+    store_context_canary_slots(
+        &mut large_attr_ctx,
+        "stable",
+        100,
+        CanarySource::ConsistentHash,
+        false,
+        true,
+        st,
+    );
+    store_context_canary_slots(
+        &mut large_attr_ctx,
+        "canary",
+        200,
+        CanarySource::ConsistentHash,
+        false,
+        true,
+        st,
+    );
+    let shared_sum: ArcAnySendSync = Arc::clone(
+        large_attr_ctx
+            .get_attributes()
+            .get(ATTR_CANARY_SUMMARY_MAP_KEY)
+            .unwrap(),
+    );
+    let shared_st: ArcAnySendSync = Arc::clone(
+        large_attr_ctx
+            .get_attributes()
+            .get(ATTR_CANARY_STATE_MAP_KEY)
+            .unwrap(),
+    );
+    store_context_canary_slots(
+        &mut large_attr_ctx,
+        "canary",
+        300,
+        CanarySource::ConsistentHash,
+        false,
+        true,
+        st,
+    );
+    drop(shared_sum);
+    drop(shared_st);
+    assert!(
+        find_attr_mut(
+            large_attr_ctx.get_mut_attributes(),
+            ATTR_CANARY_STATE_MAP_KEY
+        )
+        .is_some()
+    );
+    let _: Option<ArcAnySendSync> = large_attr_ctx
+        .get_mut_attributes()
+        .insert(ATTR_CANARY_SUMMARY_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<ArcAnySendSync> = large_attr_ctx
+        .get_mut_attributes()
+        .insert(ATTR_CANARY_STATE_MAP_KEY.to_owned(), Arc::new(2u8));
+    store_context_canary_slots(
+        &mut large_attr_ctx,
+        "canary",
+        400,
+        CanarySource::ConsistentHash,
+        false,
+        true,
+        st,
+    );
+    let plugin_no_opts: CanaryHeaderPlugin = CanaryHeaderPlugin::compile(
+        CanaryHeaderConfig::progressive_rollout(5_000)
+            .with_merge_vary_headers(false)
+            .with_emit_trace_header(false),
+    )
+    .unwrap();
+    let mut ctx_small_off: Context = Context::default();
+    ctx_small_off.get_mut_request().set_path("/api".to_owned());
+    ctx_small_off.get_mut_response().set_header("x-a", "1");
+    plugin_no_opts.evaluate_request(&mut ctx_small_off, None);
+    plugin_no_opts.apply_response(&mut ctx_small_off);
+    let mut ctx_large_off: Context = Context::default();
+    ctx_large_off.get_mut_request().set_path("/api".to_owned());
+    for i in 0..20usize {
+        ctx_large_off
+            .get_mut_response()
+            .set_header(format!("x-lr-{i}"), "1");
+    }
+    plugin_no_opts.evaluate_request(&mut ctx_large_off, None);
+    plugin_no_opts.apply_response(&mut ctx_large_off);
+    let plugin_vary_only: CanaryHeaderPlugin = CanaryHeaderPlugin::compile(
+        CanaryHeaderConfig::progressive_rollout(5_000)
+            .with_merge_vary_headers(true)
+            .with_emit_trace_header(false),
+    )
+    .unwrap();
+    let mut ctx_large_vary: Context = Context::default();
+    ctx_large_vary.get_mut_request().set_path("/api".to_owned());
+    for i in 0..20usize {
+        ctx_large_vary
+            .get_mut_response()
+            .set_header(format!("x-lr-{i}"), "1");
+    }
+    plugin_vary_only.evaluate_request(&mut ctx_large_vary, None);
+    plugin_vary_only.apply_response(&mut ctx_large_vary);
+    plugin_vary_only.evaluate_request(&mut ctx_large_vary, None);
+    plugin_vary_only.apply_response(&mut ctx_large_vary);
+}

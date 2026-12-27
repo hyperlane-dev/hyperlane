@@ -94,7 +94,7 @@ pub(crate) fn extract_origin_host(origin: &str) -> &str {
     unsafe { from_utf8_unchecked(host_bytes) }
 }
 
-/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 and 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -106,44 +106,106 @@ pub(crate) fn extract_origin_host(origin: &str) -> &str {
 /// - `Option<usize>` - Byte offset of first match, or `None`.
 #[inline(always)]
 pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
-    let mut idx: usize = 0;
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vneedle: uint8x16_t = vdupq_n_u8(needle);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
-            if vmaxvq_u8(eq) != 0 {
-                let nibbles: u64 = vget_lane_u64(
-                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
-                    0,
-                );
-                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                if idx + 16 >= len {
+                    return None;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
-            idx += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-            if mask != 0 {
-                return Some(idx + (mask.trailing_zeros() as usize));
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                if idx + 16 >= len {
+                    return None;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
-            idx += 16;
         }
     }
-    for (offset, &byte) in bytes[idx..].iter().enumerate() {
-        if byte == needle {
-            return Some(idx + offset);
+    let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+    let mut idx: usize = 0;
+    while idx + 8 <= len {
+        // SAFETY: `idx + 8 <= len` guarantees an 8-byte unaligned load stays inside `bytes`.
+        let word: u64 = unsafe { bytes.as_ptr().add(idx).cast::<u64>().read_unaligned() };
+        let xored: u64 = word ^ spread;
+        let hit: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+        if hit != 0 {
+            return Some(idx + ((hit.trailing_zeros() as usize) >> 3));
         }
+        idx += 8;
+    }
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
+        }
+        idx += 1;
     }
     None
+}
+
+/// Inserts or updates a response header in place on small maps to avoid SipHash and reallocation.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Lowercased header name.
+/// - `&str` - Header value to set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_response_header_fast(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == name {
+                if let Some(slot) = vals.front_mut() {
+                    if slot.as_str() != value {
+                        slot.clear();
+                        slot.push_str(value);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(value.to_owned());
+                }
+                return;
+            }
+        }
+    }
+    response.set_header(name, value);
 }
 
 /// Appends `token` to a response's `Vary` header if not already present (ASCII case-insensitive) using SIMD comma scanning.
@@ -156,9 +218,12 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 pub(crate) fn merge_vary_header(response: &mut Response, token: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
     let values_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let vary_len: usize = VARY.len();
         headers
             .iter_mut()
-            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == vary_len && k.as_str() == VARY
+            })
             .map(|(_, v): (&String, &mut VecDeque<String>)| v)
     } else {
         headers.get_mut(VARY)
@@ -321,7 +386,7 @@ pub(crate) unsafe fn lowercase_ascii_into_ptr(bytes: &[u8], dst: *mut u8) {
     }
 }
 
-/// Validates that `value` contains no HTTP control bytes (`CR`, `LF`, `NUL`, `DEL`, or `< 0x20` except `HTAB`) using 16-byte SIMD.
+/// Validates that `value` contains no HTTP control bytes (`CR`, `LF`, `NUL`, `DEL`, or `< 0x20` except `HTAB`) using overlapping-tail 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -333,43 +398,44 @@ pub(crate) unsafe fn lowercase_ascii_into_ptr(bytes: &[u8], dst: *mut u8) {
 #[inline(always)]
 pub(crate) fn is_valid_cors_header_value(value: &str) -> bool {
     let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
             let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
             let vtab: uint8x16_t = vdupq_n_u8(ASCII_TAB);
             let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
                 let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
                 if vmaxvq_u8(bad) != 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        for &b in &bytes[idx..] {
-            if b != ASCII_TAB && (b < ASCII_SPACE || b == ASCII_DEL) {
-                return false;
-            }
-        }
-        true
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
             let vzero: __m128i = _mm_set1_epi8(0);
             let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
             let vtab: __m128i = _mm_set1_epi8(ASCII_TAB as i8);
             let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let is_low: __m128i =
                     _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
@@ -378,20 +444,35 @@ pub(crate) fn is_valid_cors_header_value(value: &str) -> bool {
                 if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        for &b in &bytes[idx..] {
-            if b != ASCII_TAB && (b < ASCII_SPACE || b == ASCII_DEL) {
-                return false;
-            }
+    }
+    let mut idx: usize = 0;
+    while idx + 8 <= len {
+        // SAFETY: `idx + 8 <= len` guarantees an 8-byte unaligned load stays within `bytes`.
+        let word: u64 = unsafe { bytes.as_ptr().add(idx).cast::<u64>().read_unaligned() };
+        let mut bad_mask: u64 = word & SWAR_HI_BITS;
+        bad_mask |= word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
+        let xored_del: u64 = word ^ SWAR_DEL;
+        bad_mask |= xored_del.wrapping_sub(SWAR_LO_ONES) & !xored_del & SWAR_HI_BITS;
+        if bad_mask != 0 {
+            break;
         }
-        true
+        idx += 8;
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        bytes
-            .iter()
-            .all(|&b: &u8| b == ASCII_TAB || (b >= ASCII_SPACE && b != ASCII_DEL))
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b != ASCII_TAB && (b < ASCII_SPACE || b == ASCII_DEL) {
+            return false;
+        }
+        idx += 1;
     }
+    true
 }

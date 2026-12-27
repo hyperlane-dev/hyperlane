@@ -263,8 +263,14 @@ impl CanaryPlugin {
             }
             if rule.is_catch_all {
                 has_catch_all_rule = true;
-            } else {
-                mask256_set(&mut rule_first_mask, pb[1]);
+            }
+        }
+        if !has_catch_all_rule {
+            for rule in &rules {
+                mask256_set(
+                    &mut rule_first_mask,
+                    prefix_mix_byte(rule.prefix.as_bytes(), min_rule_len),
+                );
             }
         }
         let sticky_header_lower: String = config.get_sticky_header().trim().to_ascii_lowercase();
@@ -346,7 +352,9 @@ impl CanaryPlugin {
         if pb.len() < *min_rule_len {
             return None;
         }
-        if !*has_catch_all_rule && !mask256_contains(rule_first_mask, pb[1]) {
+        if !*has_catch_all_rule
+            && !mask256_contains(rule_first_mask, prefix_mix_byte(pb, *min_rule_len))
+        {
             return None;
         }
         for (idx, rule) in rules.iter().enumerate() {
@@ -584,8 +592,12 @@ impl CanaryPlugin {
                     (VARY, sticky_header_lower.as_str()),
                 ]);
             } else {
-                set_response_header_reused(response, variant_header_lower.as_str(), variant_str);
-                merge_vary_header(response, sticky_header_lower);
+                apply_variant_and_vary_reused(
+                    response,
+                    variant_header_lower.as_str(),
+                    variant_str,
+                    sticky_header_lower,
+                );
             }
         } else {
             set_response_header_reused(response, variant_header_lower.as_str(), variant_str);

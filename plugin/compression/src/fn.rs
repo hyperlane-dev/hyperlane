@@ -143,7 +143,18 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             }
         }
     }
+    let spread: u64 = SWAR_LO_ONES * u64::from(needle);
     let mut idx: usize = 0;
+    while idx + 8 <= len {
+        // SAFETY: `idx + 8 <= len` guarantees an 8-byte unaligned load stays within `bytes`.
+        let word: u64 = unsafe { bytes.as_ptr().add(idx).cast::<u64>().read_unaligned() };
+        let xored: u64 = word ^ spread;
+        let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+        if has_match != 0 {
+            return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
+        }
+        idx += 8;
+    }
     while idx < len {
         if bytes[idx] == needle {
             return Some(idx);
@@ -629,7 +640,11 @@ pub(crate) fn negotiate_response_coding(
         AE_GZIP => return enable_gzip.then_some(Compress::Gzip),
         AE_BR => return enable_br.then_some(Compress::Br),
         AE_DEFLATE => return enable_deflate.then_some(Compress::Deflate),
-        AE_GZIP_DEFLATE_BR | AE_GZIP_DEFLATE_BR_ZSTD | AE_BR_GZIP_DEFLATE => {
+        AE_GZIP_DEFLATE_BR
+        | AE_GZIP_DEFLATE_BR_ZSTD
+        | AE_BR_GZIP_DEFLATE
+        | AE_ZSTD_BR_GZIP_DEFLATE
+        | AE_BR_GZIP_DEFLATE_ZSTD => {
             if enable_br {
                 return Some(Compress::Br);
             }
@@ -650,7 +665,7 @@ pub(crate) fn negotiate_response_coding(
             }
             return None;
         }
-        AE_GZIP_DEFLATE => {
+        AE_GZIP_DEFLATE | AE_GZIP_DEFLATE_ZSTD => {
             if enable_gzip {
                 return Some(Compress::Gzip);
             }
@@ -679,6 +694,38 @@ pub(crate) fn negotiate_response_coding(
     }
 }
 
+/// Reports whether a `Vary` header value list already includes `Accept-Encoding` or `*`.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Existing `Vary` header values.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `Accept-Encoding` or `*` is already present.
+#[inline]
+pub(crate) fn vary_vals_have_accept_encoding(slot: &VecDeque<String>) -> bool {
+    slot.iter().any(|v: &String| {
+        let mut rest: &[u8] = v.as_bytes();
+        loop {
+            let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let t: &[u8] = part.trim_ascii();
+            if t == VARY_WILDCARD.as_bytes()
+                || t.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING.as_bytes())
+            {
+                return true;
+            }
+            if next_rest.is_empty() {
+                return false;
+            }
+            rest = next_rest;
+        }
+    })
+}
+
 /// Appends `Accept-Encoding` to the `Vary` header using the pooled response header path.
 ///
 /// # Arguments
@@ -688,34 +735,18 @@ pub(crate) fn negotiate_response_coding(
 pub(crate) fn ensure_vary_accept_encoding(response: &mut Response) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
     let slot_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let vary_len: usize = VARY.len();
         headers
             .iter_mut()
-            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == vary_len && k.as_str() == VARY
+            })
             .map(|(_, v): (&String, &mut VecDeque<String>)| v)
     } else {
         headers.get_mut(VARY)
     };
     if let Some(slot) = slot_opt {
-        let already: bool = slot.iter().any(|v: &String| {
-            let mut rest: &[u8] = v.as_bytes();
-            loop {
-                let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
-                    Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-                    None => (rest, &[]),
-                };
-                let t: &[u8] = part.trim_ascii();
-                if t == VARY_WILDCARD.as_bytes()
-                    || t.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING.as_bytes())
-                {
-                    return true;
-                }
-                if next_rest.is_empty() {
-                    return false;
-                }
-                rest = next_rest;
-            }
-        });
-        if !already {
+        if !vary_vals_have_accept_encoding(slot) {
             slot.push_back(VARY_ACCEPT_ENCODING.to_owned());
         }
     } else {

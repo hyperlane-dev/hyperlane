@@ -593,6 +593,7 @@ jobs:
             "hyperlane-plugin-signing"
             "hyperlane-plugin-slowloris-guard"
             "hyperlane-plugin-sse"
+            "hyperlane-plugin-sse-backpressure"
             "hyperlane-plugin-ssrf-guard"
             "hyperlane-plugin-stale-while-revalidate"
             "hyperlane-plugin-static-files"
