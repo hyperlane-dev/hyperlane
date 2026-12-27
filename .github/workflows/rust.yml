@@ -564,6 +564,7 @@ jobs:
             "hyperlane-plugin-referrer-policy"
             "hyperlane-plugin-reporting-api"
             "hyperlane-plugin-request-id"
+            "hyperlane-plugin-response-digest"
             "hyperlane-plugin-rewrite"
             "hyperlane-plugin-robots"
             "hyperlane-plugin-rpc"

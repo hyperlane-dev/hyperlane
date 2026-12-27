@@ -2067,7 +2067,7 @@ pub(crate) fn encode_h3_response_direct(
     encode_qpack_status(status_code, out);
     let mut has_content_type: bool = false;
     let mut is_event_stream: bool = false;
-    let mut lower_buf: [u8; 64] = [0; 64];
+    let mut lower_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
     for (name, values) in resp_headers {
         if values.is_empty() {
             continue;
@@ -2103,9 +2103,11 @@ pub(crate) fn encode_h3_response_direct(
             }
         } else if name_bytes.len() <= lower_buf.len() {
             for (idx, &b) in name_bytes.iter().enumerate() {
-                lower_buf[idx] = b.to_ascii_lowercase();
+                lower_buf[idx].write(b.to_ascii_lowercase());
             }
-            let lower_name: &[u8] = &lower_buf[..name_bytes.len()];
+            // SAFETY: Every element in `0..name_bytes.len()` was initialized in the loop above.
+            let lower_name: &[u8] =
+                unsafe { RawCast::uninit_slice_assume_init(&lower_buf, name_bytes.len()) };
             for raw_val in values {
                 let val_bytes: &[u8] = raw_val.trim().as_bytes();
                 if is_valid_response_header_value(val_bytes) {
@@ -2269,7 +2271,7 @@ pub(crate) fn encode_h3_response_head(
     let payload_start: usize = out.len();
     out.extend_from_slice(&[0, 0]);
     encode_qpack_status(status_code, out);
-    let mut lower_buf: [u8; 64] = [0; 64];
+    let mut lower_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
     let nom_slice: &[&str] = &nominated[..nominated_count];
     for &(name, value) in parsed_lines[..parsed_count]
         .iter()
@@ -2289,9 +2291,12 @@ pub(crate) fn encode_h3_response_head(
             encode_qpack_header(name_bytes, value.as_bytes(), out);
         } else if name_bytes.len() <= lower_buf.len() {
             for (idx, &b) in name_bytes.iter().enumerate() {
-                lower_buf[idx] = b.to_ascii_lowercase();
+                lower_buf[idx].write(b.to_ascii_lowercase());
             }
-            encode_qpack_header(&lower_buf[..name_bytes.len()], value.as_bytes(), out);
+            // SAFETY: Every element in `0..name_bytes.len()` was initialized in the loop above.
+            let lower_name: &[u8] =
+                unsafe { RawCast::uninit_slice_assume_init(&lower_buf, name_bytes.len()) };
+            encode_qpack_header(lower_name, value.as_bytes(), out);
         } else {
             let lowered: String = name.to_ascii_lowercase();
             encode_qpack_header(lowered.as_bytes(), value.as_bytes(), out);

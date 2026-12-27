@@ -863,7 +863,7 @@ pub(crate) fn match_fast_h2_200_ct(
 ///
 /// - `&[u8]` - Candidate serialized response bytes (head + optional body).
 /// - `bool` - Whether the incoming request method was `HEAD`.
-/// - `&mut [u8; 80]` - Stack destination buffer for the raw HPACK header block.
+/// - `&mut [MaybeUninit<u8>; 80]` - Uninitialized stack destination buffer for the raw HPACK header block.
 ///
 /// # Returns
 ///
@@ -872,7 +872,7 @@ pub(crate) fn match_fast_h2_200_ct(
 pub(crate) fn try_encode_fast_h2_200_wire_stack(
     bytes: &[u8],
     is_head: bool,
-    out: &mut [u8; 80],
+    out: &mut [MaybeUninit<u8>; 80],
 ) -> Option<(H2EncodedResponseMeta, usize, usize)> {
     let (length, digits, body_start, is_grpc): (usize, &[u8], usize, bool) =
         try_parse_fast_h2_200_wire(bytes)?;
@@ -882,14 +882,18 @@ pub(crate) fn try_encode_fast_h2_200_wire_stack(
     } else {
         HPACK_FIELD_CT_HTML_UTF8
     };
-    out[0] = HPACK_IDX_STATUS_200;
-    out[1] = HPACK_LIT_CONTENT_LENGTH_NAME[0];
-    out[2] = HPACK_LIT_CONTENT_LENGTH_NAME[1];
-    out[3] = digits_len as u8;
-    out[4..4 + digits_len].copy_from_slice(digits);
     let tail_start: usize = 4 + digits_len;
     let total: usize = tail_start + tail_fields.len();
-    out[tail_start..total].copy_from_slice(tail_fields);
+    let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: `total <= 4 + 20 + 47 = 71 <= 80`; all source slices are disjoint from `out`.
+    unsafe {
+        dst.write(HPACK_IDX_STATUS_200);
+        dst.add(1).write(HPACK_LIT_CONTENT_LENGTH_NAME[0]);
+        dst.add(2).write(HPACK_LIT_CONTENT_LENGTH_NAME[1]);
+        dst.add(3).write(digits_len as u8);
+        ptr::copy_nonoverlapping(digits.as_ptr(), dst.add(4), digits_len);
+        ptr::copy_nonoverlapping(tail_fields.as_ptr(), dst.add(tail_start), tail_fields.len());
+    }
     Some((
         H2EncodedResponseMeta {
             announced_len: if is_head { None } else { Some(length) },
@@ -990,7 +994,7 @@ pub(crate) fn encode_hpack_response_direct(
     encode_hpack_status(status_code, out);
     let mut has_content_type: bool = false;
     let mut is_event_stream: bool = false;
-    let mut lower_buf: [u8; 64] = [0; 64];
+    let mut lower_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
     for (name, values) in resp_headers {
         if values.is_empty() {
             continue;
@@ -1026,9 +1030,11 @@ pub(crate) fn encode_hpack_response_direct(
             }
         } else if name_bytes.len() <= lower_buf.len() {
             for (idx, &b) in name_bytes.iter().enumerate() {
-                lower_buf[idx] = b.to_ascii_lowercase();
+                lower_buf[idx].write(b.to_ascii_lowercase());
             }
-            let lower_name: &[u8] = &lower_buf[..name_bytes.len()];
+            // SAFETY: Every element in `0..name_bytes.len()` was initialized in the loop above.
+            let lower_name: &[u8] =
+                unsafe { RawCast::uninit_slice_assume_init(&lower_buf, name_bytes.len()) };
             for raw_val in values {
                 let val_bytes: &[u8] = raw_val.trim().as_bytes();
                 if is_valid_response_header_value(val_bytes) {
@@ -1175,7 +1181,7 @@ pub(crate) fn encode_hpack_response_head(
         }
     }
     encode_hpack_status(status_code, out);
-    let mut lower_buf: [u8; 64] = [0; 64];
+    let mut lower_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
     let nom_slice: &[&str] = &nominated[..nominated_count];
     for &(name, value) in parsed_lines[..parsed_count]
         .iter()
@@ -1195,9 +1201,12 @@ pub(crate) fn encode_hpack_response_head(
             encode_hpack_header(name_bytes, value.as_bytes(), out);
         } else if name_bytes.len() <= lower_buf.len() {
             for (idx, &b) in name_bytes.iter().enumerate() {
-                lower_buf[idx] = b.to_ascii_lowercase();
+                lower_buf[idx].write(b.to_ascii_lowercase());
             }
-            encode_hpack_header(&lower_buf[..name_bytes.len()], value.as_bytes(), out);
+            // SAFETY: Every element in `0..name_bytes.len()` was initialized in the loop above.
+            let lower_name: &[u8] =
+                unsafe { RawCast::uninit_slice_assume_init(&lower_buf, name_bytes.len()) };
+            encode_hpack_header(lower_name, value.as_bytes(), out);
         } else {
             let lowered: String = name.to_ascii_lowercase();
             encode_hpack_header(lowered.as_bytes(), value.as_bytes(), out);

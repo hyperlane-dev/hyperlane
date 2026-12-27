@@ -1666,14 +1666,17 @@ impl AsyncWrite for H2DirectTransport {
                     }
                 }
                 let is_head: bool = state.is_head;
-                let mut stack_hpack: [u8; 80] = [0; 80];
+                let mut stack_hpack: [MaybeUninit<u8>; 80] = [MaybeUninit::uninit(); 80];
                 if let Some((meta, hpack_len, body_start)) =
                     try_encode_fast_h2_200_wire_stack(bytes, is_head, &mut stack_hpack)
                 {
+                    // SAFETY: `try_encode_fast_h2_200_wire_stack` initialized `0..hpack_len` bytes.
+                    let hpack_slice: &[u8] =
+                        unsafe { RawCast::uninit_slice_assume_init(&stack_hpack, hpack_len) };
                     let res: io::Result<usize> = state.emit_encoded_head_and_inline_body(
                         context,
                         meta,
-                        &stack_hpack[..hpack_len],
+                        hpack_slice,
                         &bytes[body_start..],
                     );
                     return match res {
