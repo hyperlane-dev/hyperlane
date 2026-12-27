@@ -501,6 +501,7 @@ jobs:
             "hyperlane-plugin-cache-status"
             "hyperlane-plugin-canary"
             "hyperlane-plugin-canary-header"
+            "hyperlane-plugin-cbor-codec"
             "hyperlane-plugin-chaos"
             "hyperlane-plugin-circuit-breaker"
             "hyperlane-plugin-clear-site-data"

@@ -89,6 +89,51 @@ pub(crate) fn reset_pooled_context(ctx: &mut Context) -> Option<String> {
     ctx.take_original_target()
 }
 
+/// Outlined cold path trimming oversized request/response buffers on a reused protocol slot.
+///
+/// # Arguments
+///
+/// - `&mut Context` - The slot-owned context carrying at least one oversized buffer or map.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header/query entry cache.
+#[cold]
+#[inline(never)]
+fn trim_oversized_protocol_slot_context(
+    ctx: &mut Context,
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
+) {
+    let req: &mut Request = ctx.get_mut_request();
+    if req.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS
+        || req.get_headers().capacity() > MAX_POOLED_PROTOCOL_HEADERS
+    {
+        drain_protocol_headers_to_pool(req.get_mut_headers(), local_pool);
+        if req.get_headers().capacity() > MAX_POOLED_PROTOCOL_HEADERS {
+            *req.get_mut_headers() = RequestHeaders::default();
+        }
+    }
+    if req.get_querys().capacity() > MAX_POOLED_PROTOCOL_HEADERS {
+        *req.get_mut_querys() = RequestQuerys::default();
+    }
+    if req.get_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        *req.get_mut_body() = Vec::new();
+    }
+    if req.get_path().capacity() > MAX_POOLED_STRING_CAPACITY {
+        *req.get_mut_path() = String::new();
+    }
+    if req.get_host().capacity() > MAX_POOLED_STRING_CAPACITY {
+        *req.get_mut_host() = String::new();
+    }
+    let resp: &mut Response = ctx.get_mut_response();
+    if resp.get_headers().capacity() > MAX_POOLED_PROTOCOL_HEADERS {
+        *resp.get_mut_headers() = ResponseHeaders::default();
+    }
+    if resp.get_reason_phrase().capacity() > MAX_POOLED_STRING_CAPACITY {
+        *resp.get_mut_reason_phrase() = String::new();
+    }
+    if resp.get_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        *resp.get_mut_body() = Vec::new();
+    }
+}
+
 /// Resets a connection-local protocol slot context between requests while preserving reusable headers in place.
 ///
 /// # Arguments
@@ -106,37 +151,32 @@ pub(crate) fn reset_protocol_slot_context(
 ) -> Option<String> {
     let req: &mut Request = ctx.get_mut_request();
     drain_protocol_headers_to_pool(req.get_mut_querys(), local_pool);
-    if req.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS
-        || req.get_headers().capacity() > MAX_POOLED_PROTOCOL_HEADERS
-    {
-        drain_protocol_headers_to_pool(req.get_mut_headers(), local_pool);
-        if req.get_headers().capacity() > MAX_POOLED_PROTOCOL_HEADERS {
-            *req.get_mut_headers() = RequestHeaders::default();
-        }
-    }
-    if req.get_querys().capacity() > MAX_POOLED_PROTOCOL_HEADERS {
-        *req.get_mut_querys() = RequestQuerys::default();
-    }
-    if req.get_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-        *req.get_mut_body() = Vec::new();
-    } else if !req.get_body().is_empty() {
+    if !req.get_body().is_empty() {
         req.get_mut_body().clear();
     }
-    if req.get_path().capacity() > MAX_POOLED_STRING_CAPACITY {
-        *req.get_mut_path() = String::new();
-    }
-    if req.get_host().capacity() > MAX_POOLED_STRING_CAPACITY {
-        *req.get_mut_host() = String::new();
-    }
-    let resp: &mut Response = ctx.get_mut_response();
-    if resp.get_headers().capacity() > MAX_POOLED_PROTOCOL_HEADERS {
-        *resp.get_mut_headers() = ResponseHeaders::default();
-    }
-    if resp.get_reason_phrase().capacity() > MAX_POOLED_STRING_CAPACITY {
-        *resp.get_mut_reason_phrase() = String::new();
-    }
-    if resp.get_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-        *resp.get_mut_body() = Vec::new();
+    let req_hdr_len: usize = req.get_headers().len();
+    let max_map_cap: usize = req
+        .get_headers()
+        .capacity()
+        .max(req.get_querys().capacity())
+        .max(ctx.get_response().get_headers().capacity());
+    let max_str_cap: usize = ctx
+        .get_request()
+        .get_path()
+        .capacity()
+        .max(ctx.get_request().get_host().capacity())
+        .max(ctx.get_response().get_reason_phrase().capacity());
+    let max_body_cap: usize = ctx
+        .get_request()
+        .get_body()
+        .capacity()
+        .max(ctx.get_response().get_body().capacity());
+    let oversized: bool = (req_hdr_len > MAX_PROTOCOL_REUSED_HEADERS)
+        | (max_map_cap > MAX_POOLED_PROTOCOL_HEADERS)
+        | (max_str_cap > MAX_POOLED_STRING_CAPACITY)
+        | (max_body_cap > MAX_POOLED_BUFFER_CAPACITY);
+    if oversized {
+        trim_oversized_protocol_slot_context(ctx, local_pool);
     }
     ctx.set_original_head(None);
     ctx.take_original_target()

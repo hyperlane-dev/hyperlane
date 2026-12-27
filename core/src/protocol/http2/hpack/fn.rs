@@ -340,6 +340,86 @@ pub(crate) fn decode_hpack_trailers(
     Ok(())
 }
 
+/// Outlined cold path validating uncached `:authority` and `host` headers for HTTP/2 requests.
+///
+/// # Arguments
+///
+/// - `(bool, bool, bool, bool)` - `(has_authority, authority_matches_cached, has_host, host_matches_cached)`.
+/// - `(&[u8], Option<&str>)` - Uncached `:authority` inline bytes and optional heap string.
+/// - `(&'a [u8], Option<&'a str>)` - Uncached `host` inline bytes and optional heap string.
+/// - `Option<&str>` - Resolved request scheme for default-port equivalence checks.
+/// - `&'a mut String` - Connection-local cached last validated `:authority` string.
+///
+/// # Returns
+///
+/// - `Result<&'a str, HpackDecodeError>` - Effective validated host string, or invalid-host error.
+#[cold]
+#[inline(never)]
+fn resolve_hpack_authority_host_slow<'a>(
+    flags: (bool, bool, bool, bool),
+    authority_data: (&[u8], Option<&str>),
+    host_data: (&'a [u8], Option<&'a str>),
+    scheme_str: Option<&str>,
+    last_valid_authority: &'a mut String,
+) -> Result<&'a str, HpackDecodeError> {
+    let (has_authority, authority_matches_cached, has_host, host_matches_cached): (
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = flags;
+    if has_authority && !authority_matches_cached {
+        let auth: &str = match authority_data.1 {
+            Some(owned) => owned,
+            // SAFETY: `authority_data.0` was copied directly from validated UTF-8 `val_slice`.
+            None => unsafe { from_utf8_unchecked(authority_data.0) },
+        };
+        if !is_valid_authority_value(auth) {
+            return Err(HpackDecodeError::Request(RequestError::InvalidUrlHost(
+                HttpStatus::BadRequest,
+            )));
+        }
+        last_valid_authority.clear();
+        last_valid_authority.push_str(auth);
+    }
+    let auth_str: Option<&str> = if has_authority {
+        Some(last_valid_authority.as_str())
+    } else {
+        None
+    };
+    let host_str: Option<&str> = if has_host {
+        if host_matches_cached {
+            Some(last_valid_authority.as_str())
+        } else {
+            Some(match host_data.1 {
+                Some(owned) => owned,
+                // SAFETY: `host_data.0` was copied directly from validated UTF-8 `val_slice`.
+                None => unsafe { from_utf8_unchecked(host_data.0) },
+            })
+        }
+    } else {
+        None
+    };
+    if !host_matches_cached
+        && let Some(host) = host_str
+        && auth_str != Some(host)
+        && !is_valid_authority_value(host)
+    {
+        return Err(HpackDecodeError::Request(RequestError::InvalidUrlHost(
+            HttpStatus::BadRequest,
+        )));
+    }
+    if let (Some(auth), Some(host)) = (auth_str, host_str)
+        && auth != host
+        && !same_authority(auth, host, scheme_str)
+    {
+        return Err(HpackDecodeError::Request(RequestError::InvalidUrlHost(
+            HttpStatus::BadRequest,
+        )));
+    }
+    Ok(auth_str.or(host_str).unwrap_or(EMPTY_STR))
+}
+
 /// Decodes an RFC 7541 HPACK request header block directly into `request` and `target` in place.
 ///
 /// Writes directly into Hyperlane's recycled request buffers and connection-local header pool
@@ -588,56 +668,22 @@ pub(crate) fn decode_hpack_request(
             HttpStatus::URITooLong,
         )));
     }
-    if has_authority && !authority_matches_cached {
-        let auth: &str = match authority_owned.as_deref() {
-            Some(owned) => owned,
-            // SAFETY: `authority_buf` was copied directly from validated UTF-8 `val_slice`.
-            None => unsafe { from_utf8_unchecked(authority_buf.as_slice()) },
-        };
-        if !is_valid_authority_value(auth) {
-            return Err(HpackDecodeError::Request(RequestError::InvalidUrlHost(
-                HttpStatus::BadRequest,
-            )));
-        }
-        last_valid_authority.clear();
-        last_valid_authority.push_str(auth);
-    }
-    let auth_str: Option<&str> = if has_authority {
-        Some(last_valid_authority.as_str())
+    let effective_host: &str = if has_authority && authority_matches_cached && !has_host {
+        last_valid_authority.as_str()
     } else {
-        None
+        resolve_hpack_authority_host_slow(
+            (
+                has_authority,
+                authority_matches_cached,
+                has_host,
+                host_matches_cached,
+            ),
+            (authority_buf.as_slice(), authority_owned.as_deref()),
+            (host_buf.as_slice(), host_owned.as_deref()),
+            scheme_str,
+            last_valid_authority,
+        )?
     };
-    let host_str: Option<&str> = if has_host {
-        if host_matches_cached {
-            Some(last_valid_authority.as_str())
-        } else {
-            Some(match host_owned.as_deref() {
-                Some(owned) => owned,
-                // SAFETY: `host_buf` was copied directly from validated UTF-8 `val_slice`.
-                None => unsafe { from_utf8_unchecked(host_buf.as_slice()) },
-            })
-        }
-    } else {
-        None
-    };
-    if !host_matches_cached
-        && let Some(host) = host_str
-        && auth_str != Some(host)
-        && !is_valid_authority_value(host)
-    {
-        return Err(HpackDecodeError::Request(RequestError::InvalidUrlHost(
-            HttpStatus::BadRequest,
-        )));
-    }
-    if let (Some(auth), Some(host)) = (auth_str, host_str)
-        && auth != host
-        && !same_authority(auth, host, scheme_str)
-    {
-        return Err(HpackDecodeError::Request(RequestError::InvalidUrlHost(
-            HttpStatus::BadRequest,
-        )));
-    }
-    let effective_host: &str = auth_str.or(host_str).unwrap_or(EMPTY_STR);
     let host_out: &mut String = request.get_mut_host();
     if host_out.as_str() != effective_host {
         host_out.clear();

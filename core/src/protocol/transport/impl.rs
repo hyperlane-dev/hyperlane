@@ -378,6 +378,28 @@ impl Tls13Direct {
         Ok(true)
     }
 
+    /// Outlined cold path stripping trailing TLS 1.3 zero padding from a decrypted inner record.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Decrypted inner TLS 1.3 record plaintext slice.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<(u8, &[u8])>` - Inner content type and unpadded payload slice, or framing error.
+    #[cold]
+    #[inline(never)]
+    fn strip_tls13_padding(plain: &[u8]) -> io::Result<(u8, &[u8])> {
+        let mut end_idx: usize = plain.len();
+        while end_idx > 0 && plain[end_idx - 1] == 0 {
+            end_idx -= 1;
+        }
+        if end_idx == 0 {
+            return Err(io::Error::other(TLS_INVALID_RECORD));
+        }
+        Ok((plain[end_idx - 1], &plain[..end_idx - 1]))
+    }
+
     /// Outlined cold path spilling overflow decrypted plaintext into a pooled buffer.
     ///
     /// # Arguments
@@ -474,15 +496,19 @@ impl Tls13Direct {
                 plain.len()
             };
             consumed = payload_end;
-            let mut end_idx: usize = payload_start + plain_len;
-            while end_idx > payload_start && incoming[end_idx - 1] == 0 {
-                end_idx -= 1;
-            }
-            if end_idx == payload_start {
-                return (consumed, Err(io::Error::other(TLS_INVALID_RECORD)));
-            }
-            let inner_type: u8 = incoming[end_idx - 1];
-            let content: &[u8] = &incoming[payload_start..end_idx - 1];
+            let plain_end: usize = payload_start + plain_len;
+            let (inner_type, content): (u8, &[u8]) =
+                if incoming[plain_end - 1] == TLS_CONTENT_APPLICATION_DATA {
+                    (
+                        TLS_CONTENT_APPLICATION_DATA,
+                        &incoming[payload_start..plain_end - 1],
+                    )
+                } else {
+                    match Self::strip_tls13_padding(&incoming[payload_start..plain_end]) {
+                        Ok(pair) => pair,
+                        Err(error) => return (consumed, Err(error)),
+                    }
+                };
             if inner_type == TLS_CONTENT_APPLICATION_DATA {
                 if !content.is_empty() {
                     got_app_data = true;
