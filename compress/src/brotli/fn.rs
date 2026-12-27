@@ -42,6 +42,54 @@ where
     PooledSlice(vec![T::default(); len])
 }
 
+/// Allocates or reuses a buffer of length `len` from `list` without re-zeroing already-initialized elements.
+///
+/// Used exclusively by the quality-1 Brotli encoder for scratch buffers that are fully overwritten
+/// (`command_buf_`, `literal_buf_`, `storage_`) or explicitly zeroed by Brotli (`large_table_`).
+///
+/// # Arguments
+///
+/// - `usize` - Required number of elements.
+/// - `&mut Vec<Vec<T>>` - Typed free-list of reusable buffers.
+///
+/// # Returns
+///
+/// - `PooledSlice<T>` - An initialized slice of length `len`.
+#[inline]
+pub(crate) fn alloc_from_list_reuse<T>(len: usize, list: &mut Vec<Vec<T>>) -> PooledSlice<T>
+where
+    T: Default + Clone,
+{
+    if len == 0 {
+        return PooledSlice(Vec::new());
+    }
+    let max_cap: usize = len
+        .saturating_mul(BROTLI_POOL_MAX_WASTE_RATIO)
+        .max(BROTLI_POOL_SMALL_ELEM_THRESHOLD);
+    let mut best_index: Option<usize> = None;
+    let mut best_cap: usize = usize::MAX;
+    for (idx, item) in list.iter().enumerate() {
+        let cap: usize = item.capacity();
+        if cap >= len && cap <= max_cap && cap < best_cap {
+            best_cap = cap;
+            best_index = Some(idx);
+            if cap == len {
+                break;
+            }
+        }
+    }
+    if let Some(idx) = best_index {
+        let mut buf: Vec<T> = list.swap_remove(idx);
+        if buf.len() >= len {
+            buf.truncate(len);
+        } else {
+            buf.resize(len, T::default());
+        }
+        return PooledSlice(buf);
+    }
+    PooledSlice(vec![T::default(); len])
+}
+
 /// Returns a freed Brotli buffer to `list` when within capacity bounds.
 ///
 /// # Arguments
@@ -171,12 +219,76 @@ pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Borrowed(BROTLI_EMPTY_STREAM);
     }
-    let initial_capacity: usize = (data.len() >> 1)
-        .saturating_add(64)
-        .min(buffer_size.max(BROTLI_ENCODE_SCRATCH_LEN));
-    let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
-    let _: bool = encode_into(data, &mut out);
-    Cow::Owned(out)
+    let lgwin: u32 = data
+        .len()
+        .saturating_add(BROTLI_WINDOW_GAP)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(BROTLI_MIN_WINDOW_BITS, BROTLI_DEFAULT_WINDOW_BITS);
+    let size_hint: u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    let encoded: Vec<u8> = BROTLI_WORKSPACE.with(|cell: &RefCell<BrotliWorkspace>| {
+        let mut ws: RefMut<'_, BrotliWorkspace> = cell.borrow_mut();
+        let BrotliWorkspace {
+            pool,
+            encode_scratch,
+            ..
+        } = &mut *ws;
+        let pool_ptr: RawPtr<BrotliBufferPool> = RawPtr::from_mut(pool.as_mut());
+        let mut state: BrotliEncoderStateStruct<BrotliPoolPtr> =
+            BrotliEncoderStateStruct::new(BrotliPoolPtr { pool: pool_ptr });
+        state.set_parameter(
+            BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+            BROTLI_DEFAULT_QUALITY,
+        );
+        state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
+        state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
+        let mut available_in: usize = data.len();
+        let mut input_offset: usize = 0;
+        let mut total_out: Option<usize> = Some(0);
+        let scratch: &mut [u8] = encode_scratch.as_mut();
+        let mut available_out: usize = scratch.len();
+        let mut output_offset: usize = 0;
+        let _: bool = state.compress_stream(
+            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+            &mut available_in,
+            data,
+            &mut input_offset,
+            &mut available_out,
+            scratch,
+            &mut output_offset,
+            &mut total_out,
+            &mut noop_metablock_cb,
+        );
+        let out: Vec<u8> = if state.is_finished() {
+            scratch[..output_offset].to_vec()
+        } else {
+            let initial_capacity: usize = output_offset
+                .saturating_add((available_in >> 1).saturating_add(64))
+                .max(buffer_size.min(data.len().saturating_add(64)));
+            let mut buf: Vec<u8> = Vec::with_capacity(initial_capacity);
+            buf.extend_from_slice(&scratch[..output_offset]);
+            while !state.is_finished() {
+                let mut next_avail_out: usize = scratch.len();
+                let mut next_out_offset: usize = 0;
+                let _: bool = state.compress_stream(
+                    BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                    &mut available_in,
+                    data,
+                    &mut input_offset,
+                    &mut next_avail_out,
+                    scratch,
+                    &mut next_out_offset,
+                    &mut total_out,
+                    &mut noop_metablock_cb,
+                );
+                buf.extend_from_slice(&scratch[..next_out_offset]);
+            }
+            buf
+        };
+        BrotliEncoderDestroyInstance(&mut state);
+        out
+    });
+    Cow::Owned(encoded)
 }
 
 /// Decompresses Brotli-compressed data.

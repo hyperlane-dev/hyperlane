@@ -19,8 +19,8 @@ pub(crate) const BROTLI_POOL_MAX_WASTE_RATIO: usize = 4;
 /// Minimum element capacity threshold exempt from the pooled slice waste ratio cap.
 pub(crate) const BROTLI_POOL_SMALL_ELEM_THRESHOLD: usize = 256;
 
-/// Stack scratch buffer size used when streaming encoded Brotli output.
-pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 32_768;
+/// Heap-pinned scratch buffer size used when streaming encoded Brotli output (`2 * 64 KiB + 1 KiB` so payloads up to 64 KiB compress in-place).
+pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 132_096;
 
 /// Stack scratch buffer size used when streaming decoded Brotli output.
 pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 32_768;

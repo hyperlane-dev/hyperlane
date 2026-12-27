@@ -747,7 +747,7 @@ impl HttpRequest {
                 } else {
                     (
                         self.open_sync_stream(host, port, is_https)?,
-                        Vec::new(),
+                        take_client_buffer(SYNC_READ_SCRATCH_CAP),
                         false,
                     )
                 };
@@ -762,6 +762,7 @@ impl HttpRequest {
                 Err(error) => Err(Self::map_sync_io_error(error)),
             };
             if let Err(error) = write_res {
+                return_client_buffer(read_buf);
                 if from_pool && !matches!(error, RequestError::ReadTimeout(_)) {
                     attempted_pooled = true;
                     continue;
@@ -785,10 +786,13 @@ impl HttpRequest {
                             sync_timeout_ms,
                             SyncH1Conn { stream, read_buf },
                         );
+                    } else {
+                        return_client_buffer(read_buf);
                     }
                     return Ok((response, redirect_url));
                 }
                 Err((error, bytes_read)) => {
+                    return_client_buffer(read_buf);
                     let can_redial: bool = from_pool
                         && !matches!(error, RequestError::ReadTimeout(_))
                         && is_retryable_error(&error)
@@ -1005,7 +1009,7 @@ impl HttpRequest {
                 } else {
                     (
                         Box::pin(self.open_async_stream(host, port, is_https)).await?,
-                        Vec::new(),
+                        take_client_buffer(SYNC_READ_SCRATCH_CAP),
                         false,
                     )
                 };
@@ -1020,6 +1024,7 @@ impl HttpRequest {
                 Err(error) => Err(Self::map_request_error(error)),
             };
             if let Err(error) = write_res {
+                return_client_buffer(read_buf);
                 if from_pool {
                     attempted_pooled = true;
                     continue;
@@ -1040,10 +1045,13 @@ impl HttpRequest {
                             root_fp,
                             AsyncH1Conn { stream, read_buf },
                         );
+                    } else {
+                        return_client_buffer(read_buf);
                     }
                     return Ok((response, redirect_url));
                 }
                 Err((error, bytes_read)) => {
+                    return_client_buffer(read_buf);
                     let can_redial: bool =
                         from_pool && is_retryable_error(&error) && (bytes_read == 0 || idempotent);
                     if can_redial {

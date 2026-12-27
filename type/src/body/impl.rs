@@ -394,11 +394,26 @@ impl MultipartFormData {
     /// # Returns
     ///
     /// - `Option<Vec<BodyPart>>` - The decoded parts, or `None` when malformed.
+    #[inline(always)]
     pub fn parse<B>(body: B, boundary: &str) -> Option<Vec<BodyPart>>
     where
         B: AsRef<[u8]>,
     {
-        let segments: Vec<&[u8]> = Self::split_segments(body.as_ref(), boundary)?;
+        Self::parse_bytes(body.as_ref(), boundary)
+    }
+
+    /// Outlined non-generic parser decoding every part of a `multipart/form-data` byte slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw request body bytes.
+    /// - `&str` - Declared boundary without its leading dash pair.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<BodyPart>>` - Decoded parts, or `None` when malformed.
+    fn parse_bytes(body: &[u8], boundary: &str) -> Option<Vec<BodyPart>> {
+        let segments: Vec<&[u8]> = Self::split_segments(body, boundary)?;
         let mut parts: Vec<BodyPart> = Vec::with_capacity(segments.len());
         for segment in segments {
             if segment.is_empty() {
@@ -480,20 +495,36 @@ impl MultipartFormData {
     /// # Returns
     ///
     /// - `HashMapXxHash3_64<String, String>` - The decoded form fields.
+    #[inline(always)]
     pub fn parse_url_encoded<B>(body: B) -> HashMapXxHash3_64<String, String>
     where
         B: AsRef<[u8]>,
     {
-        let raw_bytes: &[u8] = body.as_ref();
+        Self::parse_url_encoded_bytes(body.as_ref())
+    }
+
+    /// Outlined non-generic decoder for `application/x-www-form-urlencoded` byte slices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw URL-encoded form body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `HashMapXxHash3_64<String, String>` - The decoded form fields.
+    fn parse_url_encoded_bytes(raw_bytes: &[u8]) -> HashMapXxHash3_64<String, String> {
         if raw_bytes.is_empty() {
             return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }
-        let (is_ascii, has_escape): (bool, bool) = Self::scan_ascii_and_form_escapes(raw_bytes);
+        let (is_ascii, has_escape, amp_count): (bool, bool, usize) =
+            Self::scan_ascii_and_form_escapes(raw_bytes);
         if is_ascii {
             // SAFETY: `is_ascii` guarantees every byte is `< 0x80`, which is valid UTF-8.
             let raw_str: &str = unsafe { from_utf8_unchecked(raw_bytes) };
-            let mut form: HashMapXxHash3_64<String, String> =
-                HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default());
+            let mut form: HashMapXxHash3_64<String, String> = HashMap::with_capacity_and_hasher(
+                amp_count.saturating_add(1),
+                BuildHasherDefault::default(),
+            );
             let len: usize = raw_bytes.len();
             let mut pos: usize = 0;
             if !has_escape {
@@ -590,7 +621,7 @@ impl MultipartFormData {
         form
     }
 
-    /// Scans `bytes` in a single 16-byte SIMD pass (NEON/SSE2) reporting `(is_ascii, has_plus_or_percent)`.
+    /// Scans `bytes` in a single 16-byte SIMD pass (NEON/SSE2) reporting `(is_ascii, has_plus_or_percent, amp_count)`.
     ///
     /// # Arguments
     ///
@@ -598,12 +629,14 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `(bool, bool)` - Tuple of `(is_pure_ascii, contains_plus_or_percent)`.
-    #[inline(always)]
-    fn scan_ascii_and_form_escapes(bytes: &[u8]) -> (bool, bool) {
+    /// - `(bool, bool, usize)` - Tuple of `(is_pure_ascii, contains_plus_or_percent, ampersand_count)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn scan_ascii_and_form_escapes(bytes: &[u8]) -> (bool, bool, usize) {
         let len: usize = bytes.len();
         let mut idx: usize = 0;
         let mut has_escape: bool = false;
+        let mut amp_count: usize = 0;
         #[cfg(target_arch = "aarch64")]
         {
             let ptr: *const u8 = bytes.as_ptr();
@@ -611,6 +644,7 @@ impl MultipartFormData {
             unsafe {
                 let vplus: uint8x16_t = vdupq_n_u8(URL_ENCODED_PLUS);
                 let vpct: uint8x16_t = vdupq_n_u8(URL_ENCODED_PERCENT);
+                let vamp: uint8x16_t = vdupq_n_u8(AND_U8);
                 let mut acc_or: uint8x16_t = vdupq_n_u8(0);
                 let mut acc_esc: uint8x16_t = vdupq_n_u8(0);
                 while idx + 16 <= len {
@@ -618,10 +652,16 @@ impl MultipartFormData {
                     acc_or = vorrq_u8(acc_or, chunk);
                     let esc: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vplus), vceqq_u8(chunk, vpct));
                     acc_esc = vorrq_u8(acc_esc, esc);
+                    let eq_amp: uint8x16_t = vceqq_u8(chunk, vamp);
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq_amp), 4)),
+                        0,
+                    );
+                    amp_count += (nibbles.count_ones() as usize) >> 2;
                     idx += 16;
                 }
                 if vmaxvq_u8(acc_or) >= URL_ENCODED_ASCII_HIGH_BIT {
-                    return (false, true);
+                    return (false, true, amp_count);
                 }
                 if vmaxvq_u8(acc_esc) != 0 {
                     has_escape = true;
@@ -635,6 +675,7 @@ impl MultipartFormData {
             unsafe {
                 let vplus: __m128i = _mm_set1_epi8(URL_ENCODED_PLUS as i8);
                 let vpct: __m128i = _mm_set1_epi8(URL_ENCODED_PERCENT as i8);
+                let vamp: __m128i = _mm_set1_epi8(AND_U8 as i8);
                 let mut acc_or: __m128i = _mm_set1_epi8(0);
                 let mut acc_esc: __m128i = _mm_set1_epi8(0);
                 while idx + 16 <= len {
@@ -643,10 +684,12 @@ impl MultipartFormData {
                     let esc: __m128i =
                         _mm_or_si128(_mm_cmpeq_epi8(chunk, vplus), _mm_cmpeq_epi8(chunk, vpct));
                     acc_esc = _mm_or_si128(acc_esc, esc);
+                    amp_count += (_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vamp)) as u32)
+                        .count_ones() as usize;
                     idx += 16;
                 }
                 if _mm_movemask_epi8(acc_or) != 0 {
-                    return (false, true);
+                    return (false, true, amp_count);
                 }
                 if _mm_movemask_epi8(acc_esc) != 0 {
                     has_escape = true;
@@ -656,14 +699,15 @@ impl MultipartFormData {
         while idx < len {
             let byte: u8 = bytes[idx];
             if byte >= URL_ENCODED_ASCII_HIGH_BIT {
-                return (false, true);
+                return (false, true, amp_count);
             }
             if byte == URL_ENCODED_PLUS || byte == URL_ENCODED_PERCENT {
                 has_escape = true;
             }
+            amp_count += usize::from(byte == AND_U8);
             idx += 1;
         }
-        (true, has_escape)
+        (true, has_escape, amp_count)
     }
 
     /// Finds the first `+` or `%` byte in `bytes` using 16-byte SIMD (NEON/SSE2) when available.

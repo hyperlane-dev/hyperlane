@@ -961,11 +961,20 @@ impl Response {
             if !name.eq_ignore_ascii_case(SET_COOKIE) {
                 continue;
             }
+            cookies.reserve(values.len());
             for header_value in values {
                 found_header = true;
-                let parsed: CookieBuilder = CookieBuilder::parse(header_value);
-                if !parsed.get_name().is_empty() {
-                    cookies.insert(parsed.get_name().clone(), parsed.get_value().clone());
+                let bytes: &[u8] = header_value.as_bytes();
+                let first_end: usize = find_byte_swar(bytes, SEMICOLON_U8).unwrap_or(bytes.len());
+                if let Some(eq_idx) = find_byte_swar(&bytes[..first_end], EQUAL_U8) {
+                    let cookie_name: &str = trim_cookie_slice(&header_value[..eq_idx]);
+                    if is_cookie_name_valid(cookie_name) {
+                        let cookie_val: &str =
+                            trim_cookie_slice(&header_value[eq_idx + 1..first_end]);
+                        if !has_control_byte(cookie_val.as_bytes()) {
+                            cookies.insert(cookie_name.to_owned(), cookie_val.to_owned());
+                        }
+                    }
                 }
             }
         }
