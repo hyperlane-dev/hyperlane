@@ -455,11 +455,13 @@ impl CanaryPlugin {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<CanaryDecision>()
             {
-                existing.experiment.clear();
-                existing.experiment.push_str(&rule.name);
+                if existing.experiment.as_str() != rule.name.as_str() {
+                    existing.experiment.clear();
+                    existing.experiment.push_str(&rule.name);
+                }
                 if let Some(ov) = override_variant {
                     existing.variant = ov;
-                } else {
+                } else if existing.variant.as_str() != rule_variant_ref {
                     existing.variant.clear();
                     existing.variant.push_str(rule_variant_ref);
                 }
@@ -505,7 +507,8 @@ impl CanaryPlugin {
         if variant_header_lower.is_empty() || ctx.get_attributes().is_empty() {
             return;
         }
-        let mut stack_buf: [u8; VARIANT_STACK_CAP] = [0u8; VARIANT_STACK_CAP];
+        let mut stack_buf: [MaybeUninit<u8>; VARIANT_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; VARIANT_STACK_CAP];
         let mut heap_copy: Option<String> = None;
         let stack_len: Option<usize> = {
             let Some(decision) = ctx
@@ -517,7 +520,14 @@ impl CanaryPlugin {
             };
             let var_bytes: &[u8] = decision.get_variant().as_bytes();
             if var_bytes.len() <= VARIANT_STACK_CAP {
-                stack_buf[..var_bytes.len()].copy_from_slice(var_bytes);
+                // SAFETY: `var_bytes.len() <= VARIANT_STACK_CAP` guarantees non-overlapping in-bounds copy.
+                unsafe {
+                    copy_nonoverlapping(
+                        var_bytes.as_ptr(),
+                        stack_buf.as_mut_ptr().cast::<u8>(),
+                        var_bytes.len(),
+                    );
+                }
                 Some(var_bytes.len())
             } else {
                 heap_copy = Some(decision.get_variant().clone());
@@ -525,22 +535,25 @@ impl CanaryPlugin {
             }
         };
         let variant_str: &str = match stack_len {
-            Some(len) => from_utf8(&stack_buf[..len]).unwrap_or_default(),
+            // SAFETY: `stack_buf[..len]` was copied directly from a valid UTF-8 `&str`.
+            Some(len) => unsafe {
+                from_utf8_unchecked(slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len))
+            },
             None => heap_copy.as_deref().unwrap_or_default(),
         };
         let response: &mut Response = ctx.get_mut_response();
         if *emit_vary_with_sticky {
-            if !response.get_headers().contains_key(VARY) {
+            if response.get_headers().is_empty() {
                 response.set_headers_batch(&[
                     (variant_header_lower.as_str(), variant_str),
                     (VARY, sticky_header_lower.as_str()),
                 ]);
             } else {
-                response.set_header(variant_header_lower.as_str(), variant_str);
+                set_response_header_reused(response, variant_header_lower.as_str(), variant_str);
                 merge_vary_header(response, sticky_header_lower);
             }
         } else {
-            response.set_header(variant_header_lower.as_str(), variant_str);
+            set_response_header_reused(response, variant_header_lower.as_str(), variant_str);
         }
     }
 }

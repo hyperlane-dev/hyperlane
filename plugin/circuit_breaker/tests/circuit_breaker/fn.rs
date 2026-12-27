@@ -504,4 +504,78 @@ fn test_circuit_breaker_multithreaded_striped_window_aggregation() {
     assert_eq!(snap.get_state(), CircuitState::Closed);
     assert_eq!(snap.get_window_total(), 800u64);
     assert_eq!(snap.get_window_failures(), 200u64);
+    let catch_all_eng: CircuitBreakerEngine = CircuitBreakerEngine::new(CircuitBreakerConfig::new(
+        BreakerRule::new("/")
+            .with_minimum_requests(2)
+            .with_failure_rate_threshold(0.5)
+            .with_open_duration_ms(10)
+            .with_half_open(1, 1),
+    ));
+    let mut ctx_ca: Context = Context::default();
+    ctx_ca.get_mut_request().set_path("/anything".to_owned());
+    ctx_ca
+        .get_mut_response()
+        .set_status_code(HttpStatus::InternalServerError.code());
+    assert_eq!(
+        catch_all_eng.try_handle_request_sync(&mut ctx_ca),
+        Some(Status::Continue)
+    );
+    catch_all_eng.try_handle_response_sync(&mut ctx_ca);
+    assert_eq!(
+        catch_all_eng.try_handle_request_sync(&mut ctx_ca),
+        Some(Status::Continue)
+    );
+    catch_all_eng.try_handle_response_sync(&mut ctx_ca);
+    assert_eq!(catch_all_eng.try_handle_request_sync(&mut ctx_ca), None);
+    let rt: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let mut client: TcpStream = TcpStream::connect(addr).await.unwrap();
+        let (server_sock, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+        let mut stream: Stream = Stream::new(server_sock, RequestConfig::default(), false);
+        let mut ctx_head: Context = Context::default();
+        ctx_head
+            .get_mut_request()
+            .set_method(Method::Head)
+            .set_path("/anything".to_owned())
+            .set_version(HttpVersion::Http1_1);
+        catch_all_eng.breakers[0]
+            .send_reject(&mut stream, &mut ctx_head)
+            .await;
+        drop(stream);
+        let mut buf: Vec<u8> = Vec::new();
+        let _: usize = client.read_to_end(&mut buf).await.unwrap();
+        assert!(from_utf8(&buf).unwrap().ends_with("\r\n\r\n"));
+        sleep(Duration::from_millis(20)).await;
+    });
+    let mut ctx_probe: Context = Context::default();
+    ctx_probe.get_mut_request().set_path("/probe".to_owned());
+    assert_eq!(
+        catch_all_eng.try_handle_request_sync(&mut ctx_probe),
+        Some(Status::Continue)
+    );
+    let mut ctx_empty_attr: Context = Context::default();
+    ctx_empty_attr
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code());
+    catch_all_eng.try_handle_response_sync(&mut ctx_empty_attr);
+    let mut ctx_other_attr: Context = Context::default();
+    ctx_other_attr.set_attribute("unrelated", 1u8);
+    ctx_other_attr
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code());
+    catch_all_eng.try_handle_response_sync(&mut ctx_other_attr);
+    let mut ctx_wrong_type: Context = Context::default();
+    ctx_wrong_type
+        .get_mut_attributes()
+        .insert(ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY.to_owned(), Arc::new(1u8));
+    ctx_wrong_type
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code());
+    catch_all_eng.try_handle_response_sync(&mut ctx_wrong_type);
+    ctx_probe
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code());
+    catch_all_eng.try_handle_response_sync(&mut ctx_probe);
 }

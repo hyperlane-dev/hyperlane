@@ -21,7 +21,10 @@ pub(crate) use {r#fn::*, r#static::*};
 use std::{
     collections::VecDeque,
     hash::Hasher,
-    str::from_utf8,
+    mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
+    slice,
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
 };
 

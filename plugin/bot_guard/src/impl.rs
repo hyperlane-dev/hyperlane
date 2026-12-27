@@ -96,7 +96,7 @@ impl Default for BotGuardConfig {
 
 /// Inherent implementation of [`UaDfa`].
 impl UaDfa {
-    /// Classifies `ua_bytes` using portable 4-byte nibble-LUT root skipping and pre-multiplied DFA transitions.
+    /// Classifies `ua_bytes` and collects browser-fingerprint hints using portable 4-byte nibble-LUT root skipping.
     ///
     /// # Arguments
     ///
@@ -104,10 +104,11 @@ impl UaDfa {
     ///
     /// # Returns
     ///
-    /// - `BotCategory` - Highest-priority matched classification.
+    /// - `(BotCategory, u8)` - Highest-priority matched classification and [`UA_HINT_*`](crate) mask.
     #[cfg(not(target_arch = "aarch64"))]
-    #[inline]
-    pub(crate) fn classify_scalar(&self, ua_bytes: &[u8]) -> BotCategory {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn classify_scalar_with_hints(&self, ua_bytes: &[u8]) -> (BotCategory, u8) {
         let Self {
             class_map,
             transitions,
@@ -120,6 +121,7 @@ impl UaDfa {
         let mut idx: usize = 0;
         let mut state: usize = 0;
         let mut best: u8 = DFA_CLASS_NONE;
+        let mut hints: u8 = 0;
         while idx < len {
             if state == 0 && idx + 4 <= len {
                 let b0: u8 = ua_bytes[idx];
@@ -148,18 +150,21 @@ impl UaDfa {
             let sym: usize = usize::from(class_map[usize::from(byte)]);
             let packed: u32 = unsafe { *t_ptr.add(state + sym) };
             state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+            hints |= ((packed >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
             let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
             if out > best {
                 best = out;
-                if best == DFA_CLASS_MALICIOUS {
-                    return BotCategory::MaliciousBot;
-                }
             }
         }
-        dfa_class_to_category(best)
+        let category: BotCategory = if best == DFA_CLASS_MALICIOUS {
+            BotCategory::MaliciousBot
+        } else {
+            dfa_class_to_category(best)
+        };
+        (category, hints)
     }
 
-    /// Classifies `ua_bytes` using 16-byte `x86_64` SSSE3 `pshufb` nibble-LUT root-state skipping.
+    /// Classifies `ua_bytes` and collects browser-fingerprint hints using 16-byte `x86_64` SSSE3 `pshufb` skipping.
     ///
     /// # Arguments
     ///
@@ -167,10 +172,10 @@ impl UaDfa {
     ///
     /// # Returns
     ///
-    /// - `BotCategory` - Highest-priority matched classification.
+    /// - `(BotCategory, u8)` - Highest-priority matched classification and [`UA_HINT_*`](crate) mask.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
-    pub(crate) unsafe fn classify_ssse3(&self, ua_bytes: &[u8]) -> BotCategory {
+    pub(crate) unsafe fn classify_ssse3_with_hints(&self, ua_bytes: &[u8]) -> (BotCategory, u8) {
         let Self {
             class_map,
             transitions,
@@ -183,6 +188,7 @@ impl UaDfa {
         let mut idx: usize = 0;
         let mut state: usize = 0;
         let mut best: u8 = DFA_CLASS_NONE;
+        let mut hints: u8 = 0;
         unsafe {
             let vlo_tbl: __m128i = _mm_loadu_si128(root_start_lo.as_ptr().cast::<__m128i>());
             let vhi_tbl: __m128i = _mm_loadu_si128(root_start_hi.as_ptr().cast::<__m128i>());
@@ -208,16 +214,19 @@ impl UaDfa {
                 let sym: usize = usize::from(class_map[usize::from(byte)]);
                 let packed: u32 = *t_ptr.add(state + sym);
                 state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                hints |= ((packed >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
                 let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
                 if out > best {
                     best = out;
-                    if best == DFA_CLASS_MALICIOUS {
-                        return BotCategory::MaliciousBot;
-                    }
                 }
             }
         }
-        dfa_class_to_category(best)
+        let category: BotCategory = if best == DFA_CLASS_MALICIOUS {
+            BotCategory::MaliciousBot
+        } else {
+            dfa_class_to_category(best)
+        };
+        (category, hints)
     }
 
     /// Dispatches `User-Agent` DFA classification on `x86_64` between SSSE3 `pshufb` and portable scalar kernels.
@@ -229,18 +238,41 @@ impl UaDfa {
     ///
     /// # Returns
     ///
-    /// - `BotCategory` - Highest-priority matched classification.
+    /// - `(BotCategory, u8)` - Highest-priority matched classification and [`UA_HINT_*`](crate) mask.
     #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub(crate) fn classify_x86_or_scalar(&self, ua_bytes: &[u8], use_ssse3: bool) -> BotCategory {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn classify_x86_or_scalar_with_hints(
+        &self,
+        ua_bytes: &[u8],
+        use_ssse3: bool,
+    ) -> (BotCategory, u8) {
         if use_ssse3 {
-            unsafe { self.classify_ssse3(ua_bytes) }
+            unsafe { self.classify_ssse3_with_hints(ua_bytes) }
         } else {
-            self.classify_scalar(ua_bytes)
+            self.classify_scalar_with_hints(ua_bytes)
         }
     }
 
-    /// Scans `ua_bytes` in a single `O(n)` pass with zero heap allocations and returns the highest-priority match.
+    /// Implements the `classify_x86_or_scalar` operation on [`UaDfa`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Shared reference to a `[u8]`.
+    /// - `bool` - A boolean (`bool`).
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - A `BotCategory` value.
+    #[cfg(all(target_arch = "x86_64", test))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn classify_x86_or_scalar(&self, ua_bytes: &[u8], use_ssse3: bool) -> BotCategory {
+        self.classify_x86_or_scalar_with_hints(ua_bytes, use_ssse3)
+            .0
+    }
+
+    /// Scans `ua_bytes` in a single `O(n)` pass returning both bot category and browser-fingerprint hint bits.
     ///
     /// # Arguments
     ///
@@ -248,9 +280,10 @@ impl UaDfa {
     ///
     /// # Returns
     ///
-    /// - `BotCategory` - Highest-priority matched classification (`MaliciousBot > HeadlessAutomation > VerifiedCrawler > Standard`).
-    #[inline(always)]
-    pub(crate) fn classify(&self, ua_bytes: &[u8]) -> BotCategory {
+    /// - `(BotCategory, u8)` - Highest-priority matched classification and [`UA_HINT_*`](crate) mask.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn classify_with_hints(&self, ua_bytes: &[u8]) -> (BotCategory, u8) {
         #[cfg(target_arch = "aarch64")]
         {
             let Self {
@@ -265,6 +298,7 @@ impl UaDfa {
             let mut idx: usize = 0;
             let mut state: usize = 0;
             let mut best: u8 = DFA_CLASS_NONE;
+            let mut hints: u8 = 0;
             unsafe {
                 let vlo_tbl: uint8x16_t = vld1q_u8(root_start_lo.as_ptr());
                 let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
@@ -291,25 +325,43 @@ impl UaDfa {
                     let sym: usize = usize::from(class_map[usize::from(byte)]);
                     let packed: u32 = *t_ptr.add(state + sym);
                     state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                    hints |= ((packed >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
                     let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
                     if out > best {
                         best = out;
-                        if best == DFA_CLASS_MALICIOUS {
-                            return BotCategory::MaliciousBot;
-                        }
                     }
                 }
             }
-            dfa_class_to_category(best)
+            let category: BotCategory = if best == DFA_CLASS_MALICIOUS {
+                BotCategory::MaliciousBot
+            } else {
+                dfa_class_to_category(best)
+            };
+            (category, hints)
         }
         #[cfg(target_arch = "x86_64")]
         {
-            self.classify_x86_or_scalar(ua_bytes, has_x86_ssse3())
+            self.classify_x86_or_scalar_with_hints(ua_bytes, has_x86_ssse3())
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
-            self.classify_scalar(ua_bytes)
+            self.classify_scalar_with_hints(ua_bytes)
         }
+    }
+
+    /// Scans `ua_bytes` in a single `O(n)` pass with zero heap allocations and returns the highest-priority match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `User-Agent` header bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - Highest-priority matched classification (`MaliciousBot > HeadlessAutomation > VerifiedCrawler > Standard`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn classify(&self, ua_bytes: &[u8]) -> BotCategory {
+        self.classify_with_hints(ua_bytes).0
     }
 }
 
@@ -389,7 +441,8 @@ impl BotGuardEngineInner {
     /// # Returns
     ///
     /// - `bool` - `true` when the request must be bypassed as [`BotGuardDecision::Exempted`].
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn is_exempt(&self, path: &str, method: &Method) -> bool {
         let Self {
             allowed_methods,
@@ -397,10 +450,14 @@ impl BotGuardEngineInner {
             exempt_set,
             exempt_prefixes,
             include_prefixes,
+            has_exemption_rules,
             ..
         } = self;
         if (*allowed_methods & method_to_mask(method)) == 0 {
             return true;
+        }
+        if !*has_exemption_rules {
+            return false;
         }
         if !include_prefixes.is_empty()
             && !include_prefixes
@@ -489,6 +546,8 @@ impl BotGuardEngineInner {
     ///
     /// - `&mut Context` - Active Hyperlane request context.
     /// - `BotAssessment` - Evaluated bot assessment.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn apply_tag_headers(&self, ctx: &mut Context, assessment: BotAssessment) {
         let Self {
             tag_request_headers,
@@ -496,27 +555,30 @@ impl BotGuardEngineInner {
             category_header,
             score_header,
             anomalies_header,
+            category_header_lower,
+            score_header_lower,
+            anomalies_header_lower,
             ..
         } = self;
         if !*tag_request_headers && !*tag_response_headers {
             return;
         }
         let cat_label: &str = assessment.get_category().as_label();
-        let mut score_buf: [u8; 8] = [0; 8];
-        let score_str: &str = format_score_stack(assessment.get_risk_score(), &mut score_buf);
+        let score_str: &str = score_label(assessment.get_risk_score());
         let mut mask_buf: [u8; 6] = [0; 6];
         let mask_str: &str = format_anomalies_stack(assessment.get_anomaly_mask(), &mut mask_buf);
         if *tag_request_headers {
             let req: &mut Request = ctx.get_mut_request();
-            set_request_header(req, category_header.as_str(), cat_label);
-            set_request_header(req, score_header.as_str(), score_str);
-            set_request_header(req, anomalies_header.as_str(), mask_str);
+            set_request_header_lower_reused(req, category_header_lower.as_str(), cat_label);
+            set_request_header_lower_reused(req, score_header_lower.as_str(), score_str);
+            set_request_header_lower_reused(req, anomalies_header_lower.as_str(), mask_str);
         }
         if *tag_response_headers {
-            let resp: &mut Response = ctx.get_mut_response();
-            resp.set_header(category_header.as_str(), cat_label)
-                .set_header(score_header.as_str(), score_str)
-                .set_header(anomalies_header.as_str(), mask_str);
+            ctx.get_mut_response().set_headers_batch(&[
+                (category_header.as_str(), cat_label),
+                (score_header.as_str(), score_str),
+                (anomalies_header.as_str(), mask_str),
+            ]);
         }
     }
 }
@@ -603,6 +665,9 @@ impl BotGuardEngine {
             }
         }
         let ua_dfa: UaDfa = compile_ua_dfa(&patterns);
+        let has_exemption_rules: bool = !normalized_exempt_paths.is_empty()
+            || !normalized_exempt_prefixes.is_empty()
+            || !normalized_include_prefixes.is_empty();
         let (exempt_small, exempt_set): CompiledExemptPaths =
             if normalized_exempt_paths.len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -662,6 +727,10 @@ impl BotGuardEngine {
                 category_header: config.get_category_header().clone(),
                 score_header: config.get_score_header().clone(),
                 anomalies_header: config.get_anomalies_header().clone(),
+                category_header_lower: config.get_category_header().to_ascii_lowercase(),
+                score_header_lower: config.get_score_header().to_ascii_lowercase(),
+                anomalies_header_lower: config.get_anomalies_header().to_ascii_lowercase(),
+                has_exemption_rules,
                 exempt_small,
                 exempt_set,
                 exempt_prefixes: normalized_exempt_prefixes.into_boxed_slice(),
@@ -721,9 +790,9 @@ impl BotGuardEngine {
             };
         }
         let ua_opt: Option<&str> = first_header_value(ctx.get_request().get_headers(), USER_AGENT);
-        let category: BotCategory = match ua_opt {
-            Some(ua) => inner.ua_dfa.classify(ua.as_bytes()),
-            None => BotCategory::Standard,
+        let (category, ua_hints): (BotCategory, u8) = match ua_opt {
+            Some(ua) => inner.ua_dfa.classify_with_hints(ua.as_bytes()),
+            None => (BotCategory::Standard, 0),
         };
         match category {
             BotCategory::VerifiedCrawler => {
@@ -737,8 +806,12 @@ impl BotGuardEngine {
             }
             BotCategory::Standard => {}
         }
-        let mut anomaly_mask: u16 =
-            compute_header_anomalies(ctx.get_request(), ua_opt, inner.max_ua_len);
+        let mut anomaly_mask: u16 = compute_header_anomalies_with_hints(
+            ctx.get_request(),
+            ua_opt,
+            inner.max_ua_len,
+            ua_hints,
+        );
         if anomaly_mask != ANOMALY_NONE {
             stripe.header_anomalies.fetch_add(1, Ordering::Relaxed);
         }
@@ -805,7 +878,19 @@ impl BotGuardEngine {
         if inner.mode == BotGuardMode::TagHeader {
             inner.apply_tag_headers(ctx, assessment);
         }
-        ctx.set_attribute(ATTR_BOT_GUARD_ASSESSMENT, assessment);
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<BotAssessment>()
+        {
+            *existing = assessment;
+        } else {
+            let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+                ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY.to_owned(),
+                Arc::new(assessment),
+            );
+        }
         assessment
     }
 

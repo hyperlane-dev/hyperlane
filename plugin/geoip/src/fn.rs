@@ -798,11 +798,15 @@ pub(crate) fn compile_geo_db(entries: &[GeoCidrEntry]) -> Result<GeoCidrDb, GeoI
 /// # Returns
 ///
 /// - `Option<&VecDeque<String>>` - Matched header value list, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_values<'a>(
     headers: &'a RequestHeaders,
     target_name: &str,
 ) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
     if let Some(exact) = headers.get(target_name) {
         return Some(exact);
     }
@@ -949,7 +953,8 @@ pub(crate) fn resolve_client_ip(
     inner: &GeoIpEngineInner,
 ) -> Option<(IpAddr, bool)> {
     let peer_ip: IpAddr = canonicalize_ip(peer_addr?.ip());
-    if inner.max_trusted_hops == 0 || !inner.trusted_proxies.contains(peer_ip) {
+    if inner.max_trusted_hops == 0 || headers.is_empty() || !inner.trusted_proxies.contains(peer_ip)
+    {
         return Some((peer_ip, false));
     }
     if inner.trust_cf_connecting_ip
@@ -987,7 +992,8 @@ pub(crate) fn resolve_client_ip(
 /// # Returns
 ///
 /// - `&str` - Decimal ASCII slice inside `buf`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_asn_stack(mut asn: u32, buf: &mut [u8; 16]) -> &str {
     let mut cursor: usize = buf.len();
     loop {
@@ -998,7 +1004,23 @@ pub(crate) fn format_asn_stack(mut asn: u32, buf: &mut [u8; 16]) -> &str {
             break;
         }
     }
-    from_utf8(&buf[cursor..]).unwrap_or_default()
+    // SAFETY: Every byte written into `buf[cursor..]` is an ASCII digit (`'0'..='9'`).
+    unsafe { from_utf8_unchecked(&buf[cursor..]) }
+}
+
+/// Returns the precomputed comma-separated ASCII risk-flag label for `flags` in one table lookup.
+///
+/// # Arguments
+///
+/// - `u8` - Masked risk-flag bitmask (`0..16`).
+///
+/// # Returns
+///
+/// - `&'static str` - Precomputed ASCII flag list.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn flags_label(flags: u8) -> &'static str {
+    GEO_FLAGS_LABELS[(flags & GEO_FLAG_KNOWN_MASK) as usize]
 }
 
 /// Formats active [`GEO_FLAG_*`](crate) bits as a comma-separated ASCII list into a stack buffer.
@@ -1011,7 +1033,9 @@ pub(crate) fn format_asn_stack(mut asn: u32, buf: &mut [u8; 16]) -> &str {
 /// # Returns
 ///
 /// - `&str` - Comma-separated ASCII label slice inside `buf`.
-#[inline(always)]
+#[cfg(test)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_flags_stack(flags: u8, buf: &mut [u8; 32]) -> &str {
     let mut len: usize = 0;
     let items: [(u8, &str); 4] = [
@@ -1065,6 +1089,35 @@ pub(crate) fn build_frozen_reject_wires(
     (full_wire, head_wire)
 }
 
+/// Sets a single header value on a mutable Hyperlane [`Request`] under pre-lowercased `lower_key`, reusing slot capacity.
+///
+/// # Arguments
+///
+/// - `&mut Request` - Active HTTP request.
+/// - `&str` - Pre-lowercased header name.
+/// - `&str` - Header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_request_header_lower_reused(req: &mut Request, lower_key: &str, value: &str) {
+    let headers: &mut RequestHeaders = req.get_mut_headers();
+    if let Some(existing) = headers.get_mut(lower_key) {
+        if existing.len() == 1 {
+            let slot: &mut String = &mut existing[0];
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
+            return;
+        }
+        existing.clear();
+        existing.push_back(value.to_owned());
+        return;
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_key.to_owned(), vals);
+}
+
 /// Sets a single header value on a mutable Hyperlane [`Request`].
 ///
 /// # Arguments
@@ -1072,11 +1125,30 @@ pub(crate) fn build_frozen_reject_wires(
 /// - `&mut Request` - Active HTTP request.
 /// - `&str` - Header name.
 /// - `&str` - Header value.
-#[inline(always)]
+#[cfg(test)]
 pub(crate) fn set_request_header(req: &mut Request, key: &str, value: &str) {
-    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
-    vals.push_back(value.to_owned());
-    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_ascii_lowercase(), vals);
+    set_request_header_lower_reused(req, &key.to_ascii_lowercase(), value);
+}
+
+/// Stores `lookup` in `ctx`, reusing the keep-alive attribute slot in place when uniquely owned.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `GeoLookup` - Resolved GeoIP lookup result.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_geo_lookup(ctx: &mut Context, lookup: GeoLookup) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_GEO_INFO_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<GeoLookup>()
+    {
+        *existing = lookup;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_GEO_INFO_MAP_KEY.to_owned(), Arc::new(lookup));
 }
 
 /// Returns the current worker thread's telemetry stripe inside `telemetry`.
@@ -1088,12 +1160,11 @@ pub(crate) fn set_request_header(req: &mut Request, key: &str, value: &str) {
 /// # Returns
 ///
 /// - `&GeoTelemetryStripe` - Cache-line-aligned stripe owned by this worker.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn current_telemetry_stripe(
     telemetry: &[GeoTelemetryStripe; TELEMETRY_STRIPE_COUNT],
 ) -> &GeoTelemetryStripe {
-    let idx: usize = WORKER_STRIPE_IDX
-        .try_with(|slot: &usize| *slot)
-        .unwrap_or(0);
+    let idx: usize = WORKER_STRIPE_IDX.with(|slot: &usize| *slot);
     &telemetry[idx]
 }

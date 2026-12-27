@@ -136,7 +136,20 @@ pub(crate) struct BulkheadMetrics {
 }
 
 /// Cache-line-isolated runtime state for one compiled bulkhead partition.
+/// Cache-line-isolated active permit counter eliminating false sharing with read-mostly partition limits.
 #[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct PaddedActivePermits {
+    /// Wait-free CAS active permit counter.
+    pub(crate) count: AtomicUsize,
+}
+
+/// Keep-alive reusable attribute slot tracking whether a synchronous immediate rejection was staged.
+pub(crate) struct PendingRejectFlag {
+    /// `true` when `try_handle_sync` staged an immediate rejection pending `handle` wire flush.
+    pub(crate) pending: AtomicBool,
+}
+
 #[derive(Debug)]
 pub(crate) struct CompiledPartition {
     /// Stable partition identifier.
@@ -149,8 +162,8 @@ pub(crate) struct CompiledPartition {
     pub(crate) max_wait_duration: Duration,
     /// Optional AIMD adaptive concurrency parameters.
     pub(crate) adaptive: Option<BulkheadAdaptiveConfig>,
-    /// Wait-free CAS active permit counter.
-    pub(crate) active_permits: AtomicUsize,
+    /// Cache-line-isolated wait-free CAS active permit counter.
+    pub(crate) active_permits: PaddedActivePermits,
     /// Wait-free CAS bounded queue occupancy counter.
     pub(crate) queued_waiters: AtomicUsize,
     /// Effective concurrency ceiling adjusted atomically in adaptive mode.
@@ -193,8 +206,14 @@ pub(crate) struct BulkheadEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Prebuilt HTTP/1.1 `503 Service Unavailable` `HEAD` wire bytes (headers only).
+    pub(crate) prebuilt_reject_head_wire: Box<[u8]>,
     /// Preformatted `Retry-After` decimal string for HTTP/2 and HTTP/3 fallback responses.
     pub(crate) retry_after_header: String,
+    /// Fast flag indicating whether any exempt paths are configured.
+    pub(crate) has_exempt_paths: bool,
+    /// Fast flag indicating that only the default partition is active with no tenant or prefix routes.
+    pub(crate) single_default: bool,
     /// Sharded lock-free atomic telemetry counters.
     pub(crate) metrics: BulkheadMetrics,
 }

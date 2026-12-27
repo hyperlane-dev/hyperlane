@@ -10,12 +10,28 @@ use super::*;
 /// # Returns
 ///
 /// - `u16` - Bucket value in `0..10_000`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn bucket_basis_points_prefixed(hash_prefix: &[u8], subject: &str) -> u16 {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(hash_prefix);
-    hasher.write(subject.as_bytes());
-    let digest: u64 = hasher.finish();
+    let subj: &[u8] = subject.as_bytes();
+    let total: usize = hash_prefix.len() + subj.len();
+    let digest: u64 = if total <= 128 {
+        let mut stack: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total <= 128` guarantees non-overlapping in-bounds stack writes.
+        unsafe {
+            copy_nonoverlapping(hash_prefix.as_ptr(), dst, hash_prefix.len());
+            copy_nonoverlapping(subj.as_ptr(), dst.add(hash_prefix.len()), subj.len());
+            let mut hasher: XxHash3_64 = XxHash3_64::default();
+            hasher.write(slice::from_raw_parts(dst, total));
+            hasher.finish()
+        }
+    } else {
+        let mut hasher: XxHash3_64 = XxHash3_64::default();
+        hasher.write(hash_prefix);
+        hasher.write(subj);
+        hasher.finish()
+    };
     (digest % u64::from(BASIS_POINTS_MAX)) as u16
 }
 
@@ -153,7 +169,8 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     let p_bytes: &[u8] = prefix.as_bytes();
     let plen: usize = p_bytes.len();
@@ -173,6 +190,32 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     &path_bytes[..plen] == p_bytes
 }
 
+/// Sets a single-value response header in place when already present to avoid keep-alive allocations.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_response_header_reused(response: &mut Response, key: &str, value: &str) {
+    if let Some(existing) = response.get_mut_headers().get_mut(key) {
+        if existing.len() == 1 {
+            let slot: &mut String = &mut existing[0];
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
+            return;
+        }
+        existing.clear();
+        existing.push_back(value.to_owned());
+        return;
+    }
+    response.set_header(key, value);
+}
+
 /// Ensures `header_name` is listed in the `Vary` response header using the pooled header path.
 ///
 /// # Arguments
@@ -185,6 +228,9 @@ pub(crate) fn merge_vary_header(response: &mut Response, header_name: &str) {
         return;
     }
     if let Some(slot) = response.get_headers().get(VARY) {
+        if slot.len() == 1 && slot[0].eq_ignore_ascii_case(header_name) {
+            return;
+        }
         let present: bool = slot.iter().any(|v: &String| {
             v.split(',').any(|tok: &str| {
                 let t: &str = tok.trim_ascii();

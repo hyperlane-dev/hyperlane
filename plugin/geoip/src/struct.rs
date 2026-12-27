@@ -276,6 +276,8 @@ pub(crate) struct GeoIpEngineInner {
     pub(crate) has_allow_countries: bool,
     /// ISO-3166-1 alpha-2 country denylist bitset.
     pub(crate) deny_countries: CountryBitset,
+    /// `true` when `deny_countries` has at least one country bit set.
+    pub(crate) has_deny_countries: bool,
     /// Continent allowlist bitmask (`0` = allow all).
     pub(crate) allow_continents: u8,
     /// Continent denylist bitmask.
@@ -314,6 +316,16 @@ pub(crate) struct GeoIpEngineInner {
     pub(crate) asn_header: String,
     /// Downstream flags header name.
     pub(crate) flags_header: String,
+    /// Pre-lowercased downstream country header name.
+    pub(crate) country_header_lower: String,
+    /// Pre-lowercased downstream continent header name.
+    pub(crate) continent_header_lower: String,
+    /// Pre-lowercased downstream ASN header name.
+    pub(crate) asn_header_lower: String,
+    /// Pre-lowercased downstream flags header name.
+    pub(crate) flags_header_lower: String,
+    /// Fast flag indicating whether any path/prefix include or exempt rules are configured.
+    pub(crate) has_exemption_rules: bool,
     /// Small inline exact exempt path list (`len <= EXEMPT_SET_THRESHOLD`).
     pub(crate) exempt_small: Box<[String]>,
     /// `O(1)` exact exempt path set (`len > EXEMPT_SET_THRESHOLD`).

@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 80 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 80 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 81 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -196,6 +196,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-health`](./plugin/health/README.md)                           | `plugin/health/`              | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                                |
 | [`hyperlane-plugin-hsts`](./plugin/hsts/README.md)                               | `plugin/hsts/`                | Zero-alloc RFC 6797 HSTS & Preload, HTTP-to-HTTPS redirect (`301`/`308`), SIMD CRLF guard, frozen H1.1 wire & `Alt-Svc` H3       |
 | [`hyperlane-plugin-http-digest`](./plugin/http_digest/README.md)                 | `plugin/http_digest/`         | Zero-alloc RFC 9530 `Content-Digest`/`Repr-Digest` & `Want-*-Digest` verification/signing, SHA-256/512 & telemetry               |
+| [`hyperlane-plugin-http-signatures`](./plugin/http_signatures/README.md)         | `plugin/http_signatures/`     | Zero-alloc RFC 9421 HTTP Message Signatures (`Signature`/`Signature-Input`), HMAC-SHA256/512 & Ed25519 key ring, replay cache    |
 | [`hyperlane-plugin-i18n`](./plugin/i18n/README.md)                               | `plugin/i18n/`                | Zero-alloc RFC 4647/BCP 47 locale negotiation, SIMD `Accept-Language`, RTL detection, `I18nCatalog` & frozen `Vary`              |
 | [`hyperlane-plugin-idempotency`](./plugin/idempotency/README.md)                 | `plugin/idempotency/`         | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint, 64-shard replay store & in-flight lock                      |
 | [`hyperlane-plugin-ip-filter`](./plugin/ip_filter/README.md)                     | `plugin/ip_filter/`           | Trusted-proxy right-to-left real IP extraction, `/8` radix IPv4/IPv6 CIDR allow/denylist & prebuilt `403`                        |
@@ -253,7 +254,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 79 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 81 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

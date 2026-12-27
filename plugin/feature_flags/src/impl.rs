@@ -643,10 +643,11 @@ impl CompiledFlag {
     /// # Returns
     ///
     /// - `&str` - Selected variant label.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn select_enabled_variant(&self, subject: &str) -> &str {
         let Self {
-            name,
+            variant_hash_prefix,
             variant_thresholds,
             variant_total_weight,
             default_variant,
@@ -655,7 +656,8 @@ impl CompiledFlag {
         let Some((last, prefix)) = variant_thresholds.split_last() else {
             return default_variant;
         };
-        let point: u32 = compute_variant_point(name, subject, *variant_total_weight);
+        let point: u32 =
+            compute_variant_point_prefixed(variant_hash_prefix, subject, *variant_total_weight);
         for (upper, variant) in prefix {
             if point < *upper {
                 return variant;
@@ -675,14 +677,15 @@ impl CompiledFlag {
     /// # Returns
     ///
     /// - `(bool, &'a str, FlagReason, u16)` - `(enabled, variant, reason, bucket)`.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn evaluate_ref<'a>(
         &'a self,
         request: &Request,
         subject: &str,
     ) -> (bool, &'a str, FlagReason, u16) {
         let Self {
-            name,
+            rollout_hash_prefix,
             enabled,
             kill_switch,
             rollout_bps,
@@ -692,17 +695,17 @@ impl CompiledFlag {
             off_variant,
             ..
         } = self;
-        let bucket: u16 = compute_rollout_bucket(name, subject);
+        let bucket: u16 = compute_rollout_bucket_prefixed(rollout_hash_prefix, subject);
         if *kill_switch {
             return (false, off_variant, FlagReason::KillSwitch, bucket);
         }
         if !*enabled {
             return (false, off_variant, FlagReason::Default, bucket);
         }
-        if blocklist.contains(subject) {
+        if !blocklist.is_empty() && blocklist.contains(subject) {
             return (false, off_variant, FlagReason::Blocklist, bucket);
         }
-        if allowlist.contains(subject) {
+        if !allowlist.is_empty() && allowlist.contains(subject) {
             let variant: &str = self.select_enabled_variant(subject);
             return (true, variant, FlagReason::Allowlist, bucket);
         }
@@ -770,11 +773,54 @@ impl FeatureFlagsPlugin {
     pub fn new(config: FeatureFlagsConfig) -> Self {
         let compiled: FlagSnapshot = compile_snapshot(config, 1);
         let emit_header: bool = compiled.emit_response_header;
+        let engine_id: u64 = FEATURE_FLAGS_NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            engine_id,
+            generation_atomic: Arc::new(AtomicU64::new(1)),
             snapshot: Arc::new(RwLock::new(Arc::new(compiled))),
             metrics: Arc::new(FeatureFlagsMetrics::default()),
             emit_response_header: Arc::new(AtomicBool::new(emit_header)),
         }
+    }
+
+    /// Executes `operation` with a lock-free thread-local borrowed reference to the active [`FlagSnapshot`].
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Non-reentrant closure reading the active [`FlagSnapshot`].
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Closure return value.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn with_snapshot_cached<F, R>(&self, operation: F) -> R
+    where
+        F: FnOnce(&FlagSnapshot) -> R,
+    {
+        let Self {
+            engine_id,
+            generation_atomic,
+            snapshot,
+            ..
+        } = self;
+        let current_gen: u64 = generation_atomic.load(Ordering::Acquire);
+        let eid: u64 = *engine_id;
+        FEATURE_FLAGS_SNAPSHOT_CACHE.with(|cell: &RefCell<ThreadSnapshotCache>| {
+            let mut cache: RefMut<'_, ThreadSnapshotCache> = cell.borrow_mut();
+            let snap: &FlagSnapshot = if let Some(ref cached) = cache.snapshot
+                && cache.engine_id == eid
+                && cache.generation == current_gen
+            {
+                cached
+            } else {
+                let fresh: Arc<FlagSnapshot> = load_snapshot(snapshot);
+                cache.engine_id = eid;
+                cache.generation = current_gen;
+                cache.snapshot.insert(fresh)
+            };
+            operation(snap)
+        })
     }
 
     /// Initializes the global [`FeatureFlagsPlugin`] singleton once.
@@ -807,8 +853,10 @@ impl FeatureFlagsPlugin {
     /// - `u64` - Current snapshot generation.
     #[inline(always)]
     pub fn generation(&self) -> u64 {
-        let Self { snapshot, .. } = self;
-        load_snapshot(snapshot).generation
+        let Self {
+            generation_atomic, ..
+        } = self;
+        generation_atomic.load(Ordering::Acquire)
     }
 
     /// Atomically hot-reloads the compiled snapshot from `config`.
@@ -822,6 +870,7 @@ impl FeatureFlagsPlugin {
     /// - `u64` - New snapshot generation.
     pub fn reload(&self, config: FeatureFlagsConfig) -> u64 {
         let Self {
+            generation_atomic,
             snapshot,
             emit_response_header,
             ..
@@ -832,6 +881,8 @@ impl FeatureFlagsPlugin {
         let compiled: FlagSnapshot = compile_snapshot(config, next_gen);
         emit_response_header.store(compiled.emit_response_header, Ordering::Relaxed);
         *guard = Arc::new(compiled);
+        drop(guard);
+        generation_atomic.store(next_gen, Ordering::Release);
         next_gen
     }
 
@@ -846,7 +897,11 @@ impl FeatureFlagsPlugin {
     ///
     /// - `bool` - `true` when `flag_name` existed and the snapshot was updated.
     pub fn set_kill_switch(&self, flag_name: &str, kill_switch: bool) -> bool {
-        let Self { snapshot, .. } = self;
+        let Self {
+            generation_atomic,
+            snapshot,
+            ..
+        } = self;
         let mut guard: RwLockWriteGuard<'_, Arc<FlagSnapshot>> =
             snapshot.write().unwrap_or_else(PoisonError::into_inner);
         let mut next_config: FeatureFlagsConfig = guard.config.clone();
@@ -862,6 +917,8 @@ impl FeatureFlagsPlugin {
         }
         let next_gen: u64 = guard.generation + 1;
         *guard = Arc::new(compile_snapshot(next_config, next_gen));
+        drop(guard);
+        generation_atomic.store(next_gen, Ordering::Release);
         true
     }
 
@@ -976,7 +1033,73 @@ impl FeatureFlagsPlugin {
         }
     }
 
-    /// Evaluates configured route gates against `request` and `evaluations`, returning the first triggered gate.
+    /// Evaluates every flag inside `snap` into an existing [`FeatureFlagEvaluations`] in place without reallocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&FlagSnapshot` - Active immutable snapshot.
+    /// - `&FeatureFlagsMetrics` - Lock-free telemetry counters.
+    /// - `&Request` - Incoming HTTP request.
+    /// - `&mut FeatureFlagEvaluations` - Reusable keep-alive evaluations container.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn evaluate_snapshot_into(
+        snap: &FlagSnapshot,
+        metrics: &FeatureFlagsMetrics,
+        request: &Request,
+        target: &mut FeatureFlagEvaluations,
+    ) {
+        let subject: &str = snap.resolve_subject(request);
+        if target.subject.as_str() != subject {
+            target.subject.clear();
+            target.subject.push_str(subject);
+        }
+        let mut enabled_count: u64 = 0;
+        let mut disabled_count: u64 = 0;
+        let same_layout: bool =
+            target.generation == snap.generation && target.entries.len() == snap.ordered.len();
+        if same_layout {
+            for (compiled, entry) in snap.ordered.iter().zip(target.entries.iter_mut()) {
+                let (enabled, variant, reason, bucket): (bool, &str, FlagReason, u16) =
+                    compiled.evaluate_ref(request, subject);
+                if enabled {
+                    enabled_count += 1;
+                } else {
+                    disabled_count += 1;
+                }
+                entry.enabled = enabled;
+                entry.reason = reason;
+                entry.bucket = bucket;
+                if entry.variant.as_str() != variant {
+                    entry.variant.clear();
+                    entry.variant.push_str(variant);
+                }
+            }
+        } else {
+            target.generation = snap.generation;
+            target.entries.clear();
+            target.entries.reserve(snap.ordered.len());
+            for compiled in snap.ordered.iter() {
+                let (enabled, variant, reason, bucket): (bool, &str, FlagReason, u16) =
+                    compiled.evaluate_ref(request, subject);
+                if enabled {
+                    enabled_count += 1;
+                } else {
+                    disabled_count += 1;
+                }
+                target.entries.push(FlagEvaluation {
+                    name: compiled.name.to_string(),
+                    enabled,
+                    variant: variant.to_owned(),
+                    reason,
+                    bucket,
+                });
+            }
+        }
+        metrics.record_evaluations_batch(enabled_count, disabled_count);
+    }
+
+    /// Evaluates configured route gates against `request` and `evaluations`, returning the first triggered gate index.
     ///
     /// # Arguments
     ///
@@ -986,26 +1109,68 @@ impl FeatureFlagsPlugin {
     ///
     /// # Returns
     ///
-    /// - `Option<CompiledGate>` - First blocking gate whose required flag is disabled, if any.
-    #[inline]
-    pub(crate) fn check_route_gates(
+    /// - `Option<usize>` - First blocking gate index in `snap.gates`, if any.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn check_route_gates_index(
         snap: &FlagSnapshot,
         request: &Request,
         evaluations: &FeatureFlagEvaluations,
-    ) -> Option<CompiledGate> {
+    ) -> Option<usize> {
+        if snap.gates.is_empty() {
+            return None;
+        }
         let path: &str = request.get_path();
-        for gate in snap.gates.iter() {
+        for (idx, gate) in snap.gates.iter().enumerate() {
             if matches_path_prefix(path, &gate.path_prefix) {
                 let allowed: bool = evaluations
                     .get_entries()
                     .get(gate.flag_index)
                     .is_some_and(FlagEvaluation::get_enabled);
                 if !allowed {
-                    return Some(gate.clone());
+                    return Some(idx);
                 }
             }
         }
         None
+    }
+
+    /// Evaluates all flags in `snap` directly into `ctx`, reusing the keep-alive attribute slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&FlagSnapshot` - Active immutable snapshot.
+    /// - `&FeatureFlagsMetrics` - Telemetry counters.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - First blocking gate index in `snap.gates`, if any.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn evaluate_into_context(
+        snap: &FlagSnapshot,
+        metrics: &FeatureFlagsMetrics,
+        ctx: &mut Context,
+    ) -> Option<usize> {
+        let req_ptr: *const Request = ctx.get_request() as *const Request;
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_FEATURE_FLAGS_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<FeatureFlagEvaluations>()
+        {
+            // SAFETY: `ctx.request` and `ctx.attributes` are disjoint fields; `ctx.request` is not mutated here.
+            let request: &Request = unsafe { &*req_ptr };
+            Self::evaluate_snapshot_into(snap, metrics, request, existing);
+            return Self::check_route_gates_index(snap, request, existing);
+        }
+        let evaluations: FeatureFlagEvaluations =
+            Self::evaluate_snapshot(snap, metrics, ctx.get_request());
+        let blocked_idx: Option<usize> =
+            Self::check_route_gates_index(snap, ctx.get_request(), &evaluations);
+        let _: Option<ArcAnySendSync> = ctx
+            .get_mut_attributes()
+            .insert(ATTR_FEATURE_FLAGS_MAP_KEY.to_owned(), Arc::new(evaluations));
+        blocked_idx
     }
 
     /// Reads the [`FeatureFlagEvaluations`] attached to `ctx`, if present.
@@ -1053,9 +1218,13 @@ impl FeatureFlagsPlugin {
     ) {
         let Self { metrics, .. } = self;
         metrics.record_gated_rejection();
-        if ctx.get_request().get_version().is_http1_1() && !ctx.get_request().get_method().is_head()
-        {
-            let _: Result<(), ResponseError> = stream.try_send(&gate.prebuilt_wire).await;
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = if ctx.get_request().get_method().is_head() {
+                &gate.prebuilt_head_wire
+            } else {
+                &gate.prebuilt_wire
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         ctx.get_mut_response()
@@ -1074,19 +1243,15 @@ impl FeatureFlagsPlugin {
     /// # Returns
     ///
     /// - `Option<Status>` - `Some(Status::Continue)` when allowed, or `None` when a route gate blocked.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
-        let Self {
-            snapshot, metrics, ..
-        } = self;
-        let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
-        let evaluations: FeatureFlagEvaluations =
-            Self::evaluate_snapshot(&snap, metrics, ctx.get_request());
-        let blocked_gate: Option<CompiledGate> =
-            Self::check_route_gates(&snap, ctx.get_request(), &evaluations);
-        let _: &mut Context = ctx.set_attribute(ATTR_FEATURE_FLAGS, evaluations);
-        if let Some(gate) = blocked_gate {
-            store_gate_rejection(ctx, gate);
+        let Self { metrics, .. } = self;
+        let blocked_idx: Option<usize> = self.with_snapshot_cached(|snap: &FlagSnapshot| {
+            Self::evaluate_into_context(snap, metrics, ctx)
+        });
+        if let Some(idx) = blocked_idx {
+            store_gate_rejection_index(ctx, idx);
             return None;
         }
         Some(Status::Continue)
@@ -1107,21 +1272,19 @@ impl FeatureFlagsPlugin {
         stream: &mut Stream,
         ctx: &mut Context,
     ) -> Status {
-        if let Some(gate) = take_gate_rejection(ctx) {
-            self.send_gate_rejection(stream, ctx, &gate).await;
-            return Status::Reject;
-        }
         let Self {
             snapshot, metrics, ..
         } = self;
         let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
-        let evaluations: FeatureFlagEvaluations =
-            Self::evaluate_snapshot(&snap, metrics, ctx.get_request());
-        let blocked_gate: Option<CompiledGate> =
-            Self::check_route_gates(&snap, ctx.get_request(), &evaluations);
-        let _: &mut Context = ctx.set_attribute(ATTR_FEATURE_FLAGS, evaluations);
-        if let Some(gate) = blocked_gate {
-            self.send_gate_rejection(stream, ctx, &gate).await;
+        if let Some(gate_idx) = take_gate_rejection_index(ctx)
+            && let Some(gate) = snap.gates.get(gate_idx)
+        {
+            self.send_gate_rejection(stream, ctx, gate).await;
+            return Status::Reject;
+        }
+        if let Some(gate_idx) = Self::evaluate_into_context(&snap, metrics, ctx) {
+            self.send_gate_rejection(stream, ctx, &snap.gates[gate_idx])
+                .await;
             return Status::Reject;
         }
         Status::Continue
@@ -1132,26 +1295,54 @@ impl FeatureFlagsPlugin {
     /// # Arguments
     ///
     /// - `&mut Context` - Active request context.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn maybe_emit_response_header(&self, ctx: &mut Context) {
         let Self {
-            snapshot,
             emit_response_header,
             ..
         } = self;
         if !emit_response_header.load(Ordering::Relaxed) {
             return;
         }
-        let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
-        let header_value: Option<String> = ctx
-            .try_get_attribute_ref::<FeatureFlagEvaluations, _>(ATTR_FEATURE_FLAGS)
-            .map(format_response_header)
-            .filter(|val: &String| !val.is_empty());
-        if let Some(value) = header_value {
-            let _: &mut _ = ctx
-                .get_mut_response()
-                .set_header(snap.response_header_name.as_str(), value);
+        let Some(evals_arc) = ctx.get_attributes().get(ATTR_FEATURE_FLAGS_MAP_KEY) else {
+            return;
+        };
+        let Some(evals) = evals_arc.downcast_ref::<FeatureFlagEvaluations>() else {
+            return;
+        };
+        if evals.get_entries().is_empty() {
+            return;
         }
+        let mut stack: [MaybeUninit<u8>; STACK_HEADER_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_HEADER_BUF_CAP];
+        let heap_opt: Option<String>;
+        let header_val: &str = if let Some(s) = format_response_header_stack(evals, &mut stack) {
+            s
+        } else {
+            heap_opt = Some(format_response_header(evals));
+            heap_opt.as_deref().unwrap_or_default()
+        };
+        self.with_snapshot_cached(|snap: &FlagSnapshot| {
+            let response: &mut Response = ctx.get_mut_response();
+            if let Some(existing) = response
+                .get_mut_headers()
+                .get_mut(snap.response_header_name.as_str())
+            {
+                if existing.len() == 1 {
+                    let slot: &mut String = &mut existing[0];
+                    if slot.as_str() != header_val {
+                        slot.clear();
+                        slot.push_str(header_val);
+                    }
+                    return;
+                }
+                existing.clear();
+                existing.push_back(header_val.to_owned());
+                return;
+            }
+            let _: &mut _ = response.set_header(snap.response_header_name.as_str(), header_val);
+        });
     }
 }
 

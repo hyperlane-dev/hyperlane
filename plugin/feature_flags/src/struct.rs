@@ -171,6 +171,10 @@ pub(crate) struct CompiledRule {
 pub(crate) struct CompiledFlag {
     /// Flag identifier.
     pub(crate) name: Arc<str>,
+    /// Pre-concatenated `<name>:rollout:` prefix bytes for stack single-shot hashing.
+    pub(crate) rollout_hash_prefix: Box<[u8]>,
+    /// Pre-concatenated `<name>:variant:` prefix bytes for stack single-shot hashing.
+    pub(crate) variant_hash_prefix: Box<[u8]>,
     /// Master enable switch.
     pub(crate) enabled: bool,
     /// Emergency kill-switch override.
@@ -206,8 +210,10 @@ pub(crate) struct CompiledGate {
     pub(crate) content_type: Arc<str>,
     /// Body bytes emitted on rejection.
     pub(crate) body: Arc<[u8]>,
-    /// Prebuilt HTTP/1.1 wire response bytes.
+    /// Prebuilt HTTP/1.1 wire response bytes (with body).
     pub(crate) prebuilt_wire: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 `HEAD` wire response bytes (headers only).
+    pub(crate) prebuilt_head_wire: Arc<[u8]>,
 }
 
 /// Immutable compiled snapshot swapped atomically on hot-reload or kill-switch updates.
@@ -235,16 +241,29 @@ pub(crate) struct FlagSnapshot {
     pub(crate) response_header_name: String,
 }
 
-/// Staged gate rejection payload stored in `Context` between sync check and async wire flush.
-#[derive(Clone, Debug)]
-pub(crate) struct PendingGateRejection {
-    /// Compiled gate snapshot to flush onto the stream.
-    pub(crate) gate: CompiledGate,
+/// Thread-local cached immutable [`FlagSnapshot`] entry avoiding lock and `Arc` refcount traffic.
+pub(crate) struct ThreadSnapshotCache {
+    /// Owning [`FeatureFlagsPlugin`] instance identifier.
+    pub(crate) engine_id: u64,
+    /// Cached snapshot generation matching [`FeatureFlagsPlugin::generation_atomic`].
+    pub(crate) generation: u64,
+    /// Cached immutable snapshot handle.
+    pub(crate) snapshot: Option<Arc<FlagSnapshot>>,
+}
+
+/// Keep-alive reusable attribute slot storing a staged route gate index (`usize::MAX` = none).
+pub(crate) struct PendingGateRejectionSlot {
+    /// Index into `FlagSnapshot::gates`, or `usize::MAX` when no gate rejection is pending.
+    pub(crate) gate_index: AtomicUsize,
 }
 
 /// Lock-free read-optimized Feature Flags & Progressive Rollout engine and process-wide facade.
 #[derive(Clone)]
 pub struct FeatureFlagsPlugin {
+    /// Unique engine ID for thread-local snapshot cache disambiguation.
+    pub(crate) engine_id: u64,
+    /// Atomic generation counter incremented on every snapshot replacement for lock-free cache checks.
+    pub(crate) generation_atomic: Arc<AtomicU64>,
     /// Hot-reloadable immutable compiled snapshot.
     pub(crate) snapshot: Arc<RwLock<Arc<FlagSnapshot>>>,
     /// Cache-line-isolated lock-free telemetry counters.

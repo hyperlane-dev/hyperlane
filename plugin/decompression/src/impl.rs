@@ -510,16 +510,19 @@ impl DecompressionEngine {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return DecompressionDecision::Skipped;
         }
-        let has_ce: bool = req.get_headers().contains_key(CONTENT_ENCODING)
-            || req
-                .get_headers()
-                .keys()
-                .any(|key: &String| key.eq_ignore_ascii_case(CONTENT_ENCODING));
-        if !has_ce {
+        let headers: &RequestHeaders = req.get_headers();
+        let ce_len: usize = CONTENT_ENCODING.len();
+        let has_exact_lower: bool = headers.contains_key(CONTENT_ENCODING);
+        let has_mixed_case: bool = headers.keys().any(|key: &String| {
+            key.len() == ce_len
+                && key.as_str() != CONTENT_ENCODING
+                && key.eq_ignore_ascii_case(CONTENT_ENCODING)
+        });
+        if !has_exact_lower && !has_mixed_case {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return DecompressionDecision::Skipped;
         }
-        self.process_compressed_request(ctx)
+        self.process_compressed_request(ctx, has_exact_lower && !has_mixed_case)
     }
 
     /// Slow path parsing `Content-Encoding`, running bounded streaming decompression, and updating request/telemetry.
@@ -527,11 +530,16 @@ impl DecompressionEngine {
     /// # Arguments
     ///
     /// - `&mut Context` - Active request context containing a non-empty body and `Content-Encoding` header.
+    /// - `bool` - Whether only the canonical lowercase `content-encoding` header key is present.
     ///
     /// # Returns
     ///
     /// - `DecompressionDecision` - Final decompression or rejection decision.
-    fn process_compressed_request(&self, ctx: &mut Context) -> DecompressionDecision {
+    fn process_compressed_request(
+        &self,
+        ctx: &mut Context,
+        exact_lowercase_only: bool,
+    ) -> DecompressionDecision {
         let Self { inner } = self;
         let stripe: &DecompressionTelemetryStripe = inner.stripe();
         let bytes_in: usize = ctx.get_request().get_body().len();
@@ -541,11 +549,27 @@ impl DecompressionEngine {
             inner.enable_brotli,
             inner.enable_zstd,
         );
-        let chain: EncodingChain = match parse_content_encoding_chain(
-            ctx.get_request().get_headers(),
-            inner.max_chain_depth,
-            enabled,
-        ) {
+        let chain_result: Result<EncodingChain, DecompressionRejectReason> = if exact_lowercase_only
+        {
+            let mut chain: [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH] =
+                [None; MAX_ALLOWED_CHAIN_DEPTH];
+            let mut depth: usize = 0;
+            parse_content_encoding_values(
+                &ctx.get_request().get_headers()[CONTENT_ENCODING],
+                inner.max_chain_depth,
+                enabled,
+                &mut chain,
+                &mut depth,
+            )
+            .map(|()| (chain, depth))
+        } else {
+            parse_content_encoding_chain(
+                ctx.get_request().get_headers(),
+                inner.max_chain_depth,
+                enabled,
+            )
+        };
+        let chain: EncodingChain = match chain_result {
             Ok(chain) => chain,
             Err(reason) => {
                 inner.record_rejection(reason);
@@ -577,11 +601,15 @@ impl DecompressionEngine {
                     DecompressionMode::Enforce => {
                         let req_mut: &mut Request = ctx.get_mut_request();
                         req_mut.set_body(decoded);
-                        rewrite_decompressed_headers(req_mut.get_mut_headers(), bytes_out);
+                        rewrite_decompressed_headers_fast(
+                            req_mut.get_mut_headers(),
+                            bytes_out,
+                            exact_lowercase_only,
+                        );
                         let decision: DecompressionDecision = DecompressionDecision::Decompressed;
                         inner.notify_observer(decision, ctx.get_request(), bytes_in, bytes_out);
-                        ctx.set_attribute(
-                            ATTR_DECOMPRESSION_DECISION,
+                        store_decision_record(
+                            ctx,
                             DecompressionDecisionRecord {
                                 decision,
                                 bytes_in,
@@ -595,8 +623,8 @@ impl DecompressionEngine {
                         let decision: DecompressionDecision =
                             DecompressionDecision::Monitored(None);
                         inner.notify_observer(decision, ctx.get_request(), bytes_in, bytes_out);
-                        ctx.set_attribute(
-                            ATTR_DECOMPRESSION_DECISION,
+                        store_decision_record(
+                            ctx,
                             DecompressionDecisionRecord {
                                 decision,
                                 bytes_in,
@@ -640,8 +668,8 @@ impl DecompressionEngine {
             DecompressionMode::Monitor => DecompressionDecision::Monitored(Some(reason)),
         };
         inner.notify_observer(decision, ctx.get_request(), bytes_in, 0);
-        ctx.set_attribute(
-            ATTR_DECOMPRESSION_DECISION,
+        store_decision_record(
+            ctx,
             DecompressionDecisionRecord {
                 decision,
                 bytes_in,

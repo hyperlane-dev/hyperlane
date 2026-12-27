@@ -814,9 +814,48 @@ fn test_bot_guard_simd_dfa_and_case_insensitive_edges() {
         BotCategory::HeadlessAutomation
     );
     assert!(contains_ascii_case_insensitive(
+        b"012345CHROME/130.0 012345678901234567890",
+        b"chrome/"
+    ));
+    assert!(contains_ascii_case_insensitive(
         b"01234567890123456789Mozilla/5.0 CHROME/130.0",
         b"chrome/"
     ));
+    let mut reuse_req: Request = Request::default();
+    set_request_header_lower_reused(&mut reuse_req, "x-bot-score", "10");
+    set_request_header_lower_reused(&mut reuse_req, "x-bot-score", "10");
+    set_request_header_lower_reused(&mut reuse_req, "x-bot-score", "25");
+    reuse_req
+        .get_mut_headers()
+        .get_mut("x-bot-score")
+        .unwrap()
+        .push_back("extra".to_owned());
+    set_request_header_lower_reused(&mut reuse_req, "x-bot-score", "30");
+    let pref_only_cfg: BotGuardConfig = BotGuardConfig {
+        exempt_prefixes: vec!["/public".to_owned()],
+        ..BotGuardConfig::default()
+    };
+    let pref_only_engine: BotGuardEngine = BotGuardEngine::compile(pref_only_cfg).unwrap();
+    let mut stream_ka: Stream = make_mock_stream(None);
+    let mut ctx_ka: Context = Context::default();
+    ctx_ka.get_mut_request().set_path("/api/check".to_owned());
+    let _: BotAssessment = pref_only_engine.evaluate(&mut stream_ka, &mut ctx_ka);
+    let _: BotAssessment = pref_only_engine.evaluate(&mut stream_ka, &mut ctx_ka);
+    let shared_ka: ArcAnySendSync = Arc::clone(
+        ctx_ka
+            .get_attributes()
+            .get(ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY)
+            .unwrap(),
+    );
+    let _: BotAssessment = pref_only_engine.evaluate(&mut stream_ka, &mut ctx_ka);
+    drop(shared_ka);
+    let _: Option<ArcAnySendSync> = ctx_ka
+        .get_mut_attributes()
+        .insert(ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: BotAssessment = pref_only_engine.evaluate(&mut stream_ka, &mut ctx_ka);
+    let mut bad_init_cfg: BotGuardConfig = BotGuardConfig::default();
+    bad_init_cfg.set_risk_threshold(0);
+    assert!(BotGuardPlugin::init(bad_init_cfg).is_err());
     assert!(!contains_ascii_case_insensitive(
         b"01234567890123456789cccccccccccccccccccc",
         b"chrome/"

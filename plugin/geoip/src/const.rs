@@ -146,15 +146,19 @@ pub(crate) const FORWARDED_FOR_PREFIX: &str = "for=";
 pub(crate) const FORWARDED_UNKNOWN: &str = "unknown";
 
 /// Risk-flag label for proxy classification.
+#[cfg(test)]
 pub(crate) const LABEL_FLAG_PROXY: &str = "proxy";
 
 /// Risk-flag label for Tor classification.
+#[cfg(test)]
 pub(crate) const LABEL_FLAG_TOR: &str = "tor";
 
 /// Risk-flag label for datacenter classification.
+#[cfg(test)]
 pub(crate) const LABEL_FLAG_DATACENTER: &str = "datacenter";
 
 /// Risk-flag label for bot classification.
+#[cfg(test)]
 pub(crate) const LABEL_FLAG_BOT: &str = "bot";
 
 /// Error display prefix for invalid CIDR strings.
@@ -197,6 +201,7 @@ pub(crate) const BYTE_SLASH: u8 = b'/';
 pub(crate) const BYTE_DOT: u8 = b'.';
 
 /// ASCII comma byte (`','`).
+#[cfg(test)]
 pub(crate) const BYTE_COMMA: u8 = b',';
 
 /// Root route path constant.
@@ -228,3 +233,26 @@ pub(crate) const HTTP_TOKEN_EXTRA_BYTES: &[u8] = b"!#$%&'*+-.^_`|~";
 
 /// Bitmask covering all known [`GEO_FLAG_*`](crate) risk flags.
 pub(crate) const GEO_FLAG_KNOWN_MASK: u8 = 0x0F;
+
+/// Preformatted `Context` attribute map key for [`ATTR_GEO_INFO`].
+pub(crate) const ATTR_GEO_INFO_MAP_KEY: &str = "External(\"hyperlane_plugin_geoip_info\")";
+
+/// Precomputed comma-separated risk-flag labels for all 16 combinations of `GEO_FLAG_*` bits.
+pub(crate) const GEO_FLAGS_LABELS: [&str; 16] = [
+    "",
+    "proxy",
+    "tor",
+    "proxy,tor",
+    "datacenter",
+    "proxy,datacenter",
+    "tor,datacenter",
+    "proxy,tor,datacenter",
+    "bot",
+    "proxy,bot",
+    "tor,bot",
+    "proxy,tor,bot",
+    "datacenter,bot",
+    "proxy,datacenter,bot",
+    "tor,datacenter,bot",
+    "proxy,tor,datacenter,bot",
+];

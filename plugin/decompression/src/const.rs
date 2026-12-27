@@ -68,6 +68,13 @@ pub const METHOD_MASK_ALL: u16 = 0x03ff;
 /// Internal [`Context`](hyperlane::Context) attribute key passing a pending rejection from `try_handle_sync` to `handle`.
 pub(crate) const ATTR_DECOMPRESSION_PENDING_REJECT: &str = "hyperlane.decompression.pending_reject";
 
+/// Preformatted `Context` attribute map key for [`ATTR_DECOMPRESSION_DECISION`].
+pub(crate) const ATTR_DECOMPRESSION_DECISION_MAP_KEY: &str =
+    "External(\"hyperlane.decompression.decision\")";
+
+/// Maximum initial output vector preallocation cap in bytes (`64 KiB`).
+pub(crate) const MAX_PREALLOC_HINT_BYTES: usize = 65_536;
+
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 
@@ -95,20 +102,11 @@ pub(crate) const ZSTD_SKIPPABLE_MAGIC_MAX: u32 = 0x184D_2A5F;
 /// RFC 8878 maximum single Zstandard block size (`128 KiB`).
 pub(crate) const ZSTD_MAX_BLOCK_SIZE: usize = 128 * 1024;
 
-/// Content-Encoding token for gzip.
-pub(crate) const ENCODING_GZIP: &str = "gzip";
-
 /// Legacy Content-Encoding alias for gzip (RFC 9110 §8.4.1.3).
 pub(crate) const ENCODING_X_GZIP: &str = "x-gzip";
 
 /// Content-Encoding token for deflate.
 pub(crate) const ENCODING_DEFLATE: &str = "deflate";
-
-/// Content-Encoding token for Brotli.
-pub(crate) const ENCODING_BROTLI: &str = "br";
-
-/// Content-Encoding token for Zstandard.
-pub(crate) const ENCODING_ZSTD: &str = "zstd";
 
 /// Content-Encoding token for identity (no-op).
 pub(crate) const ENCODING_IDENTITY: &str = "identity";

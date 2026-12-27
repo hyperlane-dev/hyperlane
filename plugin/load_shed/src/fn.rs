@@ -5,7 +5,8 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Cache-line-isolated telemetry stripe index.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn current_load_shed_stripe() -> usize {
     LOAD_SHED_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
@@ -15,7 +16,8 @@ pub(crate) fn current_load_shed_stripe() -> usize {
 /// # Returns
 ///
 /// - `u64` - Uniform pseudo-random basis-point roll with zero shared RNG contention.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn next_red_roll_bp() -> u64 {
     let raw: u64 = LOAD_SHED_RED_SEQ.with(|seq: &Cell<u64>| {
         let next: u64 = seq.get().wrapping_add(SPLITMIX64_GAMMA);
@@ -75,7 +77,7 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
 }
 
-/// Prebuilds the canonical HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.
+/// Prebuilds the canonical HTTP/1.1 `503 Service Unavailable` + `Retry-After` full and `HEAD` wire bytes.
 ///
 /// # Arguments
 ///
@@ -84,14 +86,20 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
 ///
 /// # Returns
 ///
-/// - `Vec<u8>` - Complete HTTP/1.1 wire response bytes ready for zero-allocation rejection.
-pub(crate) fn build_reject_wire(config: &LoadShedConfig, retry_after_header: &str) -> Vec<u8> {
+/// - `(Vec<u8>, Box<[u8]>)` - `(full_wire, head_wire)` HTTP/1.1 wire response bytes.
+pub(crate) fn build_reject_wires(
+    config: &LoadShedConfig,
+    retry_after_header: &str,
+) -> (Vec<u8>, Box<[u8]>) {
     let mut resp: Response = Response::default();
     resp.set_status_code(HttpStatus::ServiceUnavailable.code())
         .set_header(RETRY_AFTER, retry_after_header)
         .set_header(CONTENT_TYPE, config.get_reject_content_type())
         .set_body(config.get_reject_body().clone());
-    resp.build()
+    let full: Vec<u8> = resp.build();
+    let head_len: usize = full.len().saturating_sub(config.get_reject_body().len());
+    let head: Box<[u8]> = full[..head_len].to_vec().into_boxed_slice();
+    (full, head)
 }
 
 /// Returns whether a request at `priority` should be shed given active CoDel `drop_count`.
@@ -154,48 +162,76 @@ pub(crate) fn compute_red_drop_bp(
     }
 }
 
-/// Stores the active RAII [`LoadShedTicket`] in `ctx` for pickup by [`LoadShedResponseHook`].
+/// Stores or reuses an active keep-alive [`ContextLoadShedSlot`] in `ctx` with zero steady-state allocation.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `LoadShedTicket` - Admitted request ticket.
-#[inline(always)]
-pub(crate) fn put_load_shed_ticket(ctx: &mut Context, ticket: LoadShedTicket) {
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_LOAD_SHED_TICKET.to_owned(), Arc::new(ticket));
-}
-
-/// Extracts and removes any active [`LoadShedTicket`] stored in `ctx`.
-///
-/// # Arguments
-///
-/// - `&mut Context` - Active request context.
-///
-/// # Returns
-///
-/// - `Option<LoadShedTicket>` - Active ticket if present.
-#[inline(always)]
-pub(crate) fn take_load_shed_ticket(ctx: &mut Context) -> Option<LoadShedTicket> {
-    if ctx.get_attributes().is_empty() {
-        return None;
+/// - `&Arc<LoadShedEngineInner>` - Owning load-shedding engine inner handle.
+/// - `LoadPriority` - Classified request priority.
+/// - `u64` - Monotonic admission timestamp in microseconds.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_context_load_shed_admitted(
+    ctx: &mut Context,
+    engine: &Arc<LoadShedEngineInner>,
+    priority: LoadPriority,
+    started_at_us: u64,
+) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
+    {
+        if existing.active {
+            existing.release_active();
+        }
+        if !Arc::ptr_eq(&existing.engine, engine) {
+            existing.engine = Arc::clone(engine);
+        }
+        existing.priority = priority;
+        existing.started_at_us = started_at_us;
+        existing.active = true;
+        existing.rejected = false;
+        return;
     }
-    let raw: ArcAnySendSync = ctx.get_mut_attributes().remove(ATTR_LOAD_SHED_TICKET)?;
-    raw.downcast_ref::<LoadShedTicket>().cloned()
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_LOAD_SHED_TICKET.to_owned(),
+        Arc::new(ContextLoadShedSlot {
+            engine: Arc::clone(engine),
+            priority,
+            started_at_us,
+            active: true,
+            rejected: false,
+        }),
+    );
 }
 
-/// Stashes a synchronous rejection marker on `ctx` across `try_handle_sync -> handle`.
+/// Marks a synchronous rejection inside the keep-alive [`ContextLoadShedSlot`] on `ctx`.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-#[inline(always)]
-pub(crate) fn mark_load_shed_rejected(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(LOAD_SHED_REJECT_MARKER.get_or_init(|| Arc::new(true)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_LOAD_SHED_REJECT.to_owned(), marker);
+/// - `&Arc<LoadShedEngineInner>` - Owning load-shedding engine inner handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mark_load_shed_rejected(ctx: &mut Context, engine: &Arc<LoadShedEngineInner>) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
+    {
+        existing.rejected = true;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_LOAD_SHED_TICKET.to_owned(),
+        Arc::new(ContextLoadShedSlot {
+            engine: Arc::clone(engine),
+            priority: LoadPriority::Normal,
+            started_at_us: 0,
+            active: false,
+            rejected: true,
+        }),
+    );
 }
 
 /// Consumes any synchronous rejection marker previously stashed on `ctx`.
@@ -207,12 +243,19 @@ pub(crate) fn mark_load_shed_rejected(ctx: &mut Context) {
 /// # Returns
 ///
 /// - `bool` - `true` when `try_handle_sync` already shed the request.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_load_shed_rejected(ctx: &mut Context) -> bool {
     if ctx.get_attributes().is_empty() {
         return false;
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_LOAD_SHED_REJECT)
-        .is_some()
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_LOAD_SHED_TICKET)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
+    {
+        let was_rejected: bool = existing.rejected;
+        existing.rejected = false;
+        return was_rejected;
+    }
+    false
 }

@@ -342,7 +342,8 @@ pub(crate) fn format_usize_stack(value: usize, buf: &mut [u8; USIZE_STACK_BUF_LE
             break;
         }
     }
-    from_utf8(&buf[pos..]).unwrap_or("0")
+    // SAFETY: Every byte written into `buf[pos..]` is an ASCII digit (`b'0'..=b'9'`).
+    unsafe { from_utf8_unchecked(&buf[pos..]) }
 }
 
 /// Maps a [`DecompressionRejectReason`] to its HTTP status code.
@@ -483,44 +484,109 @@ pub(crate) fn compute_effective_limit(
 /// # Returns
 ///
 /// - `Result<Option<DecompressionEncoding>, DecompressionRejectReason>` - `Ok(None)` for `identity`, `Ok(Some(enc))` for enabled codecs, or `Err(UnsupportedEncoding)`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_encoding_token(
     token: &str,
     enabled: (bool, bool, bool, bool),
 ) -> Result<Option<DecompressionEncoding>, DecompressionRejectReason> {
     let (allow_gzip, allow_deflate, allow_brotli, allow_zstd): (bool, bool, bool, bool) = enabled;
-    if token.eq_ignore_ascii_case(ENCODING_IDENTITY) {
-        return Ok(None);
-    }
-    if token.eq_ignore_ascii_case(ENCODING_GZIP) || token.eq_ignore_ascii_case(ENCODING_X_GZIP) {
-        return if allow_gzip {
-            Ok(Some(DecompressionEncoding::Gzip))
-        } else {
-            Err(DecompressionRejectReason::UnsupportedEncoding)
-        };
-    }
-    if token.eq_ignore_ascii_case(ENCODING_DEFLATE) {
-        return if allow_deflate {
-            Ok(Some(DecompressionEncoding::Deflate))
-        } else {
-            Err(DecompressionRejectReason::UnsupportedEncoding)
-        };
-    }
-    if token.eq_ignore_ascii_case(ENCODING_BROTLI) {
-        return if allow_brotli {
-            Ok(Some(DecompressionEncoding::Brotli))
-        } else {
-            Err(DecompressionRejectReason::UnsupportedEncoding)
-        };
-    }
-    if token.eq_ignore_ascii_case(ENCODING_ZSTD) {
-        return if allow_zstd {
-            Ok(Some(DecompressionEncoding::Zstd))
-        } else {
-            Err(DecompressionRejectReason::UnsupportedEncoding)
-        };
+    let bytes: &[u8] = token.as_bytes();
+    match bytes.len() {
+        2 => {
+            if (bytes[0] | 0x20) == b'b' && (bytes[1] | 0x20) == b'r' {
+                return if allow_brotli {
+                    Ok(Some(DecompressionEncoding::Brotli))
+                } else {
+                    Err(DecompressionRejectReason::UnsupportedEncoding)
+                };
+            }
+        }
+        4 => {
+            let word: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0x2020_2020;
+            if word == u32::from_ne_bytes(*b"gzip") {
+                return if allow_gzip {
+                    Ok(Some(DecompressionEncoding::Gzip))
+                } else {
+                    Err(DecompressionRejectReason::UnsupportedEncoding)
+                };
+            }
+            if word == u32::from_ne_bytes(*b"zstd") {
+                return if allow_zstd {
+                    Ok(Some(DecompressionEncoding::Zstd))
+                } else {
+                    Err(DecompressionRejectReason::UnsupportedEncoding)
+                };
+            }
+        }
+        6 => {
+            if token.eq_ignore_ascii_case(ENCODING_X_GZIP) {
+                return if allow_gzip {
+                    Ok(Some(DecompressionEncoding::Gzip))
+                } else {
+                    Err(DecompressionRejectReason::UnsupportedEncoding)
+                };
+            }
+        }
+        7 => {
+            if token.eq_ignore_ascii_case(ENCODING_DEFLATE) {
+                return if allow_deflate {
+                    Ok(Some(DecompressionEncoding::Deflate))
+                } else {
+                    Err(DecompressionRejectReason::UnsupportedEncoding)
+                };
+            }
+        }
+        8 if token.eq_ignore_ascii_case(ENCODING_IDENTITY) => {
+            return Ok(None);
+        }
+        _ => {}
     }
     Err(DecompressionRejectReason::UnsupportedEncoding)
+}
+
+/// Parses `Content-Encoding` values from a single `VecDeque<String>` into `chain`, updating `depth`.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Header values for one `Content-Encoding` header entry.
+/// - `usize` - Maximum allowed chain depth.
+/// - `(bool, bool, bool, bool)` - Enabled flags `(gzip, deflate, brotli, zstd)`.
+/// - `&mut [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH]` - Stack encoding chain.
+/// - `&mut usize` - Running chain depth.
+///
+/// # Returns
+///
+/// - `Result<(), DecompressionRejectReason>` - `Ok(())` on success or rejection reason.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_content_encoding_values(
+    values: &VecDeque<String>,
+    max_chain_depth: usize,
+    enabled: (bool, bool, bool, bool),
+    chain: &mut [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH],
+    depth: &mut usize,
+) -> Result<(), DecompressionRejectReason> {
+    for raw in values.iter() {
+        if !is_valid_header_value_simd(raw) {
+            return Err(DecompressionRejectReason::CorruptPayload);
+        }
+        for part in raw.split(',') {
+            let token: &str = part.trim_ascii();
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(encoding) = parse_encoding_token(token, enabled)? {
+                if *depth >= max_chain_depth {
+                    return Err(DecompressionRejectReason::ZipBomb);
+                }
+                chain[*depth] = Some(encoding);
+                *depth += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parses and validates all `Content-Encoding` header entries into a stack-allocated [`EncodingChain`].
@@ -542,66 +608,55 @@ pub(crate) fn parse_content_encoding_chain(
     let mut chain: [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH] =
         [None; MAX_ALLOWED_CHAIN_DEPTH];
     let mut depth: usize = 0;
+    let ce_len: usize = CONTENT_ENCODING.len();
     for (name, values) in headers.iter() {
-        if !name.eq_ignore_ascii_case(CONTENT_ENCODING) {
+        if name.len() != ce_len || !name.eq_ignore_ascii_case(CONTENT_ENCODING) {
             continue;
         }
-        for raw in values.iter() {
-            if !is_valid_header_value_simd(raw) {
-                return Err(DecompressionRejectReason::CorruptPayload);
-            }
-            for part in raw.split(',') {
-                let token: &str = part.trim_ascii();
-                if token.is_empty() {
-                    continue;
-                }
-                if let Some(encoding) = parse_encoding_token(token, enabled)? {
-                    if depth >= max_chain_depth {
-                        return Err(DecompressionRejectReason::ZipBomb);
-                    }
-                    chain[depth] = Some(encoding);
-                    depth += 1;
-                }
-            }
-        }
+        parse_content_encoding_values(values, max_chain_depth, enabled, &mut chain, &mut depth)?;
     }
     Ok((chain, depth))
 }
 
-/// Streams bytes from `reader` in bounded chunks, aborting immediately if output exceeds `limit`.
+/// Streams bytes from `reader` using a worker-local scratch buffer and initial capacity `hint`, aborting if output exceeds `limit`.
 ///
 /// # Arguments
 ///
 /// - `&mut R` - Streaming decompressor implementing [`Read`].
 /// - `usize` - Hard output byte ceiling.
+/// - `usize` - Initial output vector capacity hint (clamped safely to `limit.min(MAX_PREALLOC_HINT_BYTES)`).
 ///
 /// # Returns
 ///
 /// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or `ZipBomb` / `CorruptPayload`.
-pub(crate) fn read_bounded_stream<R>(
+pub(crate) fn read_bounded_stream_with_hint<R>(
     reader: &mut R,
     limit: usize,
+    hint: usize,
 ) -> Result<Vec<u8>, DecompressionRejectReason>
 where
     R: Read,
 {
-    let mut out: Vec<u8> = Vec::new();
-    let mut chunk: [u8; DECODE_CHUNK_BYTES] = [0u8; DECODE_CHUNK_BYTES];
-    loop {
-        let read_bytes: usize = reader
-            .read(&mut chunk)
-            .map_err(|_: io::Error| DecompressionRejectReason::CorruptPayload)?;
-        if read_bytes == 0 {
-            return Ok(out);
+    let initial_cap: usize = hint.min(limit).min(MAX_PREALLOC_HINT_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(initial_cap);
+    DECODE_SCRATCH_BUF.with(|cell: &RefCell<Box<[u8; DECODE_CHUNK_BYTES]>>| {
+        let mut chunk: RefMut<'_, Box<[u8; DECODE_CHUNK_BYTES]>> = cell.borrow_mut();
+        loop {
+            let read_bytes: usize = reader
+                .read(&mut chunk[..])
+                .map_err(|_: io::Error| DecompressionRejectReason::CorruptPayload)?;
+            if read_bytes == 0 {
+                return Ok(out);
+            }
+            if read_bytes > limit.saturating_sub(out.len()) {
+                return Err(DecompressionRejectReason::ZipBomb);
+            }
+            out.extend_from_slice(&chunk[..read_bytes]);
         }
-        if read_bytes > limit.saturating_sub(out.len()) {
-            return Err(DecompressionRejectReason::ZipBomb);
-        }
-        out.extend_from_slice(&chunk[..read_bytes]);
-    }
+    })
 }
 
-/// Decompresses an RFC 1952 `gzip` payload with streaming byte-ceiling enforcement.
+/// Decompresses an RFC 1952 `gzip` payload with streaming byte-ceiling enforcement and ISIZE preallocation hint.
 ///
 /// # Arguments
 ///
@@ -615,8 +670,14 @@ pub(crate) fn decompress_gzip(
     input: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, DecompressionRejectReason> {
+    let hint: usize = if input.len() >= 18 {
+        let tail: &[u8] = &input[input.len() - 4..];
+        u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize
+    } else {
+        input.len().saturating_mul(2)
+    };
     let mut decoder: GzDecoder<&[u8]> = GzDecoder::new(input);
-    read_bounded_stream(&mut decoder, limit)
+    read_bounded_stream_with_hint(&mut decoder, limit, hint)
 }
 
 /// Decompresses an HTTP `deflate` payload (zlib-wrapped per RFC 9110 §8.4.2 with raw deflate fallback).
@@ -633,15 +694,22 @@ pub(crate) fn decompress_deflate(
     input: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, DecompressionRejectReason> {
-    let mut zlib_decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(input);
-    match read_bounded_stream(&mut zlib_decoder, limit) {
-        Ok(out) => Ok(out),
-        Err(DecompressionRejectReason::ZipBomb) => Err(DecompressionRejectReason::ZipBomb),
-        Err(_) => {
-            let mut raw_decoder: DeflateDecoder<&[u8]> = DeflateDecoder::new(input);
-            read_bounded_stream(&mut raw_decoder, limit)
+    let hint: usize = input.len().saturating_mul(2);
+    let looks_zlib: bool = input.len() >= 2
+        && (input[0] & 0x0F) == 8
+        && (((u16::from(input[0]) << 8) | u16::from(input[1])) % 31 == 0);
+    if looks_zlib {
+        let mut zlib_decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(input);
+        match read_bounded_stream_with_hint(&mut zlib_decoder, limit, hint) {
+            Ok(out) => return Ok(out),
+            Err(DecompressionRejectReason::ZipBomb) => {
+                return Err(DecompressionRejectReason::ZipBomb);
+            }
+            Err(_) => {}
         }
     }
+    let mut raw_decoder: DeflateDecoder<&[u8]> = DeflateDecoder::new(input);
+    read_bounded_stream_with_hint(&mut raw_decoder, limit, hint)
 }
 
 /// Decompresses an RFC 7932 Brotli (`br`) payload with streaming byte-ceiling enforcement.
@@ -658,8 +726,9 @@ pub(crate) fn decompress_brotli(
     input: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, DecompressionRejectReason> {
+    let hint: usize = input.len().saturating_mul(2);
     let mut decoder: Decompressor<&[u8]> = Decompressor::new(input, BROTLI_DECODE_BUFFER_SIZE);
-    read_bounded_stream(&mut decoder, limit)
+    read_bounded_stream_with_hint(&mut decoder, limit, hint)
 }
 
 /// Reads a little-endian `u32` from `input` at `*pos` and advances `*pos` by 4 bytes.
@@ -935,16 +1004,28 @@ pub(crate) fn decompress_chain(
     Ok(current)
 }
 
-/// Strips all `Content-Encoding` headers (case-insensitively) and rewrites `Content-Length` to `new_len`.
+/// Strips `Content-Encoding` headers and rewrites `Content-Length` to `new_len` using `O(1)` removal when lowercase-only.
 ///
 /// # Arguments
 ///
 /// - `&mut RequestHeaders` - Mutable request header map.
 /// - `usize` - Decompressed body byte length.
-pub(crate) fn rewrite_decompressed_headers(headers: &mut RequestHeaders, new_len: usize) {
-    headers.retain(|name: &String, _: &mut VecDeque<String>| {
-        !name.eq_ignore_ascii_case(CONTENT_ENCODING)
-    });
+/// - `bool` - When `true`, removes only the canonical lowercase `content-encoding` key in `O(1)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn rewrite_decompressed_headers_fast(
+    headers: &mut RequestHeaders,
+    new_len: usize,
+    exact_lowercase_only: bool,
+) {
+    if exact_lowercase_only {
+        let _: Option<VecDeque<String>> = headers.remove(CONTENT_ENCODING);
+    } else {
+        let ce_len: usize = CONTENT_ENCODING.len();
+        headers.retain(|name: &String, _: &mut VecDeque<String>| {
+            name.len() != ce_len || !name.eq_ignore_ascii_case(CONTENT_ENCODING)
+        });
+    }
     let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
     let len_str: &str = format_usize_stack(new_len, &mut len_buf);
     if let Some(existing) = headers.get_mut(CONTENT_LENGTH) {
@@ -960,4 +1041,39 @@ pub(crate) fn rewrite_decompressed_headers(headers: &mut RequestHeaders, new_len
         cl_deque.push_back(len_str.to_owned());
         let _: Option<VecDeque<String>> = headers.insert(CONTENT_LENGTH.to_owned(), cl_deque);
     }
+}
+
+/// Strips all `Content-Encoding` headers (case-insensitively) and rewrites `Content-Length` to `new_len`.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Mutable request header map.
+/// - `usize` - Decompressed body byte length.
+#[cfg(test)]
+pub(crate) fn rewrite_decompressed_headers(headers: &mut RequestHeaders, new_len: usize) {
+    rewrite_decompressed_headers_fast(headers, new_len, false);
+}
+
+/// Stores a [`DecompressionDecisionRecord`] into `ctx`, reusing the keep-alive attribute slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `DecompressionDecisionRecord` - Evaluated decision record.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_decision_record(ctx: &mut Context, record: DecompressionDecisionRecord) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_DECOMPRESSION_DECISION_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<DecompressionDecisionRecord>()
+    {
+        *existing = record;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_DECOMPRESSION_DECISION_MAP_KEY.to_owned(),
+        Arc::new(record),
+    );
 }

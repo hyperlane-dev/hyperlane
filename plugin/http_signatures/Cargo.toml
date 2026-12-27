@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-http-signatures"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9421 HTTP Message Signatures (Signature & Signature-Input) verification and optional response signing middleware for Hyperlane supporting HMAC-SHA256, HMAC-SHA512, and Ed25519 with hot-rotatable key rings, 16-byte NEON/SSE2 constant-time verification and RFC 8941 scanning, stack MaybeUninit canonical signature-base construction, monotonic clock-skew validation, 64-way sharded bounded replay-nonce cache, frozen HTTP/1.1 401 wire frames, zero-future synchronous fast paths, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "signatures", "rfc9421", "hmac", "ed25519"]
+categories = ["authentication", "cryptography", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+lombok-macros = { workspace = true }
