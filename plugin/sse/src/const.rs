@@ -130,5 +130,14 @@ pub(crate) const SWAR_LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 /// SWAR broadcast of `b'\r'` (`0x0D`) for 8-byte parallel carriage-return detection.
 pub(crate) const SWAR_CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
 
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const SSE_RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`SSE_RECIP_DIV100_MUL`] multiplication.
+pub(crate) const SSE_RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const SSE_FAST_DIV100_MAX: u64 = u32::MAX as u64;
+
 /// Maximum drained `VecDeque` slot capacity retained inside an active [`SseTopicRing`] to avoid per-message reallocations.
 pub(crate) const SSE_RING_MAX_RETAIN_CAP: usize = 64;

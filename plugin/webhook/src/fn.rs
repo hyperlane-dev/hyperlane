@@ -745,6 +745,75 @@ pub(crate) fn find_header_back_ref<'a>(
         .map(String::as_str)
 }
 
+/// Extracts `signature_header`, optional `timestamp_header`, and optional `id_header` in one pass on compact header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercased signature header name.
+/// - `Option<&str>` - Optional lowercased timestamp header name.
+/// - `Option<&str>` - Optional lowercased delivery ID header name.
+///
+/// # Returns
+///
+/// - `ExtractedWebhookHeaders<'a>` - Borrowed header slices.
+#[inline]
+pub(crate) fn extract_webhook_headers<'a>(
+    headers: &'a RequestHeaders,
+    sig_name: &str,
+    ts_name: Option<&str>,
+    id_name: Option<&str>,
+) -> ExtractedWebhookHeaders<'a> {
+    let mut out: ExtractedWebhookHeaders<'a> = ExtractedWebhookHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        let sig_len: usize = sig_name.len();
+        for (k, vals) in headers.iter() {
+            let klen: usize = k.len();
+            if klen == sig_len && k.as_str() == sig_name {
+                out.signature = vals.back().map(String::as_str);
+            } else if let Some(tn) = ts_name
+                && klen == tn.len()
+                && k.as_str() == tn
+            {
+                out.timestamp = vals.back().map(String::as_str);
+            } else if let Some(inm) = id_name
+                && klen == inm.len()
+                && k.as_str() == inm
+            {
+                out.delivery_id = vals.back().map(String::as_str);
+            }
+        }
+        return out;
+    }
+    out.signature = find_header_back_ref(headers, sig_name);
+    if out.signature.is_some() {
+        if let Some(tn) = ts_name {
+            out.timestamp = find_header_back_ref(headers, tn);
+        }
+        if let Some(inm) = id_name {
+            out.delivery_id = find_header_back_ref(headers, inm);
+        }
+    }
+    out
+}
+
+/// Computes the 256-bit prefilter index mixing prefix bytes 1 and 2 (`b1 ^ b2.rotate_left(3)`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes with length `>= 3`.
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[inline]
+pub(crate) fn prefix_two_byte_hash(bytes: &[u8]) -> usize {
+    usize::from(bytes[1] ^ bytes[2].rotate_left(3))
+}
+
 /// Normalizes a path prefix by stripping trailing slashes while preserving `"/"`.
 ///
 /// # Arguments

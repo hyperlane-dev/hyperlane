@@ -19,6 +19,18 @@ pub(crate) const BOOL_TRUE_BYTES: &[u8] = b"true";
 /// Lowercase ASCII representation of `false`.
 pub(crate) const BOOL_FALSE_BYTES: &[u8] = b"false";
 
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const WS_RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`WS_RECIP_DIV100_MUL`] multiplication.
+pub(crate) const WS_RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const WS_FAST_DIV100_MAX: u64 = u32::MAX as u64;
+
+/// SWAR high-bit mask detecting non-ASCII bytes (`>= 0x80`) in 8-byte words.
+pub(crate) const WS_SWAR_ASCII_HI: u64 = 0x8080_8080_8080_8080;
+
 /// Two-digit ASCII decimal lookup pairs for `00..=99`.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

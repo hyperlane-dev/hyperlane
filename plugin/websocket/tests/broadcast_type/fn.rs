@@ -506,6 +506,8 @@ fn test_decimal_char_bool_frame_and_pool_helpers() {
     assert_eq!(&big[..n123], b"123");
     let n1234: usize = write_u64_decimal_bytes(1234, &mut big).unwrap();
     assert_eq!(&big[..n1234], b"1234");
+    let n_large: usize = write_u64_decimal_bytes(5_000_000_000, &mut big).unwrap();
+    assert_eq!(&big[..n_large], b"5000000000");
     assert_eq!(write_i64_decimal_bytes(-1, &mut empty), None);
     assert_eq!(write_i64_decimal_bytes(-1, &mut one), None);
     let ni64: usize = write_i64_decimal_bytes(-42, &mut big).unwrap();

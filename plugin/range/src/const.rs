@@ -152,6 +152,33 @@ pub(crate) const BYTE_SLASH: u8 = b'/';
 /// Stack buffer capacity for formatting `Content-Range` header values without heap allocation.
 pub(crate) const CONTENT_RANGE_STACK_CAP: usize = 80;
 
+/// Small-map linear scan threshold avoiding hashing on compact request/response header maps.
+pub(crate) const SMALL_HEADER_MAP_CAP: usize = 16;
+
+/// Maximum exact-path entries stored in a flat linear slice before switching to `HashMapXxHash3_64`.
+pub(crate) const SMALL_EXACT_PATHS_LIMIT: usize = 8;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: usize = u32::MAX as usize;
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for RFC 9110 byte-range-spec alphabet (`0-9`, `-`, `,`, ` `, `\t`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_RANGE_SPEC_LO_LUT: [u8; 16] = [
+    0x06, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x05, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for RFC 9110 byte-range-spec alphabet (`0-9`, `-`, `,`, ` `, `\t`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_RANGE_SPEC_HI_LUT: [u8; 16] = [
+    0x01, 0x00, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Two-digit ASCII decimal lookup table for branch-light `usize` serialization.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 

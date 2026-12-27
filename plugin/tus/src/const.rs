@@ -137,27 +137,50 @@ pub(crate) const SWAR_DEL: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
-/// Lowercase hexadecimal alphabet for session ID generation.
-pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+/// Small-map linear scan capacity threshold avoiding hashing on compact request header maps.
+pub(crate) const SMALL_HEADER_MAP_CAP: usize = 16;
 
-/// Standard RFC 4648 base64 encoding alphabet.
-pub(crate) const BASE64_ENCODE_TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
 
-/// Standard RFC 4648 base64 decoding lookup table (`0xFF` = invalid).
-pub(crate) const BASE64_DECODE_TABLE: [u8; 256] = {
-    let mut table: [u8; 256] = [0xFF; 256];
-    let mut idx: usize = 0;
-    while idx < 64 {
-        table[BASE64_ENCODE_TABLE[idx] as usize] = idx as u8;
-        idx += 1;
-    }
-    table
-};
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
 
-/// IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB88320`, reflected).
-pub(crate) const CRC32_TABLE: [u32; 256] = {
-    let mut table: [u32; 256] = [0; 256];
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: usize = u32::MAX as usize;
+
+/// Two-digit ASCII decimal lookup table for branch-light integer and IMF-fixdate formatting.
+pub(crate) const DEC_PAIR_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// Lowercase two-character hexadecimal pair table for zero-branch upload ID encoding.
+pub(crate) const HEX_PAIR_LUT: &[u8; 512] = b"\
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\
+606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\
+808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+
+/// Fixed length in bytes of an RFC 9110 IMF-fixdate string.
+pub(crate) const IMF_FIXDATE_LEN: usize = 29;
+
+/// Trailing `" GMT"` suffix for RFC 9110 IMF-fixdate strings.
+pub(crate) const IMF_GMT_SUFFIX: &[u8; 4] = b" GMT";
+
+/// Slicing-by-8 IEEE 802.3 CRC-32 lookup tables (polynomial `0xEDB88320`, reflected).
+pub(crate) const CRC32_SLICE8_TABLES: [[u32; 256]; 8] = {
+    let mut tables: [[u32; 256]; 8] = [[0; 256]; 8];
     let mut idx: usize = 0;
     while idx < 256 {
         let mut crc: u32 = idx as u32;
@@ -170,7 +193,32 @@ pub(crate) const CRC32_TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[idx] = crc;
+        tables[0][idx] = crc;
+        idx += 1;
+    }
+    let mut t: usize = 1;
+    while t < 8 {
+        let mut i: usize = 0;
+        while i < 256 {
+            let prev: u32 = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// Standard RFC 4648 base64 encoding alphabet.
+pub(crate) const BASE64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard RFC 4648 base64 decoding lookup table (`0xFF` = invalid).
+pub(crate) const BASE64_DECODE_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [0xFF; 256];
+    let mut idx: usize = 0;
+    while idx < 64 {
+        table[BASE64_ENCODE_TABLE[idx] as usize] = idx as u8;
         idx += 1;
     }
     table

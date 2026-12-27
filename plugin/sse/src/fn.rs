@@ -149,6 +149,27 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
                 let v_lf: uint8x16_t = vdupq_n_u8(BYTE_LF);
                 let v_cr: uint8x16_t = vdupq_n_u8(BYTE_CR);
                 let mut i: usize = 0;
+                while i + 32 < len {
+                    let c0: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let c1: uint8x16_t = vld1q_u8(ptr.add(i + 16));
+                    let h0: uint8x16_t = vorrq_u8(vceqq_u8(c0, v_lf), vceqq_u8(c0, v_cr));
+                    let h1: uint8x16_t = vorrq_u8(vceqq_u8(c1, v_lf), vceqq_u8(c1, v_cr));
+                    if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+                        if vmaxvq_u8(h0) != 0 {
+                            let nibbles: u64 = vget_lane_u64(
+                                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h0), 4)),
+                                0,
+                            );
+                            return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+                        }
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h1), 4)),
+                            0,
+                        );
+                        return Some(i + 16 + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    i += 32;
+                }
                 while i + 16 < len {
                     let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
                     let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr));
@@ -184,6 +205,23 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
                 let v_lf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
                 let v_cr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
                 let mut i: usize = 0;
+                while i + 32 < len {
+                    let c0: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let c1: __m128i = _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>());
+                    let h0: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(c0, v_lf), _mm_cmpeq_epi8(c0, v_cr));
+                    let h1: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(c1, v_lf), _mm_cmpeq_epi8(c1, v_cr));
+                    if _mm_movemask_epi8(_mm_or_si128(h0, h1)) != 0 {
+                        let m0: i32 = _mm_movemask_epi8(h0);
+                        if m0 != 0 {
+                            return Some(i + (m0.trailing_zeros() as usize));
+                        }
+                        let m1: i32 = _mm_movemask_epi8(h1);
+                        return Some(i + 16 + (m1.trailing_zeros() as usize));
+                    }
+                    i += 32;
+                }
                 while i + 16 < len {
                     let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
                     let hit: __m128i =
@@ -419,9 +457,17 @@ pub(crate) fn format_u64_digits(
     digits: &mut [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN],
 ) -> &[u8] {
     let mut idx: usize = U64_DECIMAL_BUF_LEN;
-    while value >= 100 {
+    while value > SSE_FAST_DIV100_MAX {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    while value >= 100 {
+        let q: u64 = (value * SSE_RECIP_DIV100_MUL) >> SSE_RECIP_DIV100_SHIFT;
+        let pair: usize = ((value - q * 100) as usize) * 2;
+        value = q;
         idx -= 2;
         digits[idx].write(DEC_DIGITS_LUT[pair]);
         digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);

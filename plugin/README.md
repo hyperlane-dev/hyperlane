@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**108 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**109 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (108)
+## Official Plugins (109)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-mime-sniff-guard`](./mime_sniff_guard/README.md)             | `plugin/mime_sniff_guard`       | `-154` / `-12`          | Zero-alloc `X-Content-Type-Options: nosniff` & SIMD/SWAR magic-byte polyglot/executable defense, segment path rules, frozen `415` wire, keep-alive slot reuse & 32-stripe metrics  |
 | [`hyperlane-plugin-response-digest`](./response_digest/README.md)               | `plugin/response_digest`        | `-152` / `-14`          | Zero-alloc RFC 9530 `Repr-Digest`/`Content-Digest` & `Want-*-Digest` response integrity stamper, hardware SHA-256/SHA-512, stack Base64, path/MIME/status rules & 32-stripe stats  |
 | [`hyperlane-plugin-stale-while-revalidate`](./stale_while_revalidate/README.md) | `plugin/stale_while_revalidate` | `-151` / `-15`          | Zero-alloc RFC 5861 `stale-while-revalidate`/`stale-if-error` `Cache-Control` compiler, SIMD directive scan, path/ext rules, keep-alive slot reuse & 32-stripe telemetry           |
 | [`hyperlane-plugin-graceful-drain`](./graceful_drain/README.md)                 | `plugin/graceful_drain`         | `-150` / `-16`          | Lock-free atomic graceful drain lifecycle (`Serving`/`Soft`/`Hard`/`Drained`), auto-escalation deadlines, H1.1 `Connection: close`, frozen `503` wire, bypass tokens & telemetry   |

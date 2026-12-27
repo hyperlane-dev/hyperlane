@@ -150,17 +150,46 @@ pub(crate) fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
     if len < CRLF_CRLF.len() {
         return None;
     }
+    let ptr: *const u8 = haystack.as_ptr();
     let mut pos: usize = 3;
     while pos < len {
         let rel: usize = find_byte_simd(&haystack[pos..], BYTE_LF)?;
         let lf: usize = pos + rel;
-        if haystack[lf - 3] == BYTE_CR && haystack[lf - 2] == BYTE_LF && haystack[lf - 1] == BYTE_CR
-        {
+        let word: u32 = unsafe { read_unaligned(ptr.add(lf - 3).cast::<u32>()) };
+        if word == CRLF_CRLF_U32 {
             return Some(lf - 3);
         }
         pos = lf + 1;
     }
     None
+}
+
+/// Looks up the last `Content-Type` header value using linear scanning on compact header maps.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Request header map.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Borrowed `Content-Type` header value, if present.
+#[inline]
+pub(crate) fn find_content_type_header(headers: &RequestHeaders) -> Option<&str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        for (k, vals) in headers {
+            if k.as_str() == CONTENT_TYPE {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
 }
 
 /// Extracts borrowed `name` and optional `filename` parameters from a `Content-Disposition` header value using SIMD `;` scanning.
@@ -255,9 +284,19 @@ pub(crate) fn reject_code_for_error(err: MultipartError) -> u8 {
 /// - `ParsedMultipart` - Parsed form payload.
 #[inline(always)]
 pub(crate) fn put_parsed_multipart(ctx: &mut Context, form: ParsedMultipart) {
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_PARSED_MULTIPART_MAP_KEY.to_owned(), Arc::new(form));
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(ATTR_PARSED_MULTIPART_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ParsedMultipart>()
+        {
+            *existing = form;
+            return;
+        }
+        *slot = Arc::new(form);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_PARSED_MULTIPART_MAP_KEY.to_owned(), Arc::new(form));
 }
 
 /// Stashes a compact rejection code in `ctx` so `MultipartHook::handle` skips re-parsing on errors.
@@ -268,9 +307,19 @@ pub(crate) fn put_parsed_multipart(ctx: &mut Context, form: ParsedMultipart) {
 /// - `u8` - Compact rejection code from [`reject_code_for_error`].
 #[inline(always)]
 pub(crate) fn stash_multipart_reject(ctx: &mut Context, code: u8) {
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_MULTIPART_REJECT_MAP_KEY.to_owned(), Arc::new(code));
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(ATTR_MULTIPART_REJECT_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<u8>()
+        {
+            *existing = code;
+            return;
+        }
+        *slot = Arc::new(code);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_MULTIPART_REJECT_MAP_KEY.to_owned(), Arc::new(code));
 }
 
 /// Consumes any stashed rejection code placed by `MultipartHook::try_handle_sync`.

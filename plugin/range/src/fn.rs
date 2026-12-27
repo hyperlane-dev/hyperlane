@@ -121,22 +121,15 @@ pub(crate) fn validate_range_spec_bytes_simd(bytes: &[u8]) -> bool {
     if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         unsafe {
-            let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-            let v_nine: uint8x16_t = vdupq_n_u8(b'9');
-            let v_dash: uint8x16_t = vdupq_n_u8(b'-');
-            let v_comma: uint8x16_t = vdupq_n_u8(b',');
-            let v_space: uint8x16_t = vdupq_n_u8(b' ');
-            let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_RANGE_SPEC_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_RANGE_SPEC_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
             let mut idx: usize = 0;
             loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let is_digit: uint8x16_t =
-                    vandq_u8(vcgeq_u8(chunk, v_zero), vcleq_u8(chunk, v_nine));
-                let is_punct: uint8x16_t =
-                    vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_comma));
-                let is_ws: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_space), vceqq_u8(chunk, v_tab));
-                let ok: uint8x16_t = vorrq_u8(is_digit, vorrq_u8(is_punct, is_ws));
-                if vminvq_u8(ok) == 0 {
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(chunk));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
                     return false;
                 }
                 if idx + 16 >= len {
@@ -266,28 +259,38 @@ pub(crate) fn write_usize_uninit(
     }
     let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut idx: usize = 20;
-    while value >= 100 {
+    while value > FAST_DIV100_MAX {
         let pair: usize = (value % 100) * 2;
         value /= 100;
         idx -= 2;
         digits[idx].write(DEC_DIGITS_LUT[pair]);
         digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
-    if value >= 10 {
-        let pair: usize = value * 2;
+    let mut v32: u64 = value as u64;
+    while v32 >= 100 {
+        let q: u64 = (v32 * RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT;
+        let pair: usize = ((v32 - q * 100) as usize) * 2;
+        v32 = q;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    if v32 >= 10 {
+        let pair: usize = (v32 as usize) * 2;
         idx -= 2;
         digits[idx].write(DEC_DIGITS_LUT[pair]);
         digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        digits[idx].write(BYTE_ZERO + value as u8);
+        digits[idx].write(BYTE_ZERO + v32 as u8);
     }
     let len: usize = 20 - idx;
-    let mut off: usize = 0;
-    while off < len {
-        let byte: u8 = unsafe { digits[idx + off].assume_init() };
-        buf[pos + off].write(byte);
-        off += 1;
+    unsafe {
+        copy_nonoverlapping(
+            digits.as_ptr().add(idx).cast::<u8>(),
+            buf.as_mut_ptr().add(pos).cast::<u8>(),
+            len,
+        );
     }
     pos + len
 }
@@ -366,6 +369,111 @@ pub(crate) fn format_unsatisfiable_range_stack(
     unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), pos)) }
 }
 
+/// Single-pass parser for a single byte-range spec (`start-end`, `start-`, or `-suffix`) with no comma.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed single range-spec bytes following `bytes=`.
+/// - `usize` - Total representation length in bytes.
+///
+/// # Returns
+///
+/// - `Option<ParsedRangeFast>` - `Some(...)` when fully parsed (or invalid), or `None` when a comma requires multi-range parsing.
+#[inline]
+fn try_parse_single_range_fused(spec_list: &[u8], total_len: usize) -> Option<ParsedRangeFast> {
+    let bytes: &[u8] = trim_ows(spec_list);
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    let mut has_start: bool = false;
+    let mut start: usize = 0;
+    while i < len {
+        let b: u8 = bytes[i];
+        let d: u8 = b.wrapping_sub(BYTE_ZERO);
+        if d <= 9 {
+            has_start = true;
+            match start
+                .checked_mul(10)
+                .and_then(|v: usize| v.checked_add(usize::from(d)))
+            {
+                Some(v) => start = v,
+                None => return Some(ParsedRangeFast::Ignore),
+            }
+            i += 1;
+        } else if b == BYTE_DASH {
+            i += 1;
+            break;
+        } else if b == BYTE_COMMA {
+            return None;
+        } else {
+            return Some(ParsedRangeFast::Ignore);
+        }
+    }
+    if bytes[i - 1] != BYTE_DASH {
+        return Some(ParsedRangeFast::Ignore);
+    }
+    let mut has_end: bool = false;
+    let mut end: usize = 0;
+    while i < len {
+        let b: u8 = bytes[i];
+        let d: u8 = b.wrapping_sub(BYTE_ZERO);
+        if d <= 9 {
+            has_end = true;
+            match end
+                .checked_mul(10)
+                .and_then(|v: usize| v.checked_add(usize::from(d)))
+            {
+                Some(v) => end = v,
+                None => return Some(ParsedRangeFast::Ignore),
+            }
+            i += 1;
+        } else if b == BYTE_COMMA {
+            return None;
+        } else if b == BYTE_SPACE || b == BYTE_TAB {
+            let rest: &[u8] = trim_ows(&bytes[i..]);
+            if rest.first() == Some(&BYTE_COMMA) {
+                return None;
+            }
+            return Some(ParsedRangeFast::Ignore);
+        } else {
+            return Some(ParsedRangeFast::Ignore);
+        }
+    }
+    if !has_start {
+        if !has_end {
+            return Some(ParsedRangeFast::Ignore);
+        }
+        return if end > 0 && total_len > 0 {
+            Some(ParsedRangeFast::Single(ByteRange {
+                start: total_len.saturating_sub(end),
+                end: total_len - 1,
+            }))
+        } else {
+            Some(ParsedRangeFast::Unsatisfiable)
+        };
+    }
+    if !has_end {
+        return if start < total_len {
+            Some(ParsedRangeFast::Single(ByteRange {
+                start,
+                end: total_len - 1,
+            }))
+        } else {
+            Some(ParsedRangeFast::Unsatisfiable)
+        };
+    }
+    if start > end {
+        return Some(ParsedRangeFast::Ignore);
+    }
+    if start < total_len {
+        Some(ParsedRangeFast::Single(ByteRange {
+            start,
+            end: end.min(total_len - 1),
+        }))
+    } else {
+        Some(ParsedRangeFast::Unsatisfiable)
+    }
+}
+
 /// Parses an RFC 9110 §14.1.2 `Range: bytes=...` header value avoiding `Vec` allocation for single ranges.
 ///
 /// # Arguments
@@ -394,6 +502,9 @@ pub(crate) fn parse_range_header_fast(
         return ParsedRangeFast::Ignore;
     }
     let spec_list: &[u8] = &trimmed[BYTES_EQUALS_PREFIX.len()..];
+    if let Some(single_res) = try_parse_single_range_fused(spec_list, total_len) {
+        return single_res;
+    }
     if !validate_range_spec_bytes_simd(spec_list) {
         return ParsedRangeFast::Ignore;
     }
@@ -563,13 +674,30 @@ pub(crate) fn evaluate_if_range(if_range_raw: &str, response: &Response) -> bool
 /// - `Option<&'a str>` - Last value of a matching non-empty header if present.
 #[inline(always)]
 pub(crate) fn find_response_header_ci<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
-    if let Some(vals) = response.get_headers().get(name)
+    let headers: &ResponseHeaders = response.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_HEADER_MAP_CAP {
+        let nlen: usize = name.len();
+        for (key, vals) in headers {
+            if key.len() == nlen
+                && key.eq_ignore_ascii_case(name)
+                && let Some(last) = vals.back()
+            {
+                return Some(last.as_str());
+            }
+        }
+        return None;
+    }
+    if let Some(vals) = headers.get(name)
         && let Some(last) = vals.back()
     {
         return Some(last.as_str());
     }
-    for (key, vals) in response.get_headers() {
-        if key.len() == name.len()
+    let nlen: usize = name.len();
+    for (key, vals) in headers {
+        if key.len() == nlen
             && key.eq_ignore_ascii_case(name)
             && let Some(last) = vals.back()
         {
@@ -577,6 +705,94 @@ pub(crate) fn find_response_header_ci<'a>(response: &'a Response, name: &str) ->
         }
     }
     None
+}
+
+/// Extracts both `Range` and `If-Range` request headers in a single pass over compact header maps.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+///
+/// # Returns
+///
+/// - `RangeRequestHeaders<'a>` - Borrowed `Range` and `If-Range` values if present.
+#[inline]
+pub(crate) fn extract_range_request_headers<'a>(request: &'a Request) -> RangeRequestHeaders<'a> {
+    let headers: &RequestHeaders = request.get_headers();
+    let mut out: RangeRequestHeaders<'a> = RangeRequestHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_HEADER_MAP_CAP {
+        for (key, vals) in headers {
+            let klen: usize = key.len();
+            if klen == RANGE.len() && key.eq_ignore_ascii_case(RANGE) {
+                out.range = vals.back().map(String::as_str);
+            } else if klen == IF_RANGE.len() && key.eq_ignore_ascii_case(IF_RANGE) {
+                out.if_range = vals.back().map(String::as_str);
+            }
+        }
+        return out;
+    }
+    out.range = find_request_header_ci(request, RANGE);
+    if out.range.is_some() {
+        out.if_range = find_request_header_ci(request, IF_RANGE);
+    }
+    out
+}
+
+/// Reports whether a normalized path matches a normalized prefix on a `/` segment boundary.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized request path bytes.
+/// - `&[u8]` - Normalized prefix bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when matched.
+#[inline]
+pub(crate) fn path_matches_prefix_segment(path_bytes: &[u8], prefix_bytes: &[u8]) -> bool {
+    if prefix_bytes.len() == 1 {
+        return true;
+    }
+    let plen: usize = prefix_bytes.len();
+    if path_bytes.len() < plen || path_bytes[..plen] != *prefix_bytes {
+        return false;
+    }
+    path_bytes.len() == plen || path_bytes[plen] == BYTE_SLASH
+}
+
+/// Updates or inserts `Content-Range` and `Content-Length` in one pass, avoiding `retain` when absent.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing response.
+/// - `&str` - Formatted `Content-Range` value.
+/// - `&str` - Formatted `Content-Length` value.
+#[inline]
+pub(crate) fn set_single_range_headers(response: &mut Response, cr_val: &str, cl_val: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let mut needs_clean: bool = false;
+    if headers.capacity() <= SMALL_HEADER_MAP_CAP {
+        for key in headers.keys() {
+            let klen: usize = key.len();
+            if (klen == CONTENT_RANGE.len() && key.eq_ignore_ascii_case(CONTENT_RANGE))
+                || (klen == CONTENT_LENGTH.len() && key.eq_ignore_ascii_case(CONTENT_LENGTH))
+            {
+                needs_clean = true;
+                break;
+            }
+        }
+    } else {
+        needs_clean = true;
+    }
+    if needs_clean {
+        headers.retain(|key: &String, _: &mut VecDeque<String>| {
+            !(key.eq_ignore_ascii_case(CONTENT_RANGE) || key.eq_ignore_ascii_case(CONTENT_LENGTH))
+        });
+    }
+    response.set_headers_batch(&[(CONTENT_RANGE, cr_val), (CONTENT_LENGTH, cl_val)]);
 }
 
 /// Finds a request header's last value using ASCII case-insensitive name matching.
@@ -605,22 +821,6 @@ pub(crate) fn find_request_header_ci<'a>(request: &'a Request, name: &str) -> Op
         }
     }
     None
-}
-
-/// Removes response headers matching `name_a` or `name_b` case-insensitively in one pass.
-///
-/// # Arguments
-///
-/// - `&mut Response` - Response whose headers are updated.
-/// - `&str` - First lowercase header name to remove.
-/// - `&str` - Second lowercase header name to remove.
-#[inline(always)]
-pub(crate) fn remove_two_response_headers_ci(response: &mut Response, name_a: &str, name_b: &str) {
-    response
-        .get_mut_headers()
-        .retain(|key: &String, _: &mut VecDeque<String>| {
-            !(key.eq_ignore_ascii_case(name_a) || key.eq_ignore_ascii_case(name_b))
-        });
 }
 
 /// Removes response headers matching any of three lowercase names case-insensitively in one pass.

@@ -172,13 +172,21 @@ impl MultipartPlugin {
     ///
     /// - `Option<&str>` - Boundary string without surrounding quotes, if valid.
     pub fn extract_boundary(content_type: &str) -> Option<&str> {
-        let mut parts = content_type.split(';');
-        let media: &str = parts.next()?.trim();
-        if !media.eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX) {
+        let bytes: &[u8] = content_type.as_bytes();
+        let semi: usize = find_byte_simd(bytes, b';')?;
+        let media: &str = unsafe { from_utf8_unchecked(&bytes[..semi]) }.trim();
+        if media.len() != MULTIPART_FORM_DATA_PREFIX.len()
+            || !media.eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX)
+        {
             return None;
         }
-        for param in parts {
-            let p: &str = param.trim();
+        let mut rest: &[u8] = &bytes[semi + 1..];
+        loop {
+            let (param_bytes, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b';') {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let p: &str = unsafe { from_utf8_unchecked(param_bytes) }.trim();
             if p.len() > BOUNDARY_PARAM_PREFIX.len()
                 && p.as_bytes()[..BOUNDARY_PARAM_PREFIX.len()]
                     .eq_ignore_ascii_case(BOUNDARY_PARAM_PREFIX.as_bytes())
@@ -192,6 +200,10 @@ impl MultipartPlugin {
                     return Some(unquoted);
                 }
             }
+            if next_rest.is_empty() {
+                break;
+            }
+            rest = next_rest;
         }
         None
     }
@@ -206,11 +218,32 @@ impl MultipartPlugin {
     ///
     /// - `String` - Safe basename containing only printable non-separator characters.
     pub fn sanitize_filename(raw: &str) -> String {
-        let leaf: &str = raw
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(FALLBACK_FILENAME)
-            .trim();
+        let bytes: &[u8] = raw.as_bytes();
+        let mut start: usize = 0;
+        let mut idx: usize = bytes.len();
+        while idx > 0 {
+            idx -= 1;
+            let b: u8 = bytes[idx];
+            if b == b'/' || b == b'\\' {
+                start = idx + 1;
+                break;
+            }
+        }
+        let leaf: &str = unsafe { from_utf8_unchecked(&bytes[start..]) }.trim();
+        let leaf_bytes: &[u8] = leaf.as_bytes();
+        if leaf_bytes.len() <= 128 && leaf_bytes.is_ascii() {
+            let needs_filter: bool = leaf_bytes
+                .iter()
+                .any(|&b: &u8| b < 0x20 || b == 0x7F || b == b':');
+            if !needs_filter {
+                let trimmed: &str = leaf.trim_matches('.');
+                return if trimmed.is_empty() {
+                    FALLBACK_FILENAME.to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+        }
         let mut clean: String = String::with_capacity(leaf.len().min(128));
         for ch in leaf.chars().take(128) {
             if ch.is_control() || ch == ':' {
@@ -237,28 +270,23 @@ impl MultipartPlugin {
     /// - `Option<&'static str>` - Detected MIME type when a known magic signature matches.
     #[inline]
     pub fn sniff_magic_mime(data: &[u8]) -> Option<&'static str> {
-        if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
-            return Some(MIME_PNG);
+        if data.len() < 2 {
+            return None;
         }
-        if data.len() >= 3 && data[..3] == [0xff, 0xd8, 0xff] {
-            return Some(MIME_JPEG);
+        match data[0] {
+            0x89 if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) => {
+                Some(MIME_PNG)
+            }
+            0xff if data.starts_with(&[0xff, 0xd8, 0xff]) => Some(MIME_JPEG),
+            b'G' if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") => Some(MIME_GIF),
+            b'R' if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" => {
+                Some(MIME_WEBP)
+            }
+            b'%' if data.starts_with(b"%PDF-") => Some(MIME_PDF),
+            b'P' if data.starts_with(&[b'P', b'K', 0x03, 0x04]) => Some(MIME_ZIP),
+            0x1f if data[1] == 0x8b => Some(MIME_GZIP),
+            _ => None,
         }
-        if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
-            return Some(MIME_GIF);
-        }
-        if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-            return Some(MIME_WEBP);
-        }
-        if data.len() >= 5 && &data[..5] == b"%PDF-" {
-            return Some(MIME_PDF);
-        }
-        if data.len() >= 4 && data[..4] == [b'P', b'K', 0x03, 0x04] {
-            return Some(MIME_ZIP);
-        }
-        if data.len() >= 2 && data[..2] == [0x1f, 0x8b] {
-            return Some(MIME_GZIP);
-        }
-        None
     }
 
     /// Compiles a standalone [`MultipartPlugin`] from `config`.
@@ -278,6 +306,13 @@ impl MultipartPlugin {
             .filter(|m: &String| !m.is_empty())
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let mut allowed_mime_first_mask: [u64; 4] = [0u64; 4];
+        for prefix in allowed_mime_lower.iter() {
+            let lo: usize = usize::from(prefix.as_bytes()[0]);
+            let hi: usize = usize::from(prefix.as_bytes()[0].to_ascii_uppercase());
+            allowed_mime_first_mask[lo >> 6] |= 1u64 << (lo & 63);
+            allowed_mime_first_mask[hi >> 6] |= 1u64 << (hi & 63);
+        }
         let bad_request_wire: Vec<u8> =
             build_error_wire(HttpStatus::BadRequest, DEFAULT_BAD_MULTIPART_BODY);
         let too_large_wire: Vec<u8> =
@@ -289,6 +324,7 @@ impl MultipartPlugin {
         Self {
             config,
             allowed_mime_lower,
+            allowed_mime_first_mask,
             bad_request_wire,
             too_large_wire,
             disallowed_mime_wire,
@@ -330,14 +366,24 @@ impl MultipartPlugin {
     #[inline]
     fn is_mime_allowed(&self, mime: &str) -> bool {
         let Self {
-            allowed_mime_lower, ..
+            allowed_mime_lower,
+            allowed_mime_first_mask,
+            ..
         } = self;
         if allowed_mime_lower.is_empty() {
             return true;
         }
+        let mbytes: &[u8] = mime.as_bytes();
+        if mbytes.is_empty() {
+            return false;
+        }
+        let b0: usize = usize::from(mbytes[0]);
+        if (allowed_mime_first_mask[b0 >> 6] & (1u64 << (b0 & 63))) == 0 {
+            return false;
+        }
         allowed_mime_lower.iter().any(|prefix: &String| {
-            mime.len() >= prefix.len()
-                && mime.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            mbytes.len() >= prefix.len()
+                && mbytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         })
     }
 
@@ -351,11 +397,7 @@ impl MultipartPlugin {
     ///
     /// - `Result<ParsedMultipart, MultipartError>` - Validated form fields & files or guard error.
     pub fn parse_request(&self, request: &Request) -> Result<ParsedMultipart, MultipartError> {
-        let ct: &str = request
-            .get_headers()
-            .get(CONTENT_TYPE)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            .map(String::as_str)
+        let ct: &str = find_content_type_header(request.get_headers())
             .ok_or(MultipartError::MissingBoundary)?;
         self.parse_bytes(ct, request.get_body())
     }
@@ -386,10 +428,11 @@ impl MultipartPlugin {
         let mut delim_stack: [MaybeUninit<u8>; 72] = [MaybeUninit::uninit(); 72];
         delim_stack[0].write(BYTE_DASH);
         delim_stack[1].write(BYTE_DASH);
-        for (idx, &byte) in boundary_bytes.iter().enumerate() {
-            delim_stack[2 + idx].write(byte);
-        }
-        let delim: &[u8] = unsafe { from_raw_parts(delim_stack.as_ptr().cast::<u8>(), delim_len) };
+        let delim: &[u8] = unsafe {
+            let dst: *mut u8 = delim_stack.as_mut_ptr().cast::<u8>();
+            copy_nonoverlapping(boundary_bytes.as_ptr(), dst.add(2), boundary_bytes.len());
+            from_raw_parts(dst.cast_const(), delim_len)
+        };
         let first_pos: usize =
             find_boundary_simd(body, delim).ok_or(MultipartError::MalformedBody)?;
         let mut cursor: usize = first_pos + delim.len();
@@ -427,18 +470,42 @@ impl MultipartPlugin {
             let mut field_name: &str = "";
             let mut raw_filename: Option<&str> = None;
             let mut declared_ct: Option<&str> = None;
-            for line in head_str.split(CRLF_STR) {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key_trim: &str = k.trim();
-                    let val_trim: &str = v.trim();
-                    if key_trim.eq_ignore_ascii_case(HEADER_CONTENT_DISPOSITION) {
+            let mut hrest: &[u8] = head_str.as_bytes();
+            loop {
+                let (line_bytes, next_hrest): (&[u8], &[u8]) = match find_byte_simd(hrest, BYTE_LF)
+                {
+                    Some(lf) => {
+                        let line_end: usize = if lf > 0 && hrest[lf - 1] == BYTE_CR {
+                            lf - 1
+                        } else {
+                            lf
+                        };
+                        (&hrest[..line_end], &hrest[lf + 1..])
+                    }
+                    None => (hrest, &[]),
+                };
+                if let Some(colon) = find_byte_simd(line_bytes, b':') {
+                    let key_trim: &str =
+                        unsafe { from_utf8_unchecked(&line_bytes[..colon]) }.trim();
+                    let val_trim: &str =
+                        unsafe { from_utf8_unchecked(&line_bytes[colon + 1..]) }.trim();
+                    let klen: usize = key_trim.len();
+                    if klen == HEADER_CONTENT_DISPOSITION.len()
+                        && key_trim.eq_ignore_ascii_case(HEADER_CONTENT_DISPOSITION)
+                    {
                         let (n, f): (&str, Option<&str>) = parse_content_disposition(val_trim);
                         field_name = n;
                         raw_filename = f;
-                    } else if key_trim.eq_ignore_ascii_case(HEADER_CONTENT_TYPE_LOWER) {
+                    } else if klen == HEADER_CONTENT_TYPE_LOWER.len()
+                        && key_trim.eq_ignore_ascii_case(HEADER_CONTENT_TYPE_LOWER)
+                    {
                         declared_ct = Some(val_trim);
                     }
                 }
+                if next_hrest.is_empty() {
+                    break;
+                }
+                hrest = next_hrest;
             }
             if field_name.is_empty() {
                 return Err(MultipartError::MalformedBody);
@@ -539,12 +606,7 @@ impl ServerHook for MultipartHook {
             return Some(Status::Continue);
         };
         let req: &Request = ctx.get_request();
-        let Some(ct) = req
-            .get_headers()
-            .get(CONTENT_TYPE)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            .map(String::as_str)
-        else {
+        let Some(ct) = find_content_type_header(req.get_headers()) else {
             return Some(Status::Continue);
         };
         if !is_multipart_content_type(ct) {
@@ -584,12 +646,7 @@ impl ServerHook for MultipartHook {
             return Status::Reject;
         }
         let req: &Request = ctx.get_request();
-        let Some(ct) = req
-            .get_headers()
-            .get(CONTENT_TYPE)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            .map(String::as_str)
-        else {
+        let Some(ct) = find_content_type_header(req.get_headers()) else {
             return Status::Continue;
         };
         if !is_multipart_content_type(ct) {

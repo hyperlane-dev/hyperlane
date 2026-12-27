@@ -759,9 +759,18 @@ fn plugin_lifecycle_and_response_hook_integration_cover_all_paths() {
             .set_header("Content-Length", "10")
             .set_header("Content-Type", "text/plain")
             .set_header("X-Keep", "1");
-        remove_two_response_headers_ci(&mut mixed_resp, CONTENT_RANGE, CONTENT_LENGTH);
+        set_single_range_headers(&mut mixed_resp, "bytes 0-2/10", "3");
         assert!(!mixed_resp.get_headers().contains_key("Content-Range"));
         assert!(!mixed_resp.get_headers().contains_key("Content-Length"));
+        assert_eq!(
+            find_response_header_ci(&mixed_resp, CONTENT_RANGE),
+            Some("bytes 0-2/10")
+        );
+        set_single_range_headers(&mut mixed_resp, "bytes 0-3/10", "4");
+        assert_eq!(
+            find_response_header_ci(&mixed_resp, CONTENT_RANGE),
+            Some("bytes 0-3/10")
+        );
         mixed_resp
             .set_header("Content-Range", "bytes 0-1/10")
             .set_header("Content-Length", "10");
@@ -821,4 +830,217 @@ fn plugin_lifecycle_and_response_hook_integration_cover_all_paths() {
         RangePlugin::reset_metrics();
         assert_eq!(RangePlugin::metrics().get_requests_total(), 0);
     });
+}
+
+#[test]
+fn range_wave17_simd_fused_multi_and_large_headers_coverage() {
+    assert_eq!(find_byte_simd(b"0123456789abcdef-tail", b'-'), Some(16));
+    assert_eq!(find_byte_simd(b"0123456789-abcdef0123", b'-'), Some(10));
+    let mut big_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    assert_eq!(
+        format_usize_stack(5_000_000_000, &mut big_buf),
+        "5000000000"
+    );
+
+    assert_eq!(
+        parse_range_header(b"bytes=   ", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=99999999999999999999999-1", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0,1-2", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0a-1", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-99999999999999999999999", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-5 , 6-10", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![
+            ByteRange { start: 0, end: 5 },
+            ByteRange { start: 6, end: 10 },
+        ])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-5\t, 6-10", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![
+            ByteRange { start: 0, end: 5 },
+            ByteRange { start: 6, end: 10 },
+        ])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-5 6", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,abc", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,2", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,-5", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![
+            ByteRange { start: 0, end: 1 },
+            ByteRange { start: 95, end: 99 },
+        ])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,-0", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![ByteRange { start: 0, end: 1 }])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,-5", 0, 8, 256),
+        ParsedRangeHeader::Unsatisfiable
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,-99999999999999999999999", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,50-", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![
+            ByteRange { start: 0, end: 1 },
+            ByteRange { start: 50, end: 99 },
+        ])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,999-", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![ByteRange { start: 0, end: 1 }])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,99999999999999999999999-", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,99999999999999999999999-2", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,5-2", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-1,999-1000", 100, 8, 256),
+        ParsedRangeHeader::Satisfiable(vec![ByteRange { start: 0, end: 1 }])
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=999-1000,2000-3000", 100, 8, 256),
+        ParsedRangeHeader::Unsatisfiable
+    );
+
+    let mut large_resp: Response = Response::default();
+    for idx in 0..24usize {
+        large_resp.set_header(format!("x-r-{idx}"), "v");
+    }
+    large_resp.set_header("x-aa", "v");
+    assert_eq!(find_response_header_ci(&large_resp, ETAG), None);
+    large_resp.set_header("ETag", "\"v1\"");
+    assert_eq!(find_response_header_ci(&large_resp, ETAG), Some("\"v1\""));
+    large_resp.set_header(ETAG, "\"v2\"");
+    assert_eq!(find_response_header_ci(&large_resp, ETAG), Some("\"v2\""));
+    large_resp
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    assert_eq!(find_response_header_ci(&large_resp, "x-empty"), None);
+    large_resp
+        .get_mut_headers()
+        .insert("X-Empty-Ci".to_owned(), VecDeque::new());
+    assert_eq!(find_response_header_ci(&large_resp, "x-empty-ci"), None);
+    set_single_range_headers(&mut large_resp, "bytes 0-1/10", "2");
+    assert_eq!(
+        find_response_header_ci(&large_resp, CONTENT_RANGE),
+        Some("bytes 0-1/10")
+    );
+
+    let mut small_resp_empty_val: Response = Response::default();
+    small_resp_empty_val.set_header("x-13-chars-aa", "v");
+    small_resp_empty_val.set_header("x-14-chars-aaa", "v");
+    set_single_range_headers(&mut small_resp_empty_val, "bytes 0-1/10", "2");
+    let mut small_resp_cl_only: Response = Response::default();
+    small_resp_cl_only
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), VecDeque::from(["10".to_owned()]));
+    set_single_range_headers(&mut small_resp_cl_only, "bytes 0-1/10", "2");
+
+    let mut small_req: Request = Request::default();
+    small_req
+        .get_mut_headers()
+        .insert("x-555".to_owned(), VecDeque::from(["v".to_owned()]));
+    small_req
+        .get_mut_headers()
+        .insert("x-888888".to_owned(), VecDeque::from(["v".to_owned()]));
+    let sm_hdrs: RangeRequestHeaders<'_> = extract_range_request_headers(&small_req);
+    assert!(sm_hdrs.range.is_none());
+
+    let mut large_req: Request = Request::default();
+    for idx in 0..24usize {
+        large_req
+            .get_mut_headers()
+            .insert(format!("x-q-{idx}"), VecDeque::from(["v".to_owned()]));
+    }
+    let lg_none: RangeRequestHeaders<'_> = extract_range_request_headers(&large_req);
+    assert!(lg_none.range.is_none());
+    large_req
+        .get_mut_headers()
+        .insert("Range".to_owned(), VecDeque::from(["bytes=0-1".to_owned()]));
+    large_req
+        .get_mut_headers()
+        .insert("If-Range".to_owned(), VecDeque::from(["\"v1\"".to_owned()]));
+    large_req
+        .get_mut_headers()
+        .insert("x-empty-req".to_owned(), VecDeque::new());
+    assert_eq!(find_request_header_ci(&large_req, "x-empty-req"), None);
+    let lg_ci: RangeRequestHeaders<'_> = extract_range_request_headers(&large_req);
+    assert_eq!(lg_ci.range, Some("bytes=0-1"));
+    assert_eq!(lg_ci.if_range, Some("\"v1\""));
+    large_req
+        .get_mut_headers()
+        .insert(RANGE.to_owned(), VecDeque::from(["bytes=0-2".to_owned()]));
+    assert_eq!(find_request_header_ci(&large_req, RANGE), Some("bytes=0-2"));
+
+    assert!(path_matches_prefix_segment(b"/a", b"/"));
+    assert!(!path_matches_prefix_segment(b"/a", b"/api/v1"));
+    assert!(path_matches_prefix_segment(b"/api", b"/api"));
+    assert!(!path_matches_prefix_segment(b"/apiv2", b"/api"));
+
+    let mut many_exact_cfg: RangeConfig = RangeConfig::default();
+    let mut exacts: Vec<String> = vec!["/".to_owned()];
+    for idx in 0..10usize {
+        exacts.push(format!("/asset-{idx}"));
+    }
+    many_exact_cfg.set_exact_paths(exacts);
+    let many_eng: RangeEngine = RangeEngine::compile(many_exact_cfg).unwrap();
+    assert!(many_eng.inner.matches_route("///"));
+    assert!(many_eng.inner.matches_route("/asset-5"));
+    assert!(!many_eng.inner.matches_route("/asset-99"));
+
+    let mut root_pfx_cfg: RangeConfig = RangeConfig::default();
+    root_pfx_cfg
+        .set_exact_paths(vec!["/only".to_owned()])
+        .set_prefix_paths(vec!["/".to_owned(), "/files".to_owned()]);
+    let root_pfx_eng: RangeEngine = RangeEngine::compile(root_pfx_cfg).unwrap();
+    assert!(root_pfx_eng.inner.matches_route("/anything"));
+
+    let mut pfx_only_cfg: RangeConfig = RangeConfig::default();
+    pfx_only_cfg.set_prefix_paths(vec!["/media/video".to_owned()]);
+    let pfx_only_eng: RangeEngine = RangeEngine::compile(pfx_only_cfg).unwrap();
+    assert!(!pfx_only_eng.inner.matches_route("/m"));
+    assert!(!pfx_only_eng.inner.matches_route("/music"));
+    assert!(!pfx_only_eng.inner.matches_route("/music-is-great"));
+    assert!(pfx_only_eng.inner.matches_route("/media/video/1.mp4"));
 }

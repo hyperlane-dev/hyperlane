@@ -36,6 +36,7 @@ impl Default for TusSessionShard {
     fn default() -> Self {
         Self {
             sessions: RwLock::new(HashMapXxHash3_64::default()),
+            min_expiry_secs: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -116,6 +117,7 @@ impl TusEngineInner {
     ///
     /// # Arguments
     ///
+    /// - `&TusSessionShard` - Shard tracking the earliest session expiration timestamp.
     /// - `&mut HashMapXxHash3_64<String, TusUploadSession>` - Locked shard map.
     /// - `u64` - Current UNIX timestamp in seconds.
     ///
@@ -124,15 +126,25 @@ impl TusEngineInner {
     /// - `usize` - Number of expired sessions removed.
     fn sweep_shard_expired(
         &self,
+        shard: &TusSessionShard,
         map: &mut HashMapXxHash3_64<String, TusUploadSession>,
         now_secs: u64,
     ) -> usize {
         let before: usize = map.len();
+        let mut next_min: u64 = u64::MAX;
         map.retain(|_: &String, session: &mut TusUploadSession| {
-            session
+            let keep: bool = session
                 .expires_at_secs
-                .is_none_or(|exp: u64| exp > now_secs)
+                .is_none_or(|exp: u64| exp > now_secs);
+            if keep
+                && let Some(exp) = session.expires_at_secs
+                && exp < next_min
+            {
+                next_min = exp;
+            }
+            keep
         });
+        shard.min_expiry_secs.store(next_min, Ordering::Relaxed);
         let removed: usize = before - map.len();
         if removed > 0 {
             let Self { active_uploads, .. } = self;
@@ -208,7 +220,7 @@ impl TusEngineInner {
                     headers: vec![
                         (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
                         (CONTENT_TYPE, error_content_type.clone()),
-                        (HEADER_UPLOAD_OFFSET, current.to_string()),
+                        (HEADER_UPLOAD_OFFSET, format_usize_string(current)),
                     ],
                     body: BODY_ERR_OFFSET_CONFLICT.as_bytes(),
                     frozen_wire: None,
@@ -353,8 +365,8 @@ impl TusEngineInner {
     ///
     /// - `(TusDecisionRecord, TusPendingResponse)` - Decision record and `201 Created` or error response.
     fn handle_post(&self, request: &Request) -> (TusDecisionRecord, TusPendingResponse) {
-        let headers: &RequestHeaders = request.get_headers();
-        if get_request_header(headers, HEADER_TUS_RESUMABLE) != Some(TUS_PROTOCOL_VERSION) {
+        let post_hdrs: TusPostHeaders<'_> = extract_post_headers(request.get_headers());
+        if post_hdrs.tus_resumable != Some(TUS_PROTOCOL_VERSION) {
             return self.reject_with(request, "", TusRejectReason::UnsupportedVersion, None);
         }
         let Self {
@@ -371,8 +383,8 @@ impl TusEngineInner {
             shards,
             ..
         } = self;
-        let len_header: Option<&str> = get_request_header(headers, HEADER_UPLOAD_LENGTH);
-        let defer_header: Option<&str> = get_request_header(headers, HEADER_UPLOAD_DEFER_LENGTH);
+        let len_header: Option<&str> = post_hdrs.upload_length;
+        let defer_header: Option<&str> = post_hdrs.upload_defer_length;
         let declared_length: Option<usize> = match (len_header, defer_header) {
             (Some(len_str), None) => {
                 let Some(parsed) = parse_ascii_usize(len_str) else {
@@ -387,7 +399,7 @@ impl TusEngineInner {
             _ => return self.reject_with(request, "", TusRejectReason::BadRequest, None),
         };
         let (metadata_raw, metadata_pairs): (String, MetadataPairs) =
-            match get_request_header(headers, HEADER_UPLOAD_METADATA) {
+            match post_hdrs.upload_metadata {
                 Some(raw) => {
                     let Some(pairs) = parse_upload_metadata(raw, *max_metadata_bytes) else {
                         return self.reject_with(request, "", TusRejectReason::BadRequest, None);
@@ -402,7 +414,7 @@ impl TusEngineInner {
             if !*enable_creation_with_upload {
                 return self.reject_with(request, "", TusRejectReason::BadRequest, None);
             }
-            let Some(ct) = get_request_header(headers, CONTENT_TYPE) else {
+            let Some(ct) = post_hdrs.content_type else {
                 return self.reject_with(request, "", TusRejectReason::UnsupportedMediaType, None);
             };
             if !is_tus_offset_content_type(ct) {
@@ -416,9 +428,7 @@ impl TusEngineInner {
             {
                 return self.reject_with(request, "", TusRejectReason::PayloadTooLarge, None);
             }
-            if *enable_checksum
-                && let Some(cs_raw) = get_request_header(headers, HEADER_UPLOAD_CHECKSUM)
-            {
+            if *enable_checksum && let Some(cs_raw) = post_hdrs.upload_checksum {
                 let Some((algo, expected)) = parse_upload_checksum(cs_raw) else {
                     return self.reject_with(request, "", TusRejectReason::BadRequest, None);
                 };
@@ -432,13 +442,13 @@ impl TusEngineInner {
         let seq: u64 = next_upload_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let upload_id: String = generate_upload_id(seq, now_secs);
         let shard_idx: usize = upload_shard_index(&upload_id);
-        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, TusUploadSession>> = shards
-            [shard_idx]
+        let shard: &TusSessionShard = &shards[shard_idx];
+        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, TusUploadSession>> = shard
             .sessions
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if *upload_ttl_secs > 0 {
-            let _: usize = self.sweep_shard_expired(&mut map, now_secs);
+        if *upload_ttl_secs > 0 && shard.min_expiry_secs.load(Ordering::Relaxed) <= now_secs {
+            let _: usize = self.sweep_shard_expired(shard, &mut map, now_secs);
         }
         let prev_active: usize = active_uploads.fetch_add(1, Ordering::Relaxed);
         if prev_active >= *max_active_uploads {
@@ -447,7 +457,9 @@ impl TusEngineInner {
             return self.reject_with(request, "", TusRejectReason::CapacityExceeded, None);
         }
         let expires_at_secs: Option<u64> = if *upload_ttl_secs > 0 {
-            Some(now_secs.saturating_add(*upload_ttl_secs))
+            let exp: u64 = now_secs.saturating_add(*upload_ttl_secs);
+            shard.min_expiry_secs.fetch_min(exp, Ordering::Relaxed);
+            Some(exp)
         } else {
             None
         };
@@ -483,12 +495,15 @@ impl TusEngineInner {
         } else {
             TusDecision::Created
         };
-        let location: String = format!("{endpoint_prefix}/{upload_id}");
-        let mut resp_headers: Vec<(&'static str, String)> = vec![
-            (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-            (LOCATION, location),
-            (HEADER_UPLOAD_OFFSET, initial_len.to_string()),
-        ];
+        let mut location: String =
+            String::with_capacity(endpoint_prefix.len() + 1 + upload_id.len());
+        location.push_str(endpoint_prefix);
+        location.push('/');
+        location.push_str(&upload_id);
+        let mut resp_headers: Vec<(&'static str, String)> = Vec::with_capacity(4);
+        resp_headers.push((HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()));
+        resp_headers.push((LOCATION, location));
+        resp_headers.push((HEADER_UPLOAD_OFFSET, format_usize_string(initial_len)));
         if let Some(exp) = expires_at_secs {
             resp_headers.push((HEADER_UPLOAD_EXPIRES, format_imf_fixdate(exp)));
         }
@@ -576,23 +591,23 @@ impl TusEngineInner {
         };
         drop(read_guard);
         if expired {
+            let shard: &TusSessionShard = &shards[shard_idx];
             let mut write_guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, TusUploadSession>> =
-                shards[shard_idx]
+                shard
                     .sessions
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
-            let _: usize = self.sweep_shard_expired(&mut write_guard, now_secs);
+            let _: usize = self.sweep_shard_expired(shard, &mut write_guard, now_secs);
             drop(write_guard);
             return self.reject_with(request, upload_id, TusRejectReason::NotFound, None);
         }
         self.stripe().head_served.fetch_add(1, Ordering::Relaxed);
-        let mut resp_headers: Vec<(&'static str, String)> = vec![
-            (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-            (HEADER_UPLOAD_OFFSET, offset.to_string()),
-            (CACHE_CONTROL, CACHE_CONTROL_NO_STORE.to_owned()),
-        ];
+        let mut resp_headers: Vec<(&'static str, String)> = Vec::with_capacity(6);
+        resp_headers.push((HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()));
+        resp_headers.push((HEADER_UPLOAD_OFFSET, format_usize_string(offset)));
+        resp_headers.push((CACHE_CONTROL, CACHE_CONTROL_NO_STORE.to_owned()));
         match length {
-            Some(total) => resp_headers.push((HEADER_UPLOAD_LENGTH, total.to_string())),
+            Some(total) => resp_headers.push((HEADER_UPLOAD_LENGTH, format_usize_string(total))),
             None => resp_headers.push((HEADER_UPLOAD_DEFER_LENGTH, DEFER_LENGTH_ONE.to_owned())),
         }
         if !metadata.is_empty() {
@@ -641,8 +656,8 @@ impl TusEngineInner {
         request: &Request,
         upload_id: &str,
     ) -> (TusDecisionRecord, TusPendingResponse) {
-        let headers: &RequestHeaders = request.get_headers();
-        if get_request_header(headers, HEADER_TUS_RESUMABLE) != Some(TUS_PROTOCOL_VERSION) {
+        let patch_hdrs: TusPatchHeaders<'_> = extract_patch_headers(request.get_headers());
+        if patch_hdrs.tus_resumable != Some(TUS_PROTOCOL_VERSION) {
             return self.reject_with(
                 request,
                 upload_id,
@@ -650,7 +665,7 @@ impl TusEngineInner {
                 None,
             );
         }
-        let Some(ct) = get_request_header(headers, CONTENT_TYPE) else {
+        let Some(ct) = patch_hdrs.content_type else {
             return self.reject_with(
                 request,
                 upload_id,
@@ -666,7 +681,7 @@ impl TusEngineInner {
                 None,
             );
         }
-        let Some(offset_str) = get_request_header(headers, HEADER_UPLOAD_OFFSET) else {
+        let Some(offset_str) = patch_hdrs.upload_offset else {
             return self.reject_with(request, upload_id, TusRejectReason::BadRequest, None);
         };
         let Some(client_offset) = parse_ascii_usize(offset_str) else {
@@ -684,32 +699,24 @@ impl TusEngineInner {
         if body.len() > *max_chunk_size {
             return self.reject_with(request, upload_id, TusRejectReason::PayloadTooLarge, None);
         }
-        let deferred_len_update: Option<usize> =
-            match get_request_header(headers, HEADER_UPLOAD_LENGTH) {
-                Some(raw_len) => {
-                    let Some(parsed) = parse_ascii_usize(raw_len) else {
-                        return self.reject_with(
-                            request,
-                            upload_id,
-                            TusRejectReason::BadRequest,
-                            None,
-                        );
-                    };
-                    if parsed > *max_upload_size {
-                        return self.reject_with(
-                            request,
-                            upload_id,
-                            TusRejectReason::PayloadTooLarge,
-                            None,
-                        );
-                    }
-                    Some(parsed)
+        let deferred_len_update: Option<usize> = match patch_hdrs.upload_length {
+            Some(raw_len) => {
+                let Some(parsed) = parse_ascii_usize(raw_len) else {
+                    return self.reject_with(request, upload_id, TusRejectReason::BadRequest, None);
+                };
+                if parsed > *max_upload_size {
+                    return self.reject_with(
+                        request,
+                        upload_id,
+                        TusRejectReason::PayloadTooLarge,
+                        None,
+                    );
                 }
-                None => None,
-            };
-        if *enable_checksum
-            && let Some(cs_raw) = get_request_header(headers, HEADER_UPLOAD_CHECKSUM)
-        {
+                Some(parsed)
+            }
+            None => None,
+        };
+        if *enable_checksum && let Some(cs_raw) = patch_hdrs.upload_checksum {
             let Some((algo, expected)) = parse_upload_checksum(cs_raw) else {
                 return self.reject_with(request, upload_id, TusRejectReason::BadRequest, None);
             };
@@ -784,10 +791,9 @@ impl TusEngineInner {
         } else {
             TusDecision::ChunkAppended
         };
-        let mut resp_headers: Vec<(&'static str, String)> = vec![
-            (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-            (HEADER_UPLOAD_OFFSET, new_offset.to_string()),
-        ];
+        let mut resp_headers: Vec<(&'static str, String)> = Vec::with_capacity(3);
+        resp_headers.push((HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()));
+        resp_headers.push((HEADER_UPLOAD_OFFSET, format_usize_string(new_offset)));
         if let Some(exp) = expires_at_secs {
             resp_headers.push((HEADER_UPLOAD_EXPIRES, format_imf_fixdate(exp)));
         }
@@ -1269,7 +1275,7 @@ impl TusEngine {
                 .sessions
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            removed += inner.sweep_shard_expired(&mut map, now_secs);
+            removed += inner.sweep_shard_expired(shard, &mut map, now_secs);
         }
         removed
     }
