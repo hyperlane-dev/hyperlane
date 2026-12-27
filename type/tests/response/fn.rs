@@ -518,6 +518,7 @@ fn response_accessors_batch_headers_cookies_and_errors() {
         VecDeque::from(["broken".to_string(), "sid=bad\x01val".to_string()]),
     );
     assert_eq!(bad_cookie_resp.try_get_cookie("sid"), None);
+    assert!(bad_cookie_resp.try_get_cookies().unwrap().is_empty());
 }
 
 #[test]

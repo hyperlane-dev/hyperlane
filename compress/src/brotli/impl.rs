@@ -112,7 +112,7 @@ impl Allocator<u8> for BrotliPoolPtr {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
         let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
-        alloc_from_list(len, &mut pool_ref.buf_u8)
+        alloc_from_list_reuse(len, &mut pool_ref.buf_u8)
     }
 
     /// Returns a `u8` buffer to the borrowed pool when within size caps.
@@ -182,7 +182,7 @@ impl Allocator<i32> for BrotliPoolPtr {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
         let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
-        alloc_from_list(len, &mut pool_ref.buf_i32)
+        alloc_from_list_reuse(len, &mut pool_ref.buf_i32)
     }
 
     /// Returns an `i32` buffer to the borrowed pool when within size caps.
@@ -217,7 +217,7 @@ impl Allocator<u32> for BrotliPoolPtr {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
         let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
-        alloc_from_list(len, &mut pool_ref.buf_u32)
+        alloc_from_list_reuse(len, &mut pool_ref.buf_u32)
     }
 
     /// Returns a `u32` buffer to the borrowed pool when within size caps.

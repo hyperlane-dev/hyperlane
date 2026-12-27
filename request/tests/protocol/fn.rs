@@ -2266,6 +2266,14 @@ async fn test_http_request_redirects_retries_timeouts_methods_and_streaming() {
         .await
         .unwrap();
     assert_eq!(async_big.bytes().len(), 20_000);
+    let async_huge_buf: HttpResponse = RequestBuilder::new()
+        .get(format!("http://127.0.0.1:{port}/slow-big"))
+        .buffer_size(65_536)
+        .timeout(3000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(async_huge_buf.bytes().len(), 20_000);
     let sync_big: HttpResponse = http_type::tokio::task::spawn_blocking(move || {
         RequestBuilder::new()
             .get(format!("http://127.0.0.1:{port}/slow-big"))

@@ -615,3 +615,51 @@ fn large_fused_gzip_and_x_gzip_precedence() {
         b"preallocated deflate payload"
     );
 }
+
+#[test]
+fn brotli_pool_reuse_and_multipass_encode() {
+    assert_eq!("x-gzip".parse::<Compress>().unwrap(), Compress::Gzip);
+    assert_eq!("abcdefg".parse::<Compress>().unwrap(), Compress::Unknown);
+    let mut std_pool: Vec<Vec<u8>> = vec![
+        Vec::with_capacity(2048),
+        Vec::with_capacity(128),
+        Vec::with_capacity(160),
+    ];
+    let std_empty: crate::brotli::PooledSlice<u8> =
+        crate::brotli::alloc_from_list(0, &mut std_pool);
+    assert!(std_empty.0.is_empty());
+    let std_small: crate::brotli::PooledSlice<u8> =
+        crate::brotli::alloc_from_list(100, &mut std_pool);
+    assert_eq!(std_small.0.len(), 100);
+    let mut pool: Vec<Vec<u8>> = vec![Vec::with_capacity(32), Vec::with_capacity(2048)];
+    let empty: crate::brotli::PooledSlice<u8> = crate::brotli::alloc_from_list_reuse(0, &mut pool);
+    assert!(empty.0.is_empty());
+    let first: crate::brotli::PooledSlice<u8> =
+        crate::brotli::alloc_from_list_reuse(128, &mut pool);
+    assert_eq!(first.0.len(), 128);
+    crate::brotli::free_to_list(first, &mut pool);
+    let exact: crate::brotli::PooledSlice<u8> =
+        crate::brotli::alloc_from_list_reuse(128, &mut pool);
+    assert_eq!(exact.0.len(), 128);
+    crate::brotli::free_to_list(exact, &mut pool);
+    let shrunk: crate::brotli::PooledSlice<u8> =
+        crate::brotli::alloc_from_list_reuse(64, &mut pool);
+    assert_eq!(shrunk.0.len(), 64);
+    crate::brotli::free_to_list(shrunk, &mut pool);
+    let grown: crate::brotli::PooledSlice<u8> = crate::brotli::alloc_from_list_reuse(96, &mut pool);
+    assert_eq!(grown.0.len(), 96);
+    crate::brotli::free_to_list(grown, &mut pool);
+    let mut noisy: Vec<u8> = Vec::with_capacity(180_000);
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for _ in 0..180_000usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        noisy.push((state >> 56) as u8);
+    }
+    let encoded: Cow<'_, [u8]> = Compress::Br.encode(&noisy, 4096);
+    assert_eq!(
+        Compress::Br.decode(&encoded, noisy.len()).as_ref(),
+        noisy.as_slice()
+    );
+}

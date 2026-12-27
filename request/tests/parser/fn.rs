@@ -574,7 +574,7 @@ fn test_chunked_decoder_and_parser_edge_branches() {
             .is_none()
     );
     assert!(parse_decimal_bytes(b"1234567890123456789x").is_err());
-    let fast_hdrs_wire: &[u8] = b"HTTP/1.1 302 Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nContent-Encoding: gzip\r\nServer: hyperlane\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nDate: Fri, 26 Dec 2026 00:00:00 GMT\r\nLocation: /next\r\nVary: Accept-Encoding\r\nETag: \"v1\"\r\nC-Other: 1\r\nS-Other: 2\r\nD-Other: 3\r\nT-Other: 4\r\nL-Other: 5\r\nV-Other: 6\r\nE-Other: 7\r\n\r\n";
+    let fast_hdrs_wire: &[u8] = b"HTTP/1.1 302 Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nContent-Encoding: gzip\r\nServer: hyperlane\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nStrict-Transport-Security: max-age=31536000\r\nDate: Fri, 26 Dec 2026 00:00:00 GMT\r\nLocation: /next\r\nLast-Modified: Fri, 26 Dec 2026 00:00:00 GMT\r\nVary: Accept-Encoding\r\nETag: \"v1\"\r\nExpires: 0\r\nX-Request-Id: req-1\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nC-Other: 1\r\nS-Other: 2\r\nD-Other: 3\r\nT-Other: 4\r\nL-Other: 5\r\nV-Other: 6\r\nE-Other: 7\r\nX-Other: 8\r\nA-Other: 9\r\n\r\n";
     let parsed_fast: ParsedFinalHead =
         parse_final_response_head(fast_hdrs_wire, fast_hdrs_wire.len(), false)
             .unwrap()
@@ -607,7 +607,7 @@ fn test_chunked_decoder_and_parser_edge_branches() {
     chunk_stream.extend_from_slice(b"\r\n0\r\n\r\n");
     assert!(dec_grow.advance(&chunk_stream).unwrap());
     assert_eq!(dec_grow.take_decoded().len(), 129);
-    let lower_hdrs_wire: &[u8] = b"HTTP/1.1 302 Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: keep-alive\r\ncache-control: no-store\r\ncontent-encoding: gzip\r\nserver: hyperlane\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ndate: Fri, 26 Dec 2026 00:00:00 GMT\r\nlocation: /next\r\nvary: Accept-Encoding\r\netag: \"v1\"\r\nc-other: 1\r\ns-other: 2\r\nd-other: 3\r\nt-other: 4\r\nl-other: 5\r\nv-other: 6\r\ne-other: 7\r\n\r\n";
+    let lower_hdrs_wire: &[u8] = b"HTTP/1.1 302 Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: keep-alive\r\ncache-control: no-store\r\ncontent-encoding: gzip\r\nserver: hyperlane\r\nset-cookie: a=1\r\nset-cookie: b=2\r\nstrict-transport-security: max-age=31536000\r\ndate: Fri, 26 Dec 2026 00:00:00 GMT\r\nlocation: /next\r\nlast-modified: Fri, 26 Dec 2026 00:00:00 GMT\r\nvary: Accept-Encoding\r\netag: \"v1\"\r\nexpires: 0\r\nx-request-id: req-1\r\nx-content-type-options: nosniff\r\naccess-control-allow-origin: *\r\nc-other: 1\r\ns-other: 2\r\nd-other: 3\r\nt-other: 4\r\nl-other: 5\r\nv-other: 6\r\ne-other: 7\r\nx-other: 8\r\na-other: 9\r\n\r\n";
     let parsed_lower: ParsedFinalHead =
         parse_final_response_head(lower_hdrs_wire, lower_hdrs_wire.len(), false)
             .unwrap()

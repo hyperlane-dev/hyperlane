@@ -184,6 +184,24 @@ pub(crate) const RESP_HDR_VARY: &[u8] = b"Vary:";
 /// Canonical `ETag:` response header prefix bytes.
 pub(crate) const RESP_HDR_ETAG: &[u8] = b"ETag:";
 
+/// Canonical `Expires:` response header prefix bytes.
+pub(crate) const RESP_HDR_EXPIRES: &[u8] = b"Expires:";
+
+/// Canonical `Last-Modified:` response header prefix bytes.
+pub(crate) const RESP_HDR_LAST_MODIFIED: &[u8] = b"Last-Modified:";
+
+/// Canonical `Strict-Transport-Security:` response header prefix bytes.
+pub(crate) const RESP_HDR_STS: &[u8] = b"Strict-Transport-Security:";
+
+/// Canonical `X-Request-Id:` response header prefix bytes.
+pub(crate) const RESP_HDR_X_REQUEST_ID: &[u8] = b"X-Request-Id:";
+
+/// Canonical `X-Content-Type-Options:` response header prefix bytes.
+pub(crate) const RESP_HDR_X_CONTENT_TYPE_OPTIONS: &[u8] = b"X-Content-Type-Options:";
+
+/// Canonical `Access-Control-Allow-Origin:` response header prefix bytes.
+pub(crate) const RESP_HDR_ACAO: &[u8] = b"Access-Control-Allow-Origin:";
+
 /// Lowercase `content-type:` response header prefix bytes.
 pub(crate) const RESP_HDR_CONTENT_TYPE_LOWER: &[u8] = b"content-type:";
 
@@ -219,6 +237,36 @@ pub(crate) const RESP_HDR_VARY_LOWER: &[u8] = b"vary:";
 
 /// Lowercase `etag:` response header prefix bytes.
 pub(crate) const RESP_HDR_ETAG_LOWER: &[u8] = b"etag:";
+
+/// Lowercase `expires:` response header prefix bytes.
+pub(crate) const RESP_HDR_EXPIRES_LOWER: &[u8] = b"expires:";
+
+/// Lowercase `last-modified:` response header prefix bytes.
+pub(crate) const RESP_HDR_LAST_MODIFIED_LOWER: &[u8] = b"last-modified:";
+
+/// Lowercase `strict-transport-security:` response header prefix bytes.
+pub(crate) const RESP_HDR_STS_LOWER: &[u8] = b"strict-transport-security:";
+
+/// Lowercase `x-request-id:` response header prefix bytes.
+pub(crate) const RESP_HDR_X_REQUEST_ID_LOWER: &[u8] = b"x-request-id:";
+
+/// Lowercase `x-content-type-options:` response header prefix bytes.
+pub(crate) const RESP_HDR_X_CONTENT_TYPE_OPTIONS_LOWER: &[u8] = b"x-content-type-options:";
+
+/// Lowercase `access-control-allow-origin:` response header prefix bytes.
+pub(crate) const RESP_HDR_ACAO_LOWER: &[u8] = b"access-control-allow-origin:";
+
+/// ASCII `'a'` first-byte dispatch tag for lowercase response headers.
+pub(crate) const RESP_TAG_LOWER_A: u8 = b'a';
+
+/// ASCII `'A'` first-byte dispatch tag for title-case response headers.
+pub(crate) const RESP_TAG_UPPER_A: u8 = b'A';
+
+/// ASCII `'x'` first-byte dispatch tag for lowercase response headers.
+pub(crate) const RESP_TAG_LOWER_X: u8 = b'x';
+
+/// ASCII `'X'` first-byte dispatch tag for title-case response headers.
+pub(crate) const RESP_TAG_UPPER_X: u8 = b'X';
 
 /// ASCII `'c'` first-byte dispatch tag for lowercase response headers.
 pub(crate) const RESP_TAG_LOWER_C: u8 = b'c';
@@ -279,6 +327,24 @@ pub(crate) const RESP_KEY_VARY: &str = "vary";
 
 /// Lowercase `etag` response header name.
 pub(crate) const RESP_KEY_ETAG: &str = "etag";
+
+/// Lowercase `expires` response header name.
+pub(crate) const RESP_KEY_EXPIRES: &str = "expires";
+
+/// Lowercase `last-modified` response header name.
+pub(crate) const RESP_KEY_LAST_MODIFIED: &str = "last-modified";
+
+/// Lowercase `strict-transport-security` response header name.
+pub(crate) const RESP_KEY_STS: &str = "strict-transport-security";
+
+/// Lowercase `x-content-type-options` response header name.
+pub(crate) const RESP_KEY_X_CONTENT_TYPE_OPTIONS: &str = "x-content-type-options";
+
+/// Lowercase `access-control-allow-origin` response header name.
+pub(crate) const RESP_KEY_ACAO: &str = "access-control-allow-origin";
+
+/// Response head byte length threshold above which the header map pre-reserves 16 slots.
+pub(crate) const RESP_HEADER_LARGE_HEAD_THRESHOLD: usize = 256;
 
 /// Terminating zero-size chunk sequence (`0\r\n\r\n`) without trailers.
 pub(crate) const CHUNKED_ZERO_END: &[u8] = b"0\r\n\r\n";

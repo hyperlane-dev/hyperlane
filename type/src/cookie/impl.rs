@@ -74,12 +74,25 @@ impl CookieBuilder {
     /// # Returns
     ///
     /// A `CookieBuilder` instance populated with the parsed cookie attributes.
+    #[inline(always)]
     pub fn parse<C>(cookie: C) -> Self
     where
         C: AsRef<str>,
     {
+        Self::parse_str(cookie.as_ref())
+    }
+
+    /// Outlined non-generic `Set-Cookie` header parser.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The `Set-Cookie` header string to parse.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Populated [`CookieBuilder`] instance.
+    fn parse_str(cookie_ref: &str) -> Self {
         let mut cookie_builder: Self = Self::default();
-        let cookie_ref: &str = cookie.as_ref();
         let bytes: &[u8] = cookie_ref.as_bytes();
         let len: usize = bytes.len();
         let first_end: usize = find_byte_swar(bytes, SEMICOLON_U8).unwrap_or(len);
@@ -593,11 +606,25 @@ impl Cookie {
     /// # Returns
     ///
     /// A `HashMapXxHash3_64<String, String>` collection (a hash map) containing all parsed cookie key-value pairs.
+    #[inline(always)]
     pub fn parse<C>(cookie: C) -> HashMapXxHash3_64<String, String>
     where
         C: AsRef<str>,
     {
-        let cookie_ref: &str = trim_cookie_slice(cookie.as_ref());
+        Self::parse_str(cookie.as_ref())
+    }
+
+    /// Outlined non-generic `Cookie` header parser pre-sizing the output map from semicolon counts.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Cookie` header string.
+    ///
+    /// # Returns
+    ///
+    /// - `HashMapXxHash3_64<String, String>` - Parsed cookie key-value pairs.
+    fn parse_str(cookie: &str) -> HashMapXxHash3_64<String, String> {
+        let cookie_ref: &str = trim_cookie_slice(cookie);
         if cookie_ref.is_empty() {
             return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }

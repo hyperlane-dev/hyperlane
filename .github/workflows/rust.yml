@@ -510,6 +510,7 @@ jobs:
             "hyperlane-plugin-env"
             "hyperlane-plugin-etag"
             "hyperlane-plugin-feature-flags"
+            "hyperlane-plugin-fetch-metadata"
             "hyperlane-plugin-forwarded"
             "hyperlane-plugin-gateway"
             "hyperlane-plugin-geoip"

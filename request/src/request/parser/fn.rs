@@ -1074,6 +1074,8 @@ pub(crate) fn match_fast_resp_header(line: &[u8]) -> Option<(&'static str, usize
                 Some((RESP_KEY_SERVER, 6))
             } else if line.starts_with(RESP_HDR_SET_COOKIE_LOWER) {
                 Some((SET_COOKIE, 10))
+            } else if line.starts_with(RESP_HDR_STS_LOWER) {
+                Some((RESP_KEY_STS, 25))
             } else {
                 None
             }
@@ -1083,6 +1085,8 @@ pub(crate) fn match_fast_resp_header(line: &[u8]) -> Option<(&'static str, usize
                 Some((RESP_KEY_SERVER, 6))
             } else if line.starts_with(RESP_HDR_SET_COOKIE) {
                 Some((SET_COOKIE, 10))
+            } else if line.starts_with(RESP_HDR_STS) {
+                Some((RESP_KEY_STS, 25))
             } else {
                 None
             }
@@ -1095,12 +1099,64 @@ pub(crate) fn match_fast_resp_header(line: &[u8]) -> Option<(&'static str, usize
         RESP_TAG_UPPER_T if line.starts_with(RESP_HDR_TRANSFER_ENCODING) => {
             Some((RESP_KEY_TRANSFER_ENCODING, 17))
         }
-        RESP_TAG_LOWER_L if line.starts_with(RESP_HDR_LOCATION_LOWER) => Some((LOCATION, 8)),
-        RESP_TAG_UPPER_L if line.starts_with(RESP_HDR_LOCATION) => Some((LOCATION, 8)),
+        RESP_TAG_LOWER_L => {
+            if line.starts_with(RESP_HDR_LOCATION_LOWER) {
+                Some((LOCATION, 8))
+            } else if line.starts_with(RESP_HDR_LAST_MODIFIED_LOWER) {
+                Some((RESP_KEY_LAST_MODIFIED, 13))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_UPPER_L => {
+            if line.starts_with(RESP_HDR_LOCATION) {
+                Some((LOCATION, 8))
+            } else if line.starts_with(RESP_HDR_LAST_MODIFIED) {
+                Some((RESP_KEY_LAST_MODIFIED, 13))
+            } else {
+                None
+            }
+        }
         RESP_TAG_LOWER_V if line.starts_with(RESP_HDR_VARY_LOWER) => Some((RESP_KEY_VARY, 4)),
         RESP_TAG_UPPER_V if line.starts_with(RESP_HDR_VARY) => Some((RESP_KEY_VARY, 4)),
-        RESP_TAG_LOWER_E if line.starts_with(RESP_HDR_ETAG_LOWER) => Some((RESP_KEY_ETAG, 4)),
-        RESP_TAG_UPPER_E if line.starts_with(RESP_HDR_ETAG) => Some((RESP_KEY_ETAG, 4)),
+        RESP_TAG_LOWER_E => {
+            if line.starts_with(RESP_HDR_ETAG_LOWER) {
+                Some((RESP_KEY_ETAG, 4))
+            } else if line.starts_with(RESP_HDR_EXPIRES_LOWER) {
+                Some((RESP_KEY_EXPIRES, 7))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_UPPER_E => {
+            if line.starts_with(RESP_HDR_ETAG) {
+                Some((RESP_KEY_ETAG, 4))
+            } else if line.starts_with(RESP_HDR_EXPIRES) {
+                Some((RESP_KEY_EXPIRES, 7))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_LOWER_X => {
+            if line.starts_with(RESP_HDR_X_REQUEST_ID_LOWER) {
+                Some((REQ_HDR_X_REQUEST_ID, 12))
+            } else if line.starts_with(RESP_HDR_X_CONTENT_TYPE_OPTIONS_LOWER) {
+                Some((RESP_KEY_X_CONTENT_TYPE_OPTIONS, 22))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_UPPER_X => {
+            if line.starts_with(RESP_HDR_X_REQUEST_ID) {
+                Some((REQ_HDR_X_REQUEST_ID, 12))
+            } else if line.starts_with(RESP_HDR_X_CONTENT_TYPE_OPTIONS) {
+                Some((RESP_KEY_X_CONTENT_TYPE_OPTIONS, 22))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_LOWER_A if line.starts_with(RESP_HDR_ACAO_LOWER) => Some((RESP_KEY_ACAO, 27)),
+        RESP_TAG_UPPER_A if line.starts_with(RESP_HDR_ACAO) => Some((RESP_KEY_ACAO, 27)),
         _ => None,
     }
 }
@@ -1318,7 +1374,12 @@ pub(crate) fn parse_final_response_head(
         && pos < headers_bytes.len()
         && !headers_bytes[pos..].starts_with(HTTP_BR_BYTES)
     {
-        HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default())
+        let initial_cap: usize = if headers_bytes.len() >= RESP_HEADER_LARGE_HEAD_THRESHOLD {
+            16
+        } else {
+            8
+        };
+        HashMap::with_capacity_and_hasher(initial_cap, BuildHasherDefault::default())
     } else {
         HttpResponse::new_response_headers()
     };
