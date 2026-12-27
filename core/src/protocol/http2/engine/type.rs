@@ -16,7 +16,7 @@ pub(crate) type H2SlowTaskQueue<'a> = FuturesUnordered<H2BoxedTask<'a>>;
 /// Mutable references to the 16 connection-local inline direct-slot arrays and active bitmask.
 pub(crate) type H2InlineSlotState<'a, 'b, 'c> = (
     &'b mut [Option<Box<H2ReusableSlot>>; 16],
-    &'b mut [Pin<&'c mut Option<InlineRequestFuture<'a>>>; 16],
+    &'b mut [Pin<&'c mut InlineRequestFuture<'a>>; 16],
     &'b mut u16,
 );
 

@@ -46,7 +46,8 @@ impl H3DirectState {
     /// # Arguments
     ///
     /// - `bool` - Whether the incoming request method was `HEAD`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn reset_framing_fields(&mut self, is_head: bool) {
         self.get_mut_pending_wire().clear();
         self.set_pending_wire_offset(0);
@@ -60,8 +61,10 @@ impl H3DirectState {
         self.set_failed(false);
         self.set_direct_inflight(false);
         self.set_direct_complete(false);
-        self.set_pending_chunks([Bytes::new(), Bytes::new()]);
-        self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
+        if self.get_pending_chunks_start() < H3_PENDING_CHUNKS_EMPTY {
+            self.set_pending_chunks([Bytes::new(), Bytes::new()]);
+            self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
+        }
     }
 
     /// Cleans up stream handles and trims oversized buffers before returning state to the pool.
@@ -69,7 +72,8 @@ impl H3DirectState {
     /// # Arguments
     ///
     /// - `bool` - When `true`, keeps the cached `H3QuicSendStream` handle (already finished) for same-connection reuse.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(super) fn release_with_retention(&mut self, retain_conn: bool) {
         if !self.get_finished() {
             self.reset();
@@ -90,8 +94,10 @@ impl H3DirectState {
         self.set_pending_wire_offset(0);
         self.set_direct_inflight(false);
         self.set_direct_complete(false);
-        self.set_pending_chunks([Bytes::new(), Bytes::new()]);
-        self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
+        if self.get_pending_chunks_start() < H3_PENDING_CHUNKS_EMPTY {
+            self.set_pending_chunks([Bytes::new(), Bytes::new()]);
+            self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
+        }
     }
 
     /// Cleans up stream handles and trims oversized buffers before returning state to the worker pool.

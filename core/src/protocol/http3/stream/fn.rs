@@ -123,6 +123,7 @@ pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
         recycled_headers,
         read_timer: _,
         last_valid_authority: _,
+        last_authority_raw: _,
         wire_slab: _,
     } = *slot;
     return_pooled_context(ctx);
@@ -213,6 +214,7 @@ pub(super) fn take_h3_slot(
             recycled_headers: Vec::new(),
             read_timer: None,
             last_valid_authority: String::new(),
+            last_authority_raw: StackBuf::new(),
             wire_slab: BytesMut::new(),
         })
     });
@@ -308,7 +310,7 @@ pub(crate) async fn h3_finish_slow_or_panic(
 /// - `(StreamId, bool)` - Active QUIC stream identifier and whether the method was `HEAD`.
 /// - `Box<H3ReusableSlot>` - Reusable slot owning context, target, stream, and rolling wire slab.
 /// - `&mut Option<Box<H3ReusableSlot>>` - Stationary slot-box storage for index `idx`.
-/// - `&mut Pin<&mut Option<InlineRequestFuture<'a>>>` - Pinned inline pipeline future slot.
+/// - `&mut Pin<&mut InlineRequestFuture<'a>>` - Pinned inline pipeline future slot.
 /// - `&mut task::Context<'_>` - Current connection task context.
 ///
 /// # Returns
@@ -321,7 +323,7 @@ pub(crate) fn start_h3_direct_slot<'a>(
     stream_info: (StreamId, bool),
     slot: Box<H3ReusableSlot>,
     slot_box: &mut Option<Box<H3ReusableSlot>>,
-    fast_slot: &mut Pin<&mut Option<InlineRequestFuture<'a>>>,
+    fast_slot: &mut Pin<&mut InlineRequestFuture<'a>>,
     cx: &mut task::Context<'_>,
 ) -> H3DirectPollOutcome {
     let (shared, peers, connection): (&'a ConnectionShared, StreamPeers, &H3QuicConn) = conn_ctx;
@@ -353,19 +355,13 @@ pub(crate) fn start_h3_direct_slot<'a>(
     let ctx_ptr: RawPtr<Context> = RawPtr::from_mut(ctx);
     let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
         catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
-            fast_slot.set(Some(
-                shared
-                    .pipeline
-                    .run_protocol_request(stream_ptr, ctx_ptr, target),
-            ));
-            fast_slot.as_mut().as_pin_mut().map_or(
-                Poll::Ready(false),
-                |fut: Pin<&mut InlineRequestFuture<'a>>| Future::poll(fut, cx),
-            )
+            fast_slot
+                .as_mut()
+                .reset_protocol(stream_ptr, ctx_ptr, target);
+            Future::poll(fast_slot.as_mut(), cx)
         }));
     match poll_res {
         Ok(Poll::Ready(_)) => {
-            fast_slot.set(None);
             let done_slot: Box<H3ReusableSlot> = slot_box.take()?;
             match finalize_h3_fast_slot_sync(done_slot) {
                 Ok(clean) => Some(Ok(clean)),
@@ -374,7 +370,7 @@ pub(crate) fn start_h3_direct_slot<'a>(
         }
         Ok(Poll::Pending) => None,
         Err(payload) => {
-            fast_slot.set(None);
+            fast_slot.as_mut().clear_active_state();
             let done_slot: Box<H3ReusableSlot> = slot_box.take()?;
             let panic_data: PanicData = panic_data_from_payload(payload);
             Some(Err((done_slot, Some(panic_data))))
@@ -606,27 +602,28 @@ pub(crate) async fn serve_h3_connection(
         Err(_) => return,
     };
     let shared: &ConnectionShared = &env.shared;
+    let pipeline: &CompiledPipeline = &shared.pipeline;
     let control_state: H3ControlState = H3ControlState::default();
     let mut uni_driver: Pin<&mut _> = pin!(drive_h3_uni_streams(&connection, &control_state));
     let mut uni_primed: bool = false;
     let mut slot_boxes: [Option<Box<H3ReusableSlot>>; 16] = [const { None }; 16];
-    let slot0: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot1: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot2: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot3: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot4: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot5: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot6: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot7: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot8: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot9: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot10: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot11: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot12: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot13: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot14: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot15: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<InlineRequestFuture<'_>>>; 16] = [
+    let slot0: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot1: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot2: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot3: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot4: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot5: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot6: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot7: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot8: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot9: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot10: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot11: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot12: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot13: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot14: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot15: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let mut inline_slots: [Pin<&mut InlineRequestFuture<'_>>; 16] = [
         slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
         slot12, slot13, slot14, slot15,
     ];
@@ -651,17 +648,13 @@ pub(crate) async fn serve_h3_connection(
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
-                let slot: &mut Pin<&mut Option<InlineRequestFuture<'_>>> = &mut inline_slots[idx];
+                let slot: &mut Pin<&mut InlineRequestFuture<'_>> = &mut inline_slots[idx];
                 let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
                     catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
-                        slot.as_mut().as_pin_mut().map_or(
-                            Poll::Ready(false),
-                            |fut: Pin<&mut InlineRequestFuture<'_>>| Future::poll(fut, cx),
-                        )
+                        Future::poll(slot.as_mut(), cx)
                     }));
                 match poll_res {
                     Ok(Poll::Ready(_)) => {
-                        slot.set(None);
                         active_mask &= !(1u16 << idx);
                         let _: Option<()> =
                             slot_boxes[idx]
@@ -690,7 +683,7 @@ pub(crate) async fn serve_h3_connection(
                     }
                     Ok(Poll::Pending) => {}
                     Err(payload) => {
-                        slot.set(None);
+                        slot.as_mut().clear_active_state();
                         active_mask &= !(1u16 << idx);
                         let _: Option<()> =
                             slot_boxes[idx]
@@ -729,8 +722,8 @@ pub(crate) async fn serve_h3_connection(
             }
             let mut accepted_bi: usize = 0;
             let mut pushed_extra: bool = false;
+            let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
             loop {
-                let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
                 match connection.poll_accept_bi_and_read_fast(cx, &mut chunks) {
                     Poll::Ready(Ok((stream_id, read_res))) => {
                         let mut req_slot: Box<H3ReusableSlot> =
@@ -745,16 +738,17 @@ pub(crate) async fn serve_h3_connection(
                                 huffman_val,
                                 recycled_headers,
                                 last_valid_authority,
+                                last_authority_raw,
                                 ..
                             } = &mut *req_slot;
                             poll_read_h3_head_fast_step_chunks(
                                 read_res,
-                                &chunks,
+                                &mut chunks,
                                 (&mut read_buf, &mut read_pos),
                                 &shared.request_config,
                                 (ctx.get_mut_request(), target, recycled_headers),
                                 (huffman_name, huffman_val),
-                                last_valid_authority,
+                                (last_valid_authority, last_authority_raw),
                             )
                         };
                         match fast_step {
@@ -1602,31 +1596,31 @@ fn try_parse_h3_inline_data(
     Some(Ok(()))
 }
 
-/// Performs one non-blocking zero-copy chunk poll attempting to decode an HTTP/3 `HEADERS` frame
-/// (plus an optional single inline `DATA` frame across 1 or 2 chunks when FIN arrives in the same read).
+/// Decodes an HTTP/3 request head (and optional inline `DATA` frame) from pre-read QUIC chunks.
 ///
 /// # Arguments
 ///
-/// - `Poll<Result<(usize, bool), io::Error>>` - Result of polling up to three QUIC chunks and FIN state.
-/// - `&[Bytes; 3]` - Zero-copy received QUIC chunk slices populated by the poll.
+/// - `&[Bytes]` - Pre-read QUIC chunk slices belonging to the request stream.
+/// - `bool` - Whether the peer closed the receive stream with `FIN` on this read.
 /// - `(&mut Option<Vec<u8>>, &mut usize)` - Lazily-allocated pooled buffer and its read cursor.
-/// - `&RequestConfig` - Security limits.
-/// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
+/// - `&RequestConfig` - Request size and header limits.
+/// - `H3DecodeDest<'_>` - Destination request, target scratch string, and header recycle pool.
 /// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
-/// - `&mut String` - Connection-local cached last validated `:authority` value.
+/// - `(&mut String, &mut StackBuf<u8, 64>)` - Connection-local cached last validated `:authority` string and raw QPACK wire bytes.
 ///
 /// # Returns
 ///
-/// - `Poll<H3FastReadResult>` - Fast-path decode result, `Ok(None)` to continue with slow reader, or `Pending`.
-#[inline(always)]
-fn poll_read_h3_head_fast_step_chunks(
-    chunks_res: Poll<Result<(usize, bool), io::Error>>,
-    chunks: &[Bytes; 3],
+/// - `Poll<H3FastReadResult>` - Fast-path decode result or `Ok(None)` to continue with slow reader.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn decode_h3_head_from_chunks(
+    chunks: &[Bytes],
+    fin_seen: bool,
     read_state: (&mut Option<Vec<u8>>, &mut usize),
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
-    last_valid_authority: &mut String,
+    auth_cache: (&mut String, &mut StackBuf<u8, 64>),
 ) -> Poll<H3FastReadResult> {
     let (read_buf, read_pos): (&mut Option<Vec<u8>>, &mut usize) = read_state;
     let (request, target, local_pool): (
@@ -1635,14 +1629,10 @@ fn poll_read_h3_head_fast_step_chunks(
         &mut Vec<(String, VecDeque<String>)>,
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
+    let (last_valid_authority, last_authority_raw): (&mut String, &mut StackBuf<u8, 64>) =
+        auth_cache;
     let max_body_size: usize = config.get_max_body_size();
-    let (chunk_count, fin_seen): (usize, bool) = match chunks_res {
-        Poll::Ready(Ok(pair)) => pair,
-        Poll::Ready(Err(error)) => {
-            return Poll::Ready(Err(RequestError::Request(error.to_string())));
-        }
-        Poll::Pending => return Poll::Pending,
-    };
+    let chunk_count: usize = chunks.len();
     if chunk_count == 0 {
         return Poll::Ready(Ok(Some(None)));
     }
@@ -1662,12 +1652,13 @@ fn poll_read_h3_head_fast_step_chunks(
         let single_complete: bool = chunk_count == 1 && frame_end <= first_bytes.len();
         let two_chunk_head: bool = chunk_count == 2 && frame_end == first_bytes.len();
         if single_complete || two_chunk_head {
-            let meta: H3DecodedRequestMeta = match decode_qpack_request_cached(
+            let meta: H3DecodedRequestMeta = match decode_qpack_request_cached_raw(
                 &first_bytes[header_start..frame_end],
                 config,
                 (request, target, local_pool),
                 (huffman_name, huffman_val),
                 last_valid_authority,
+                last_authority_raw,
             ) {
                 Ok(meta) => meta,
                 Err(error) => return Poll::Ready(Err(error)),
@@ -1695,11 +1686,60 @@ fn poll_read_h3_head_fast_step_chunks(
         }
     }
     let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-    for chunk in &chunks[..chunk_count] {
+    for chunk in chunks {
         buf.extend_from_slice(chunk.as_ref());
     }
     *read_pos = 0;
     Poll::Ready(Ok(None))
+}
+
+/// Processes one pre-read QUIC chunk batch into an HTTP/3 request head (and optional inline `DATA`
+/// frame) and resets consumed chunk slots in place.
+///
+/// # Arguments
+///
+/// - `Poll<Result<(usize, bool), io::Error>>` - Result returned by `poll_read_chunks_with_fin`.
+/// - `&mut [Bytes; 3]` - Chunk array populated by `poll_read_chunks_with_fin` and cleared on return.
+/// - `(&mut Option<Vec<u8>>, &mut usize)` - Lazily-allocated pooled buffer and its read cursor.
+/// - `&RequestConfig` - Request size and header limits.
+/// - `H3DecodeDest<'_>` - Destination request, target scratch string, and header recycle pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
+/// - `(&mut String, &mut StackBuf<u8, 64>)` - Connection-local cached last validated `:authority` string and raw QPACK wire bytes.
+///
+/// # Returns
+///
+/// - `Poll<H3FastReadResult>` - Fast-path decode result, `Ok(None)` to continue with slow reader, or `Pending`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn poll_read_h3_head_fast_step_chunks(
+    chunks_res: Poll<Result<(usize, bool), io::Error>>,
+    chunks: &mut [Bytes; 3],
+    read_state: (&mut Option<Vec<u8>>, &mut usize),
+    config: &RequestConfig,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+    auth_cache: (&mut String, &mut StackBuf<u8, 64>),
+) -> Poll<H3FastReadResult> {
+    let (chunk_count, fin_seen): (usize, bool) = match chunks_res {
+        Poll::Ready(Ok(pair)) => pair,
+        Poll::Ready(Err(error)) => {
+            return Poll::Ready(Err(RequestError::Request(error.to_string())));
+        }
+        Poll::Pending => return Poll::Pending,
+    };
+    let res: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks[..chunk_count],
+        fin_seen,
+        read_state,
+        config,
+        dest,
+        huffman_scratch,
+        auth_cache,
+    );
+    for chunk_slot in &mut chunks[..chunk_count] {
+        *chunk_slot = Bytes::new();
+    }
+    res
 }
 
 /// Attempts to decode an HTTP/3 request head (and optional single inline `DATA` frame) directly
@@ -1735,6 +1775,7 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
         &mut Vec<(String, VecDeque<String>)>,
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
+    let mut last_authority_raw: StackBuf<u8, 64> = StackBuf::new();
     let fast_outcome: Option<Option<(H3DecodedRequestMeta, bool)>> =
         poll_fn(|cx: &mut task::Context<'_>| -> Poll<H3FastReadResult> {
             let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
@@ -1742,12 +1783,12 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
                 recv.poll_read_chunks_with_fin(cx, &mut chunks);
             poll_read_h3_head_fast_step_chunks(
                 res,
-                &chunks,
+                &mut chunks,
                 (read_buf, read_pos),
                 config,
                 (request, target, local_pool),
                 (huffman_name, huffman_val),
-                last_valid_authority,
+                (last_valid_authority, &mut last_authority_raw),
             )
         })
         .await?;
@@ -1832,6 +1873,7 @@ pub(crate) async fn h3_request_task_with_slot(
             huffman_val,
             recycled_headers,
             last_valid_authority,
+            last_authority_raw,
             ..
         } = &mut *slot;
         poll_fn(|cx: &mut task::Context<'_>| {
@@ -1840,12 +1882,12 @@ pub(crate) async fn h3_request_task_with_slot(
                 connection.poll_read_chunks_with_fin_id(stream_id, cx, &mut chunks);
             match poll_read_h3_head_fast_step_chunks(
                 res,
-                &chunks,
+                &mut chunks,
                 (&mut read_buf, &mut read_pos),
                 &request_config,
                 (ctx.get_mut_request(), target, recycled_headers),
                 (huffman_name, huffman_val),
-                last_valid_authority,
+                (last_valid_authority, last_authority_raw),
             ) {
                 Poll::Ready(Ok(Some(done))) => Poll::Ready(Some(Ok(done))),
                 Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),

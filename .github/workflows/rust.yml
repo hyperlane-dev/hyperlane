@@ -485,6 +485,7 @@ jobs:
             "hyperlane"
             "hyperlane-cli"
             "hyperlane-plugin-acme"
+            "hyperlane-plugin-alt-svc"
             "hyperlane-plugin-api-version"
             "hyperlane-plugin-audit"
             "hyperlane-plugin-auth"

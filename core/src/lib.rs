@@ -124,7 +124,7 @@ use {
         version::{TLS12, TLS13},
     },
     serde::{Deserialize, Serialize},
-    socket2::{Domain, SockAddr, SockRef, Socket, Type},
+    socket2::{Domain, SockRef, Socket, Type},
     tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf},
         net::{TcpListener, TcpStream, UdpSocket, lookup_host},
@@ -180,13 +180,16 @@ use {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use {
-    libc::{c_int, c_uint, c_void, iovec, socklen_t},
+    libc::{
+        AF_INET, AF_INET6, c_int, c_uint, c_void, in_addr, in6_addr, iovec, sa_family_t, sendto,
+        sockaddr, sockaddr_in, sockaddr_in6, socklen_t,
+    },
     std::os::fd::AsRawFd,
 };
 
 #[cfg(target_os = "macos")]
 use {
-    libc::{AF_INET, AF_INET6, sockaddr_in, sockaddr_in6, sockaddr_storage},
+    libc::sockaddr_storage,
     std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
 };
 
@@ -194,10 +197,10 @@ use {
 use {
     io_uring::{IoUring, opcode, squeue, types},
     libc::{
-        AF_INET, AF_INET6, EAGAIN, EBUSY, ECANCELED, EFD_CLOEXEC, EFD_NONBLOCK, EINTR, EPIPE,
-        IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_HOPS, MSG_MORE, MSG_WAITALL, POLLIN,
-        SHUT_WR, SOCK_CLOEXEC, SOCK_NONBLOCK, close, eventfd, mmsghdr, msghdr, read, sendmmsg,
-        setsockopt, shutdown, sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, write,
+        EAGAIN, EBUSY, ECANCELED, EFD_CLOEXEC, EFD_NONBLOCK, EINTR, EPIPE, IP_TTL, IPPROTO_IP,
+        IPPROTO_IPV6, IPV6_UNICAST_HOPS, MSG_MORE, MSG_WAITALL, POLLIN, SHUT_WR, SOCK_CLOEXEC,
+        SOCK_NONBLOCK, close, eventfd, mmsghdr, msghdr, read, sendmmsg, setsockopt, shutdown,
+        sockaddr_storage, write,
     },
     std::{
         net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},

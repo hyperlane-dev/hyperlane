@@ -155,13 +155,14 @@ All 99 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (91)
+### Opt-In Plugin Ecosystem (92)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
 | Plugin Crate                                                                           | Path                             | Responsibility                                                                                                                     |
 | :------------------------------------------------------------------------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-acme`](./plugin/acme/README.md)                                     | `plugin/acme/`                   | Zero-alloc RFC 8555 ACME HTTP-01 challenge middleware, SIMD Base64URL token guard, 16-shard store, thumbprint mode & frozen wire   |
+| [`hyperlane-plugin-alt-svc`](./plugin/alt_svc/README.md)                               | `plugin/alt_svc/`                | Zero-alloc RFC 7838 `Alt-Svc` HTTP/3 discovery & `Alt-Used` host allowlist guard, SIMD authority scan, frozen `421` & telemetry    |
 | [`hyperlane-plugin-api-version`](./plugin/api_version/README.md)                       | `plugin/api_version/`            | Zero-alloc RFC 8594 `Deprecation`/`Sunset`/`Link`/`Vary` & multi-strategy API versioning (path/header/`Accept` SIMD/query)         |
 | [`hyperlane-plugin-audit`](./plugin/audit/README.md)                                   | `plugin/audit/`                  | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                      |
 | [`hyperlane-plugin-auth`](./plugin/auth/README.md)                                     | `plugin/auth/`                   | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                                        |
@@ -264,7 +265,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 91 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 92 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

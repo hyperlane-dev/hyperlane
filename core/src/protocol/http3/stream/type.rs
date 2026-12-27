@@ -20,7 +20,7 @@ pub(super) type H3SlowTaskQueue<'a> = FuturesUnordered<H3BoxedTask<'a>>;
 /// Mutable references to the 16 connection-local inline direct-slot arrays and active bitmask.
 pub(super) type H3InlineSlotState<'a, 'b, 'c> = (
     &'b mut [Option<Box<H3ReusableSlot>>; 16],
-    &'b mut [Pin<&'c mut Option<InlineRequestFuture<'a>>>; 16],
+    &'b mut [Pin<&'c mut InlineRequestFuture<'a>>; 16],
     &'b mut u16,
 );
 
