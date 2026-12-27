@@ -568,6 +568,7 @@ jobs:
             "hyperlane-plugin-reporting-api"
             "hyperlane-plugin-request-id"
             "hyperlane-plugin-response-digest"
+            "hyperlane-plugin-response-mask"
             "hyperlane-plugin-rewrite"
             "hyperlane-plugin-robots"
             "hyperlane-plugin-rpc"

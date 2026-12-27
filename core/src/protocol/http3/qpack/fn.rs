@@ -774,6 +774,74 @@ fn h3_huffman_cache_slot(raw: &[u8]) -> usize {
     mix & (H3_HUFFMAN_CACHE_SLOTS - 1)
 }
 
+/// Outlined Huffman cache-miss fallback for short 7-bit QPACK header values (`low < 127`).
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Huffman-encoded header value bytes.
+/// - `usize` - End byte offset inside the parent QPACK buffer.
+/// - `&'a mut Vec<u8>` - Reusable scratch buffer populated on Huffman decode.
+/// - `&mut H3HuffmanCache` - Per-connection direct-mapped Huffman decode cache.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman lookup tables.
+///
+/// # Returns
+///
+/// - `Result<(&'a str, usize), RequestError>` - Validated header value slice and consumed wire bytes.
+#[inline(never)]
+fn decode_qpack_value_7_huffman_miss<'a>(
+    raw: &'a [u8],
+    end: usize,
+    scratch: &'a mut Vec<u8>,
+    cache: &mut H3HuffmanCache,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
+) -> Result<(&'a str, usize), RequestError> {
+    let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+    decode_huffman_with_tables(raw, scratch, tables)?;
+    let val_str: &'a str = validate_h3_header_value(scratch.as_slice())?;
+    let len: usize = raw.len();
+    if len > 0 && len <= H3_HUFFMAN_CACHE_RAW_CAP {
+        let dec_bytes: &[u8] = val_str.as_bytes();
+        if dec_bytes.len() <= H3_HUFFMAN_CACHE_DEC_CAP {
+            let slot: usize = h3_huffman_cache_slot(raw);
+            let entry: &mut H3HuffmanCacheEntry = &mut cache.entries[slot];
+            entry.raw[..len].copy_from_slice(raw);
+            entry.dec[..dec_bytes.len()].copy_from_slice(dec_bytes);
+            entry.raw_len = len as u8;
+            entry.dec_len = dec_bytes.len() as u8;
+            entry.is_lower_name = false;
+        }
+    }
+    Ok((val_str, end))
+}
+
+/// Outlined fallback for long 7-bit QPACK header value strings (`low == 127`).
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Input slice starting at the 7-bit string length prefix byte.
+/// - `&'a mut Vec<u8>` - Reusable scratch buffer populated on Huffman decode.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman lookup tables.
+///
+/// # Returns
+///
+/// - `Result<(&'a str, usize), RequestError>` - Validated header value slice and consumed wire bytes.
+#[inline(never)]
+fn decode_qpack_value_7_long<'a>(
+    buf: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
+) -> Result<(&'a str, usize), RequestError> {
+    let (raw_val, used_scratch, val_consumed): (&'a [u8], bool, usize) =
+        decode_qpack_string(buf, 7, scratch, tables_cache)?;
+    let val_bytes: &'a [u8] = if used_scratch {
+        scratch.as_slice()
+    } else {
+        raw_val
+    };
+    let val_str: &'a str = validate_h3_header_value(val_bytes)?;
+    Ok((val_str, val_consumed))
+}
+
 /// Decodes and validates a 7-bit QPACK header value string using `huffman_cache` on repeated
 /// Huffman wire bytes, bypassing both Huffman decoding and header-value validation on hits.
 ///
@@ -811,40 +879,65 @@ fn decode_qpack_value_7_cached<'a>(
         }
         if len > 0 && len <= H3_HUFFMAN_CACHE_RAW_CAP {
             let slot: usize = h3_huffman_cache_slot(raw);
-            let entry: &mut H3HuffmanCacheEntry = &mut cache.entries[slot];
-            if usize::from(entry.raw_len) == len && &entry.raw[..len] == raw {
+            let is_hit: bool = usize::from(cache.entries[slot].raw_len) == len
+                && &cache.entries[slot].raw[..len] == raw;
+            if is_hit {
+                let entry: &H3HuffmanCacheEntry = &cache.entries[slot];
                 let dec_len: usize = usize::from(entry.dec_len);
                 // SAFETY: Cached entry bytes passed `validate_h3_header_value` before insertion.
                 let cached: &'a str = unsafe { from_utf8_unchecked(&entry.dec[..dec_len]) };
                 return Ok((cached, end));
             }
-            let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
-            decode_huffman_with_tables(raw, scratch, tables)?;
-            let val_str: &'a str = validate_h3_header_value(scratch.as_slice())?;
-            let dec_bytes: &[u8] = val_str.as_bytes();
-            if dec_bytes.len() <= H3_HUFFMAN_CACHE_DEC_CAP {
-                entry.raw[..len].copy_from_slice(raw);
-                entry.dec[..dec_bytes.len()].copy_from_slice(dec_bytes);
-                entry.raw_len = len as u8;
-                entry.dec_len = dec_bytes.len() as u8;
-                entry.is_lower_name = false;
-            }
-            return Ok((val_str, end));
         }
-        let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
-        decode_huffman_with_tables(raw, scratch, tables)?;
-        let val_str: &'a str = validate_h3_header_value(scratch.as_slice())?;
-        return Ok((val_str, end));
+        return decode_qpack_value_7_huffman_miss(raw, end, scratch, cache, tables_cache);
     }
-    let (raw_val, used_scratch, val_consumed): (&'a [u8], bool, usize) =
-        decode_qpack_string(buf, 7, scratch, tables_cache)?;
-    let val_bytes: &'a [u8] = if used_scratch {
-        scratch.as_slice()
-    } else {
-        raw_val
-    };
-    let val_str: &'a str = validate_h3_header_value(val_bytes)?;
-    Ok((val_str, val_consumed))
+    decode_qpack_value_7_long(buf, scratch, tables_cache)
+}
+
+/// Outlined Huffman cache-miss fallback for [`decode_qpack_name_3_cached`].
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Huffman-encoded header name bytes.
+/// - `usize` - End byte offset inside the parent QPACK buffer.
+/// - `&'a mut Vec<u8>` - Reusable scratch buffer populated on Huffman decode.
+/// - `&mut H3HuffmanCache` - Per-connection direct-mapped Huffman decode cache.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman lookup tables.
+///
+/// # Returns
+///
+/// - `Result<(&'a str, usize), RequestError>` - Validated header name slice and consumed wire bytes.
+#[inline(never)]
+fn decode_qpack_name_3_miss<'a>(
+    raw: &'a [u8],
+    end: usize,
+    scratch: &'a mut Vec<u8>,
+    cache: &mut H3HuffmanCache,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
+) -> Result<(&'a str, usize), RequestError> {
+    let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+    decode_huffman_with_tables(raw, scratch, tables)?;
+    let decoded: &'a [u8] = scratch.as_slice();
+    if decoded.starts_with(b":") {
+        let name_str: &'a str =
+            from_utf8(decoded).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+        return Ok((name_str, end));
+    }
+    let name_str: &'a str = validate_h3_header_name(decoded)?;
+    let len: usize = raw.len();
+    if len <= H3_HUFFMAN_CACHE_RAW_CAP {
+        let dec_bytes: &[u8] = name_str.as_bytes();
+        if dec_bytes.len() <= H3_HUFFMAN_CACHE_DEC_CAP {
+            let slot: usize = h3_huffman_cache_slot(raw);
+            let entry: &mut H3HuffmanCacheEntry = &mut cache.entries[slot];
+            entry.raw[..len].copy_from_slice(raw);
+            entry.dec[..dec_bytes.len()].copy_from_slice(dec_bytes);
+            entry.raw_len = len as u8;
+            entry.dec_len = dec_bytes.len() as u8;
+            entry.is_lower_name = true;
+        }
+    }
+    Ok((name_str, end))
 }
 
 /// Decodes and validates a 3-bit QPACK literal header name string using `huffman_cache` on repeated
@@ -893,7 +986,7 @@ fn decode_qpack_name_3_cached<'a>(
     }
     if len > 0 && len <= H3_HUFFMAN_CACHE_RAW_CAP {
         let slot: usize = h3_huffman_cache_slot(raw);
-        let entry: &mut H3HuffmanCacheEntry = &mut cache.entries[slot];
+        let entry: &H3HuffmanCacheEntry = &cache.entries[slot];
         if entry.is_lower_name && usize::from(entry.raw_len) == len && &entry.raw[..len] == raw {
             let dec_len: usize = usize::from(entry.dec_len);
             name_buf.clear();
@@ -902,34 +995,8 @@ fn decode_qpack_name_3_cached<'a>(
             let cached: &'a str = unsafe { from_utf8_unchecked(name_buf.as_slice()) };
             return Ok((cached, end));
         }
-        let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
-        decode_huffman_with_tables(raw, scratch, tables)?;
-        let decoded: &'a [u8] = scratch.as_slice();
-        if decoded.starts_with(b":") {
-            let name_str: &'a str =
-                from_utf8(decoded).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
-            return Ok((name_str, end));
-        }
-        let name_str: &'a str = validate_h3_header_name(decoded)?;
-        let dec_bytes: &[u8] = name_str.as_bytes();
-        if dec_bytes.len() <= H3_HUFFMAN_CACHE_DEC_CAP {
-            entry.raw[..len].copy_from_slice(raw);
-            entry.dec[..dec_bytes.len()].copy_from_slice(dec_bytes);
-            entry.raw_len = len as u8;
-            entry.dec_len = dec_bytes.len() as u8;
-            entry.is_lower_name = true;
-        }
-        return Ok((name_str, end));
     }
-    let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
-    decode_huffman_with_tables(raw, scratch, tables)?;
-    let decoded: &'a [u8] = scratch.as_slice();
-    let name_str: &'a str = if decoded.starts_with(b":") {
-        from_utf8(decoded).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
-    } else {
-        validate_h3_header_name(decoded)?
-    };
-    Ok((name_str, end))
+    decode_qpack_name_3_miss(raw, end, scratch, cache, tables_cache)
 }
 
 /// Outlined parser for fallback QPACK `:method` pseudo-header values.
@@ -966,6 +1033,82 @@ fn parse_qpack_method_value(
         WIRE_METHOD_TRACE => Method::Trace,
         _ => Method::Unknown(val_slice.to_owned()),
     })
+}
+
+/// Outlined validation for special QPACK regular headers (`te`, `host`, `expect`, `content-length`, and forbidden connection headers).
+///
+/// # Arguments
+///
+/// - `&str` - Lowercase regular header name.
+/// - `&str` - Decoded header value.
+/// - `&str` - Cached last validated `:authority` value.
+/// - `(bool, bool)` - `(has_authority, authority_matches_cached)`.
+/// - `usize` - Maximum permitted request body size.
+/// - `QpackHostState<'_>` - Host tracking state.
+/// - `(&mut Option<usize>, &mut bool)` - Declared content-length and expect-continue flags.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` when valid, or protocol error.
+#[inline(never)]
+fn validate_qpack_special_regular(
+    name_slice: &str,
+    val_slice: &str,
+    cached_authority: &str,
+    auth_flags: (bool, bool),
+    max_body_size: usize,
+    host_state: QpackHostState<'_>,
+    body_flags: (&mut Option<usize>, &mut bool),
+) -> Result<(), RequestError> {
+    let (has_authority, authority_matches_cached): (bool, bool) = auth_flags;
+    let (has_host, host_matches_cached, host_buf, host_owned): QpackHostState<'_> = host_state;
+    let (declared_content_length, expect_continue): (&mut Option<usize>, &mut bool) = body_flags;
+    match name_slice.len() {
+        2 if name_slice == TE => {
+            if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+        }
+        4 if name_slice == HOST => {
+            if *has_host {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            *has_host = true;
+            if !cached_authority.is_empty()
+                && (!has_authority || authority_matches_cached)
+                && val_slice == cached_authority
+            {
+                *host_matches_cached = true;
+            } else {
+                let bytes: &[u8] = val_slice.as_bytes();
+                if !host_buf.try_extend_from_slice(bytes) {
+                    *host_owned = Some(val_slice.to_owned());
+                }
+            }
+        }
+        6 if name_slice == EXPECT => {
+            if value_has_continue_expectation(val_slice) {
+                *expect_continue = true;
+            }
+        }
+        7 if name_slice == UPGRADE => {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        14 if name_slice == CONTENT_LENGTH => {
+            validate_qpack_content_length(val_slice, max_body_size, declared_content_length)?;
+        }
+        16 if name_slice == PROXY_CONNECTION => {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        17 if name_slice == TRANSFER_ENCODING => {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Outlined validator for QPACK `content-length` request headers.
@@ -1364,55 +1507,20 @@ pub(crate) fn decode_qpack_request_cached_full(
                 }
             }
             if !skip_special_check {
-                match name_slice.len() {
-                    2 if name_slice == TE => {
-                        if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                        }
-                    }
-                    4 if name_slice == HOST => {
-                        if has_host {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                        }
-                        has_host = true;
-                        if !cached_authority.is_empty()
-                            && (!has_authority || authority_matches_cached)
-                            && val_slice == cached_authority
-                        {
-                            host_matches_cached = true;
-                        } else {
-                            let bytes: &[u8] = val_slice.as_bytes();
-                            if !host_buf.try_extend_from_slice(bytes) {
-                                host_owned = Some(val_slice.to_owned());
-                            }
-                        }
-                    }
-                    6 if name_slice == EXPECT => {
-                        if value_has_continue_expectation(val_slice) {
-                            expect_continue = true;
-                        }
-                    }
-                    7 if name_slice == UPGRADE => {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    14 if name_slice == CONTENT_LENGTH => {
-                        validate_qpack_content_length(
-                            val_slice,
-                            max_body_size,
-                            &mut declared_content_length,
-                        )?;
-                    }
-                    16 if name_slice == PROXY_CONNECTION => {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    17 if name_slice == TRANSFER_ENCODING => {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    _ => {}
-                }
+                validate_qpack_special_regular(
+                    name_slice,
+                    val_slice,
+                    cached_authority,
+                    (has_authority, authority_matches_cached),
+                    max_body_size,
+                    (
+                        &mut has_host,
+                        &mut host_matches_cached,
+                        &mut host_buf,
+                        &mut host_owned,
+                    ),
+                    (&mut declared_content_length, &mut expect_continue),
+                )?;
             }
             if reuse_headers {
                 if !try_update_reused_protocol_header(

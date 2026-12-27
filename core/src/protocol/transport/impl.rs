@@ -345,6 +345,21 @@ impl Tls13Direct {
         }
     }
 
+    /// Outlined cold path spilling overflow decrypted plaintext into a pooled buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Overflow plaintext buffer.
+    /// - `&[u8]` - Remaining decrypted application data bytes.
+    #[cold]
+    #[inline(never)]
+    fn spill_decrypted_plaintext(plain_buf: &mut Vec<u8>, rest: &[u8]) {
+        if plain_buf.capacity() == 0 {
+            *plain_buf = take_tls_buffer_empty();
+        }
+        plain_buf.extend_from_slice(rest);
+    }
+
     /// Decrypts one or more complete TLS 1.3 records in place directly inside `incoming`.
     ///
     /// # Arguments
@@ -438,18 +453,14 @@ impl Tls13Direct {
             if inner_type == TLS_CONTENT_APPLICATION_DATA {
                 if !content.is_empty() {
                     got_app_data = true;
-                    if plain_buf.is_empty() && buffer.remaining() > 0 {
-                        let direct: usize = content.len().min(buffer.remaining());
+                    if plain_buf.is_empty() && content.len() <= buffer.remaining() {
+                        buffer.put_slice(content);
+                    } else if plain_buf.is_empty() && buffer.remaining() > 0 {
+                        let direct: usize = buffer.remaining();
                         buffer.put_slice(&content[..direct]);
-                        if direct < content.len() {
-                            *plain_buf = take_tls_buffer_empty();
-                            plain_buf.extend_from_slice(&content[direct..]);
-                        }
+                        Self::spill_decrypted_plaintext(plain_buf, &content[direct..]);
                     } else {
-                        if plain_buf.capacity() == 0 {
-                            *plain_buf = take_tls_buffer_empty();
-                        }
-                        plain_buf.extend_from_slice(content);
+                        Self::spill_decrypted_plaintext(plain_buf, content);
                     }
                 }
             } else {
