@@ -963,11 +963,14 @@ fn deprecation_w15_prefilter_and_large_map_edges() {
     ));
 
     let small_exact_eng: DeprecationEngine = DeprecationEngine::compile(
-        DeprecationConfig::default().with_rule(
+        DeprecationConfig::default().with_rules([
             DeprecationRule::exact("/only-get")
                 .with_methods(method_to_bit(&Method::Get))
                 .with_deprecated_at(1_000),
-        ),
+            DeprecationRule::exact("/only-post")
+                .with_methods(method_to_bit(&Method::Post))
+                .with_deprecated_at(1_000),
+        ]),
     )
     .unwrap();
     assert!(
@@ -975,8 +978,17 @@ fn deprecation_w15_prefilter_and_large_map_edges() {
             .match_rule_idx("/only-get", &Method::Post)
             .is_none()
     );
+    assert!(
+        small_exact_eng
+            .match_rule_idx("/only-get", &Method::Delete)
+            .is_none()
+    );
 
-    let mut many_cfg: DeprecationConfig = DeprecationConfig::default();
+    let mut many_cfg: DeprecationConfig = DeprecationConfig::default().with_rule(
+        DeprecationRule::exact("/post-only")
+            .with_methods(method_to_bit(&Method::Post))
+            .with_deprecated_at(1_000),
+    );
     for i in 0..10usize {
         many_cfg = many_cfg.with_rule(
             DeprecationRule::exact(format!("/ex-{i}"))
@@ -987,6 +999,7 @@ fn deprecation_w15_prefilter_and_large_map_edges() {
     let many_eng: DeprecationEngine = DeprecationEngine::compile(many_cfg).unwrap();
     assert!(many_eng.match_rule_idx("/ex-4", &Method::Get).is_some());
     assert!(many_eng.match_rule_idx("/ex-4", &Method::Post).is_none());
+    assert!(many_eng.match_rule_idx("/ex-z", &Method::Get).is_none());
     assert!(many_eng.match_rule_idx("/ex-none", &Method::Get).is_none());
 
     let root_pref_eng: DeprecationEngine =
@@ -1012,5 +1025,199 @@ fn deprecation_w15_prefilter_and_large_map_edges() {
         non_root_pref_eng
             .match_rule_idx("/zzz/item", &Method::Get)
             .is_none()
+    );
+
+    let long_exact_path: String = format!("/{}", "p".repeat(70));
+    let root_and_long_eng: DeprecationEngine = DeprecationEngine::compile(
+        DeprecationConfig::default().with_rules([
+            DeprecationRule::exact("/")
+                .with_methods(method_to_bit(&Method::Get))
+                .with_deprecated_at(1_000),
+            DeprecationRule::exact("/post-extra")
+                .with_methods(method_to_bit(&Method::Post))
+                .with_deprecated_at(1_000),
+            DeprecationRule::exact(long_exact_path.clone())
+                .with_methods(method_to_bit(&Method::Get))
+                .with_deprecated_at(1_000),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        root_and_long_eng
+            .match_rule_idx("/", &Method::Get)
+            .is_some()
+    );
+    assert!(
+        root_and_long_eng
+            .match_rule_idx("/", &Method::Post)
+            .is_none()
+    );
+    assert!(
+        root_and_long_eng
+            .match_rule_idx(&long_exact_path, &Method::Get)
+            .is_some()
+    );
+
+    let mut large_attr_ctx: Context = Context::default();
+    large_attr_ctx.get_mut_attributes().reserve(32);
+    large_attr_ctx.set_attribute("other", 1u8);
+    let slot_a: ArcAnySendSync = Arc::new(1u32);
+    let slot_b: ArcAnySendSync = Arc::new(2u32);
+    set_context_attr_reusing_slot_ref(&mut large_attr_ctx, ATTR_MAP_KEY_MATCH, &slot_a);
+    set_context_attr_reusing_slot_ref(&mut large_attr_ctx, ATTR_MAP_KEY_MATCH, &slot_a);
+    set_context_attr_reusing_slot_ref(&mut large_attr_ctx, ATTR_MAP_KEY_MATCH, &slot_b);
+    remove_context_attr_if_present(&mut large_attr_ctx, ATTR_MAP_KEY_MATCH);
+
+    let mut small_attr_ctx: Context = Context::default();
+    small_attr_ctx.set_attribute("other", 1u8);
+    remove_context_attr_if_present(&mut small_attr_ctx, ATTR_MAP_KEY_MATCH);
+    set_context_attr_reusing_slot_ref(&mut small_attr_ctx, ATTR_MAP_KEY_MATCH, &slot_a);
+    set_context_attr_reusing_slot_ref(&mut small_attr_ctx, ATTR_MAP_KEY_MATCH, &slot_a);
+    set_context_attr_reusing_slot_ref(&mut small_attr_ctx, ATTR_MAP_KEY_MATCH, &slot_b);
+    remove_context_attr_if_present(&mut small_attr_ctx, ATTR_MAP_KEY_MATCH);
+
+    let mut empty_resp: Response = Response::default();
+    assert!(set_lifecycle_header_in_place(
+        &mut empty_resp,
+        HEADER_SUNSET,
+        "Sun, 01 Jan 2030 00:00:00 GMT",
+        false
+    ));
+    let mut small_resp: Response = Response::default();
+    small_resp.set_header("x-other", "v");
+    let mut dq_ci: VecDeque<String> = VecDeque::new();
+    dq_ci.push_back("v".to_owned());
+    let _: Option<VecDeque<String>> = small_resp
+        .get_mut_headers()
+        .insert("Sunset".to_owned(), dq_ci.clone());
+    assert!(!set_lifecycle_header_in_place(
+        &mut small_resp,
+        HEADER_SUNSET,
+        "new",
+        true
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut small_resp,
+        HEADER_SUNSET,
+        "new",
+        false
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut small_resp,
+        HEADER_SUNSET,
+        "new2",
+        false
+    ));
+    assert!(!set_lifecycle_header_in_place(
+        &mut small_resp,
+        HEADER_SUNSET,
+        "new3",
+        true
+    ));
+    assert!(set_lifecycle_header_in_place(
+        &mut small_resp,
+        HEADER_DEPRECATION,
+        "@1",
+        true
+    ));
+    assert!(inject_or_merge_link(&mut small_resp, "<a1>", false));
+    assert!(inject_or_merge_link(&mut small_resp, "<a2>", true));
+    let mut small_link_trim: Response = Response::default();
+    small_link_trim.set_header(HEADER_LINK, "<x>");
+    assert!(inject_or_merge_link(&mut small_link_trim, "<y>", true));
+
+    let mut dq_link: VecDeque<String> = VecDeque::new();
+    assert!(merge_link_deque(&mut dq_link, "<a1>", false));
+    assert!(merge_link_deque(&mut dq_link, "<a1>", false));
+    assert!(merge_link_deque(&mut dq_link, "<a2>", false));
+    dq_link.clear();
+    assert!(merge_link_deque(&mut dq_link, "<a3>", true));
+    dq_link[0] = String::new();
+    assert!(merge_link_deque(&mut dq_link, "<a4>", true));
+    dq_link[0] = "   ".to_owned();
+    assert!(merge_link_deque(&mut dq_link, "<a5>", true));
+    dq_link[0] = "  <a5>  ".to_owned();
+    assert!(!merge_link_deque(&mut dq_link, "<a5>", true));
+    dq_link[0] = "  <other>  ".to_owned();
+    assert!(merge_link_deque(&mut dq_link, "<a6>", true));
+
+    let mut app_small: Response = Response::default();
+    app_small.set_header("host", "example.com");
+    app_small.set_header("x-len6", "v");
+    app_small.set_header("x-len11xxxx", "v");
+    app_small.set_header(HEADER_LINK, "<x>");
+    app_small.set_header(HEADER_SUNSET, "s1");
+    app_small.set_header(HEADER_DEPRECATION, "@1");
+    let _: LifecycleApplyResult =
+        apply_lifecycle_headers(&mut app_small, None, None, None, true, false);
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut app_small,
+        Some("@1"),
+        Some("s1"),
+        Some("<y>"),
+        true,
+        false,
+    );
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut app_small,
+        Some("@2"),
+        Some("s2"),
+        Some("<z>"),
+        false,
+        false,
+    );
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut app_small,
+        Some("@3"),
+        Some("s3"),
+        Some("<w>"),
+        true,
+        true,
+    );
+    let mut app_empty_deques: Response = Response::default();
+    let _: Option<VecDeque<String>> = app_empty_deques
+        .get_mut_headers()
+        .insert(HEADER_SUNSET.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = app_empty_deques
+        .get_mut_headers()
+        .insert(HEADER_DEPRECATION.to_owned(), VecDeque::new());
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut app_empty_deques,
+        Some("@1"),
+        Some("s1"),
+        None,
+        true,
+        false,
+    );
+    let mut app_ci: Response = Response::default();
+    let _: Option<VecDeque<String>> = app_ci
+        .get_mut_headers()
+        .insert("Sunset".to_owned(), dq_ci.clone());
+    let _: Option<VecDeque<String>> = app_ci
+        .get_mut_headers()
+        .insert("Deprecation".to_owned(), dq_ci);
+    let _: LifecycleApplyResult =
+        apply_lifecycle_headers(&mut app_ci, Some("@1"), Some("s1"), None, true, true);
+
+    let mut app_large: Response = Response::default();
+    app_large.get_mut_headers().reserve(32);
+    app_large.set_header("x-k", "v");
+    let _: LifecycleApplyResult =
+        apply_lifecycle_headers(&mut app_large, None, None, None, true, false);
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut app_large,
+        Some("@1"),
+        Some("s1"),
+        Some("<l1>"),
+        true,
+        false,
+    );
+    let _: LifecycleApplyResult = apply_lifecycle_headers(
+        &mut app_large,
+        Some("@2"),
+        Some("s2"),
+        Some("<l2>"),
+        true,
+        true,
     );
 }

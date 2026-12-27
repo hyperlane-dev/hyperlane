@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-geo-fence"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead enterprise geographic perimeter, embargo, and data-residency enforcement middleware for Hyperlane featuring edge/CDN header chain extraction (CF-IPCountry, CloudFront-Viewer-Country, X-Country-Code, X-Geo-Region, X-Geo-Continent, X-Geo-ASN), DIR-16 IPv4 and IPv6 trusted-proxy CIDR anti-spoofing gate, O(1) 676-bit ISO-3166-1 alpha-2 country bitmap, 7-bit continent bitmask, SIMD/binary ASN sets, AllowList and DenyList perimeter modes, segment-bounded per-route overrides with 256-bit prefilters, tiered Allow/TagOnly/Redirect/Challenge/Block actions with frozen HTTP/1.1 full and HEAD wire frames plus H2/H3 fallback, monitor-only dry-run mode, 5 enterprise presets, keep-alive Context slot reuse, zero-future synchronous hooks (-166 / -71), and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "geofence", "compliance", "security", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -527,59 +527,154 @@ pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
     }
 }
 
-/// Deduplicates and merges `vary_tokens` into `response`'s `Vary` header using a stack `MaybeUninit` buffer.
+/// Updates `slot` in place with `val`, reusing any existing `String` heap allocation.
 ///
 /// # Arguments
 ///
-/// - `&mut Response` - Outgoing HTTP response.
-/// - `&str` - Pre-joined frozen `Vary` value used when no existing `Vary` header is present.
-/// - `&[Box<str>]` - Deduplicated individual `Vary` tokens for incremental merging.
+/// - `&mut Option<String>` - Destination optional string slot.
+/// - `&str` - Replacement text.
+#[inline(always)]
+pub(crate) fn assign_opt_str_reuse(slot: &mut Option<String>, val: &str) {
+    if let Some(existing) = slot.as_mut() {
+        if existing.as_str() != val {
+            existing.clear();
+            existing.push_str(val);
+        }
+    } else {
+        *slot = Some(val.to_owned());
+    }
+}
+
+/// Resets scalar fields of `snapshot` while preserving allocated `String` capacities for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut ClientHintsSnapshot` - Target snapshot to prepare for in-place parsing.
+/// - `u8` - Bitmask of string fields written during the current parse (`0..7`).
+#[inline(always)]
+pub(crate) fn clear_unseen_snapshot_strings(snapshot: &mut ClientHintsSnapshot, seen_mask: u8) {
+    if (seen_mask & (1 << 0)) == 0 {
+        snapshot.ua = None;
+    }
+    if (seen_mask & (1 << 1)) == 0 {
+        snapshot.platform = None;
+    }
+    if (seen_mask & (1 << 2)) == 0 {
+        snapshot.platform_version = None;
+    }
+    if (seen_mask & (1 << 3)) == 0 {
+        snapshot.arch = None;
+    }
+    if (seen_mask & (1 << 4)) == 0 {
+        snapshot.bitness = None;
+    }
+    if (seen_mask & (1 << 5)) == 0 {
+        snapshot.model = None;
+    }
+    if (seen_mask & (1 << 6)) == 0 {
+        snapshot.full_version_list = None;
+    }
+}
+
+/// Overwrites an existing `VecDeque<String>` header value slot in place without reallocating when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing response header value queue.
+/// - `&str` - Replacement header value.
+#[inline(always)]
+pub(crate) fn write_deque_in_place(vals: &mut VecDeque<String>, value: &str) {
+    if let Some(first) = vals.front_mut() {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+        return;
+    }
+    vals.push_back(value.to_owned());
+}
+
+/// Merges `vary_tokens` into an existing `Vary` value queue in a single SIMD pass (`O(N + K)`).
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing `Vary` header values.
+/// - `&str` - Pre-joined frozen `Vary` value used when the existing value is empty.
+/// - `&[Box<str>]` - Deduplicated individual `Vary` tokens.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when the `Vary` header was inserted or modified.
+/// - `bool` - `true` when `Vary` was modified.
 #[inline]
-pub(crate) fn merge_vary_tokens(
-    response: &mut Response,
+pub(crate) fn merge_vary_values_single_pass(
+    values: &mut VecDeque<String>,
     vary_joined: &str,
     vary_tokens: &[Box<str>],
 ) -> bool {
-    let headers: &mut ResponseHeaders = response.get_mut_headers();
-    let existing_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        headers
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
-            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
-    } else {
-        headers.get_mut(VARY)
-    };
-    let Some(values) = existing_opt else {
-        response.set_header(VARY, vary_joined);
-        return true;
-    };
     let Some(last) = values.back_mut() else {
         values.push_back(vary_joined.to_owned());
         return true;
     };
     let existing: &[u8] = last.as_bytes();
-    if existing.trim_ascii() == VARY_WILDCARD.as_bytes() {
+    let trimmed_all: &[u8] = existing.trim_ascii();
+    if trimmed_all == VARY_WILDCARD.as_bytes() {
         return false;
     }
-    if existing.trim_ascii().is_empty() {
+    if trimmed_all.is_empty() {
         last.clear();
         last.push_str(vary_joined);
         return true;
+    }
+    let tok_count: usize = vary_tokens.len();
+    let use_bitmask: bool = tok_count <= 64;
+    let mut seen_mask: u64 = 0;
+    if use_bitmask {
+        let mut rest: &[u8] = existing;
+        loop {
+            let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let trimmed: &[u8] = part.trim_ascii();
+            if trimmed == VARY_WILDCARD.as_bytes() {
+                return false;
+            }
+            for (i, token) in vary_tokens.iter().enumerate() {
+                let bit: u64 = 1u64 << i;
+                if (seen_mask & bit) == 0 && trimmed.eq_ignore_ascii_case(token.as_bytes()) {
+                    seen_mask |= bit;
+                    break;
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            rest = next;
+        }
+        let all_mask: u64 = if tok_count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << tok_count) - 1
+        };
+        if seen_mask == all_mask {
+            return false;
+        }
     }
     let mut stack_buf: [MaybeUninit<u8>; VARY_MERGE_STACK_CAP] =
         [MaybeUninit::uninit(); VARY_MERGE_STACK_CAP];
     let mut stack_len: usize = 0;
     let mut overflow: Option<String> = None;
     let mut appended_any: bool = false;
-    for token in vary_tokens {
-        let tok_bytes: &[u8] = token.as_bytes();
-        if vary_contains_token_simd(existing, tok_bytes) {
+    for (i, token) in vary_tokens.iter().enumerate() {
+        if use_bitmask {
+            if ((seen_mask >> i) & 1) != 0 {
+                continue;
+            }
+        } else if vary_contains_token_simd(existing, token.as_bytes()) {
             continue;
         }
+        let tok_bytes: &[u8] = token.as_bytes();
         appended_any = true;
         let needed: usize = COMMA_SPACE.len() + tok_bytes.len();
         if let Some(ref mut heap) = overflow {
@@ -616,6 +711,39 @@ pub(crate) fn merge_vary_tokens(
         last.push_str(suffix);
     }
     true
+}
+
+/// Deduplicates and merges `vary_tokens` into `response`'s `Vary` header using a stack `MaybeUninit` buffer.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Pre-joined frozen `Vary` value used when no existing `Vary` header is present.
+/// - `&[Box<str>]` - Deduplicated individual `Vary` tokens for incremental merging.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the `Vary` header was inserted or modified.
+#[inline]
+pub(crate) fn merge_vary_tokens(
+    response: &mut Response,
+    vary_joined: &str,
+    vary_tokens: &[Box<str>],
+) -> bool {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    let Some(values) = existing_opt else {
+        response.set_header(VARY, vary_joined);
+        return true;
+    };
+    merge_vary_values_single_pass(values, vary_joined, vary_tokens)
 }
 
 /// Validates and deduplicates `hints` (preserving order, case-insensitively) into frozen comma-separated header text and token slice.
@@ -695,9 +823,9 @@ pub(crate) fn compile_hint_policy(
             vary_tokens: Box::from([]),
         });
     }
+    let (critical_ch_header, _): CompiledHintList = compile_hint_list(critical_ch, &[])?;
     let (accept_ch_header, accept_tokens): CompiledHintList =
         compile_hint_list(accept_ch, critical_ch)?;
-    let (critical_ch_header, _): CompiledHintList = compile_hint_list(critical_ch, &[])?;
     let (vary_joined, vary_tokens): CompiledHintList = if vary_hints.is_empty() {
         (accept_ch_header.clone(), accept_tokens)
     } else {
@@ -715,6 +843,30 @@ pub(crate) fn compile_hint_policy(
         vary_joined,
         vary_tokens,
     })
+}
+
+/// Stores an existing [`ArcAnySendSync`] snapshot slot inside `ctx`, reusing the key when present.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `ArcAnySendSync` - Snapshot attribute handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_snapshot_attr_arc(ctx: &mut Context, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_SNAPSHOT_MAP_KEY {
+                *slot = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(ATTR_SNAPSHOT_MAP_KEY) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), value);
 }
 
 /// Stores `snapshot` in `ctx` attributes under [`ATTR_CLIENT_HINTS_SNAPSHOT`], reusing any existing unique slot in place.

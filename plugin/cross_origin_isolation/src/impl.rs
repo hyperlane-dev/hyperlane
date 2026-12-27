@@ -447,6 +447,10 @@ impl CrossOriginIsolationEngine {
         policies.push(compile_policy(config.get_default_policy(), 0, false)?);
         let mut exact_map: HashMapXxHash3_64<Box<str>, usize> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut exact_root_idx: Option<usize> = None;
+        let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_has_long: bool = false;
         let mut prefix_seen: HashMapXxHash3_64<Box<str>, ()> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prefix_rules: Vec<CompiledPrefixRule> = Vec::new();
@@ -460,6 +464,17 @@ impl CrossOriginIsolationEngine {
                         return Err(CrossOriginIsolationError::DuplicateRule(
                             norm_path.into_string(),
                         ));
+                    }
+                    let nb: &[u8] = norm_path.as_bytes();
+                    if nb.len() <= 1 {
+                        exact_root_idx = Some(policy_idx);
+                    } else {
+                        bitset256_set(&mut exact_mask, nb[1]);
+                        if nb.len() < 64 {
+                            exact_len_mask |= 1u64 << nb.len();
+                        } else {
+                            exact_has_long = true;
+                        }
                     }
                     let _: Option<usize> = exact_map.insert(norm_path, policy_idx);
                 }
@@ -481,6 +496,20 @@ impl CrossOriginIsolationEngine {
         prefix_rules.sort_by(|a: &CompiledPrefixRule, b: &CompiledPrefixRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let mut prefix_has_root: bool = false;
+        let mut prefix_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
+        for rule in &prefix_rules {
+            let rb: &[u8] = rule.prefix.as_bytes();
+            if rb.len() <= 1 {
+                prefix_has_root = true;
+            } else {
+                bitset256_set(&mut prefix_mask, rb[1]);
+                if rb.len() < prefix_min_len {
+                    prefix_min_len = rb.len();
+                }
+            }
+        }
         let has_exact: bool = !exact_map.is_empty();
         let has_prefixes: bool = !prefix_rules.is_empty();
         let telemetry: Box<[CrossOriginIsolationTelemetryStripe; TELEMETRY_STRIPES]> =
@@ -491,7 +520,14 @@ impl CrossOriginIsolationEngine {
             inner: Arc::new(CrossOriginIsolationEngineInner {
                 policies: policies.into_boxed_slice(),
                 exact_map,
+                exact_root_idx,
+                exact_mask,
+                exact_len_mask,
+                exact_has_long,
                 prefix_rules: prefix_rules.into_boxed_slice(),
+                prefix_has_root,
+                prefix_mask,
+                prefix_min_len,
                 has_exact,
                 has_prefixes,
                 skip_if_present: config.get_skip_if_present(),
@@ -530,15 +566,35 @@ impl CrossOriginIsolationEngine {
             return 0;
         }
         let path: &str = normalize_request_path(raw_path);
-        if inner.has_exact
-            && let Some(&idx) = inner.exact_map.get(path)
-        {
-            return idx;
+        let bytes: &[u8] = path.as_bytes();
+        if inner.has_exact {
+            if bytes.len() <= 1 {
+                if let Some(idx) = inner.exact_root_idx {
+                    return idx;
+                }
+            } else if bitset256_contains(&inner.exact_mask, bytes[1]) {
+                let len_ok: bool = if bytes.len() < 64 {
+                    ((inner.exact_len_mask >> bytes.len()) & 1) != 0
+                } else {
+                    inner.exact_has_long
+                };
+                if len_ok && let Some(&idx) = inner.exact_map.get(path) {
+                    return idx;
+                }
+            }
         }
         if inner.has_prefixes {
-            for rule in inner.prefix_rules.iter() {
-                if matches_segment_prefix(path, rule.prefix.as_ref()) {
-                    return rule.policy_idx;
+            let may_match: bool = if inner.prefix_has_root {
+                true
+            } else {
+                bytes.len() >= inner.prefix_min_len
+                    && bitset256_contains(&inner.prefix_mask, bytes[1])
+            };
+            if may_match {
+                for rule in inner.prefix_rules.iter() {
+                    if matches_segment_prefix(path, rule.prefix.as_ref()) {
+                        return rule.policy_idx;
+                    }
                 }
             }
         }
@@ -606,7 +662,7 @@ impl CrossOriginIsolationEngine {
         stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
         let idx: usize = self.match_policy_idx(ctx.get_request().get_path());
         let compiled: &CompiledPolicy = &inner.policies[idx];
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, Arc::clone(&compiled.slot_attr));
+        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, &compiled.slot_attr);
         compiled.is_cross_origin_isolated
     }
 
@@ -623,11 +679,8 @@ impl CrossOriginIsolationEngine {
         let Self { inner } = self;
         let stripe: &CrossOriginIsolationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
         stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
-        let policy_idx: usize = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedPolicySlot>())
-            .map(|slot: &MatchedPolicySlot| slot.policy_idx)
+        let policy_idx: usize = find_policy_slot(ctx)
+            .map(|slot: MatchedPolicySlot| slot.policy_idx)
             .unwrap_or_else(|| self.match_policy_idx(ctx.get_request().get_path()));
         let compiled: &CompiledPolicy = &inner.policies[policy_idx];
         if compiled.is_empty {
@@ -638,6 +691,171 @@ impl CrossOriginIsolationEngine {
         let headers: &mut ResponseHeaders = response.get_mut_headers();
         let mut written: usize = 0;
         let mut skipped_present: u64 = 0;
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let emit_docs: bool = if !compiled.has_document_headers {
+                false
+            } else if compiled.only_on_html {
+                if response_is_html(headers) {
+                    true
+                } else {
+                    stripe.skipped_non_html.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            } else {
+                true
+            };
+            let mut found_mask: u8 = 0;
+            let mut report_only_count: u64 = 0;
+            for (k, existing) in headers.iter_mut() {
+                let klen: usize = k.len();
+                let ks: &str = k.as_str();
+                match klen {
+                    20 if emit_docs && ks == HEADER_ORIGIN_AGENT_CLUSTER => {
+                        found_mask |= COI_BIT_OAC;
+                        if compiled.origin_agent_cluster
+                            && update_isolation_deque(
+                                existing,
+                                VALUE_ORIGIN_AGENT_CLUSTER_ENABLED,
+                                skip_if_present,
+                                &mut skipped_present,
+                            )
+                        {
+                            written += 1;
+                            stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    26 if emit_docs && ks == HEADER_COOP => {
+                        found_mask |= COI_BIT_COOP;
+                        if let Some(coop) = compiled.coop_header.as_deref()
+                            && update_isolation_deque(
+                                existing,
+                                coop,
+                                skip_if_present,
+                                &mut skipped_present,
+                            )
+                        {
+                            written += 1;
+                            stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    28 => {
+                        if ks == HEADER_CORP {
+                            found_mask |= COI_BIT_CORP;
+                            if let Some(corp) = compiled.corp_header.as_deref()
+                                && update_isolation_deque(
+                                    existing,
+                                    corp,
+                                    skip_if_present,
+                                    &mut skipped_present,
+                                )
+                            {
+                                written += 1;
+                                stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if emit_docs && ks == HEADER_COEP {
+                            found_mask |= COI_BIT_COEP;
+                            if let Some(coep) = compiled.coep_header.as_deref()
+                                && update_isolation_deque(
+                                    existing,
+                                    coep,
+                                    skip_if_present,
+                                    &mut skipped_present,
+                                )
+                            {
+                                written += 1;
+                                stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    38 if emit_docs && ks == HEADER_COOP_REPORT_ONLY => {
+                        found_mask |= COI_BIT_COOP_RO;
+                        if let Some(coop_ro) = compiled.coop_report_only_header.as_deref()
+                            && update_isolation_deque(
+                                existing,
+                                coop_ro,
+                                skip_if_present,
+                                &mut skipped_present,
+                            )
+                        {
+                            written += 1;
+                            report_only_count += 1;
+                        }
+                    }
+                    40 if emit_docs && ks == HEADER_COEP_REPORT_ONLY => {
+                        found_mask |= COI_BIT_COEP_RO;
+                        if let Some(coep_ro) = compiled.coep_report_only_header.as_deref()
+                            && update_isolation_deque(
+                                existing,
+                                coep_ro,
+                                skip_if_present,
+                                &mut skipped_present,
+                            )
+                        {
+                            written += 1;
+                            report_only_count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (found_mask & COI_BIT_CORP) == 0
+                && let Some(corp) = compiled.corp_header.as_deref()
+            {
+                insert_new_header(headers, HEADER_CORP, corp);
+                written += 1;
+                stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if emit_docs {
+                if (found_mask & COI_BIT_COOP) == 0
+                    && let Some(coop) = compiled.coop_header.as_deref()
+                {
+                    insert_new_header(headers, HEADER_COOP, coop);
+                    written += 1;
+                    stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                if (found_mask & COI_BIT_COEP) == 0
+                    && let Some(coep) = compiled.coep_header.as_deref()
+                {
+                    insert_new_header(headers, HEADER_COEP, coep);
+                    written += 1;
+                    stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                if (found_mask & COI_BIT_OAC) == 0 && compiled.origin_agent_cluster {
+                    insert_new_header(
+                        headers,
+                        HEADER_ORIGIN_AGENT_CLUSTER,
+                        VALUE_ORIGIN_AGENT_CLUSTER_ENABLED,
+                    );
+                    written += 1;
+                    stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                if (found_mask & COI_BIT_COOP_RO) == 0
+                    && let Some(coop_ro) = compiled.coop_report_only_header.as_deref()
+                {
+                    insert_new_header(headers, HEADER_COOP_REPORT_ONLY, coop_ro);
+                    written += 1;
+                    report_only_count += 1;
+                }
+                if (found_mask & COI_BIT_COEP_RO) == 0
+                    && let Some(coep_ro) = compiled.coep_report_only_header.as_deref()
+                {
+                    insert_new_header(headers, HEADER_COEP_REPORT_ONLY, coep_ro);
+                    written += 1;
+                    report_only_count += 1;
+                }
+                if report_only_count > 0 {
+                    stripe
+                        .report_only_injected
+                        .fetch_add(report_only_count, Ordering::Relaxed);
+                }
+            }
+            if skipped_present > 0 {
+                stripe
+                    .skipped_present
+                    .fetch_add(skipped_present, Ordering::Relaxed);
+            }
+            return written;
+        }
         if let Some(corp) = compiled.corp_header.as_deref()
             && write_isolation_header(
                 headers,
@@ -861,11 +1079,7 @@ impl CrossOriginIsolationPlugin {
         ctx: &Context,
         engine: &CrossOriginIsolationEngine,
     ) -> Option<CrossOriginIsolationDecision> {
-        let slot: MatchedPolicySlot = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<MatchedPolicySlot>())
-            .copied()?;
+        let slot: MatchedPolicySlot = find_policy_slot(ctx)?;
         Some(engine.build_decision(slot.policy_idx))
     }
 }

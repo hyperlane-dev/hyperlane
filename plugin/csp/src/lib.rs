@@ -26,16 +26,30 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::{
+    arch::aarch64::{
+        uint32x4_t, vaddq_u32, veorq_u32, vextq_u32, vld1q_u32, vorrq_u32, vshlq_n_u32,
+        vshrq_n_u32, vst1q_u32,
+    },
+    ptr::copy_nonoverlapping,
+};
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_or_si128, _mm_shuffle_epi32, _mm_slli_epi32,
+    _mm_srli_epi32, _mm_storeu_si128, _mm_xor_si128,
+};
+
 use std::{
     array::from_fn,
     cell::{RefCell, RefMut},
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
-    mem::{MaybeUninit, take},
-    ptr::copy_nonoverlapping,
-    slice::from_raw_parts,
-    str::{from_utf8, from_utf8_unchecked},
+    mem::take,
+    ptr::read_unaligned,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},

@@ -315,13 +315,29 @@ impl CookiePrefixGuardEngine {
     ///
     /// - `Result<Self, CookiePrefixError>` - Compiled engine or validation error.
     pub fn compile(config: CookiePrefixGuardConfig) -> Result<Self, CookiePrefixError> {
-        let mut exact_path_rules: HashMap<Box<str>, CookiePrefixPathAction> = HashMap::new();
+        let mut exact_path_rules: HashMapXxHash3_64<Box<str>, CookiePrefixPathAction> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut exact_root_action: Option<CookiePrefixPathAction> = None;
+        let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_has_long: bool = false;
         let mut prefix_vec: Vec<CompiledCookiePrefixRule> = Vec::new();
         for rule in config.get_path_rules() {
             let normalized: Box<str> = normalize_path_pattern(rule.get_pattern())?;
             let action: CookiePrefixPathAction = rule.get_action();
             match rule.get_match_kind() {
                 CookiePrefixPathMatch::Exact => {
+                    let nb: &[u8] = normalized.as_bytes();
+                    if nb.len() <= 1 {
+                        exact_root_action = Some(action);
+                    } else {
+                        bitset256_set(&mut exact_mask, nb[1]);
+                        if nb.len() < 64 {
+                            exact_len_mask |= 1u64 << nb.len();
+                        } else {
+                            exact_has_long = true;
+                        }
+                    }
                     let _: Option<CookiePrefixPathAction> =
                         exact_path_rules.insert(normalized, action);
                 }
@@ -338,6 +354,20 @@ impl CookiePrefixGuardEngine {
                 b.prefix.len().cmp(&a.prefix.len())
             },
         );
+        let mut prefix_has_root: bool = false;
+        let mut prefix_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
+        for rule in &prefix_vec {
+            let rb: &[u8] = rule.prefix.as_bytes();
+            if rb.len() <= 1 {
+                prefix_has_root = true;
+            } else {
+                bitset256_set(&mut prefix_mask, rb[1]);
+                if rb.len() < prefix_min_len {
+                    prefix_min_len = rb.len();
+                }
+            }
+        }
         let has_path_rules: bool = !exact_path_rules.is_empty() || !prefix_vec.is_empty();
         let inbound_prefix_action: InboundPrefixAction = config.get_inbound_prefix_action();
         let malformed_cookie_action: MalformedCookieAction = config.get_malformed_cookie_action();
@@ -368,7 +398,14 @@ impl CookiePrefixGuardEngine {
                 wire_400_insecure: Arc::from(WIRE_400_INSECURE_PREFIX),
                 wire_400_malformed: Arc::from(WIRE_400_MALFORMED_COOKIE),
                 exact_path_rules,
+                exact_root_action,
+                exact_mask,
+                exact_len_mask,
+                exact_has_long,
                 prefix_path_rules: prefix_vec.into_boxed_slice(),
+                prefix_has_root,
+                prefix_mask,
+                prefix_min_len,
                 has_path_rules,
                 telemetry,
             }),
@@ -397,12 +434,36 @@ impl CookiePrefixGuardEngine {
             path
         };
         let normalized: &str = if lookup.is_empty() { ROOT_PATH } else { lookup };
-        if let Some(&action) = inner.exact_path_rules.get(normalized) {
-            return action;
+        let bytes: &[u8] = normalized.as_bytes();
+        if !inner.exact_path_rules.is_empty() {
+            if bytes.len() <= 1 {
+                if let Some(action) = inner.exact_root_action {
+                    return action;
+                }
+            } else if bitset256_contains(&inner.exact_mask, bytes[1]) {
+                let len_ok: bool = if bytes.len() < 64 {
+                    ((inner.exact_len_mask >> bytes.len()) & 1) != 0
+                } else {
+                    inner.exact_has_long
+                };
+                if len_ok && let Some(&action) = inner.exact_path_rules.get(normalized) {
+                    return action;
+                }
+            }
         }
-        for rule in inner.prefix_path_rules.iter() {
-            if matches_segment_prefix(normalized, &rule.prefix) {
-                return rule.action;
+        if !inner.prefix_path_rules.is_empty() {
+            let may_match: bool = if inner.prefix_has_root {
+                true
+            } else {
+                bytes.len() >= inner.prefix_min_len
+                    && bitset256_contains(&inner.prefix_mask, bytes[1])
+            };
+            if may_match {
+                for rule in inner.prefix_path_rules.iter() {
+                    if matches_segment_prefix(normalized, &rule.prefix) {
+                        return rule.action;
+                    }
+                }
             }
         }
         CookiePrefixPathAction::Enforce
@@ -437,15 +498,16 @@ impl CookiePrefixGuardEngine {
                 let mut state: CookiePrefixState = CookiePrefixState::default();
                 state.set_effective_action(path_action);
                 state.set_suppress_response(true);
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_STATE, Arc::new(state));
+                stash_state_in_place(ctx, state);
             }
             return Ok(Status::Continue);
         }
-        let is_secure: bool = detect_secure_transport(
-            ctx,
-            inner.assume_secure_transport,
-            inner.trust_forwarded_proto,
-        );
+        let (is_secure, cookie_vals_opt): (bool, Option<&VecDeque<String>>) =
+            scan_secure_and_cookie(
+                ctx,
+                inner.assume_secure_transport,
+                inner.trust_forwarded_proto,
+            );
         let effective_prefix_action: InboundPrefixAction = if path_action
             == CookiePrefixPathAction::AuditOnly
             && inner.inbound_prefix_action != InboundPrefixAction::Disabled
@@ -469,11 +531,6 @@ impl CookiePrefixGuardEngine {
         let mut last_violation: Option<CookiePrefixViolationKind> = None;
         let mut any_stripped: bool = false;
         let mut rebuilt_values: Option<VecDeque<String>> = None;
-        let cookie_vals_opt: Option<&VecDeque<String>> = ctx
-            .get_request()
-            .get_headers()
-            .get(COOKIE_HEADER)
-            .filter(|vals: &&VecDeque<String>| !vals.is_empty());
         let Some(cookie_vals) = cookie_vals_opt else {
             let mut state: CookiePrefixState = CookiePrefixState::default();
             state.set_is_secure_transport(is_secure);
@@ -481,7 +538,7 @@ impl CookiePrefixGuardEngine {
             if path_action == CookiePrefixPathAction::RequestOnly {
                 state.set_suppress_response(true);
             }
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_STATE, Arc::new(state));
+            stash_state_in_place(ctx, state);
             return Ok(Status::Continue);
         };
         let need_rebuild_track: bool = (!is_secure
@@ -555,7 +612,7 @@ impl CookiePrefixGuardEngine {
         if block_malformed {
             stripe.malformed_blocked.fetch_add(1, Ordering::Relaxed);
             state.set_suppress_response(true);
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_STATE, Arc::new(state));
+            stash_state_in_place(ctx, state);
             if can_emit_frozen_h1_400(ctx) {
                 return Err(Some(Arc::clone(&inner.wire_400_malformed)));
             }
@@ -571,7 +628,7 @@ impl CookiePrefixGuardEngine {
                 .insecure_prefix_blocked
                 .fetch_add(1, Ordering::Relaxed);
             state.set_suppress_response(true);
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_STATE, Arc::new(state));
+            stash_state_in_place(ctx, state);
             if can_emit_frozen_h1_400(ctx) {
                 return Err(Some(Arc::clone(&inner.wire_400_insecure)));
             }
@@ -609,7 +666,7 @@ impl CookiePrefixGuardEngine {
                     headers.insert(COOKIE_HEADER.to_owned(), updated_deque);
             }
         }
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_STATE, Arc::new(state));
+        stash_state_in_place(ctx, state);
         Ok(Status::Continue)
     }
 
@@ -659,10 +716,7 @@ impl CookiePrefixGuardEngine {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
-        let state_ref: Option<&CookiePrefixState> = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_STATE)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<CookiePrefixState>());
+        let state_ref: Option<&CookiePrefixState> = find_state_ref(ctx);
         let (suppressed, effective_action): (bool, CookiePrefixPathAction) = match state_ref {
             Some(state) => (state.get_suppress_response(), state.get_effective_action()),
             None => (
@@ -706,7 +760,8 @@ impl CookiePrefixGuardEngine {
         let mut found_set_cookie: bool = false;
         let mut remove_empty_key: Option<String> = None;
         for (key, values) in headers_mut.iter_mut() {
-            if !key.eq_ignore_ascii_case(SET_COOKIE_HEADER) {
+            if key.len() != SET_COOKIE_HEADER.len() || !key.eq_ignore_ascii_case(SET_COOKIE_HEADER)
+            {
                 continue;
             }
             found_set_cookie = true;
@@ -916,9 +971,7 @@ impl CookiePrefixGuardPlugin {
     /// - `Option<CookiePrefixState>` - Per-request inspection state, if recorded.
     #[must_use]
     pub fn get_state(ctx: &Context) -> Option<CookiePrefixState> {
-        ctx.get_attributes()
-            .get(ATTR_MAP_KEY_STATE)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<CookiePrefixState>().cloned())
+        find_state_ref(ctx).cloned()
     }
 
     /// Suppresses outbound `Set-Cookie` processing for the current request.
@@ -929,7 +982,7 @@ impl CookiePrefixGuardPlugin {
     pub fn suppress_response_for_request(ctx: &mut Context) {
         let mut state: CookiePrefixState = Self::get_state(ctx).unwrap_or_default();
         state.set_suppress_response(true);
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_STATE, Arc::new(state));
+        stash_state_in_place(ctx, state);
     }
 }
 

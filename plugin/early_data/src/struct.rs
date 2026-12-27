@@ -103,10 +103,22 @@ pub(crate) struct CompiledPrefixRule {
 pub(crate) struct CompiledPathRules {
     /// Fast flag (`false` when no path rules are configured).
     pub(crate) has_rules: bool,
+    /// Fast flag (`true` when any exact or prefix rule uses [`EarlyDataPathAction::Bypass`]).
+    pub(crate) has_bypass_rules: bool,
+    /// Whether an exact rule exists for `"/"`.
+    pub(crate) has_root_exact: bool,
+    /// 256-bit second-byte prefilter mask for non-root exact rules.
+    pub(crate) exact_byte_mask: [u64; 4],
+    /// 64-bit length bitmask prefilter for non-root exact rules.
+    pub(crate) exact_len_mask: u64,
     /// Linearly scanned exact rules when count `<= 8`.
     pub(crate) exact_small: Box<[(String, EarlyDataPathAction)]>,
     /// `XxHash3_64` exact rule table when count `> 8`.
     pub(crate) exact_map: Option<HashMapXxHash3_64<String, EarlyDataPathAction>>,
+    /// Whether a catch-all `"/"` prefix rule exists.
+    pub(crate) has_root_prefix: bool,
+    /// 256-bit second-byte prefilter mask for non-root prefix rules.
+    pub(crate) prefix_byte_mask: [u64; 4],
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefixes: Box<[CompiledPrefixRule]>,
 }

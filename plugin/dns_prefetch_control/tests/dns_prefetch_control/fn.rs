@@ -825,4 +825,244 @@ fn full_branch_coverage_header_scans_path_flags_and_profile_only() {
         Some("profile-only")
     );
     assert!(header_val(&ctx_prof, HEADER_X_DNS_PREFETCH_CONTROL).is_none());
+
+    let mut all_present: ResponseHeaders = ResponseHeaders::default();
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("v".to_owned());
+    let _: Option<VecDeque<String>> =
+        all_present.insert(HEADER_X_DNS_PREFETCH_CONTROL.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = all_present.insert(
+        HEADER_X_PERMITTED_CROSS_DOMAIN_POLICIES.to_owned(),
+        dq.clone(),
+    );
+    let _: Option<VecDeque<String>> =
+        all_present.insert(HEADER_X_DOWNLOAD_OPTIONS.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> =
+        all_present.insert(HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> =
+        all_present.insert(HEADER_ORIGIN_AGENT_CLUSTER.to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> =
+        all_present.insert(HEADER_X_HARDENING_PROFILE.to_owned(), dq.clone());
+    assert_eq!(
+        inspect_response_headers(&all_present, false, false),
+        (0, true)
+    );
+    assert_eq!(
+        inspect_response_headers(&all_present, false, true),
+        (0x3F, false)
+    );
+    assert_eq!(
+        inspect_response_headers(&all_present, true, false),
+        (0, false)
+    );
+
+    let full_preserve: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::EnterpriseFullBundle)
+            .with_overwrite_existing(false)
+            .with_emit_profile_header(true)
+            .add_excluded_prefix("/aaa")
+            .add_excluded_prefix("/bbb")
+            .build()
+            .unwrap();
+    let mut empty_val_ctx: Context = make_ctx("/empty-val");
+    let _: Option<VecDeque<String>> = empty_val_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_X_DOWNLOAD_OPTIONS.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = empty_val_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-other-len-19-xxxx".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = empty_val_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-other-len-20-xxxxx".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = empty_val_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-other-len-22-xxxxxxx".to_owned(), dq.clone());
+    let _: Option<VecDeque<String>> = empty_val_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-other-len-33-xxxxxxxxxxxxxxxxxx".to_owned(), dq.clone());
+    assert_eq!(full_preserve.apply_response(&mut empty_val_ctx), 6);
+
+    let min_no_dl: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::MinimalOff)
+            .with_dns_prefetch(None)
+            .with_emit_profile_header(false)
+            .with_nosniff(true)
+            .build()
+            .unwrap();
+    let mut min_ctx: Context = make_ctx("/min");
+    min_ctx
+        .get_mut_response()
+        .set_header(HEADER_X_DOWNLOAD_OPTIONS, "noopen")
+        .set_header(HEADER_X_HARDENING_PROFILE, "p")
+        .set_header(HEADER_ORIGIN_AGENT_CLUSTER, "?1")
+        .set_header(HEADER_X_DNS_PREFETCH_CONTROL, "off")
+        .set_header(HEADER_X_PERMITTED_CROSS_DOMAIN_POLICIES, "none");
+    assert_eq!(min_no_dl.apply_response(&mut min_ctx), 1);
+
+    let html_full: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::EnterpriseFullBundle)
+            .with_html_only(true)
+            .with_overwrite_existing(false)
+            .with_emit_profile_header(true)
+            .build()
+            .unwrap();
+    let mut html_ctx: Context = make_ctx("/page");
+    html_ctx
+        .get_mut_response()
+        .set_header("content-type", "text/html")
+        .set_header(HEADER_X_HARDENING_PROFILE, "existing");
+    assert_eq!(html_full.apply_response(&mut html_ctx), 5);
+    let html_none: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::MinimalOff)
+            .with_dns_prefetch(None)
+            .with_html_only(true)
+            .with_emit_profile_header(true)
+            .build()
+            .unwrap();
+    let mut html_none_ctx: Context = make_ctx("/p2");
+    html_none_ctx
+        .get_mut_response()
+        .set_header("content-type", "text/html");
+    assert_eq!(html_none.apply_response(&mut html_none_ctx), 1);
+
+    let mut large_attr_ctx: Context = make_ctx("/large-attrs");
+    large_attr_ctx.get_mut_attributes().reserve(32);
+    large_attr_ctx.set_attribute("unrelated", 1u8);
+    assert!(DnsPrefetchControlPlugin::get_summary(&large_attr_ctx).is_none());
+    let _: Status = full_preserve.evaluate_request(&mut large_attr_ctx);
+    assert!(DnsPrefetchControlPlugin::get_summary(&large_attr_ctx).is_some());
+    let shared_arc: ArcAnySendSync = Arc::clone(
+        large_attr_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_SUMMARY)
+            .unwrap(),
+    );
+    let _: Status = full_preserve.evaluate_request(&mut large_attr_ctx);
+    let shared_arc2: ArcAnySendSync = Arc::clone(
+        large_attr_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_SUMMARY)
+            .unwrap(),
+    );
+    assert_eq!(full_preserve.apply_response(&mut large_attr_ctx), 6);
+    DnsPrefetchControlPlugin::bypass_for_request(&mut large_attr_ctx);
+    let _keep_shared: (ArcAnySendSync, ArcAnySendSync) = (shared_arc, shared_arc2);
+
+    let mut ovr_ctx: Context = make_ctx("/ovr");
+    DnsPrefetchControlPlugin::override_policy_for_request(
+        &mut ovr_ctx,
+        DnsPrefetchControlPolicy::from_preset(DnsPrefetchControlPreset::MinimalOff),
+    );
+    DnsPrefetchControlPlugin::override_policy_for_request(
+        &mut ovr_ctx,
+        DnsPrefetchControlPolicy::from_preset(DnsPrefetchControlPreset::StrictPrivacy),
+    );
+    let shared_ovr: ArcAnySendSync =
+        Arc::clone(ovr_ctx.get_attributes().get(ATTR_MAP_KEY_SUMMARY).unwrap());
+    DnsPrefetchControlPlugin::override_policy_for_request(
+        &mut ovr_ctx,
+        DnsPrefetchControlPolicy::from_preset(DnsPrefetchControlPreset::MinimalOff),
+    );
+    let _keep_ovr: ArcAnySendSync = shared_ovr;
+
+    let mut large_resp_ctx: Context = make_ctx("/large-resp");
+    large_resp_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(full_preserve.apply_response(&mut large_resp_ctx), 6);
+
+    let min_no_nosniff: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::MinimalOff)
+            .build()
+            .unwrap();
+    let mut mn_ctx: Context = make_ctx("/mn");
+    mn_ctx
+        .get_mut_response()
+        .set_header("x-other-len-22-xxxxxxx", "v");
+    assert_eq!(min_no_nosniff.apply_response(&mut mn_ctx), 1);
+
+    let html_ovr_prof: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::EnterpriseFullBundle)
+            .with_html_only(true)
+            .with_overwrite_existing(true)
+            .with_emit_profile_header(true)
+            .build()
+            .unwrap();
+    let mut hop_ctx: Context = make_ctx("/hop");
+    hop_ctx
+        .get_mut_response()
+        .set_header("content-type", "text/html")
+        .set_header(HEADER_X_HARDENING_PROFILE, "old");
+    assert_eq!(html_ovr_prof.apply_response(&mut hop_ctx), 6);
+
+    assert!(
+        DnsPrefetchControlPlugin::init(
+            DnsPrefetchControlConfig::default().add_excluded_path("bad")
+        )
+        .is_err()
+    );
+
+    let mut small_attr_ctx: Context = make_ctx("/small-attrs");
+    small_attr_ctx.set_attribute("other", 2u8);
+    assert!(DnsPrefetchControlPlugin::get_summary(&small_attr_ctx).is_none());
+    let _: Status = full_preserve.evaluate_request(&mut small_attr_ctx);
+    let _: Status = full_preserve.evaluate_request(&mut small_attr_ctx);
+    let other_prof: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::EnterpriseFullBundle)
+            .with_emit_profile_header(true)
+            .with_default_profile_name("custom-prof")
+            .build()
+            .unwrap();
+    let _: Status = other_prof.evaluate_request(&mut small_attr_ctx);
+    let no_prof: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::EnterpriseFullBundle)
+            .with_emit_profile_header(false)
+            .build()
+            .unwrap();
+    let _: Status = no_prof.evaluate_request(&mut small_attr_ctx);
+    let _: Status = other_prof.evaluate_request(&mut small_attr_ctx);
+    let shared_small: ArcAnySendSync = Arc::clone(
+        small_attr_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_SUMMARY)
+            .unwrap(),
+    );
+    DnsPrefetchControlPlugin::bypass_for_request(&mut small_attr_ctx);
+    assert_eq!(full_preserve.apply_response(&mut small_attr_ctx), 0);
+    let _keep_small: ArcAnySendSync = shared_small;
+
+    let mut wrong_type_ctx: Context = make_ctx("/wrong-attr");
+    let _: Option<ArcAnySendSync> = wrong_type_ctx
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(99u32));
+    update_summary_outcome_in_place(&mut wrong_type_ctx, false, 1);
+    DnsPrefetchControlPlugin::bypass_for_request(&mut wrong_type_ctx);
+    assert!(
+        DnsPrefetchControlPlugin::get_summary(&wrong_type_ctx)
+            .unwrap()
+            .get_bypassed()
+    );
+    let mut fresh_byp_ctx: Context = make_ctx("/fresh-byp");
+    fresh_byp_ctx.set_attribute("k", 1u8);
+    DnsPrefetchControlPlugin::bypass_for_request(&mut fresh_byp_ctx);
+    assert!(
+        DnsPrefetchControlPlugin::get_summary(&fresh_byp_ctx)
+            .unwrap()
+            .get_bypassed()
+    );
+
+    let bypass_with_prof: DnsPrefetchControlEngine =
+        DnsPrefetchControlConfig::from_preset(DnsPrefetchControlPreset::EnterpriseFullBundle)
+            .with_emit_profile_header(true)
+            .add_excluded_path("/byp-prof")
+            .build()
+            .unwrap();
+    let mut bp_ctx: Context = make_ctx("/byp-prof");
+    assert_eq!(bypass_with_prof.apply_response(&mut bp_ctx), 0);
 }

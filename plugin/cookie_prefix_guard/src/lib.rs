@@ -27,7 +27,8 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vorrq_u8,
+    uint8x16_t, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8,
+    vmvnq_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -41,6 +42,9 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
+    mem::MaybeUninit,
+    ptr::{copy_nonoverlapping, read_unaligned},
+    slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
@@ -50,8 +54,9 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, Context, HttpVersion, RequestHeaders, Response, ResponseError,
-        ResponseHeaders, ServerHook, Status, Stream, request_middleware, response_middleware,
+        ArcAnySendSync, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpVersion,
+        RequestHeaders, Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream,
+        request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

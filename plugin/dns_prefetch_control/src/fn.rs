@@ -23,6 +23,20 @@ pub(crate) fn bitset_set(mask: &mut ByteBitset256, byte: u8) {
     mask[word_idx] |= 1u64 << bit_idx;
 }
 
+/// Returns the 64-bit length prefilter bit for `len` (saturating at bit 63).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length of a path or token.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_mask_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
 /// Tests whether a byte is present in a 256-bit [`ByteBitset256`] prefilter mask.
 ///
 /// # Arguments
@@ -275,6 +289,68 @@ fn has_non_empty_header(headers: &ResponseHeaders, name: &str) -> bool {
         .is_some_and(|values: &VecDeque<String>| !values.is_empty())
 }
 
+/// Updates an existing response header value queue in place, reusing the `String` buffer when possible.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing response header value queue.
+/// - `&str` - Pre-frozen header value slice.
+#[inline]
+pub(crate) fn write_header_deque_in_place(values: &mut VecDeque<String>, value: &str) {
+    if values.len() == 1 {
+        if values[0].as_str() == value {
+            return;
+        }
+        values[0].clear();
+        values[0].push_str(value);
+        return;
+    }
+    values.clear();
+    values.push_back(value.to_owned());
+}
+
+/// Inserts a new single-value response header entry into `headers`.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Destination response headers.
+/// - `&str` - Canonical lowercase header name.
+/// - `&str` - Pre-frozen header value slice.
+#[inline]
+pub(crate) fn insert_header_new(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+}
+
+/// Updates or preserves a single matched response header slot and updates telemetry counters.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Matched response header value queue.
+/// - `&str` - Target header value slice.
+/// - `bool` - Whether pre-existing non-empty values must be preserved.
+/// - `&AtomicU64` - Per-header write counter.
+/// - `&mut u8` - Stamped header count accumulator.
+/// - `&mut u64` - Preserved header count accumulator.
+#[inline(always)]
+pub(crate) fn apply_header_slot(
+    values: &mut VecDeque<String>,
+    value: &str,
+    preserve_existing: bool,
+    counter: &AtomicU64,
+    stamped: &mut u8,
+    preserved: &mut u64,
+) {
+    if preserve_existing && !values.is_empty() {
+        *preserved += 1;
+        return;
+    }
+    write_header_deque_in_place(values, value);
+    counter.fetch_add(1, Ordering::Relaxed);
+    *stamped += 1;
+}
+
 /// Inserts or updates a response header value without allocating a fresh key when overwriting in place.
 ///
 /// # Arguments
@@ -285,34 +361,205 @@ fn has_non_empty_header(headers: &ResponseHeaders, name: &str) -> bool {
 #[inline]
 pub(crate) fn set_response_header_in_place(headers: &mut ResponseHeaders, name: &str, value: &str) {
     if let Some(values) = headers.get_mut(name) {
-        if values.len() == 1 && values[0].as_str() == value {
-            return;
-        }
-        values.clear();
-        values.push_back(value.to_owned());
+        write_header_deque_in_place(values, value);
         return;
     }
-    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-    deque.push_back(value.to_owned());
-    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+    insert_header_new(headers, name, value);
 }
 
-/// Stores an attribute value in `ctx`, reusing the existing keep-alive map key slot when present.
+/// Looks up the stored [`DnsPrefetchControlSummary`] reference in `ctx` avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&DnsPrefetchControlSummary>` - Borrowed summary when present.
+#[inline]
+pub(crate) fn find_summary_ref(ctx: &Context) -> Option<&DnsPrefetchControlSummary> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        for (key, value) in attrs.iter() {
+            if key == ATTR_MAP_KEY_SUMMARY {
+                return value.downcast_ref::<DnsPrefetchControlSummary>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_MAP_KEY_SUMMARY)
+        .and_then(|any: &ArcAnySendSync| any.downcast_ref::<DnsPrefetchControlSummary>())
+}
+
+/// Locates a mutable reference to the stored summary attribute slot avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Context attributes map.
+///
+/// # Returns
+///
+/// - `Option<&mut ArcAnySendSync>` - Mutable reference to the existing attribute slot when present.
+#[inline]
+pub(crate) fn find_summary_slot_mut(
+    attrs: &mut HashMap<String, ArcAnySendSync>,
+) -> Option<&mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        for (key, slot) in attrs.iter_mut() {
+            if key == ATTR_MAP_KEY_SUMMARY {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(ATTR_MAP_KEY_SUMMARY)
+}
+
+/// Updates an optional `String` in place, reusing any existing heap allocation when possible.
+///
+/// # Arguments
+///
+/// - `&mut Option<String>` - Destination optional string buffer.
+/// - `Option<&str>` - New string value to assign.
+#[inline]
+pub(crate) fn assign_optional_string(slot: &mut Option<String>, value: Option<&str>) {
+    match value {
+        Some(label) => {
+            if let Some(buf) = slot.as_mut() {
+                if buf.as_str() != label {
+                    buf.clear();
+                    buf.push_str(label);
+                }
+            } else {
+                *slot = Some(label.to_owned());
+            }
+        }
+        None => {
+            *slot = None;
+        }
+    }
+}
+
+/// Stashes request-phase summary fields in `ctx`, mutating the existing keep-alive `Arc` in place when unshared.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `DnsPrefetchControlPolicy` - Resolved hardening policy.
+/// - `bool` - Whether the request was bypassed.
+/// - `bool` - Whether a path rule matched.
+/// - `Option<&str>` - Optional diagnostic profile label.
+#[inline]
+pub(crate) fn stash_summary_in_place(
+    ctx: &mut Context,
+    policy: DnsPrefetchControlPolicy,
+    bypassed: bool,
+    matched_rule: bool,
+    profile_name: Option<&str>,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_summary_slot_mut(attrs) {
+        if let Some(existing) = Arc::get_mut(slot).and_then(|any: &mut (dyn Any + Send + Sync)| {
+            any.downcast_mut::<DnsPrefetchControlSummary>()
+        }) {
+            existing.set_policy(policy);
+            existing.set_bypassed(bypassed);
+            existing.set_matched_rule(matched_rule);
+            existing.set_skipped_non_html(false);
+            existing.set_headers_stamped(0);
+            assign_optional_string(existing.get_mut_profile_name(), profile_name);
+            return;
+        }
+        *slot = Arc::new(DnsPrefetchControlSummary {
+            policy,
+            bypassed,
+            matched_rule,
+            skipped_non_html: false,
+            headers_stamped: 0,
+            profile_name: profile_name.map(str::to_owned),
+        });
+        return;
+    }
+    let summary: DnsPrefetchControlSummary = DnsPrefetchControlSummary {
+        policy,
+        bypassed,
+        matched_rule,
+        skipped_non_html: false,
+        headers_stamped: 0,
+        profile_name: profile_name.map(str::to_owned),
+    };
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(summary));
+}
+
+/// Updates response-phase summary outcome fields in `ctx` in place when unshared.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane context.
-/// - `&str` - Pre-formatted external attribute map key.
-/// - `ArcAnySendSync` - Attribute payload to store.
+/// - `bool` - Whether `html_only` skipped a non-HTML response.
+/// - `u8` - Count of managed headers stamped onto the response.
 #[inline]
-pub(crate) fn set_context_attr_reusing_slot(
+pub(crate) fn update_summary_outcome_in_place(
     ctx: &mut Context,
-    map_key: &str,
-    value: ArcAnySendSync,
+    skipped_non_html: bool,
+    headers_stamped: u8,
 ) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(map_key) {
-        *slot = value;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let Some(slot) = find_summary_slot_mut(attrs) else {
+        return;
+    };
+    if let Some(existing) = Arc::get_mut(slot).and_then(|any: &mut (dyn Any + Send + Sync)| {
+        any.downcast_mut::<DnsPrefetchControlSummary>()
+    }) {
+        existing.set_skipped_non_html(skipped_non_html);
+        existing.set_headers_stamped(headers_stamped);
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(map_key.to_owned(), value);
+    if let Some(cloned) = slot.downcast_ref::<DnsPrefetchControlSummary>() {
+        let mut updated: DnsPrefetchControlSummary = cloned.clone();
+        updated.set_skipped_non_html(skipped_non_html);
+        updated.set_headers_stamped(headers_stamped);
+        *slot = Arc::new(updated);
+    }
+}
+
+/// Updates the stored summary in `ctx` via a mutator or inserts a mutated default summary when absent.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `F` - In-place summary mutator.
+#[inline]
+pub(crate) fn mutate_or_insert_summary<F>(ctx: &mut Context, mutator: F)
+where
+    F: FnOnce(&mut DnsPrefetchControlSummary),
+{
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_summary_slot_mut(attrs) {
+        if let Some(existing) = Arc::get_mut(slot).and_then(|any: &mut (dyn Any + Send + Sync)| {
+            any.downcast_mut::<DnsPrefetchControlSummary>()
+        }) {
+            mutator(existing);
+            return;
+        }
+        let mut updated: DnsPrefetchControlSummary = slot
+            .downcast_ref::<DnsPrefetchControlSummary>()
+            .cloned()
+            .unwrap_or_default();
+        mutator(&mut updated);
+        *slot = Arc::new(updated);
+        return;
+    }
+    let mut summary: DnsPrefetchControlSummary = DnsPrefetchControlSummary::default();
+    mutator(&mut summary);
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(summary));
 }

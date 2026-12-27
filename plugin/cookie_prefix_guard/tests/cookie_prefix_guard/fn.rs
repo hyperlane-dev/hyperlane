@@ -262,29 +262,29 @@ fn path_rules_validation_and_segment_matching() {
 #[test]
 fn secure_transport_detection_all_sources() {
     let mut ctx: Context = make_ctx("/", HttpVersion::Http1_1);
-    assert!(!detect_secure_transport(&ctx, false, false));
-    assert!(detect_secure_transport(&ctx, true, false));
-    assert!(!detect_secure_transport(&ctx, false, true));
+    assert!(!scan_secure_and_cookie(&ctx, false, false).0);
+    assert!(scan_secure_and_cookie(&ctx, true, false).0);
+    assert!(!scan_secure_and_cookie(&ctx, false, true).0);
     let h3_ctx: Context = make_ctx("/", HttpVersion::Http3);
-    assert!(detect_secure_transport(&h3_ctx, false, false));
+    assert!(scan_secure_and_cookie(&h3_ctx, false, false).0);
     set_req_hdr(&mut ctx, X_FORWARDED_PROTO_HEADER, "http");
-    assert!(!detect_secure_transport(&ctx, false, true));
+    assert!(!scan_secure_and_cookie(&ctx, false, true).0);
     set_req_hdr(&mut ctx, X_FORWARDED_PROTO_HEADER, "https, http");
-    assert!(detect_secure_transport(&ctx, false, true));
+    assert!(scan_secure_and_cookie(&ctx, false, true).0);
     let mut fwd_ctx: Context = make_ctx("/", HttpVersion::Http1_1);
     set_req_hdr(
         &mut fwd_ctx,
         FORWARDED_HEADER,
         "for=192.0.2.1;proto=http, for=198.51.100.1;proto=\"https\"",
     );
-    assert!(detect_secure_transport(&fwd_ctx, false, true));
+    assert!(scan_secure_and_cookie(&fwd_ctx, false, true).0);
     let mut fwd_http: Context = make_ctx("/", HttpVersion::Http1_1);
     set_req_hdr(
         &mut fwd_http,
         FORWARDED_HEADER,
         "by=1;for=192.0.2.1;host=ex;proto=http",
     );
-    assert!(!detect_secure_transport(&fwd_http, false, true));
+    assert!(!scan_secure_and_cookie(&fwd_http, false, true).0);
 }
 
 #[test]
@@ -931,5 +931,166 @@ fn microbenchmark_cookie_prefix_guard_hot_paths() {
     assert!(req_ns >= 0.0 && resp_fast_ns >= 0.0 && resp_harden_ns >= 0.0);
     println!(
         "cookie_prefix_guard bench: req_scan={req_ns:.1}ns/op resp_no_set_cookie={resp_fast_ns:.1}ns/op resp_harden={resp_harden_ns:.1}ns/op"
+    );
+}
+
+#[test]
+fn cookie_prefix_guard_full_branch_edge_cases() {
+    let mut c_hdrs: Context = make_ctx("/x", HttpVersion::Http1_1);
+    set_req_hdr(&mut c_hdrs, "x-len6", "v");
+    set_req_hdr(&mut c_hdrs, "x-forwarded-prot0", "https");
+    set_req_hdr(&mut c_hdrs, "forwarde0", "proto=https");
+    let _: Option<VecDeque<String>> = c_hdrs
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(COOKIE_HEADER.to_owned(), VecDeque::new());
+    assert_eq!(scan_secure_and_cookie(&c_hdrs, false, true), (false, None));
+    assert_eq!(scan_secure_and_cookie(&c_hdrs, false, false), (false, None));
+    assert_eq!(scan_secure_and_cookie(&c_hdrs, true, true), (true, None));
+
+    let mut large_req: Context = make_ctx("/x", HttpVersion::Http1_1);
+    large_req.get_mut_request().get_mut_headers().reserve(32);
+    set_req_hdr(&mut large_req, "x-other", "1");
+    assert_eq!(
+        scan_secure_and_cookie(&large_req, false, false),
+        (false, None)
+    );
+    assert_eq!(
+        scan_secure_and_cookie(&large_req, false, true),
+        (false, None)
+    );
+    set_req_hdr(&mut large_req, X_FORWARDED_PROTO_HEADER, "http");
+    set_req_hdr(&mut large_req, FORWARDED_HEADER, "proto=http");
+    assert_eq!(
+        scan_secure_and_cookie(&large_req, false, true),
+        (false, None)
+    );
+    let mut large_fwd: Context = make_ctx("/x", HttpVersion::Http1_1);
+    large_fwd.get_mut_request().get_mut_headers().reserve(32);
+    set_req_hdr(&mut large_fwd, FORWARDED_HEADER, "proto=https");
+    assert_eq!(
+        scan_secure_and_cookie(&large_fwd, false, true),
+        (true, None)
+    );
+    let mut large_xfp: Context = make_ctx("/x", HttpVersion::Http1_1);
+    large_xfp.get_mut_request().get_mut_headers().reserve(32);
+    set_req_hdr(&mut large_xfp, X_FORWARDED_PROTO_HEADER, "https");
+    set_req_hdr(&mut large_xfp, COOKIE_HEADER, "a=1");
+    assert!(scan_secure_and_cookie(&large_xfp, false, true).0);
+    assert!(scan_secure_and_cookie(&large_xfp, false, true).1.is_some());
+
+    let mut small_attr: Context = make_ctx("/x", HttpVersion::Http1_1);
+    small_attr.set_attribute("other", 1u8);
+    assert!(find_state_ref(&small_attr).is_none());
+    stash_state_in_place(&mut small_attr, CookiePrefixState::default());
+    assert!(find_state_ref(&small_attr).is_some());
+    let shared_st: ArcAnySendSync =
+        Arc::clone(small_attr.get_attributes().get(ATTR_MAP_KEY_STATE).unwrap());
+    stash_state_in_place(&mut small_attr, CookiePrefixState::default());
+    let _keep_st: ArcAnySendSync = shared_st;
+    let mut wrong_st: Context = make_ctx("/x", HttpVersion::Http1_1);
+    let _: Option<ArcAnySendSync> = wrong_st
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_STATE.to_owned(), Arc::new(7u8));
+    stash_state_in_place(&mut wrong_st, CookiePrefixState::default());
+    assert!(find_state_ref(&wrong_st).is_some());
+
+    let mut large_attr: Context = make_ctx("/x", HttpVersion::Http1_1);
+    large_attr.get_mut_attributes().reserve(32);
+    large_attr.set_attribute("other", 1u8);
+    assert!(find_state_ref(&large_attr).is_none());
+    stash_state_in_place(&mut large_attr, CookiePrefixState::default());
+    stash_state_in_place(&mut large_attr, CookiePrefixState::default());
+    assert!(find_state_ref(&large_attr).is_some());
+    set_context_attr_reusing_slot(&mut large_attr, ATTR_MAP_KEY_STATE, Arc::new(true));
+    set_context_attr_reusing_slot(&mut large_attr, ATTR_MAP_KEY_STATE, Arc::new(true));
+    let mut empty_sup: Context = make_ctx("/x", HttpVersion::Http1_1);
+    set_context_attr_reusing_slot(&mut empty_sup, ATTR_MAP_KEY_STATE, Arc::new(true));
+    set_context_attr_reusing_slot(&mut empty_sup, ATTR_MAP_KEY_STATE, Arc::new(false));
+
+    let long_exact: String = format!("/{}", "a".repeat(70));
+    let path_eng: CookiePrefixGuardEngine = CookiePrefixGuardEngine::compile(
+        CookiePrefixGuardConfig::default()
+            .with_path_rule(CookiePrefixPathRule::exact(
+                "/",
+                CookiePrefixPathAction::Bypass,
+            ))
+            .with_path_rule(CookiePrefixPathRule::exact(
+                long_exact.clone(),
+                CookiePrefixPathAction::Bypass,
+            ))
+            .with_path_rule(CookiePrefixPathRule::exact(
+                "/exact1",
+                CookiePrefixPathAction::Bypass,
+            ))
+            .with_path_rule(CookiePrefixPathRule::prefix(
+                "/ab",
+                CookiePrefixPathAction::AuditOnly,
+            ))
+            .with_path_rule(CookiePrefixPathRule::prefix(
+                "/cd",
+                CookiePrefixPathAction::AuditOnly,
+            ))
+            .with_path_rule(CookiePrefixPathRule::prefix(
+                "/abcd",
+                CookiePrefixPathAction::AuditOnly,
+            ))
+            .with_path_rule(CookiePrefixPathRule::prefix(
+                "/",
+                CookiePrefixPathAction::ResponseOnly,
+            )),
+    )
+    .unwrap();
+    let mut r_ctx: Context = make_ctx("/", HttpVersion::Http1_1);
+    assert_eq!(path_eng.apply_request(&mut r_ctx), Status::Continue);
+    let mut l_ctx: Context = make_ctx(&long_exact, HttpVersion::Http1_1);
+    assert_eq!(path_eng.apply_request(&mut l_ctx), Status::Continue);
+    let mut m_ctx: Context = make_ctx("/exact2", HttpVersion::Http1_1);
+    assert_eq!(path_eng.apply_request(&mut m_ctx), Status::Continue);
+    let mut s_ctx: Context = make_ctx("/x", HttpVersion::Http1_1);
+    assert_eq!(path_eng.apply_request(&mut s_ctx), Status::Continue);
+
+    let no_exact_eng: CookiePrefixGuardEngine =
+        CookiePrefixGuardEngine::compile(CookiePrefixGuardConfig::default().with_path_rule(
+            CookiePrefixPathRule::prefix("/only-pref", CookiePrefixPathAction::Bypass),
+        ))
+        .unwrap();
+    let mut np_ctx: Context = make_ctx("/other", HttpVersion::Http1_1);
+    assert_eq!(no_exact_eng.apply_request(&mut np_ctx), Status::Continue);
+    let no_pref_eng: CookiePrefixGuardEngine =
+        CookiePrefixGuardEngine::compile(CookiePrefixGuardConfig::default().with_path_rule(
+            CookiePrefixPathRule::exact("/only-exact", CookiePrefixPathAction::Bypass),
+        ))
+        .unwrap();
+    let mut ne_ctx: Context = make_ctx("/other", HttpVersion::Http1_1);
+    assert_eq!(no_pref_eng.apply_request(&mut ne_ctx), Status::Continue);
+
+    let harden_eng: CookiePrefixGuardEngine = CookiePrefixGuardEngine::compile(
+        CookiePrefixGuardConfig::from_preset(CookiePrefixPreset::AutoHardenAll),
+    )
+    .unwrap();
+    let mut resp_no_sc: Context = make_ctx("/app", HttpVersion::Http1_1);
+    add_resp_hdr(&mut resp_no_sc, "x-12345678", "v");
+    assert_eq!(harden_eng.apply_response(&mut resp_no_sc), 0);
+    let mut resp_ctx: Context = make_ctx("/app", HttpVersion::Http1_1);
+    add_resp_hdr(&mut resp_ctx, "x-12345678", "v");
+    add_resp_hdr(
+        &mut resp_ctx,
+        SET_COOKIE_HEADER,
+        "__Host-a=1; Xyz1=a; Xyz123=b; Xyz12345=c; Path=/bad; SameSite=Laxx",
+    );
+    assert_eq!(harden_eng.apply_response(&mut resp_ctx), 1);
+    let mut resp_ctx2: Context = make_ctx("/app", HttpVersion::Http1_1);
+    add_resp_hdr(
+        &mut resp_ctx2,
+        SET_COOKIE_HEADER,
+        "plain=1; Xyz1=a; Xyz123=b; Xyz12345=c; SameSite=None",
+    );
+    assert_eq!(harden_eng.apply_response(&mut resp_ctx2), 1);
+    assert!(
+        CookiePrefixGuardPlugin::init(CookiePrefixGuardConfig::default().with_path_rule(
+            CookiePrefixPathRule::exact("bad", CookiePrefixPathAction::Bypass)
+        ))
+        .is_err()
     );
 }

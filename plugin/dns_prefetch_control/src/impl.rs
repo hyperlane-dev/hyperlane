@@ -552,14 +552,17 @@ impl DnsPrefetchControlEngine {
         let default_profile_name: Arc<str> =
             validate_profile_label(config.get_default_profile_name().as_str())?;
         let mut excluded_exact_mask: ByteBitset256 = [0u64; 4];
+        let mut excluded_exact_len_mask: u64 = 0;
         let mut excluded_root_exact: bool = false;
-        let mut excluded_paths: HashSet<Box<str>> = HashSet::new();
+        let mut excluded_paths: HashSetXxHash3_64<Box<str>> =
+            HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
         for raw in config.get_excluded_paths().iter() {
             let norm: Box<str> = normalize_path_pattern(raw.as_str())?;
             if &*norm == ROOT_PATH {
                 excluded_root_exact = true;
             } else {
                 bitset_set(&mut excluded_exact_mask, norm.as_bytes()[1]);
+                excluded_exact_len_mask |= len_mask_bit(norm.len());
                 let _: bool = excluded_paths.insert(norm);
             }
         }
@@ -580,8 +583,10 @@ impl DnsPrefetchControlEngine {
         });
         excluded_prefix_vec.dedup();
         let mut exact_rule_mask: ByteBitset256 = [0u64; 4];
+        let mut exact_rule_len_mask: u64 = 0;
         let mut root_exact_rule: Option<CompiledPolicyRule> = None;
-        let mut exact_rules: HashMap<Box<str>, CompiledPolicyRule> = HashMap::new();
+        let mut exact_rules: HashMapXxHash3_64<Box<str>, CompiledPolicyRule> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prefix_rule_mask: ByteBitset256 = [0u64; 4];
         let mut root_prefix_rule: Option<CompiledPolicyRule> = None;
         let mut prefix_rule_vec: Vec<CompiledPrefixPolicyRule> = Vec::new();
@@ -601,6 +606,7 @@ impl DnsPrefetchControlEngine {
                         root_exact_rule = Some(compiled);
                     } else {
                         bitset_set(&mut exact_rule_mask, norm.as_bytes()[1]);
+                        exact_rule_len_mask |= len_mask_bit(norm.len());
                         let _: Option<CompiledPolicyRule> = exact_rules.insert(norm, compiled);
                     }
                 }
@@ -639,12 +645,14 @@ impl DnsPrefetchControlEngine {
                 emit_profile_header,
                 default_profile_name,
                 excluded_exact_mask,
+                excluded_exact_len_mask,
                 excluded_root_exact,
                 excluded_paths,
                 excluded_prefix_mask,
                 excluded_root_prefix,
                 excluded_prefixes: excluded_prefix_vec.into_boxed_slice(),
                 exact_rule_mask,
+                exact_rule_len_mask,
                 root_exact_rule,
                 exact_rules,
                 prefix_rule_mask,
@@ -664,15 +672,15 @@ impl DnsPrefetchControlEngine {
     ///
     /// # Returns
     ///
-    /// - `ResolvedPathDecision` - `(policy, bypassed, matched_rule, profile_name)`.
+    /// - `ResolvedPathDecision<'_>` - `(policy, bypassed, matched_rule, profile_name)`.
     #[inline]
-    pub(crate) fn resolve_path(&self, raw_path: &str) -> ResolvedPathDecision {
+    pub(crate) fn resolve_path(&self, raw_path: &str) -> ResolvedPathDecision<'_> {
         let Self { inner } = self;
         if !inner.has_path_logic {
             let bypassed: bool = inner.default_policy.get_bypass();
-            let profile: Option<Arc<str>> = inner
+            let profile: Option<&str> = inner
                 .emit_profile_header
-                .then(|| Arc::clone(&inner.default_profile_name));
+                .then_some(inner.default_profile_name.as_ref());
             return (inner.default_policy, bypassed, false, profile);
         }
         let path: &str = normalize_request_path(raw_path);
@@ -685,8 +693,10 @@ impl DnsPrefetchControlEngine {
         if inner.excluded_root_prefix || (is_root && inner.excluded_root_exact) {
             return (DnsPrefetchControlPolicy::bypassed(), true, false, None);
         }
+        let path_len_bit: u64 = len_mask_bit(path.len());
         if let Some(byte) = first_seg_byte {
-            if bitset_contains(&inner.excluded_exact_mask, byte)
+            if (inner.excluded_exact_len_mask & path_len_bit) != 0
+                && bitset_contains(&inner.excluded_exact_mask, byte)
                 && inner.excluded_paths.contains(path)
             {
                 return (DnsPrefetchControlPolicy::bypassed(), true, false, None);
@@ -703,7 +713,9 @@ impl DnsPrefetchControlEngine {
             inner.root_exact_rule.as_ref()
         } else {
             first_seg_byte.and_then(|byte: u8| {
-                if bitset_contains(&inner.exact_rule_mask, byte) {
+                if (inner.exact_rule_len_mask & path_len_bit) != 0
+                    && bitset_contains(&inner.exact_rule_mask, byte)
+                {
                     inner.exact_rules.get(path)
                 } else {
                     None
@@ -711,11 +723,11 @@ impl DnsPrefetchControlEngine {
             })
         };
         if let Some(rule) = exact_hit {
-            let profile: Option<Arc<str>> = if inner.emit_profile_header {
+            let profile: Option<&str> = if inner.emit_profile_header {
                 Some(
                     rule.profile_name
-                        .as_ref()
-                        .map_or_else(|| Arc::clone(&inner.default_profile_name), Arc::clone),
+                        .as_deref()
+                        .unwrap_or(inner.default_profile_name.as_ref()),
                 )
             } else {
                 None
@@ -738,11 +750,11 @@ impl DnsPrefetchControlEngine {
             })
             .or(inner.root_prefix_rule.as_ref());
         if let Some(rule) = prefix_hit {
-            let profile: Option<Arc<str>> = if inner.emit_profile_header {
+            let profile: Option<&str> = if inner.emit_profile_header {
                 Some(
                     rule.profile_name
-                        .as_ref()
-                        .map_or_else(|| Arc::clone(&inner.default_profile_name), Arc::clone),
+                        .as_deref()
+                        .unwrap_or(inner.default_profile_name.as_ref()),
                 )
             } else {
                 None
@@ -750,9 +762,9 @@ impl DnsPrefetchControlEngine {
             return (rule.policy, rule.policy.get_bypass(), true, profile);
         }
         let bypassed: bool = inner.default_policy.get_bypass();
-        let profile: Option<Arc<str>> = inner
+        let profile: Option<&str> = inner
             .emit_profile_header
-            .then(|| Arc::clone(&inner.default_profile_name));
+            .then_some(inner.default_profile_name.as_ref());
         (inner.default_policy, bypassed, false, profile)
     }
 
@@ -774,24 +786,19 @@ impl DnsPrefetchControlEngine {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         }
-        let raw_path: &str = ctx.get_request().get_path().as_str();
-        let (policy, bypassed, matched_rule, profile_arc): ResolvedPathDecision =
-            self.resolve_path(raw_path);
+        let (policy, bypassed, matched_rule, profile_opt): (
+            DnsPrefetchControlPolicy,
+            bool,
+            bool,
+            Option<&str>,
+        ) = self.resolve_path(ctx.get_request().get_path().as_str());
         if bypassed {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
         }
         if matched_rule {
             stripe.path_rule_matches.fetch_add(1, Ordering::Relaxed);
         }
-        let summary: DnsPrefetchControlSummary = DnsPrefetchControlSummary {
-            policy,
-            bypassed,
-            matched_rule,
-            skipped_non_html: false,
-            headers_stamped: 0,
-            profile_name: profile_arc.map(|label: Arc<str>| label.to_string()),
-        };
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+        stash_summary_in_place(ctx, policy, bypassed, matched_rule, profile_opt);
         Status::Continue
     }
 
@@ -812,65 +819,146 @@ impl DnsPrefetchControlEngine {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
-        let existing_summary: Option<DnsPrefetchControlSummary> =
-            DnsPrefetchControlPlugin::get_summary(ctx);
-        let (mut summary, has_summary): (DnsPrefetchControlSummary, bool) = match existing_summary {
-            Some(s) => (s, true),
-            None => {
-                let raw_path: &str = ctx.get_request().get_path().as_str();
-                let (policy, bypassed, matched_rule, profile_arc): ResolvedPathDecision =
-                    self.resolve_path(raw_path);
-                (
-                    DnsPrefetchControlSummary {
-                        policy,
-                        bypassed,
-                        matched_rule,
-                        skipped_non_html: false,
-                        headers_stamped: 0,
-                        profile_name: profile_arc.map(|label: Arc<str>| label.to_string()),
-                    },
-                    false,
-                )
-            }
-        };
-        let policy: DnsPrefetchControlPolicy = summary.get_policy();
-        let emit_profile: bool = inner.emit_profile_header && !summary.get_bypassed();
-        if summary.get_bypassed() || (!policy.has_any_header() && !emit_profile) {
+        let (policy, bypassed, profile_owned): (DnsPrefetchControlPolicy, bool, Option<String>) =
+            if let Some(summary) = find_summary_ref(ctx) {
+                let pol: DnsPrefetchControlPolicy = summary.get_policy();
+                let byp: bool = summary.get_bypassed();
+                let prof: Option<String> = if inner.emit_profile_header && !byp {
+                    summary.try_get_profile_name().clone()
+                } else {
+                    None
+                };
+                (pol, byp, prof)
+            } else {
+                let (pol, byp, _, prof_ref): ResolvedPathDecision<'_> =
+                    self.resolve_path(ctx.get_request().get_path().as_str());
+                let prof: Option<String> = if inner.emit_profile_header && !byp {
+                    prof_ref.map(str::to_owned)
+                } else {
+                    None
+                };
+                (pol, byp, prof)
+            };
+        let emit_profile: bool = inner.emit_profile_header && !bypassed;
+        if bypassed || (!policy.has_any_header() && !emit_profile) {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let need_html_check: bool = policy.get_html_only();
         let need_presence_check: bool = !policy.get_overwrite_existing();
-        let (present, is_html): ResponseHeaderInspection =
-            inspect_response_headers(headers, need_html_check, need_presence_check);
-        if need_html_check && !is_html {
-            stripe
-                .responses_skipped_non_html
-                .fetch_add(1, Ordering::Relaxed);
-            if has_summary {
-                summary.set_skipped_non_html(true);
-                summary.set_headers_stamped(0);
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
-            }
-            return 0;
-        }
+        let profile_label: &str = profile_owned
+            .as_deref()
+            .unwrap_or(inner.default_profile_name.as_ref());
         let mut stamped: u8 = 0;
         let mut preserved: u64 = 0;
-        if let Some(mode) = policy.get_dns_prefetch() {
-            if need_presence_check && (present & PRESENT_DNS_PREFETCH) != 0 {
-                preserved += 1;
-            } else {
-                set_response_header_in_place(headers, HEADER_X_DNS_PREFETCH_CONTROL, mode.as_str());
+        if !need_html_check && headers.capacity() <= SMALL_HEADER_MAP_LIMIT {
+            let mut handled: u8 = 0;
+            if !headers.is_empty() {
+                for (name, values) in headers.iter_mut() {
+                    match name.len() {
+                        18 => {
+                            if policy.get_enable_download_options()
+                                && name.eq_ignore_ascii_case(HEADER_X_DOWNLOAD_OPTIONS)
+                            {
+                                handled |= PRESENT_DOWNLOAD_OPTIONS;
+                                apply_header_slot(
+                                    values,
+                                    VALUE_DOWNLOAD_OPTIONS_NOOPEN,
+                                    need_presence_check,
+                                    &stripe.download_options_written,
+                                    &mut stamped,
+                                    &mut preserved,
+                                );
+                            }
+                        }
+                        19 => {
+                            if emit_profile && name.eq_ignore_ascii_case(HEADER_X_HARDENING_PROFILE)
+                            {
+                                handled |= PRESENT_HARDENING_PROFILE;
+                                apply_header_slot(
+                                    values,
+                                    profile_label,
+                                    need_presence_check,
+                                    &stripe.profile_header_written,
+                                    &mut stamped,
+                                    &mut preserved,
+                                );
+                            }
+                        }
+                        20 => {
+                            if policy.get_enable_origin_agent_cluster()
+                                && name.eq_ignore_ascii_case(HEADER_ORIGIN_AGENT_CLUSTER)
+                            {
+                                handled |= PRESENT_ORIGIN_AGENT_CLUSTER;
+                                apply_header_slot(
+                                    values,
+                                    VALUE_ORIGIN_AGENT_CLUSTER_TRUE,
+                                    need_presence_check,
+                                    &stripe.origin_agent_cluster_written,
+                                    &mut stamped,
+                                    &mut preserved,
+                                );
+                            }
+                        }
+                        22 => {
+                            if let Some(mode) = policy.get_dns_prefetch()
+                                && name.eq_ignore_ascii_case(HEADER_X_DNS_PREFETCH_CONTROL)
+                            {
+                                handled |= PRESENT_DNS_PREFETCH;
+                                apply_header_slot(
+                                    values,
+                                    mode.as_str(),
+                                    need_presence_check,
+                                    &stripe.dns_prefetch_written,
+                                    &mut stamped,
+                                    &mut preserved,
+                                );
+                            } else if policy.get_enable_nosniff()
+                                && name.eq_ignore_ascii_case(HEADER_X_CONTENT_TYPE_OPTIONS)
+                            {
+                                handled |= PRESENT_NOSNIFF;
+                                apply_header_slot(
+                                    values,
+                                    VALUE_CONTENT_TYPE_OPTIONS_NOSNIFF,
+                                    need_presence_check,
+                                    &stripe.nosniff_written,
+                                    &mut stamped,
+                                    &mut preserved,
+                                );
+                            }
+                        }
+                        33 => {
+                            if let Some(cdp) = policy.get_cross_domain_policy()
+                                && name
+                                    .eq_ignore_ascii_case(HEADER_X_PERMITTED_CROSS_DOMAIN_POLICIES)
+                            {
+                                handled |= PRESENT_CROSS_DOMAIN;
+                                apply_header_slot(
+                                    values,
+                                    cdp.as_str(),
+                                    need_presence_check,
+                                    &stripe.cross_domain_written,
+                                    &mut stamped,
+                                    &mut preserved,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(mode) = policy.get_dns_prefetch()
+                && (handled & PRESENT_DNS_PREFETCH) == 0
+            {
+                insert_header_new(headers, HEADER_X_DNS_PREFETCH_CONTROL, mode.as_str());
                 stripe.dns_prefetch_written.fetch_add(1, Ordering::Relaxed);
                 stamped += 1;
             }
-        }
-        if let Some(cdp) = policy.get_cross_domain_policy() {
-            if need_presence_check && (present & PRESENT_CROSS_DOMAIN) != 0 {
-                preserved += 1;
-            } else {
-                set_response_header_in_place(
+            if let Some(cdp) = policy.get_cross_domain_policy()
+                && (handled & PRESENT_CROSS_DOMAIN) == 0
+            {
+                insert_header_new(
                     headers,
                     HEADER_X_PERMITTED_CROSS_DOMAIN_POLICIES,
                     cdp.as_str(),
@@ -878,12 +966,8 @@ impl DnsPrefetchControlEngine {
                 stripe.cross_domain_written.fetch_add(1, Ordering::Relaxed);
                 stamped += 1;
             }
-        }
-        if policy.get_enable_download_options() {
-            if need_presence_check && (present & PRESENT_DOWNLOAD_OPTIONS) != 0 {
-                preserved += 1;
-            } else {
-                set_response_header_in_place(
+            if policy.get_enable_download_options() && (handled & PRESENT_DOWNLOAD_OPTIONS) == 0 {
+                insert_header_new(
                     headers,
                     HEADER_X_DOWNLOAD_OPTIONS,
                     VALUE_DOWNLOAD_OPTIONS_NOOPEN,
@@ -893,12 +977,8 @@ impl DnsPrefetchControlEngine {
                     .fetch_add(1, Ordering::Relaxed);
                 stamped += 1;
             }
-        }
-        if policy.get_enable_nosniff() {
-            if need_presence_check && (present & PRESENT_NOSNIFF) != 0 {
-                preserved += 1;
-            } else {
-                set_response_header_in_place(
+            if policy.get_enable_nosniff() && (handled & PRESENT_NOSNIFF) == 0 {
+                insert_header_new(
                     headers,
                     HEADER_X_CONTENT_TYPE_OPTIONS,
                     VALUE_CONTENT_TYPE_OPTIONS_NOSNIFF,
@@ -906,12 +986,10 @@ impl DnsPrefetchControlEngine {
                 stripe.nosniff_written.fetch_add(1, Ordering::Relaxed);
                 stamped += 1;
             }
-        }
-        if policy.get_enable_origin_agent_cluster() {
-            if need_presence_check && (present & PRESENT_ORIGIN_AGENT_CLUSTER) != 0 {
-                preserved += 1;
-            } else {
-                set_response_header_in_place(
+            if policy.get_enable_origin_agent_cluster()
+                && (handled & PRESENT_ORIGIN_AGENT_CLUSTER) == 0
+            {
+                insert_header_new(
                     headers,
                     HEADER_ORIGIN_AGENT_CLUSTER,
                     VALUE_ORIGIN_AGENT_CLUSTER_TRUE,
@@ -921,20 +999,106 @@ impl DnsPrefetchControlEngine {
                     .fetch_add(1, Ordering::Relaxed);
                 stamped += 1;
             }
-        }
-        if emit_profile {
-            let label: &str = summary
-                .try_get_profile_name()
-                .as_deref()
-                .unwrap_or(&inner.default_profile_name);
-            if need_presence_check && (present & PRESENT_HARDENING_PROFILE) != 0 {
-                preserved += 1;
-            } else {
-                set_response_header_in_place(headers, HEADER_X_HARDENING_PROFILE, label);
+            if emit_profile && (handled & PRESENT_HARDENING_PROFILE) == 0 {
+                insert_header_new(headers, HEADER_X_HARDENING_PROFILE, profile_label);
                 stripe
                     .profile_header_written
                     .fetch_add(1, Ordering::Relaxed);
                 stamped += 1;
+            }
+        } else {
+            let (present, is_html): ResponseHeaderInspection =
+                inspect_response_headers(headers, need_html_check, need_presence_check);
+            if need_html_check && !is_html {
+                stripe
+                    .responses_skipped_non_html
+                    .fetch_add(1, Ordering::Relaxed);
+                update_summary_outcome_in_place(ctx, true, 0);
+                return 0;
+            }
+            if let Some(mode) = policy.get_dns_prefetch() {
+                if need_presence_check && (present & PRESENT_DNS_PREFETCH) != 0 {
+                    preserved += 1;
+                } else {
+                    set_response_header_in_place(
+                        headers,
+                        HEADER_X_DNS_PREFETCH_CONTROL,
+                        mode.as_str(),
+                    );
+                    stripe.dns_prefetch_written.fetch_add(1, Ordering::Relaxed);
+                    stamped += 1;
+                }
+            }
+            if let Some(cdp) = policy.get_cross_domain_policy() {
+                if need_presence_check && (present & PRESENT_CROSS_DOMAIN) != 0 {
+                    preserved += 1;
+                } else {
+                    set_response_header_in_place(
+                        headers,
+                        HEADER_X_PERMITTED_CROSS_DOMAIN_POLICIES,
+                        cdp.as_str(),
+                    );
+                    stripe.cross_domain_written.fetch_add(1, Ordering::Relaxed);
+                    stamped += 1;
+                }
+            }
+            if policy.get_enable_download_options() {
+                if need_presence_check && (present & PRESENT_DOWNLOAD_OPTIONS) != 0 {
+                    preserved += 1;
+                } else {
+                    set_response_header_in_place(
+                        headers,
+                        HEADER_X_DOWNLOAD_OPTIONS,
+                        VALUE_DOWNLOAD_OPTIONS_NOOPEN,
+                    );
+                    stripe
+                        .download_options_written
+                        .fetch_add(1, Ordering::Relaxed);
+                    stamped += 1;
+                }
+            }
+            if policy.get_enable_nosniff() {
+                if need_presence_check && (present & PRESENT_NOSNIFF) != 0 {
+                    preserved += 1;
+                } else {
+                    set_response_header_in_place(
+                        headers,
+                        HEADER_X_CONTENT_TYPE_OPTIONS,
+                        VALUE_CONTENT_TYPE_OPTIONS_NOSNIFF,
+                    );
+                    stripe.nosniff_written.fetch_add(1, Ordering::Relaxed);
+                    stamped += 1;
+                }
+            }
+            if policy.get_enable_origin_agent_cluster() {
+                if need_presence_check && (present & PRESENT_ORIGIN_AGENT_CLUSTER) != 0 {
+                    preserved += 1;
+                } else {
+                    set_response_header_in_place(
+                        headers,
+                        HEADER_ORIGIN_AGENT_CLUSTER,
+                        VALUE_ORIGIN_AGENT_CLUSTER_TRUE,
+                    );
+                    stripe
+                        .origin_agent_cluster_written
+                        .fetch_add(1, Ordering::Relaxed);
+                    stamped += 1;
+                }
+            }
+            if emit_profile {
+                if need_presence_check && (present & PRESENT_HARDENING_PROFILE) != 0 {
+                    preserved += 1;
+                } else {
+                    set_response_header_in_place(
+                        headers,
+                        HEADER_X_HARDENING_PROFILE,
+                        profile_label,
+                    );
+                    stripe
+                        .profile_header_written
+                        .fetch_add(1, Ordering::Relaxed);
+                    stamped += 1;
+                }
             }
         }
         if preserved > 0 {
@@ -945,11 +1109,7 @@ impl DnsPrefetchControlEngine {
         if stamped > 0 {
             stripe.responses_stamped.fetch_add(1, Ordering::Relaxed);
         }
-        if has_summary {
-            summary.set_skipped_non_html(false);
-            summary.set_headers_stamped(stamped);
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
-        }
+        update_summary_outcome_in_place(ctx, false, stamped);
         stamped
     }
 
@@ -1056,11 +1216,7 @@ impl DnsPrefetchControlPlugin {
     /// - `Option<DnsPrefetchControlSummary>` - Cloned summary if stashed on this request.
     #[must_use]
     pub fn get_summary(ctx: &Context) -> Option<DnsPrefetchControlSummary> {
-        ctx.get_attributes()
-            .get(ATTR_MAP_KEY_SUMMARY)
-            .and_then(|any: &ArcAnySendSync| {
-                any.downcast_ref::<DnsPrefetchControlSummary>().cloned()
-            })
+        find_summary_ref(ctx).cloned()
     }
 
     /// Marks the current request as bypassed so the response hook leaves headers untouched.
@@ -1069,9 +1225,9 @@ impl DnsPrefetchControlPlugin {
     ///
     /// - `&mut Context` - Active Hyperlane request context.
     pub fn bypass_for_request(ctx: &mut Context) {
-        let mut summary: DnsPrefetchControlSummary = Self::get_summary(ctx).unwrap_or_default();
-        summary.set_bypassed(true);
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+        mutate_or_insert_summary(ctx, |summary: &mut DnsPrefetchControlSummary| {
+            summary.set_bypassed(true);
+        });
     }
 
     /// Overrides the effective [`DnsPrefetchControlPolicy`] for the current request.
@@ -1081,10 +1237,10 @@ impl DnsPrefetchControlPlugin {
     /// - `&mut Context` - Active Hyperlane request context.
     /// - `DnsPrefetchControlPolicy` - Replacement hardening policy for this request.
     pub fn override_policy_for_request(ctx: &mut Context, policy: DnsPrefetchControlPolicy) {
-        let mut summary: DnsPrefetchControlSummary = Self::get_summary(ctx).unwrap_or_default();
-        summary.set_policy(policy);
-        summary.set_bypassed(policy.get_bypass());
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+        mutate_or_insert_summary(ctx, |summary: &mut DnsPrefetchControlSummary| {
+            summary.set_policy(policy);
+            summary.set_bypassed(policy.get_bypass());
+        });
     }
 }
 

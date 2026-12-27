@@ -286,7 +286,8 @@ pub(crate) fn normalize_rule_path(raw: &str) -> DeprecationResult<String> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn normalize_request_path(path: &str) -> &str {
-    if path.len() <= 1 {
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() <= 1 || bytes[bytes.len() - 1] != b'/' {
         return path;
     }
     let trimmed: &str = path.trim_end_matches('/');
@@ -310,13 +311,22 @@ pub(crate) fn normalize_request_path(path: &str) -> &str {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == ROOT_PATH {
+    let p_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = p_bytes.len();
+    if plen == 1 {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        return rest.is_empty() || rest.starts_with('/');
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() < plen {
+        return false;
     }
-    false
+    if bytes.len() > plen && bytes[plen] != b'/' {
+        return false;
+    }
+    if bytes[plen - 1] != p_bytes[plen - 1] {
+        return false;
+    }
+    &bytes[..plen] == p_bytes
 }
 
 /// Validates that a signed Unix timestamp lies within RFC 9651 / IMF-fixdate bounds (`0001..=9999`).
@@ -588,6 +598,63 @@ pub(crate) fn build_410_wire(
     Arc::from(wire)
 }
 
+/// Inserts or updates a [`Context`] attribute slot from an [`ArcAnySendSync`] reference,
+/// skipping atomic refcount churn when `Arc::ptr_eq` matches on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key (`External("...")`).
+/// - `&ArcAnySendSync` - Shared attribute payload reference.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_reusing_slot_ref(
+    ctx: &mut Context,
+    map_key: &str,
+    value: &ArcAnySendSync,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
+}
+
+/// Removes `map_key` from `ctx` attributes only if present, avoiding SipHash on compact maps when absent.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted attribute map key.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn remove_context_attr_if_present(ctx: &mut Context, map_key: &str) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return;
+    }
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let present: bool = attrs.keys().any(|k: &String| k.as_str() == map_key);
+        if !present {
+            return;
+        }
+    }
+    let _: Option<ArcAnySendSync> = attrs.remove(map_key);
+}
+
 /// Inserts or updates a [`Context`] attribute slot while reusing the existing key on keep-alive connections without SipHash on compact maps.
 ///
 /// # Arguments
@@ -805,6 +872,72 @@ pub(crate) fn inject_or_merge_link(
     true
 }
 
+/// Merges `new_link` into an existing `Link` header value queue in place.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing `Link` header values queue.
+/// - `&str` - Pre-formatted lifecycle `Link` header value.
+/// - `bool` - Whether to preserve and append onto existing values.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the `Link` header was updated.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn merge_link_deque(
+    vals: &mut VecDeque<String>,
+    new_link: &str,
+    preserve_existing: bool,
+) -> bool {
+    if !preserve_existing {
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != new_link {
+                first.clear();
+                first.push_str(new_link);
+            }
+            vals.truncate(1);
+            return true;
+        }
+        vals.push_back(new_link.to_owned());
+        return true;
+    }
+    if let Some(existing) = vals.back_mut() {
+        let eb: &[u8] = existing.as_bytes();
+        let has_edge_ws: bool =
+            !eb.is_empty() && (eb[0] <= BYTE_SPACE || eb[eb.len() - 1] <= BYTE_SPACE);
+        if !has_edge_ws && !eb.is_empty() {
+            if eb.len() >= new_link.len() && existing.contains(new_link) {
+                return false;
+            }
+            existing.push_str(LINK_SEPARATOR);
+            existing.push_str(new_link);
+            vals.truncate(1);
+            return true;
+        }
+        let trimmed_len: usize = existing.trim().len();
+        if trimmed_len == 0 {
+            existing.clear();
+            existing.push_str(new_link);
+            vals.truncate(1);
+            return true;
+        }
+        if existing.contains(new_link) {
+            return false;
+        }
+        let mut merged: String =
+            String::with_capacity(trimmed_len + LINK_SEPARATOR.len() + new_link.len());
+        merged.push_str(existing.trim());
+        merged.push_str(LINK_SEPARATOR);
+        merged.push_str(new_link);
+        *existing = merged;
+        vals.truncate(1);
+        return true;
+    }
+    vals.push_back(new_link.to_owned());
+    true
+}
+
 /// Applies `Deprecation`, `Sunset`, and `Link` headers onto `response`, returning `(dep_set, sun_set, link_set, skipped)`.
 ///
 /// # Arguments
@@ -833,6 +966,104 @@ pub(crate) fn apply_lifecycle_headers(
     let mut sun_set: bool = false;
     let mut link_set: bool = false;
     let mut skipped: u64 = 0;
+    let headers: &mut HashMapXxHash3_64<String, VecDeque<String>> = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut found_mask: u8 = 0;
+        let mut dep_has_ci: bool = false;
+        let mut sun_has_ci: bool = false;
+        for (k, vals) in headers.iter_mut() {
+            let klen: usize = k.len();
+            let ks: &str = k.as_str();
+            match klen {
+                4 if ks == HEADER_LINK => {
+                    found_mask |= 1 << 2;
+                    if let Some(link) = link_header {
+                        link_set = merge_link_deque(vals, link, preserve_existing_link);
+                    }
+                }
+                6 => {
+                    if ks == HEADER_SUNSET {
+                        found_mask |= 1 << 1;
+                        if let Some(sun) = sunset_header {
+                            if skip_if_present {
+                                skipped += 1;
+                            } else {
+                                if let Some(first) = vals.front_mut() {
+                                    if first.as_str() != sun {
+                                        first.clear();
+                                        first.push_str(sun);
+                                    }
+                                    vals.truncate(1);
+                                } else {
+                                    vals.push_back(sun.to_owned());
+                                }
+                                sun_set = true;
+                            }
+                        }
+                    } else if ks.eq_ignore_ascii_case(HEADER_SUNSET) {
+                        sun_has_ci = true;
+                    }
+                }
+                11 => {
+                    if ks == HEADER_DEPRECATION {
+                        found_mask |= 1 << 0;
+                        if let Some(dep) = deprecation_header {
+                            if skip_if_present {
+                                skipped += 1;
+                            } else {
+                                if let Some(first) = vals.front_mut() {
+                                    if first.as_str() != dep {
+                                        first.clear();
+                                        first.push_str(dep);
+                                    }
+                                    vals.truncate(1);
+                                } else {
+                                    vals.push_back(dep.to_owned());
+                                }
+                                dep_set = true;
+                            }
+                        }
+                    } else if ks.eq_ignore_ascii_case(HEADER_DEPRECATION) {
+                        dep_has_ci = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if (found_mask & (1 << 0)) == 0
+            && let Some(dep) = deprecation_header
+        {
+            if skip_if_present && dep_has_ci {
+                skipped += 1;
+            } else {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(dep.to_owned());
+                let _: Option<VecDeque<String>> = headers.insert(HEADER_DEPRECATION.to_owned(), dq);
+                dep_set = true;
+            }
+        }
+        if (found_mask & (1 << 1)) == 0
+            && let Some(sun) = sunset_header
+        {
+            if skip_if_present && sun_has_ci {
+                skipped += 1;
+            } else {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(sun.to_owned());
+                let _: Option<VecDeque<String>> = headers.insert(HEADER_SUNSET.to_owned(), dq);
+                sun_set = true;
+            }
+        }
+        if (found_mask & (1 << 2)) == 0
+            && let Some(link) = link_header
+        {
+            let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+            dq.push_back(link.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(HEADER_LINK.to_owned(), dq);
+            link_set = true;
+        }
+        return (dep_set, sun_set, link_set, skipped);
+    }
     if let Some(dep) = deprecation_header {
         if set_lifecycle_header_in_place(response, HEADER_DEPRECATION, dep, skip_if_present) {
             dep_set = true;

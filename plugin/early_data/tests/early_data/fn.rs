@@ -197,7 +197,7 @@ fn test_early_data_simd_helpers_and_validation() {
         decision_status_str(EarlyDataDecision::Bypassed),
         STATUS_BYPASSED
     );
-    let _: ArcAnySendSync = static_decision_arc(EarlyDataDecision::NotEarlyData);
+    let _: &'static ArcAnySendSync = static_decision_arc_ref(EarlyDataDecision::NotEarlyData);
 }
 
 #[test]
@@ -762,5 +762,128 @@ fn test_early_data_large_maps_and_vary_ows_coverage() {
     assert_eq!(
         get_decision_attr(&small_other),
         Some(EarlyDataDecision::AllowedSafe)
+    );
+    set_decision_attr(&mut small_other, EarlyDataDecision::AllowedSafe);
+    set_decision_attr(&mut small_other, EarlyDataDecision::Bypassed);
+    set_decision_attr(&mut ctx, EarlyDataDecision::Bypassed);
+    assert_eq!(find_comma_offset_simd(b"abcdefgh,ij"), 8);
+    assert_eq!(find_comma_offset_simd(b"abcdefgh"), 8);
+    assert_eq!(find_comma_offset_simd(b"ab,cd"), 2);
+    assert!(!vary_contains_early_data_or_star("?"));
+    assert!(!vary_contains_early_data_or_star("early-daxx"));
+
+    let mut dq_same: VecDeque<String> = VecDeque::new();
+    dq_same.push_back("none".to_owned());
+    set_header_deque_in_place(&mut dq_same, "none");
+    set_header_deque_in_place(&mut dq_same, "allowed");
+    dq_same.push_back("extra".to_owned());
+    set_header_deque_in_place(&mut dq_same, "bypassed");
+    assert_eq!(dq_same.len(), 1);
+    assert_eq!(dq_same[0], "bypassed");
+
+    let mut resp_small: Response = Response::default();
+    resp_small.set_header("x-unrelated-17chr", "v");
+    let _: Option<VecDeque<String>> = resp_small
+        .get_mut_headers()
+        .insert(VARY.to_owned(), VecDeque::new());
+    resp_small.set_header(HEADER_EARLY_DATA_STATUS, STATUS_NONE);
+    assert!(apply_response_headers(
+        &mut resp_small,
+        true,
+        Some(STATUS_ALLOWED)
+    ));
+    assert_eq!(
+        resp_small
+            .try_get_header_back(HEADER_EARLY_DATA_STATUS)
+            .as_deref(),
+        Some(STATUS_ALLOWED)
+    );
+
+    let mut resp_status_first: Response = Response::default();
+    resp_status_first.set_header(HEADER_EARLY_DATA_STATUS, STATUS_NONE);
+    resp_status_first.set_header("x-a", "1");
+    resp_status_first.set_header("x-b", "2");
+    assert!(!apply_response_headers(
+        &mut resp_status_first,
+        false,
+        Some(STATUS_ALLOWED)
+    ));
+    let mut resp_host_only: Response = Response::default();
+    resp_host_only.set_header("host", "example.com");
+    assert!(apply_response_headers(&mut resp_host_only, true, None));
+    let mut resp_both_vary_only: Response = Response::default();
+    resp_both_vary_only.set_header("host", "example.com");
+    resp_both_vary_only.set_header("x-other-len17-key", "v");
+    resp_both_vary_only.set_header(VARY, "Host");
+    assert!(apply_response_headers(&mut resp_both_vary_only, true, None));
+    let mut resp_vary_then_status: Response = Response::default();
+    resp_vary_then_status.set_header("x-other-len17-key", "v");
+    resp_vary_then_status.set_header("host", "example.com");
+    resp_vary_then_status.set_header(VARY, "Host");
+    assert!(apply_response_headers(
+        &mut resp_vary_then_status,
+        true,
+        Some(STATUS_ALLOWED)
+    ));
+    let mut resp_status_and_vary: Response = Response::default();
+    resp_status_and_vary.set_header(HEADER_EARLY_DATA_STATUS, STATUS_NONE);
+    resp_status_and_vary.set_header(VARY, "Host");
+    assert!(apply_response_headers(
+        &mut resp_status_and_vary,
+        true,
+        Some(STATUS_ALLOWED)
+    ));
+    assert!(!apply_response_headers(
+        &mut resp_status_and_vary,
+        false,
+        None
+    ));
+
+    let mut resp_large: Response = Response::default();
+    resp_large.get_mut_headers().reserve(32);
+    resp_large.set_header("x-k", "v");
+    assert!(apply_response_headers(
+        &mut resp_large,
+        true,
+        Some(STATUS_NONE)
+    ));
+    assert!(!apply_response_headers(
+        &mut resp_large,
+        false,
+        Some(STATUS_ALLOWED)
+    ));
+    assert!(!apply_response_headers(&mut resp_large, true, None));
+
+    let mut many_cfg: EarlyDataConfig = EarlyDataConfig::default()
+        .with_path_rule(EarlyDataPathRule::exact_allow("/"))
+        .with_path_rule(EarlyDataPathRule::prefix_reject("/"));
+    for idx in 0..10usize {
+        many_cfg = many_cfg.with_path_rule(EarlyDataPathRule::exact_allow(format!("/item-{idx}")));
+    }
+    let many_eng: EarlyDataEngine = EarlyDataEngine::try_new(many_cfg).unwrap();
+    let mut req_root: Request = Request::default();
+    req_root.set_path("/".to_owned());
+    set_req_header(&mut req_root, HEADER_EARLY_DATA, "1");
+    assert_eq!(
+        many_eng.evaluate(&req_root),
+        EarlyDataDecision::AllowedByRule
+    );
+    let mut req_miss: Request = Request::default();
+    req_miss.set_path("/item-z".to_owned());
+    set_req_header(&mut req_miss, HEADER_EARLY_DATA, "1");
+    assert_eq!(
+        many_eng.evaluate(&req_miss),
+        EarlyDataDecision::RejectedTooEarly
+    );
+    let non_root_pref_eng: EarlyDataEngine = EarlyDataEngine::try_new(
+        EarlyDataConfig::default().with_path_rule(EarlyDataPathRule::prefix_reject("/admin")),
+    )
+    .unwrap();
+    let mut req_slash: Request = Request::default();
+    req_slash.set_method(Method::Get).set_path("/".to_owned());
+    set_req_header(&mut req_slash, HEADER_EARLY_DATA, "1");
+    assert_eq!(
+        non_root_pref_eng.evaluate(&req_slash),
+        EarlyDataDecision::AllowedSafe
     );
 }

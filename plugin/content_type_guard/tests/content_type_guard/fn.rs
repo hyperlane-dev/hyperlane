@@ -976,4 +976,217 @@ async fn test_plugin_lifecycle_and_server_hooks_end_to_end() {
         custom_eng.evaluate_request(&mut ctx_param),
         Ok(Status::Continue)
     );
+
+    let mut lg_req: Context = make_ctx(Method::Post, "/p", None);
+    lg_req.get_mut_request().get_mut_headers().reserve(32);
+    set_req_header(&mut lg_req, "x-len14-xxxxxx", "0");
+    set_req_header(&mut lg_req, "x-len12-xxxx", "v");
+    assert!(request_has_empty_body(lg_req.get_request()));
+    assert!(request_content_type(lg_req.get_request()).is_none());
+    set_req_header(&mut lg_req, CONTENT_LENGTH, "10");
+    set_req_header(&mut lg_req, CONTENT_TYPE, MIME_APPLICATION_JSON);
+    assert!(!request_has_empty_body(lg_req.get_request()));
+    assert_eq!(
+        request_content_type(lg_req.get_request()),
+        Some(MIME_APPLICATION_JSON)
+    );
+    let mut sm_req: Context = make_ctx(Method::Post, "/p", None);
+    set_req_header(&mut sm_req, "x-len14-xxxxxx", "0");
+    set_req_header(&mut sm_req, "x-len12-xxxx", "v");
+    assert!(request_has_empty_body(sm_req.get_request()));
+    assert!(request_content_type(sm_req.get_request()).is_none());
+
+    let mut lg_hdrs: ResponseHeaders = ResponseHeaders::default();
+    lg_hdrs.reserve(32);
+    assert!(write_response_header(
+        &mut lg_hdrs,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        "nosniff",
+        false
+    ));
+    assert!(!write_response_header(
+        &mut lg_hdrs,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        "nosniff",
+        true
+    ));
+
+    let mut sm_attr_c: Context = Context::default();
+    sm_attr_c.set_attribute("other", 1u8);
+    assert!(find_guard_slot_ref(&sm_attr_c).is_none());
+    let a1: ArcAnySendSync = Arc::new(1u32);
+    let a2: ArcAnySendSync = Arc::new(2u32);
+    set_context_attr_reusing_slot_ref(&mut sm_attr_c, ATTR_MAP_KEY_DECISION, &a1);
+    set_context_attr_reusing_slot_ref(&mut sm_attr_c, ATTR_MAP_KEY_DECISION, &a1);
+    set_context_attr_reusing_slot_ref(&mut sm_attr_c, ATTR_MAP_KEY_DECISION, &a2);
+    set_context_attr_reusing_slot(&mut sm_attr_c, ATTR_MAP_KEY_PENDING_415, Arc::new(1u8));
+    set_context_attr_reusing_slot(&mut sm_attr_c, ATTR_MAP_KEY_PENDING_415, Arc::new(2u8));
+
+    let mut lg_attr_c: Context = Context::default();
+    lg_attr_c.get_mut_attributes().reserve(32);
+    lg_attr_c.set_attribute("other", 1u8);
+    assert!(find_guard_slot_ref(&lg_attr_c).is_none());
+    set_context_attr_reusing_slot_ref(&mut lg_attr_c, ATTR_MAP_KEY_DECISION, &a1);
+    assert!(find_guard_slot_ref(&lg_attr_c).is_none());
+    set_context_attr_reusing_slot_ref(&mut lg_attr_c, ATTR_MAP_KEY_DECISION, &a2);
+    set_context_attr_reusing_slot(&mut lg_attr_c, ATTR_MAP_KEY_PENDING_415, Arc::new(1u8));
+    set_context_attr_reusing_slot(&mut lg_attr_c, ATTR_MAP_KEY_PENDING_415, Arc::new(2u8));
+
+    let long_p: String = format!("/{}", "q".repeat(70));
+    let route_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                ContentTypeGuardPolicy::default()
+                    .with_allowed_types(["text/*"])
+                    .with_emit_nosniff(false)
+                    .with_enforced_methods(METHOD_BIT_POST)
+                    .with_default_response_content_type("text/plain"),
+            )
+            .with_exact_rule("/", ContentTypeGuardPolicy::default())
+            .with_exact_rule(long_p.clone(), ContentTypeGuardPolicy::default())
+            .with_prefix_rule("/p1", ContentTypeGuardPolicy::default())
+            .with_prefix_rule("/p2", ContentTypeGuardPolicy::default()),
+    )
+    .unwrap();
+    let mut r_root: Context = make_ctx(Method::Post, "/", Some("application/json"));
+    assert_eq!(
+        route_eng.evaluate_request(&mut r_root),
+        Ok(Status::Continue)
+    );
+    let mut r_long: Context = make_ctx(Method::Post, &long_p, Some("application/json"));
+    assert_eq!(
+        route_eng.evaluate_request(&mut r_long),
+        Ok(Status::Continue)
+    );
+    let mut r_wild: Context = make_ctx(Method::Post, "/z", Some("text/plain"));
+    assert_eq!(
+        route_eng.evaluate_request(&mut r_wild),
+        Ok(Status::Continue)
+    );
+    let mut r_short: Context = make_ctx(Method::Get, "/a", None);
+    assert_eq!(
+        route_eng.evaluate_request(&mut r_short),
+        Ok(Status::Continue)
+    );
+
+    let mut sm_415_ctx: Context = make_ctx(Method::Post, "/z", None);
+    sm_415_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header("x-len11-xxx", "v")
+        .set_header("x-len12-xxxx", "v")
+        .set_header("x-len22-xxxxxxxxxxxxxx", "v")
+        .set_header(HEADER_ACCEPT_POST, "old")
+        .set_header(HEADER_ACCEPT_PATCH, "old")
+        .set_header(CONTENT_TYPE, "old")
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "old");
+    assert_eq!(route_eng.apply_response(&mut sm_415_ctx), 2);
+    let mut sm_200_ctx: Context = make_ctx(Method::Get, "/z", None);
+    sm_200_ctx
+        .get_mut_response()
+        .set_header(HEADER_ACCEPT_POST, "old")
+        .set_header(HEADER_ACCEPT_PATCH, "old")
+        .set_header(CONTENT_TYPE, "old")
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "old");
+    assert_eq!(route_eng.apply_response(&mut sm_200_ctx), 1);
+
+    let full_415_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                ContentTypeGuardPolicy::default()
+                    .with_allowed_types(["application/json"])
+                    .with_emit_nosniff(true)
+                    .with_enforced_methods(METHOD_BIT_POST | METHOD_BIT_PATCH)
+                    .with_default_response_content_type("application/json"),
+            ),
+    )
+    .unwrap();
+    let mut sm_415_full: Context = make_ctx(Method::Post, "/x", None);
+    sm_415_full
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header("x-len12-xxxx", "v")
+        .set_header(HEADER_ACCEPT_POST, "old")
+        .set_header(HEADER_ACCEPT_PATCH, "old")
+        .set_header(CONTENT_TYPE, "old")
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "old");
+    assert_eq!(full_415_eng.apply_response(&mut sm_415_full), 4);
+    let mut lg_415_nopatch: Context = make_ctx(Method::Post, "/z", None);
+    lg_415_nopatch
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(route_eng.apply_response(&mut lg_415_nopatch), 2);
+    let mut lg_415_full: Context = make_ctx(Method::Post, "/x", None);
+    lg_415_full
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(full_415_eng.apply_response(&mut lg_415_full), 4);
+    let mut lg_200_none: Context = make_ctx(Method::Get, "/z", None);
+    lg_200_none.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(route_eng.apply_response(&mut lg_200_none), 1);
+
+    let no_hint_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default()
+            .with_skip_if_present(true)
+            .with_default_policy(
+                ContentTypeGuardPolicy::from_preset(ContentTypeGuardPreset::NoSniffOnly)
+                    .with_enforced_methods(METHOD_BIT_POST | METHOD_BIT_PATCH),
+            ),
+    )
+    .unwrap();
+    let mut nh_sm: Context = make_ctx(Method::Post, "/x", None);
+    nh_sm
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header(HEADER_ACCEPT_POST, "old")
+        .set_header(HEADER_ACCEPT_PATCH, "old")
+        .set_header(CONTENT_TYPE, "old");
+    assert_eq!(no_hint_eng.apply_response(&mut nh_sm), 1);
+    let mut nh_lg: Context = make_ctx(Method::Post, "/x", None);
+    nh_lg
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(no_hint_eng.apply_response(&mut nh_lg), 0);
+
+    let mut lg_skip_415: Context = make_ctx(Method::Post, "/x", None);
+    lg_skip_415
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header(HEADER_ACCEPT_POST, "a")
+        .set_header(HEADER_ACCEPT_PATCH, "b")
+        .set_header(CONTENT_TYPE, "c")
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "d")
+        .get_mut_headers()
+        .reserve(32);
+    let skip_full_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default()
+            .with_skip_if_present(true)
+            .with_default_policy(
+                ContentTypeGuardPolicy::default()
+                    .with_allowed_types(["application/json"])
+                    .with_emit_nosniff(true)
+                    .with_enforced_methods(METHOD_BIT_POST | METHOD_BIT_PATCH)
+                    .with_default_response_content_type("application/json"),
+            ),
+    )
+    .unwrap();
+    assert_eq!(skip_full_eng.apply_response(&mut lg_skip_415), 0);
+    let mut sm_skip_415: Context = make_ctx(Method::Post, "/x", None);
+    sm_skip_415
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header(HEADER_ACCEPT_POST, "a")
+        .set_header(HEADER_ACCEPT_PATCH, "b")
+        .set_header(CONTENT_TYPE, "c")
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "d");
+    assert_eq!(skip_full_eng.apply_response(&mut sm_skip_415), 0);
 }

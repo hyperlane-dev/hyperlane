@@ -268,8 +268,22 @@ pub(crate) struct ContentTypeGuardEngineInner {
     pub(crate) policies: Box<[CompiledPolicy]>,
     /// `O(1)` exact-path lookup mapping normalized path -> policy index.
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, usize>,
+    /// Optional exact-path policy index for `"/"`.
+    pub(crate) exact_root_idx: Option<usize>,
+    /// 256-bit second-byte prefilter mask for non-root exact rules.
+    pub(crate) exact_mask: [u64; 4],
+    /// 64-bit length mask for non-root exact rules (`len < 64`).
+    pub(crate) exact_len_mask: u64,
+    /// Whether any non-root exact rule has length `>= 64`.
+    pub(crate) exact_has_long: bool,
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
+    /// Optional root `"/"` prefix rule index.
+    pub(crate) prefix_has_root: bool,
+    /// 256-bit second-byte prefilter mask for non-root prefix rules.
+    pub(crate) prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root prefix rules.
+    pub(crate) prefix_min_len: usize,
     /// Fast flag skipping exact-map lookup when no exact rules exist.
     pub(crate) has_exact: bool,
     /// Fast flag skipping prefix scan when no prefix rules exist.

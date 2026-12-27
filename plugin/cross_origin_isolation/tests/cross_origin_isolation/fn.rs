@@ -635,4 +635,226 @@ async fn test_global_plugin_lifecycle_and_hooks() {
         "application/xhtml+xml\t; charset=utf-8"
     ));
     assert!(!is_html_content_type("application/xhtml+xmlx"));
+
+    let mut lg_html: ResponseHeaders = ResponseHeaders::default();
+    lg_html.reserve(32);
+    assert!(!response_is_html(&lg_html));
+    let mut dq_h: VecDeque<String> = VecDeque::new();
+    dq_h.push_back("text/html".to_owned());
+    let _: Option<VecDeque<String>> = lg_html.insert(CONTENT_TYPE.to_owned(), dq_h.clone());
+    assert!(response_is_html(&lg_html));
+    let mut sm_non_ct: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> = sm_non_ct.insert("x-len12-xxxx".to_owned(), dq_h);
+    assert!(!response_is_html(&sm_non_ct));
+
+    let mut skipped: u64 = 0;
+    let mut dq_same: VecDeque<String> = VecDeque::new();
+    dq_same.push_back("same-origin".to_owned());
+    assert!(update_isolation_deque(
+        &mut dq_same,
+        "same-origin",
+        false,
+        &mut skipped
+    ));
+    assert!(update_isolation_deque(
+        &mut dq_same,
+        "cross-origin",
+        false,
+        &mut skipped
+    ));
+
+    let mut lg_iso: ResponseHeaders = ResponseHeaders::default();
+    lg_iso.reserve(32);
+    assert!(write_isolation_header(
+        &mut lg_iso,
+        HEADER_COOP,
+        "same-origin",
+        false,
+        &mut skipped
+    ));
+    assert!(!write_isolation_header(
+        &mut lg_iso,
+        HEADER_COOP,
+        "same-origin",
+        true,
+        &mut skipped
+    ));
+
+    let mut sm_a: Context = Context::default();
+    sm_a.set_attribute("other", 1u8);
+    assert!(find_policy_slot(&sm_a).is_none());
+    let v1: ArcAnySendSync = Arc::new(1u32);
+    let v2: ArcAnySendSync = Arc::new(2u32);
+    set_context_attr_reusing_slot(&mut sm_a, ATTR_MAP_KEY_DECISION, &v1);
+    set_context_attr_reusing_slot(&mut sm_a, ATTR_MAP_KEY_DECISION, &v1);
+    set_context_attr_reusing_slot(&mut sm_a, ATTR_MAP_KEY_DECISION, &v2);
+
+    let mut lg_a: Context = Context::default();
+    lg_a.get_mut_attributes().reserve(32);
+    lg_a.set_attribute("other", 1u8);
+    assert!(find_policy_slot(&lg_a).is_none());
+    set_context_attr_reusing_slot(&mut lg_a, ATTR_MAP_KEY_DECISION, &v1);
+    assert!(find_policy_slot(&lg_a).is_none());
+    set_context_attr_reusing_slot(&mut lg_a, ATTR_MAP_KEY_DECISION, &v2);
+
+    let long_p: String = format!("/{}", "r".repeat(70));
+    let full_pol: CrossOriginIsolationPolicy =
+        CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::StrictSabIsolation)
+            .with_coop_report_only(CoopPolicy::SameOrigin)
+            .with_coep_report_only(CoepPolicy::RequireCorp);
+    let route_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(full_pol.clone())
+            .with_exact_rule("/", full_pol.clone())
+            .with_exact_rule(long_p.clone(), full_pol.clone())
+            .with_exact_rule("/ex1", full_pol.clone())
+            .with_prefix_rule("/p1", full_pol.clone())
+            .with_prefix_rule("/p2", full_pol.clone()),
+    )
+    .unwrap();
+    let mut c_root: Context = make_ctx("/");
+    assert!(route_eng.evaluate_request(&mut c_root));
+    let mut c_long: Context = make_ctx(&long_p);
+    assert!(route_eng.evaluate_request(&mut c_long));
+    let mut c_miss: Context = make_ctx("/ex2");
+    assert!(route_eng.evaluate_request(&mut c_miss));
+    let mut c_short: Context = make_ctx("/a");
+    assert!(route_eng.evaluate_request(&mut c_short));
+
+    let mut sm_full_ctx: Context = make_ctx("/x");
+    sm_full_ctx
+        .get_mut_response()
+        .set_header("x-len20-xxxxxxxxxxxx", "v")
+        .set_header("x-len26-xxxxxxxxxxxxxxxxxx", "v")
+        .set_header("x-len28-xxxxxxxxxxxxxxxxxxxx", "v")
+        .set_header("x-len38-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "v")
+        .set_header("x-len40-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "v")
+        .set_header(HEADER_ORIGIN_AGENT_CLUSTER, "?0")
+        .set_header(HEADER_COOP, "unsafe-none")
+        .set_header(HEADER_CORP, "cross-origin")
+        .set_header(HEADER_COEP, "unsafe-none")
+        .set_header(HEADER_COOP_REPORT_ONLY, "unsafe-none")
+        .set_header(HEADER_COEP_REPORT_ONLY, "unsafe-none");
+    assert_eq!(route_eng.apply_response(&mut sm_full_ctx), 6);
+
+    let mut lg_full_ctx: Context = make_ctx("/x");
+    lg_full_ctx.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(route_eng.apply_response(&mut lg_full_ctx), 6);
+
+    let skip_full_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(true)
+            .with_default_policy(full_pol.clone().with_only_on_html(true)),
+    )
+    .unwrap();
+    let mut sm_non_html: Context = make_ctx("/x");
+    sm_non_html
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "application/json")
+        .set_header(HEADER_ORIGIN_AGENT_CLUSTER, "?1")
+        .set_header(HEADER_COOP, "same-origin")
+        .set_header(HEADER_CORP, "same-origin")
+        .set_header(HEADER_COEP, "require-corp")
+        .set_header(HEADER_COOP_REPORT_ONLY, "same-origin")
+        .set_header(HEADER_COEP_REPORT_ONLY, "require-corp");
+    assert_eq!(skip_full_eng.apply_response(&mut sm_non_html), 0);
+
+    let mut lg_non_html: Context = make_ctx("/x");
+    lg_non_html
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "application/json")
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(skip_full_eng.apply_response(&mut lg_non_html), 1);
+
+    let mut lg_html_skip: Context = make_ctx("/x");
+    lg_html_skip
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "text/html")
+        .set_header(HEADER_ORIGIN_AGENT_CLUSTER, "?1")
+        .set_header(HEADER_COOP, "same-origin")
+        .set_header(HEADER_CORP, "same-origin")
+        .set_header(HEADER_COEP, "require-corp")
+        .set_header(HEADER_COOP_REPORT_ONLY, "same-origin")
+        .set_header(HEADER_COEP_REPORT_ONLY, "require-corp")
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(skip_full_eng.apply_response(&mut lg_html_skip), 0);
+
+    let empty_pol_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::Disabled)
+                    .with_coop_report_only(CoopPolicy::SameOrigin),
+            ),
+    )
+    .unwrap();
+    let mut sm_empty_pol: Context = make_ctx("/x");
+    sm_empty_pol
+        .get_mut_response()
+        .set_header(HEADER_ORIGIN_AGENT_CLUSTER, "?1")
+        .set_header(HEADER_COOP, "same-origin")
+        .set_header(HEADER_CORP, "same-origin")
+        .set_header(HEADER_COEP, "require-corp")
+        .set_header(HEADER_COOP_REPORT_ONLY, "same-origin")
+        .set_header(HEADER_COEP_REPORT_ONLY, "require-corp");
+    assert_eq!(empty_pol_eng.apply_response(&mut sm_empty_pol), 1);
+
+    let oac_small_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::Disabled)
+                    .with_origin_agent_cluster(true),
+            ),
+    )
+    .unwrap();
+    let mut sm_oac_only: Context = make_ctx("/x");
+    sm_oac_only
+        .get_mut_response()
+        .set_header(HEADER_COOP_REPORT_ONLY, "same-origin");
+    assert_eq!(oac_small_eng.apply_response(&mut sm_oac_only), 1);
+
+    let mut lg_no_oac: Context = make_ctx("/x");
+    lg_no_oac.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(empty_pol_eng.apply_response(&mut lg_no_oac), 1);
+
+    let corp_only_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::Disabled)
+                    .with_corp(CorpPolicy::SameOrigin),
+            ),
+    )
+    .unwrap();
+    let mut lg_corp_only: Context = make_ctx("/x");
+    lg_corp_only
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(corp_only_eng.apply_response(&mut lg_corp_only), 1);
+
+    let oac_only_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::Disabled)
+                    .with_origin_agent_cluster(true),
+            ),
+    )
+    .unwrap();
+    let mut lg_oac_only: Context = make_ctx("/x");
+    lg_oac_only.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(oac_only_eng.apply_response(&mut lg_oac_only), 1);
+
+    assert!(
+        CrossOriginIsolationPlugin::init(
+            CrossOriginIsolationConfig::default()
+                .with_exact_rule("bad", CrossOriginIsolationPolicy::default())
+        )
+        .is_err()
+    );
 }
