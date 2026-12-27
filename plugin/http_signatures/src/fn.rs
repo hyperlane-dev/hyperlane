@@ -45,28 +45,16 @@ pub(crate) fn current_unix_secs() -> u64 {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn method_to_mask(method: &Method) -> u16 {
-    if method.is_get() {
-        return HTTP_SIG_METHOD_GET;
+    match method {
+        Method::Get => HTTP_SIG_METHOD_GET,
+        Method::Post => HTTP_SIG_METHOD_POST,
+        Method::Put => HTTP_SIG_METHOD_PUT,
+        Method::Delete => HTTP_SIG_METHOD_DELETE,
+        Method::Patch => HTTP_SIG_METHOD_PATCH,
+        Method::Head => HTTP_SIG_METHOD_HEAD,
+        Method::Options => HTTP_SIG_METHOD_OPTIONS,
+        _ => HTTP_SIG_METHOD_OTHER,
     }
-    if method.is_post() {
-        return HTTP_SIG_METHOD_POST;
-    }
-    if method.is_put() {
-        return HTTP_SIG_METHOD_PUT;
-    }
-    if method.is_delete() {
-        return HTTP_SIG_METHOD_DELETE;
-    }
-    if method.is_patch() {
-        return HTTP_SIG_METHOD_PATCH;
-    }
-    if method.is_head() {
-        return HTTP_SIG_METHOD_HEAD;
-    }
-    if method.is_options() {
-        return HTTP_SIG_METHOD_OPTIONS;
-    }
-    HTTP_SIG_METHOD_OTHER
 }
 
 /// Returns the static uppercase HTTP method slice for standard methods without allocating.
@@ -81,28 +69,16 @@ pub(crate) fn method_to_mask(method: &Method) -> u16 {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn method_as_static_str(method: &Method) -> Option<&'static str> {
-    if method.is_get() {
-        return Some(METHOD_GET_STR);
+    match method {
+        Method::Get => Some(METHOD_GET_STR),
+        Method::Post => Some(METHOD_POST_STR),
+        Method::Put => Some(METHOD_PUT_STR),
+        Method::Delete => Some(METHOD_DELETE_STR),
+        Method::Patch => Some(METHOD_PATCH_STR),
+        Method::Head => Some(METHOD_HEAD_STR),
+        Method::Options => Some(METHOD_OPTIONS_STR),
+        _ => None,
     }
-    if method.is_post() {
-        return Some(METHOD_POST_STR);
-    }
-    if method.is_put() {
-        return Some(METHOD_PUT_STR);
-    }
-    if method.is_delete() {
-        return Some(METHOD_DELETE_STR);
-    }
-    if method.is_patch() {
-        return Some(METHOD_PATCH_STR);
-    }
-    if method.is_head() {
-        return Some(METHOD_HEAD_STR);
-    }
-    if method.is_options() {
-        return Some(METHOD_OPTIONS_STR);
-    }
-    None
 }
 
 /// Compares two byte slices in constant time using 16-byte NEON/SSE2 SIMD with overlapping tail.
@@ -575,6 +551,240 @@ pub(crate) fn nonce_fingerprint(key_id: &str, nonce: &str) -> u64 {
     hasher.finish()
 }
 
+/// Records `byte` into a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Destination bitset.
+/// - `u8` - Byte value to mark.
+#[inline(always)]
+pub(crate) fn prefix_mask_insert(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << u32::from(byte & 63);
+}
+
+/// Reports whether `byte` is set in a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prefilter bitset.
+/// - `u8` - Byte value to query.
+///
+/// # Returns
+///
+/// - `bool` - `true` when set.
+#[inline(always)]
+pub(crate) fn prefix_mask_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[usize::from(byte >> 6)] >> u32::from(byte & 63)) & 1) != 0
+}
+
+/// Extracts `signature-input` and `signature` last header values in a single pass for compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+///
+/// # Returns
+///
+/// - `(Option<&'a str>, Option<&'a str>)` - `(signature_input, signature)` header slices.
+#[inline]
+pub(crate) fn extract_sig_headers_fast<'a>(
+    headers: &'a RequestHeaders,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if headers.is_empty() {
+        return (None, None);
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut sig_input: Option<&'a str> = None;
+        let mut sig: Option<&'a str> = None;
+        for (k, v) in headers.iter() {
+            match k.len() {
+                15 if k.as_str() == HEADER_SIGNATURE_INPUT => {
+                    sig_input = v.back().map(String::as_str);
+                }
+                9 if k.as_str() == HEADER_SIGNATURE => {
+                    sig = v.back().map(String::as_str);
+                }
+                _ => {}
+            }
+        }
+        return (sig_input, sig);
+    }
+    (
+        get_request_header_last(headers, HEADER_SIGNATURE_INPUT),
+        get_request_header_last(headers, HEADER_SIGNATURE),
+    )
+}
+
+/// Upserts a lowercase response header in place reusing `String` capacity and bypassing SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable response headers map.
+/// - `&str` - Lowercase header name.
+/// - `&str` - New header value.
+#[inline]
+pub(crate) fn set_response_header_reusing_slot(
+    headers: &mut ResponseHeaders,
+    name: &str,
+    value: &str,
+) {
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut hit: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == name {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(queue) = existing {
+        if let Some(first) = queue.front_mut() {
+            first.clear();
+            first.push_str(value);
+            queue.truncate(1);
+        } else {
+            queue.push_back(value.to_owned());
+        }
+        return;
+    }
+    let mut queue: VecDeque<String> = VecDeque::with_capacity(1);
+    queue.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), queue);
+}
+
+/// Reads the stashed [`VerifiedHttpSignature`] from `ctx` without formatting the map key.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<VerifiedHttpSignature>` - Cloned verified signature metadata if present.
+#[inline]
+pub(crate) fn read_verified_attr_fast(ctx: &Context) -> Option<VerifiedHttpSignature> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let found: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut hit: Option<&ArcAnySendSync> = None;
+        for (k, v) in attrs.iter() {
+            if k.as_str() == ATTR_MAP_KEY_VERIFIED {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        attrs.get(ATTR_MAP_KEY_VERIFIED)
+    };
+    found.and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<VerifiedHttpSignature>().cloned())
+}
+
+/// Stores `verified` in `ctx`, reusing the keep-alive `Arc<VerifiedHttpSignature>` slot and internal buffers in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Mutable request context.
+/// - `&VerifiedHttpSignature` - Verified signature metadata to store.
+#[inline]
+pub(crate) fn store_verified_attr_reusing_slot(
+    ctx: &mut Context,
+    verified: &VerifiedHttpSignature,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut hit: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == ATTR_MAP_KEY_VERIFIED {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_VERIFIED)
+    };
+    if let Some(slot) = existing {
+        if let Some(prev) = Arc::get_mut(slot)
+            .and_then(|u: &mut (dyn Any + Send + Sync)| u.downcast_mut::<VerifiedHttpSignature>())
+        {
+            let VerifiedHttpSignature {
+                label,
+                key_id,
+                algorithm,
+                created,
+                expires,
+                nonce,
+                covered_components,
+            } = prev;
+            label.clear();
+            label.push_str(verified.get_label());
+            key_id.clear();
+            key_id.push_str(verified.get_key_id());
+            *algorithm = verified.get_algorithm();
+            *created = verified.get_created();
+            *expires = verified.get_expires();
+            match verified.get_nonce().as_deref() {
+                Some(n) => {
+                    if let Some(existing_n) = nonce.as_mut() {
+                        existing_n.clear();
+                        existing_n.push_str(n);
+                    } else {
+                        *nonce = Some(n.to_owned());
+                    }
+                }
+                None => {
+                    *nonce = None;
+                }
+            }
+            let src_comps: &[String] = verified.get_covered_components().as_slice();
+            let shared_len: usize = covered_components.len().min(src_comps.len());
+            let mut idx: usize = 0;
+            while idx < shared_len {
+                covered_components[idx].clear();
+                covered_components[idx].push_str(src_comps[idx].as_str());
+                idx += 1;
+            }
+            covered_components.truncate(src_comps.len());
+            while idx < src_comps.len() {
+                covered_components.push(src_comps[idx].clone());
+                idx += 1;
+            }
+            return;
+        }
+        *slot = Arc::new(verified.clone());
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_MAP_KEY_VERIFIED.to_owned(), Arc::new(verified.clone()));
+}
+
+/// Copies `src` into a pre-sized stack buffer without bounds branching, advancing `pos`.
+///
+/// # Arguments
+///
+/// - `&mut [MaybeUninit<u8>]` - Destination stack buffer with verified remaining capacity.
+/// - `&mut usize` - Current cursor position.
+/// - `&[u8]` - Source bytes to append.
+#[inline(always)]
+pub(crate) fn write_stack_bytes(buf: &mut [MaybeUninit<u8>], pos: &mut usize, src: &[u8]) {
+    let start: usize = *pos;
+    // SAFETY: Caller pre-verified total serialized length fits inside `buf.len()`.
+    unsafe {
+        copy_nonoverlapping(
+            src.as_ptr(),
+            buf.as_mut_ptr().cast::<u8>().add(start),
+            src.len(),
+        );
+    }
+    *pos = start + src.len();
+}
+
 /// Finds the Base64 payload of label `target_label` inside an RFC 9421 `Signature` dictionary header.
 ///
 /// # Arguments
@@ -588,6 +798,18 @@ pub(crate) fn nonce_fingerprint(key_id: &str, nonce: &str) -> u64 {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_signature_b64<'a>(sig_header: &'a str, target_label: &str) -> Option<&'a str> {
+    let hb: &[u8] = sig_header.as_bytes();
+    let lb: &[u8] = target_label.as_bytes();
+    let ll: usize = lb.len();
+    if hb.len() >= ll + 3
+        && &hb[..ll] == lb
+        && hb[ll] == b'='
+        && hb[ll + 1] == b':'
+        && hb[hb.len() - 1] == b':'
+        && !hb[ll + 2..hb.len() - 1].contains(&b',')
+    {
+        return Some(&sig_header[ll + 2..hb.len() - 1]);
+    }
     for raw_member in sig_header.split(',') {
         let member: &str = raw_member.trim();
         let Some((lbl, rest)) = member.split_once('=') else {

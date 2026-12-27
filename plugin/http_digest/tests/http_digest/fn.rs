@@ -790,4 +790,210 @@ fn wave9_http_digest_branch_and_simd_coverage() {
         .insert(HEADER_CONTENT_DIGEST.to_owned(), VecDeque::new());
     empty_dq_ctx.get_mut_response().set_body(body);
     assert!(ow_engine.sign_response(&mut empty_dq_ctx) > 0);
+
+    assert!(!is_valid_base64_bytes(b"!!!!!!!!!!!!!!!!!!!!"));
+    assert!(matches_segment_prefix("/anything", "/"));
+    assert!(!matches_segment_prefix("/other", "/api"));
+
+    let big_body: Vec<u8> = vec![b'z'; 5000];
+    let bad_b64_256: String = format!("sha-256=:{}!:", "A".repeat(43));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_b64_256, &big_body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let bad_b64_512: String = format!("sha-512=:{}!:", "A".repeat(87));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_b64_512, &big_body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let ok_b64_256: String =
+        HttpDigestEngine::compute_header_value(&big_body, DigestAlgorithm::Sha256);
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&ok_b64_256, &big_body),
+        Ok(DigestAlgorithm::Sha256)
+    );
+    let ok_b64_512: String =
+        HttpDigestEngine::compute_header_value(&big_body, DigestAlgorithm::Sha512);
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&ok_b64_512, &big_body),
+        Ok(DigestAlgorithm::Sha512)
+    );
+
+    let mut rep_ctx: Context = Context::default();
+    rep_ctx.set_attribute("unrelated", 1u8);
+    set_report_attr_reusing_slot(&mut rep_ctx, cached_report_skipped());
+    set_report_attr_reusing_slot(&mut rep_ctx, cached_report_skipped());
+    set_report_attr_reusing_slot(
+        &mut rep_ctx,
+        cached_report_verified(DigestAlgorithm::Sha256, DigestFieldKind::ContentDigest),
+    );
+    let mut big_rep_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_rep_ctx.set_attribute(format!("ak_{i}"), i);
+    }
+    set_report_attr_reusing_slot(&mut big_rep_ctx, cached_report_skipped());
+    set_report_attr_reusing_slot(&mut big_rep_ctx, cached_report_skipped());
+
+    let root_ex_eng: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_exclude_path("/")
+            .with_exclude_path("/healthz")
+            .with_exclude_prefix("/api"),
+    )
+    .unwrap();
+    assert!(root_ex_eng.is_path_excluded("/"));
+    assert!(!root_ex_eng.is_path_excluded(""));
+    assert!(!root_ex_eng.is_path_excluded("/headers"));
+    assert!(!root_ex_eng.is_path_excluded("/otherxx"));
+    assert!(!root_ex_eng.is_path_excluded("/app"));
+    let pref_root_eng: HttpDigestEngine =
+        HttpDigestEngine::new(HttpDigestConfig::default().with_exclude_prefix("/")).unwrap();
+    assert!(pref_root_eng.is_path_excluded("/"));
+    let non_root_ex_eng: HttpDigestEngine =
+        HttpDigestEngine::new(HttpDigestConfig::default().with_exclude_path("/healthz")).unwrap();
+    assert!(!non_root_ex_eng.is_path_excluded("/"));
+    assert!(!non_root_ex_eng.is_path_excluded("x"));
+
+    let eng_small_other: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_request_policy(RequestDigestPolicy::VerifyIfPresent)
+            .with_verify_header(DigestFieldKind::ContentDigest),
+    )
+    .unwrap();
+    let mut small_other_ctx: Context =
+        make_ctx(Method::Post, "/api/v1", body, &[("host", "example.com")]);
+    assert!(eng_small_other.verify_request(&mut small_other_ctx));
+
+    let mut diff_want_ctx: Context = make_ctx(
+        Method::Post,
+        "/api/v1",
+        body,
+        &[
+            (HEADER_WANT_CONTENT_DIGEST, "sha-256=10"),
+            (HEADER_WANT_REPR_DIGEST, "sha-512=10"),
+        ],
+    );
+    diff_want_ctx.get_mut_response().set_body(body);
+    let eng_both_neg: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_sign_header(DigestFieldKind::Both)
+            .with_response_signing(ResponseSigningPolicy::NegotiateOnly),
+    )
+    .unwrap();
+    assert_eq!(eng_both_neg.sign_response(&mut diff_want_ctx), 2);
+
+    let mut big_req_hdrs_ctx: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    for i in 0..20usize {
+        big_req_hdrs_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-bh-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    big_req_hdrs_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_CONTENT_DIGEST.to_owned(),
+        VecDeque::from([sha256_hdr.clone()]),
+    );
+    big_req_hdrs_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_WANT_CONTENT_DIGEST.to_owned(),
+        VecDeque::from(["sha-256=8".to_owned()]),
+    );
+    for i in 0..20usize {
+        big_req_hdrs_ctx
+            .get_mut_response()
+            .set_header(format!("x-rh-{i}"), "1");
+    }
+    big_req_hdrs_ctx.get_mut_response().set_body(body);
+    let eng_cd: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_request_policy(RequestDigestPolicy::VerifyIfPresent)
+            .with_verify_header(DigestFieldKind::ContentDigest)
+            .with_response_signing(ResponseSigningPolicy::Sha256)
+            .with_overwrite_existing(false),
+    )
+    .unwrap();
+    assert!(eng_cd.verify_request(&mut big_req_hdrs_ctx));
+    assert!(eng_cd.sign_response(&mut big_req_hdrs_ctx) > 0);
+    assert_eq!(eng_cd.sign_response(&mut big_req_hdrs_ctx), 0);
+    let mut big_ci_resp: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    for i in 0..20usize {
+        big_ci_resp
+            .get_mut_response()
+            .set_header(format!("x-rh-{i}"), "1");
+    }
+    big_ci_resp
+        .get_mut_response()
+        .set_header("Content-Digest", &sha256_hdr);
+    big_ci_resp.get_mut_response().set_body(body);
+    assert_eq!(eng_cd.sign_response(&mut big_ci_resp), 0);
+
+    let eng_rd: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_request_policy(RequestDigestPolicy::VerifyIfPresent)
+            .with_verify_header(DigestFieldKind::ReprDigest)
+            .with_sign_header(DigestFieldKind::Both)
+            .with_response_signing(ResponseSigningPolicy::Sha512),
+    )
+    .unwrap();
+    let mut big_rd_ctx: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    for i in 0..20usize {
+        big_rd_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-bh-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    big_rd_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_REPR_DIGEST.to_owned(),
+        VecDeque::from([sha256_hdr.clone()]),
+    );
+    big_rd_ctx.get_mut_response().set_body(body);
+    assert!(eng_rd.verify_request(&mut big_rd_ctx));
+    assert_eq!(eng_rd.sign_response(&mut big_rd_ctx), 2);
+
+    let eng_both: HttpDigestEngine = HttpDigestEngine::new(
+        HttpDigestConfig::default()
+            .with_request_policy(RequestDigestPolicy::VerifyIfPresent)
+            .with_verify_header(DigestFieldKind::Both)
+            .with_sign_header(DigestFieldKind::Both)
+            .with_response_signing(ResponseSigningPolicy::Sha256),
+    )
+    .unwrap();
+    assert!(eng_both.verify_request(&mut big_req_hdrs_ctx));
+    assert!(eng_both.verify_request(&mut big_rd_ctx));
+    let mut small_both_ctx: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    small_both_ctx.get_mut_response().set_body(body);
+    assert_eq!(eng_both.sign_response(&mut small_both_ctx), 2);
+}
+
+#[test]
+fn test_http_digest_head_frozen_wire_rejections() {
+    let rt: Runtime = build_rt();
+    rt.block_on(async {
+        let (mut stream, mut client_tcp): (Stream, TcpStream) = make_stream_pair().await;
+        let eng_401: HttpDigestEngine = HttpDigestEngine::new(
+            HttpDigestConfig::default().with_failure_action(DigestFailureAction::Reject401),
+        )
+        .unwrap();
+        let eng_400: HttpDigestEngine = HttpDigestEngine::new(
+            HttpDigestConfig::default().with_failure_action(DigestFailureAction::Reject400),
+        )
+        .unwrap();
+        let mut ctx_401: Context = make_ctx(Method::Head, "/api/v1", b"", &[]);
+        assert!(
+            eng_401
+                .send_rejection(&mut stream, &mut ctx_401)
+                .await
+                .is_ok()
+        );
+        let mut ctx_400: Context = make_ctx(Method::Head, "/api/v1", b"", &[]);
+        assert!(
+            eng_400
+                .send_rejection(&mut stream, &mut ctx_400)
+                .await
+                .is_ok()
+        );
+        let mut buf: [u8; 512] = [0u8; 512];
+        let n: usize = client_tcp.read(&mut buf).await.unwrap();
+        let wire: &str = from_utf8(&buf[..n]).unwrap();
+        assert!(wire.contains("401 Unauthorized"));
+    });
 }

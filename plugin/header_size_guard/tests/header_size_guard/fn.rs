@@ -655,7 +655,7 @@ fn test_context_slot_reuse_large_maps_and_response_diagnostics() {
     let _: Option<VecDeque<String>> = resp_empty_deque
         .get_mut_headers()
         .insert(HEADER_X_HEADER_BUDGET_USED.to_owned(), VecDeque::new());
-    upsert_response_header_fast(&mut resp_empty_deque, HEADER_X_HEADER_BUDGET_USED, "77");
+    upsert_diagnostic_headers_fast(&mut resp_empty_deque, "77", ACTION_LABEL_ALLOW);
     assert_eq!(
         resp_empty_deque
             .get_headers()
@@ -669,7 +669,7 @@ fn test_context_slot_reuse_large_maps_and_response_diagnostics() {
     for i in 0..20usize {
         resp_large.set_header(format!("x-extra-{i}"), "1");
     }
-    upsert_response_header_fast(&mut resp_large, HEADER_X_HEADER_BUDGET_USED, "88");
+    upsert_diagnostic_headers_fast(&mut resp_large, "88", ACTION_LABEL_ALLOW);
     assert_eq!(
         resp_large
             .get_headers()
@@ -938,4 +938,48 @@ async fn test_frozen_wire_h2_head_and_global_hooks() {
     assert!(snap.get_rejected_400_total() >= 1);
     assert!(snap.get_bypassed_total() >= 1);
     assert!(snap.get_diagnostic_headers_emitted() >= 2);
+
+    let mut resp_other: Response = Response::default();
+    resp_other.set_header("x-unrelated", "1");
+    upsert_diagnostic_headers_fast(&mut resp_other, "12", ACTION_LABEL_ALLOW);
+    assert_eq!(
+        resp_other
+            .get_headers()
+            .get(HEADER_X_HEADER_BUDGET_USED)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("12")
+    );
+    upsert_diagnostic_headers_fast(&mut resp_other, "34", ACTION_LABEL_MONITOR);
+    assert_eq!(
+        resp_other
+            .get_headers()
+            .get(HEADER_X_HEADER_GUARD_ACTION)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some(ACTION_LABEL_MONITOR)
+    );
+    let mut resp_action_only: Response = Response::default();
+    resp_action_only.set_header(HEADER_X_HEADER_GUARD_ACTION, ACTION_LABEL_ALLOW);
+    upsert_diagnostic_headers_fast(&mut resp_action_only, "56", ACTION_LABEL_REJECT);
+    assert_eq!(
+        resp_action_only
+            .get_headers()
+            .get(HEADER_X_HEADER_BUDGET_USED)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("56")
+    );
+
+    let small_excl_eng: HeaderSizeGuardEngine = HeaderSizeGuardEngine::compile(
+        HeaderSizeGuardConfig::default().with_excluded_path("/healthz"),
+    )
+    .unwrap();
+    assert!(!small_excl_eng.is_path_excluded("/headers"));
+    let mut big_excl_cfg: HeaderSizeGuardConfig = HeaderSizeGuardConfig::default();
+    for i in 0..10usize {
+        big_excl_cfg = big_excl_cfg.with_excluded_path(format!("/path_{i:02}"));
+    }
+    let big_excl_eng: HeaderSizeGuardEngine = HeaderSizeGuardEngine::compile(big_excl_cfg).unwrap();
+    assert!(!big_excl_eng.is_path_excluded("/path_99"));
 }

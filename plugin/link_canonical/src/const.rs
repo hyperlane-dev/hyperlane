@@ -59,8 +59,14 @@ pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPES - 1;
 /// Maximum response header map length eligible for single-pass linear small-map inspection.
 pub(crate) const SMALL_HEADER_MAP_LIMIT: usize = 16;
 
-/// Stack buffer capacity used to assemble typical canonical `Link` headers without intermediate growth.
-pub(crate) const SMALL_LINK_BUF_CAP: usize = 256;
+/// Stack buffer capacity for zero-allocation canonical `Link` header assembly and keep-alive response stamping.
+pub(crate) const STACK_CANONICAL_BUF_CAP: usize = 512;
+
+/// Maximum query pairs sorted on the stack without heap allocation.
+pub(crate) const STACK_QUERY_PAIRS_CAP: usize = 16;
+
+/// Stack buffer capacity for zero-allocation query parameter ASCII lowercasing.
+pub(crate) const STACK_PARAM_LOWER_CAP: usize = 128;
 
 /// Maximum canonical URL length accepted during construction (`4096` bytes).
 pub(crate) const MAX_CANONICAL_URL_LEN: usize = 4096;

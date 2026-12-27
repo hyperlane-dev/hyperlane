@@ -262,8 +262,8 @@ pub(crate) struct CompiledPathRule {
 /// Cache-line-aligned replay-nonce shard storing `(fingerprint -> expires_at_secs)`.
 #[repr(align(128))]
 pub(crate) struct NonceShard {
-    /// Sharded map guarded by a lightweight `RwLock`.
-    pub(crate) map: RwLock<HashMapXxHash3_64<u64, u64>>,
+    /// Sharded map guarded by a lightweight `Mutex`.
+    pub(crate) map: Mutex<HashMapXxHash3_64<u64, u64>>,
 }
 
 /// Cache-line-aligned atomic telemetry stripe preventing cross-core false sharing.
@@ -354,6 +354,20 @@ pub(crate) struct HttpSignatureEngineInner {
     pub(crate) exempt_prefixes: Box<[Box<str>]>,
     /// Longest-prefix-first compiled path override rules.
     pub(crate) path_rules: Box<[CompiledPathRule]>,
+    /// Fast flag skipping all path policy scans when no rules/exemptions/includes exist.
+    pub(crate) has_path_policy: bool,
+    /// 256-bit first-byte-after-slash mask for `path_rules`.
+    pub(crate) path_rule_first_mask: [u64; 4],
+    /// Whether `path_rules` includes a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
+    /// 256-bit first-byte-after-slash mask for `exempt_prefixes`.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether `exempt_prefixes` includes root `"/"`.
+    pub(crate) exempt_has_root: bool,
+    /// 256-bit first-byte-after-slash mask for `include_prefixes`.
+    pub(crate) include_first_mask: [u64; 4],
+    /// Whether `include_prefixes` includes root `"/"`.
+    pub(crate) include_has_root: bool,
     /// Optional compiled response signing policy.
     pub(crate) response_signing: Option<CompiledResponseSigning>,
     /// 64-way cache-line-aligned replay-nonce shards.

@@ -142,8 +142,6 @@ pub struct HeaderSizeGuardMetricsSnapshot {
 #[repr(align(128))]
 #[derive(Default)]
 pub(crate) struct HeaderSizeGuardTelemetryStripe {
-    /// Total requests inspected.
-    pub(crate) total_requests: AtomicU64,
     /// Total requests allowed.
     pub(crate) allowed_total: AtomicU64,
     /// Total requests monitored.
@@ -217,6 +215,8 @@ pub(crate) struct HeaderSizeGuardEngineInner {
     pub(crate) excluded_small: Box<[Box<str>]>,
     /// `XxHash3_64` set of exact excluded paths (`> EXACT_LINEAR_THRESHOLD`).
     pub(crate) excluded_set: Option<HashSetXxHash3_64<String>>,
+    /// 64-bit length prefilter mask over exact excluded path byte lengths.
+    pub(crate) excluded_exact_len_mask: u64,
     /// Segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[Box<str>]>,
     /// 256-bit prefilter mask over byte 1 of excluded paths and prefixes.

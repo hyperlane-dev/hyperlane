@@ -214,8 +214,14 @@ pub(crate) struct LinkCanonicalTelemetryStripe {
 /// Compiled query-parameter matcher supporting exact parameter names and trailing `*` prefixes.
 #[derive(Clone)]
 pub(crate) struct CompiledParamFilter {
-    /// Exact lowercase parameter names (`O(1)` lookup).
-    pub(crate) exact: HashSet<Box<str>>,
+    /// 256-bit lowercase first-byte mask across exact parameter names.
+    pub(crate) exact_first_mask: ByteBitset256,
+    /// 64-bit length mask across exact parameter names (`1..=63`, bit 0 marks `>= 64`).
+    pub(crate) exact_len_mask: u64,
+    /// Exact lowercase parameter names (`O(1)` XxHash3_64 lookup).
+    pub(crate) exact: HashSetXxHash3_64<Box<str>>,
+    /// 256-bit lowercase first-byte mask across wildcard prefix patterns.
+    pub(crate) prefix_first_mask: ByteBitset256,
     /// Lowercase prefix patterns stripped of trailing `'*'`.
     pub(crate) prefixes: Box<[Box<str>]>,
 }
@@ -270,10 +276,12 @@ pub(crate) struct LinkCanonicalEngineInner {
     pub(crate) emit_source_header: bool,
     /// 256-bit first-byte-after-slash prefilter mask for exact excluded paths.
     pub(crate) excluded_exact_mask: ByteBitset256,
+    /// 64-bit length prefilter mask for exact excluded paths.
+    pub(crate) excluded_exact_len_mask: u64,
     /// Whether `"/"` itself is in `excluded_paths`.
     pub(crate) excluded_root_exact: bool,
-    /// Exact excluded paths (`O(1)` lookup).
-    pub(crate) excluded_paths: HashSet<Box<str>>,
+    /// Exact excluded paths (`O(1)` XxHash3_64 lookup).
+    pub(crate) excluded_paths: HashSetXxHash3_64<Box<str>>,
     /// 256-bit first-byte-after-slash prefilter mask for excluded prefixes.
     pub(crate) excluded_prefix_mask: ByteBitset256,
     /// Whether `"/"` itself is in `excluded_prefixes`.
@@ -282,10 +290,12 @@ pub(crate) struct LinkCanonicalEngineInner {
     pub(crate) excluded_prefixes: Box<[Arc<str>]>,
     /// 256-bit first-byte-after-slash prefilter mask for exact policy rules.
     pub(crate) exact_rule_mask: ByteBitset256,
+    /// 64-bit length prefilter mask for exact policy rules.
+    pub(crate) exact_rule_len_mask: u64,
     /// Optional exact rule matching `"/"`.
     pub(crate) root_exact_rule: Option<CompiledCanonicalPolicy>,
-    /// Exact path rule lookup table (`O(1)`).
-    pub(crate) exact_rules: HashMap<Box<str>, CompiledCanonicalPolicy>,
+    /// Exact path rule lookup table (`O(1)` XxHash3_64).
+    pub(crate) exact_rules: HashMapXxHash3_64<Box<str>, CompiledCanonicalPolicy>,
     /// 256-bit first-byte-after-slash prefilter mask for prefix policy rules.
     pub(crate) prefix_rule_mask: ByteBitset256,
     /// Optional catch-all prefix rule matching `"/"`.

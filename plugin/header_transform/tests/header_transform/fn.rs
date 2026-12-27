@@ -1142,4 +1142,208 @@ fn test_simd_tail_and_large_header_map_actions() {
     )
     .unwrap();
     assert!(root_inc_scope.apply_request(&mut ctx_rx).get_transformed());
+
+    assert!(!status_bitset_contains(&[u64::MAX; 8], 99));
+    assert!(!status_bitset_contains(&[u64::MAX; 8], 600));
+    let mut red_zero: String = "secret".to_owned();
+    redact_header_value_in_place(&mut red_zero, 0, '*', &None);
+    assert_eq!(red_zero, DEFAULT_REDACT_REPLACEMENT);
+    let mut red_utf8: String = "héllo1234".to_owned();
+    redact_header_value_in_place(&mut red_utf8, 4, '*', &None);
+    assert_eq!(red_utf8, "*****1234");
+
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        big_hdrs.insert(format!("x-pad-{i:02}"), VecDeque::from(["v".to_owned()]));
+    }
+    big_hdrs.insert("X-Wire-Only".to_owned(), VecDeque::from(["w".to_owned()]));
+    big_hdrs.insert("X-Mixed-Case".to_owned(), VecDeque::from(["m".to_owned()]));
+    assert!(has_matching_header_key(
+        &big_hdrs, "x-pad-00", "X-Pad-00", true
+    ));
+    assert!(!has_matching_header_key(
+        &big_hdrs, "x-nope", "X-Nope", true
+    ));
+    assert!(has_matching_header_key(
+        &big_hdrs,
+        "x-wire-only",
+        "X-Wire-Only",
+        false
+    ));
+    assert!(has_matching_header_key(
+        &big_hdrs,
+        "x-mixed-case",
+        "X-Other-Case",
+        false
+    ));
+    assert!(!has_matching_header_key(
+        &big_hdrs, "x-absent", "X-Absent", false
+    ));
+    assert!(find_matching_header_mut(&mut big_hdrs, "x-pad-00", "X-Pad-00", true).is_some());
+    assert!(find_matching_header_mut(&mut big_hdrs, "x-pad-00", "X-Pad-00", false).is_some());
+    assert!(find_matching_header_mut(&mut big_hdrs, "x-wire-only", "X-Wire-Only", false).is_some());
+    assert!(
+        find_matching_header_mut(&mut big_hdrs, "x-mixed-case", "X-Other-Case", false).is_some()
+    );
+    assert!(find_matching_header_mut(&mut big_hdrs, "x-absent", "X-Absent", false).is_none());
+
+    let mut resp_multi: RequestHeaders = RequestHeaders::default();
+    resp_multi.insert(
+        "X-Multi".to_owned(),
+        VecDeque::from(["a".to_owned(), "b".to_owned()]),
+    );
+    resp_multi.insert("X-Empty".to_owned(), VecDeque::new());
+    let set_multi: CompiledAction = CompiledAction::Set {
+        lower_name: "x-multi".to_owned(),
+        wire_name: "X-Multi".to_owned(),
+        value: "c".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut resp_multi, &set_multi, false, true),
+        (1, 0, 0)
+    );
+    let set_empty: CompiledAction = CompiledAction::Set {
+        lower_name: "x-empty".to_owned(),
+        wire_name: "X-Empty".to_owned(),
+        value: "d".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut resp_multi, &set_empty, false, true),
+        (1, 0, 0)
+    );
+    let mut req_empty_dq: RequestHeaders = RequestHeaders::default();
+    req_empty_dq.insert("x-e".to_owned(), VecDeque::new());
+    let set_req_e: CompiledAction = CompiledAction::Set {
+        lower_name: "x-e".to_owned(),
+        wire_name: "X-E".to_owned(),
+        value: "1".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut req_empty_dq, &set_req_e, true, true),
+        (1, 0, 0)
+    );
+
+    let mut empty_map: RequestHeaders = RequestHeaders::default();
+    let rm_act: CompiledAction = CompiledAction::Remove {
+        lower_name: "x-rm".to_owned(),
+    };
+    let rmp_act: CompiledAction = CompiledAction::RemovePrefix {
+        lower_prefix: "x-".to_owned(),
+    };
+    let ren_act: CompiledAction = CompiledAction::Rename {
+        from_lower: "x-from".to_owned(),
+        to_lower: "x-to".to_owned(),
+        to_wire: "X-To".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut empty_map, &rm_act, true, true),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        apply_compiled_action(&mut empty_map, &rmp_act, true, true),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        apply_compiled_action(&mut empty_map, &ren_act, true, true),
+        (0, 0, 0)
+    );
+    let mut mon_map: RequestHeaders = RequestHeaders::default();
+    mon_map.insert("x-rm".to_owned(), VecDeque::from(["1".to_owned()]));
+    mon_map.insert("x-from".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        apply_compiled_action(&mut mon_map, &rm_act, true, false),
+        (0, 1, 0)
+    );
+    assert_eq!(
+        apply_compiled_action(&mut mon_map, &ren_act, true, false),
+        (1, 1, 0)
+    );
+    let mut mon_miss: RequestHeaders = RequestHeaders::default();
+    mon_miss.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        apply_compiled_action(&mut mon_miss, &rm_act, true, false),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        apply_compiled_action(&mut mon_miss, &ren_act, true, false),
+        (0, 0, 0)
+    );
+
+    let method_scoped_eng: HeaderTransformEngine = HeaderTransformEngine::compile(
+        HeaderTransformConfig::default()
+            .with_rule(
+                HeaderTransformRule::request(HeaderAction::Set {
+                    name: "x-post".to_owned(),
+                    value: "1".to_owned(),
+                })
+                .with_scope(HeaderRuleScope::default().with_methods_mask(METHOD_MASK_POST)),
+            )
+            .with_rule(
+                HeaderTransformRule::response(HeaderAction::Set {
+                    name: "x-ok".to_owned(),
+                    value: "1".to_owned(),
+                })
+                .with_scope(
+                    HeaderRuleScope::default()
+                        .with_methods_mask(METHOD_MASK_POST)
+                        .with_status_class_mask(0)
+                        .with_exact_status(201),
+                ),
+            )
+            .with_rule(
+                HeaderTransformRule::response(HeaderAction::Set {
+                    name: "x-get".to_owned(),
+                    value: "1".to_owned(),
+                })
+                .with_scope(
+                    HeaderRuleScope::default()
+                        .with_methods_mask(METHOD_MASK_GET)
+                        .with_status_class_mask(0)
+                        .with_exact_status(200),
+                ),
+            ),
+    )
+    .unwrap();
+    let mut ctx_m: Context = Context::default();
+    ctx_m.get_mut_request().set_method(Method::Get);
+    ctx_m.get_mut_request().set_path("/test".to_owned());
+    ctx_m.get_mut_response().set_status_code(201);
+    assert!(method_scoped_eng.apply_request(&mut ctx_m).get_skipped());
+    assert!(method_scoped_eng.apply_response(&mut ctx_m).get_skipped());
+    ctx_m.get_mut_response().set_status_code(200);
+    assert!(
+        method_scoped_eng
+            .apply_response(&mut ctx_m)
+            .get_transformed()
+    );
+    ctx_m.get_mut_request().set_method(Method::Delete);
+    assert!(method_scoped_eng.apply_response(&mut ctx_m).get_skipped());
+
+    let set_big: CompiledAction = CompiledAction::Set {
+        lower_name: "x-pad-00".to_owned(),
+        wire_name: "X-Pad-00".to_owned(),
+        value: "updated".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut big_hdrs, &set_big, true, true),
+        (1, 0, 0)
+    );
+    let ren_miss_resp: CompiledAction = CompiledAction::Rename {
+        from_lower: "x-no-such".to_owned(),
+        to_lower: "x-dst".to_owned(),
+        to_wire: "X-Dst".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut big_hdrs, &ren_miss_resp, false, true),
+        (0, 0, 0)
+    );
+    let ren_mon_resp: CompiledAction = CompiledAction::Rename {
+        from_lower: "x-wire-only".to_owned(),
+        to_lower: "x-dst".to_owned(),
+        to_wire: "X-Dst".to_owned(),
+    };
+    assert_eq!(
+        apply_compiled_action(&mut big_hdrs, &ren_mon_resp, false, false),
+        (1, 1, 0)
+    );
 }

@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-graphql-depth"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation single-pass streaming GraphQL query depth, complexity, alias, directive, batch, and introspection DoS guard middleware for Hyperlane featuring 16-byte NEON/SSE2 and 64-bit SWAR lexer scanning, zero-AST fragment spread resolution with cycle detection, configurable weighted field complexity multipliers, JSON batch array capping, GraphQL-spec-compliant pre-frozen HTTP/1.1 full and HEAD rejection wire frames, TagOnly and monitor_only modes, 5 enterprise presets, keep-alive Context summary slot reuse, zero-future synchronous hooks (-167 / -72), and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "graphql", "security", "dos", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

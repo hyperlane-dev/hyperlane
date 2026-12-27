@@ -1085,7 +1085,122 @@ fn early_hints_wave14_large_maps_and_gating_flags_coverage() {
     let mut small_hdrs: RequestHeaders = RequestHeaders::default();
     let mut other_q: VecDeque<String> = VecDeque::new();
     other_q.push_back("val".to_owned());
-    small_hdrs.insert("x-unrelated".to_owned(), other_q);
+    small_hdrs.insert("x-unrelated".to_owned(), other_q.clone());
+    small_hdrs.insert("cookie".to_owned(), other_q.clone());
+    small_hdrs.insert("connection".to_owned(), other_q.clone());
+    small_hdrs.insert("sec-fetch-site".to_owned(), other_q.clone());
+    small_hdrs.insert("x-other-header-x".to_owned(), other_q);
     let sg: GatingHeaders<'_> = extract_gating_headers(&small_hdrs);
     assert!(sg.ua.is_none());
+
+    let mut bad_dest_q: VecDeque<String> = VecDeque::new();
+    bad_dest_q.push_back("manifest".to_owned());
+    assert!(!is_document_fetch_dest_values(Some(&bad_dest_q)));
+    let mut bad_xhr_q1: VecDeque<String> = VecDeque::new();
+    bad_xhr_q1.push_back("xxxxxxxxxxxxxx".to_owned());
+    assert!(!is_xhr_values(Some(&bad_xhr_q1)));
+    let mut bad_xhr_q2: VecDeque<String> = VecDeque::new();
+    bad_xhr_q2.push_back("xmlhttprxxxxxx".to_owned());
+    assert!(!is_xhr_values(Some(&bad_xhr_q2)));
+
+    let mut pw_ctx: Context = Context::default();
+    assert!(take_pending_wire_rule(&mut pw_ctx).is_none());
+    stash_pending_wire_rule(&mut pw_ctx, 3);
+    assert_eq!(take_pending_wire_rule(&mut pw_ctx), Some(3));
+    assert!(take_pending_wire_rule(&mut pw_ctx).is_none());
+    stash_pending_wire_rule(&mut pw_ctx, 5);
+    assert_eq!(take_pending_wire_rule(&mut pw_ctx), Some(5));
+    let pw_shared: ArcAnySendSync = Arc::clone(
+        pw_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_PENDING_WIRE)
+            .unwrap(),
+    );
+    assert!(take_pending_wire_rule(&mut pw_ctx).is_none());
+    stash_pending_wire_rule(&mut pw_ctx, 7);
+    assert_eq!(take_pending_wire_rule(&mut pw_ctx), Some(7));
+    drop(pw_shared);
+    let _: Option<ArcAnySendSync> = pw_ctx
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_PENDING_WIRE.to_owned(), Arc::new(99u8));
+    assert!(take_pending_wire_rule(&mut pw_ctx).is_none());
+    stash_pending_wire_rule(&mut pw_ctx, 8);
+    assert_eq!(take_pending_wire_rule(&mut pw_ctx), Some(8));
+    let mut pw_other_ctx: Context = Context::default();
+    pw_other_ctx.set_attribute("other_k", 1u8);
+    assert!(take_pending_wire_rule(&mut pw_other_ctx).is_none());
+    stash_pending_wire_rule(&mut pw_other_ctx, 1);
+    assert_eq!(take_pending_wire_rule(&mut pw_other_ctx), Some(1));
+    let mut pw_large: Context = Context::default();
+    for i in 0..20usize {
+        pw_large.set_attribute(format!("lk_{i}"), i);
+    }
+    assert!(take_pending_wire_rule(&mut pw_large).is_none());
+    stash_pending_wire_rule(&mut pw_large, 2);
+    assert_eq!(take_pending_wire_rule(&mut pw_large), Some(2));
+
+    let link_vals: Vec<String> = vec!["</a.css>; rel=preload; as=style".to_owned()];
+    let mut resp_small_hdrs: ResponseHeaders = ResponseHeaders::default();
+    resp_small_hdrs.insert("x-a".to_owned(), VecDeque::from(["1".to_owned()]));
+    append_response_links_batch(&mut resp_small_hdrs, &link_vals);
+    append_response_links_batch(&mut resp_small_hdrs, &link_vals);
+    assert_eq!(resp_small_hdrs.get(LINK_HEADER).unwrap().len(), 2);
+    let mut resp_large_hdrs: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        resp_large_hdrs.insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    append_response_links_batch(&mut resp_large_hdrs, &link_vals);
+    append_response_links_batch(&mut resp_large_hdrs, &link_vals);
+    assert_eq!(resp_large_hdrs.get(LINK_HEADER).unwrap().len(), 2);
+
+    let dup_root_res: Result<EarlyHintsEngine, EarlyHintsError> = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            )
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/")
+                    .with_link(EarlyHintLink::preload("/b.css", EarlyHintsAs::Style)),
+            ),
+    );
+    assert!(matches!(dup_root_res, Err(EarlyHintsError::DuplicateRoute)));
+
+    let mut big_exact_cfg: EarlyHintsConfig = EarlyHintsConfig::default();
+    for i in 0..10usize {
+        big_exact_cfg = big_exact_cfg.with_exact_rule(
+            EarlyHintsRule::for_path(format!("/r{i:02}"))
+                .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+        );
+    }
+    let big_exact_eng: EarlyHintsEngine = EarlyHintsEngine::compile(big_exact_cfg).unwrap();
+    assert!(big_exact_eng.match_route("/r00").is_some());
+    assert!(big_exact_eng.match_route("/r99").is_none());
+
+    let small_miss_eng: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/abcd")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            )
+            .with_prefix_rule(
+                EarlyHintsRule::for_path("/blog")
+                    .with_link(EarlyHintLink::preload("/b.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    assert!(small_miss_eng.match_route("/abce").is_none());
+    assert!(small_miss_eng.match_route("/").is_none());
+    assert!(small_miss_eng.match_route("/zzz").is_none());
+    assert!(small_miss_eng.match_route("/blog/post").is_some());
+
+    let root_pref_eng: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default().with_prefix_rule(
+            EarlyHintsRule::for_path("/")
+                .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+        ),
+    )
+    .unwrap();
+    assert!(root_pref_eng.match_route("/anything").is_some());
+    assert!(root_pref_eng.match_route("x").is_none());
 }

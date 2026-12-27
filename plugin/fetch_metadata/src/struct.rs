@@ -145,16 +145,17 @@ pub struct FetchMetadataRequestHook;
 #[response_middleware(-39)]
 pub struct FetchMetadataResponseHook;
 
-/// Zero-sized context marker noting that `try_handle_sync` staged a Fetch Metadata rejection.
+/// Reusable context marker noting that `try_handle_sync` staged a Fetch Metadata rejection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct FetchMetadataRejectPending;
+pub(crate) struct FetchMetadataRejectPending {
+    /// Whether a synchronous rejection is pending async flush.
+    pub(crate) pending: bool,
+}
 
 /// Cache-line-aligned atomic telemetry stripe preventing cross-core false sharing.
 #[repr(align(128))]
 #[derive(Default)]
 pub(crate) struct FetchMetadataTelemetryStripe {
-    /// Total requests evaluated.
-    pub(crate) total_requests: AtomicU64,
     /// Allowed same-origin requests.
     pub(crate) allowed_same_origin: AtomicU64,
     /// Allowed same-site requests.
@@ -216,16 +217,24 @@ pub(crate) struct FetchMetadataEngineInner {
     pub(crate) allow_cors_preflight: bool,
     /// Whether response `Vary` injection/merging is enabled.
     pub(crate) inject_vary: bool,
-    /// Linear small-set exact-path exemptions (`<= EXACT_LINEAR_THRESHOLD`) avoiding SipHash.
+    /// Linear small-set exact-path exemptions (`<= EXACT_LINEAR_THRESHOLD`) avoiding hashing.
     pub(crate) exact_small: Box<[(Box<str>, u16)]>,
     /// `O(1)` exact-path exemption map (`normalized_path -> method_bitmask`).
-    pub(crate) exact_exempt: HashMap<Box<str>, u16>,
+    pub(crate) exact_exempt: HashMapXxHash3_64<Box<str>, u16>,
+    /// 64-bit length mask over exact exempt path byte lengths.
+    pub(crate) exact_len_mask: u64,
     /// Segment-bounded prefix exemptions ordered longest-prefix first.
     pub(crate) prefix_exempt: Box<[CompiledPrefixExempt]>,
-    /// Fast flag skipping exemption checks when no path exemptions exist.
-    pub(crate) has_exemptions: bool,
+    /// Union of all HTTP method bitflags eligible for any path exemption (`0` when no exemptions).
+    pub(crate) exempt_methods_union: u16,
+    /// 256-bit prefilter mask over byte 1 of exempt paths and prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Whether root `"/"` is covered by an exact or prefix exemption.
+    pub(crate) exempt_has_root: bool,
     /// Compiled custom cross-site allow rules.
     pub(crate) custom_allow_rules: Box<[CompiledAllowRule]>,
+    /// Union of all HTTP method bitflags eligible for any custom allow rule.
+    pub(crate) custom_allow_methods_union: u16,
     /// HTTP rejection status code (`400..=599`).
     pub(crate) reject_status: usize,
     /// Frozen rejection `Content-Type` header value.
@@ -234,6 +243,8 @@ pub(crate) struct FetchMetadataEngineInner {
     pub(crate) reject_body: Box<[u8]>,
     /// Prebuilt frozen HTTP/1.1 wire response bytes for zero-alloc `403 Forbidden` rejections.
     pub(crate) prebuilt_reject_wire: Box<[u8]>,
+    /// Prebuilt frozen HTTP/1.1 `HEAD` rejection wire response bytes.
+    pub(crate) prebuilt_reject_wire_head: Box<[u8]>,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[FetchMetadataTelemetryStripe; TELEMETRY_STRIPES]>,
 }

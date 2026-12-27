@@ -1416,4 +1416,232 @@ async fn test_global_plugin_hooks_and_wire_emission() {
         HttpSignaturesPlugin::metrics(),
         HttpSignatureMetricsSnapshot::default()
     );
+
+    let mut small_sig_hdrs: RequestHeaders = RequestHeaders::default();
+    small_sig_hdrs.insert(
+        "x-len-fifteen-1".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    small_sig_hdrs.insert("x-len-nin".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(extract_sig_headers_fast(&small_sig_hdrs), (None, None));
+    let mut big_sig_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        big_sig_hdrs.insert(format!("x-bh-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    big_sig_hdrs.insert(
+        HEADER_SIGNATURE.to_owned(),
+        VecDeque::from(["sig1=:AA==:".to_owned()]),
+    );
+    assert_eq!(
+        extract_sig_headers_fast(&big_sig_hdrs).1,
+        Some("sig1=:AA==:")
+    );
+
+    let mut resp_h: ResponseHeaders = ResponseHeaders::default();
+    resp_h.insert(HEADER_SIGNATURE.to_owned(), VecDeque::new());
+    set_response_header_reusing_slot(&mut resp_h, HEADER_SIGNATURE, "sig1=:BB==:");
+    let mut big_resp_h: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        big_resp_h.insert(format!("x-rh-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    set_response_header_reusing_slot(&mut big_resp_h, HEADER_SIGNATURE, "sig1=:CC==:");
+    set_response_header_reusing_slot(&mut big_resp_h, HEADER_SIGNATURE, "sig1=:DD==:");
+
+    let mut v_ctx: Context = Context::default();
+    assert!(read_verified_attr_fast(&v_ctx).is_none());
+    v_ctx.set_attribute("other", 1u8);
+    assert!(read_verified_attr_fast(&v_ctx).is_none());
+    let v1: VerifiedHttpSignature = VerifiedHttpSignature {
+        label: "sig1".to_owned(),
+        key_id: "k1".to_owned(),
+        algorithm: HttpSignatureAlgorithm::HmacSha256,
+        created: Some(1),
+        expires: Some(2),
+        nonce: None,
+        covered_components: vec!["@method".to_owned()],
+    };
+    store_verified_attr_reusing_slot(&mut v_ctx, &v1);
+    let v2: VerifiedHttpSignature = VerifiedHttpSignature {
+        label: "sig1".to_owned(),
+        key_id: "k1".to_owned(),
+        algorithm: HttpSignatureAlgorithm::HmacSha256,
+        created: Some(1),
+        expires: Some(2),
+        nonce: Some("n1".to_owned()),
+        covered_components: vec!["@method".to_owned(), "@path".to_owned()],
+    };
+    store_verified_attr_reusing_slot(&mut v_ctx, &v2);
+    let v3: VerifiedHttpSignature = VerifiedHttpSignature {
+        nonce: Some("n2".to_owned()),
+        ..v2.clone()
+    };
+    store_verified_attr_reusing_slot(&mut v_ctx, &v3);
+    let shared_v: ArcAnySendSync =
+        Arc::clone(v_ctx.get_attributes().get(ATTR_MAP_KEY_VERIFIED).unwrap());
+    store_verified_attr_reusing_slot(&mut v_ctx, &v1);
+    drop(shared_v);
+    let mut big_v_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_v_ctx.set_attribute(format!("vk_{i}"), i);
+    }
+    assert!(read_verified_attr_fast(&big_v_ctx).is_none());
+    store_verified_attr_reusing_slot(&mut big_v_ctx, &v1);
+    assert!(read_verified_attr_fast(&big_v_ctx).is_some());
+    store_verified_attr_reusing_slot(&mut big_v_ctx, &v2);
+
+    assert!(find_signature_b64("s", "sig1").is_none());
+    assert!(find_signature_b64("sig1!:AA==:", "sig1").is_none());
+    assert!(find_signature_b64("sig1=:AA==!", "sig1").is_none());
+    assert_eq!(
+        find_signature_b64("sig1=:AA==:, sig2=:BB==:", "sig1"),
+        Some("AA==")
+    );
+
+    let root_rule_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec"))
+            .with_path_rule(HttpSignaturePathRule::new("/").with_bypass(true)),
+    )
+    .unwrap();
+    let mut rr_ctx: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/anything", &[]);
+    assert_eq!(
+        root_rule_eng.verify_request_at(&mut rr_ctx, 1_700_000_100),
+        Ok(None)
+    );
+
+    let root_ex_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec"))
+            .with_exempt_prefix("/"),
+    )
+    .unwrap();
+    let mut re_ctx: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/anything", &[]);
+    assert_eq!(
+        root_ex_eng.verify_request_at(&mut re_ctx, 1_700_000_100),
+        Ok(None)
+    );
+
+    let root_inc_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec"))
+            .with_include_prefix("/"),
+    )
+    .unwrap();
+    let mut ri_ctx: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/anything", &[]);
+    assert_eq!(
+        root_inc_eng.verify_request_at(&mut ri_ctx, 1_700_000_100),
+        Err(HttpSignatureRejectReason::MissingHeader)
+    );
+
+    let inc_miss_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec"))
+            .with_path_rule(HttpSignaturePathRule::new("/admin").with_bypass(true))
+            .with_exempt_prefix("/health")
+            .with_include_prefix("/api"),
+    )
+    .unwrap();
+    let mut im1: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/app", &[]);
+    assert_eq!(
+        inc_miss_eng.verify_request_at(&mut im1, 1_700_000_100),
+        Ok(None)
+    );
+    let mut im2: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/zzz", &[]);
+    assert_eq!(
+        inc_miss_eng.verify_request_at(&mut im2, 1_700_000_100),
+        Ok(None)
+    );
+    let mut im3: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/", &[]);
+    assert_eq!(
+        inc_miss_eng.verify_request_at(&mut im3, 1_700_000_100),
+        Ok(None)
+    );
+
+    let ex_only_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec"))
+            .with_exempt_prefix("/health"),
+    )
+    .unwrap();
+    let mut eo_ctx: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/other", &[]);
+    assert_eq!(
+        ex_only_eng.verify_request_at(&mut eo_ctx, 1_700_000_100),
+        Err(HttpSignatureRejectReason::MissingHeader)
+    );
+
+    let long_label: String = "l".repeat(120);
+    let long_kid: String = "k".repeat(420);
+    let long_sign_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256(long_kid.clone(), b"long-sec"))
+            .with_response_signing(
+                ResponseSigningConfig::new(long_kid)
+                    .with_label(long_label)
+                    .with_include_nonce(true),
+            ),
+    )
+    .unwrap();
+    let mut long_resp_ctx: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/long", &[]);
+    long_resp_ctx.get_mut_response().set_status_code(200);
+    assert!(long_sign_eng.sign_response_at(&mut long_resp_ctx, 1_700_000_100));
+    assert!(
+        long_resp_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_SIGNATURE)
+    );
+
+    let long_lbl_only_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec"))
+            .with_response_signing(ResponseSigningConfig::new("k1").with_label("s".repeat(100))),
+    )
+    .unwrap();
+    let mut long_lbl_ctx: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/long2", &[]);
+    long_lbl_ctx.get_mut_response().set_status_code(200);
+    assert!(long_lbl_only_eng.sign_response_at(&mut long_lbl_ctx, 1_700_000_100));
+
+    let rot_eng: HttpSignatureEngine = HttpSignatureEngine::compile(
+        HttpSignatureConfig::default()
+            .with_key(HttpSignatureKey::hmac_sha256("k1", b"sec1"))
+            .with_response_signing(ResponseSigningConfig::new("k1")),
+    )
+    .unwrap();
+    let mut rot_ctx: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/rot", &[]);
+    rot_ctx.get_mut_response().set_status_code(200);
+    assert!(rot_eng.sign_response_at(&mut rot_ctx, 1_700_000_100));
+    let p_rot1: HttpSignatureHeaderPair = rot_eng
+        .sign_request_headers(
+            rot_ctx.get_request(),
+            &HttpSignatureSignParams::new("k1").with_created(1_700_000_100),
+        )
+        .unwrap();
+    attach_pair(&mut rot_ctx, &p_rot1);
+    assert!(
+        rot_eng
+            .verify_request_at(&mut rot_ctx, 1_700_000_100)
+            .is_ok()
+    );
+    rot_eng
+        .rotate_keys(vec![
+            HttpSignatureKey::hmac_sha256("k1", b"sec1-new"),
+            HttpSignatureKey::hmac_sha256("k2", b"sec2"),
+        ])
+        .unwrap();
+    assert!(rot_eng.sign_response_at(&mut rot_ctx, 1_700_000_100));
+    let mut rot_ctx2: Context = make_request_ctx(HttpVersion::Http1_1, Method::Get, "/rot", &[]);
+    let p_rot2: HttpSignatureHeaderPair = rot_eng
+        .sign_request_headers(
+            rot_ctx2.get_request(),
+            &HttpSignatureSignParams::new("k2").with_created(1_700_000_100),
+        )
+        .unwrap();
+    attach_pair(&mut rot_ctx2, &p_rot2);
+    assert!(
+        rot_eng
+            .verify_request_at(&mut rot_ctx2, 1_700_000_100)
+            .is_ok()
+    );
 }

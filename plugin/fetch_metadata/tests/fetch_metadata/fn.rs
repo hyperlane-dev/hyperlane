@@ -116,27 +116,10 @@ fn test_simd_helpers_short_and_long_paths() {
         None
     );
 
-    assert!(eq_ignore_ascii_case_simd(
-        b"Sec-Fetch-Site",
-        b"sec-fetch-site"
-    ));
-    assert!(!eq_ignore_ascii_case_simd(
-        b"Sec-Fetch-Site",
-        b"sec-fetch-mode"
-    ));
-    assert!(!eq_ignore_ascii_case_simd(b"short", b"longer"));
-    assert!(eq_ignore_ascii_case_simd(
-        b"Access-Control-Request-Method-Extra",
-        b"access-control-request-method-extra"
-    ));
-    assert!(!eq_ignore_ascii_case_simd(
-        b"Access-Control-Request-Method-Extra",
-        b"access-control-Xequest-method-extra"
-    ));
-    assert!(!eq_ignore_ascii_case_simd(
-        b"Access-Control-Request-Method-Extra",
-        b"access-control-request-method-extrZ"
-    ));
+    assert!(eq_sec_fetch_prefix_ci(b"Sec-Fetch-Site"));
+    assert!(!eq_sec_fetch_prefix_ci(b"Xec-Fetch-Site"));
+    assert!(eq_same_origin_11(b"Same-Origin"));
+    assert!(!eq_same_origin_11(b"Same-OrigiX"));
 
     assert!(is_safe_ascii_bytes(
         b"/api/v1/public/webhooks/endpoint",
@@ -835,7 +818,26 @@ async fn test_hooks_uninitialized_initialized_h1_wire_and_h2_fallback() {
             .await,
         Status::Reject
     );
-    assert!(ctx_nv.get_response().try_get_header_front(VARY).is_none());
+    let mut ctx_nv_h2: Context = Context::default();
+    let mut req_nv_h2: Request = make_request(
+        Method::Post,
+        "/api/transfer",
+        &[("Sec-Fetch-Site", "cross-site")],
+    );
+    let _: &mut Request = req_nv_h2.set_version(HttpVersion::Http2);
+    let _: &mut Context = ctx_nv_h2.set_request(req_nv_h2);
+    assert_eq!(
+        no_vary_engine
+            .process_request_async(&mut stream_nv, &mut ctx_nv_h2)
+            .await,
+        Status::Reject
+    );
+    assert!(
+        ctx_nv_h2
+            .get_response()
+            .try_get_header_front(VARY)
+            .is_none()
+    );
     assert_eq!(
         no_vary_engine.process_response_sync(&mut ctx_nv),
         Status::Continue
@@ -940,7 +942,7 @@ fn test_fetch_metadata_large_exempt_maps_and_slot_reuse_edges() {
         FetchMetadataDecision::AllowNavigation,
         FetchMetadataHeaders::default(),
     );
-    for i in 1..7usize {
+    for i in 1..20usize {
         ctx.set_attribute(format!("pad_{i}"), i);
     }
     assert!(find_attr_ref(ctx.get_attributes(), ATTR_DECISION_MAP_KEY).is_some());
@@ -950,7 +952,7 @@ fn test_fetch_metadata_large_exempt_maps_and_slot_reuse_edges() {
         FetchMetadataHeaders::default(),
     );
     let mut big_miss: Context = Context::default();
-    for i in 0..7usize {
+    for i in 0..20usize {
         big_miss.set_attribute(format!("bm_{i}"), i);
     }
     assert!(find_attr_ref(big_miss.get_attributes(), ATTR_DECISION_MAP_KEY).is_none());
@@ -959,4 +961,194 @@ fn test_fetch_metadata_large_exempt_maps_and_slot_reuse_edges() {
         FetchMetadataDecision::AllowSameOrigin,
         FetchMetadataHeaders::default(),
     );
+
+    let mut dec_only: Context = Context::default();
+    dec_only.get_mut_attributes().insert(
+        ATTR_DECISION_MAP_KEY.to_owned(),
+        Arc::new(FetchMetadataDecision::AllowSameOrigin),
+    );
+    put_fetch_metadata_attrs(
+        &mut dec_only,
+        FetchMetadataDecision::AllowSameSite,
+        FetchMetadataHeaders::default(),
+    );
+
+    let mut hdr_only: Context = Context::default();
+    hdr_only.get_mut_attributes().insert(
+        ATTR_HEADERS_MAP_KEY.to_owned(),
+        Arc::new(FetchMetadataHeaders::default()),
+    );
+    let hdr_shared: ArcAnySendSync =
+        Arc::clone(hdr_only.get_attributes().get(ATTR_HEADERS_MAP_KEY).unwrap());
+    put_fetch_metadata_attrs(
+        &mut hdr_only,
+        FetchMetadataDecision::AllowSameSite,
+        FetchMetadataHeaders::default(),
+    );
+    drop(hdr_shared);
+    let _: Option<ArcAnySendSync> = hdr_only
+        .get_mut_attributes()
+        .insert(ATTR_HEADERS_MAP_KEY.to_owned(), Arc::new(3u8));
+    put_fetch_metadata_attrs(
+        &mut hdr_only,
+        FetchMetadataDecision::AllowSameOrigin,
+        FetchMetadataHeaders::default(),
+    );
+
+    let mut rej_ctx: Context = Context::default();
+    rej_ctx.set_attribute("other", 1u8);
+    assert!(!take_reject_pending(&mut rej_ctx));
+    store_reject_pending(&mut rej_ctx);
+    let rej_shared_take: ArcAnySendSync =
+        Arc::clone(rej_ctx.get_attributes().get(ATTR_REJECT_MAP_KEY).unwrap());
+    assert!(!take_reject_pending(&mut rej_ctx));
+    drop(rej_shared_take);
+    assert!(take_reject_pending(&mut rej_ctx));
+    assert!(!take_reject_pending(&mut rej_ctx));
+    store_reject_pending(&mut rej_ctx);
+    assert!(take_reject_pending(&mut rej_ctx));
+    let rej_shared: ArcAnySendSync =
+        Arc::clone(rej_ctx.get_attributes().get(ATTR_REJECT_MAP_KEY).unwrap());
+    store_reject_pending(&mut rej_ctx);
+    assert!(take_reject_pending(&mut rej_ctx));
+    drop(rej_shared);
+    let _: Option<ArcAnySendSync> = rej_ctx
+        .get_mut_attributes()
+        .insert(ATTR_REJECT_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(!take_reject_pending(&mut rej_ctx));
+    store_reject_pending(&mut rej_ctx);
+    assert!(take_reject_pending(&mut rej_ctx));
+    let mut rej_big: Context = Context::default();
+    for i in 0..20usize {
+        rej_big.set_attribute(format!("rk_{i}"), i);
+    }
+    assert!(!take_reject_pending(&mut rej_big));
+    store_reject_pending(&mut rej_big);
+    assert!(take_reject_pending(&mut rej_big));
+
+    let mut vary_big: Response = Response::default();
+    for i in 0..20usize {
+        vary_big.set_header(format!("x-v-{i}"), "1");
+    }
+    vary_big.set_header(VARY, "Origin, Sec-Fetch-User, X-Custom-Token");
+    assert!(merge_fetch_metadata_vary(&mut vary_big));
+    assert_eq!(
+        scan_vary_fetch_metadata_mask(b"Sec-Fetch-User, X-Custom-Token"),
+        0
+    );
+
+    let mut opt_req: Request = Request::default();
+    opt_req.set_method(Method::Options);
+    opt_req
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::from(["1".to_owned()]));
+    opt_req.get_mut_headers().insert(
+        REQ_HEADER_ORIGIN.to_owned(),
+        VecDeque::from(["https://a.test".to_owned()]),
+    );
+    opt_req.get_mut_headers().insert(
+        REQ_HEADER_ACRM.to_owned(),
+        VecDeque::from(["   ".to_owned()]),
+    );
+    let (_, pre_false): (FetchMetadataHeaders, bool) =
+        extract_fetch_metadata_and_preflight(&opt_req, true);
+    assert!(!pre_false);
+    let mut opt_req2: Request = Request::default();
+    opt_req2.set_method(Method::Options);
+    opt_req2
+        .get_mut_headers()
+        .insert(REQ_HEADER_ORIGIN.to_owned(), VecDeque::new());
+    assert!(!extract_fetch_metadata_and_preflight(&opt_req2, true).1);
+
+    assert!(!prefix_matches_segment("/a", "/abc"));
+    assert!(!prefix_matches_segment("/xyz", "/abc"));
+    assert_eq!(parse_fetch_dest_bytes(b"xyz"), FetchDest::Unknown);
+    let mut non_opt_req: Request = Request::default();
+    non_opt_req.set_method(Method::Get);
+    non_opt_req.get_mut_headers().insert(
+        "host".to_owned(),
+        VecDeque::from(["example.com".to_owned()]),
+    );
+    assert!(
+        extract_fetch_metadata_headers(&non_opt_req)
+            .get_site()
+            .is_none()
+    );
+
+    let slash_eng: FetchMetadataEngine = FetchMetadataEngine::compile(
+        FetchMetadataConfig::from_preset(FetchMetadataPreset::Strict)
+            .with_exempt_path(
+                FetchMetadataPathRule::exact("/public/hook").with_methods(METHOD_BIT_GET),
+            )
+            .with_exempt_path(
+                FetchMetadataPathRule::exact("/other_post").with_methods(METHOD_BIT_POST),
+            ),
+    )
+    .unwrap();
+    let mut req_slash: Request = Request::default();
+    req_slash.set_method(Method::Get);
+    req_slash.set_path("/public/hook/".to_owned());
+    assert_eq!(
+        slash_eng.evaluate(&req_slash).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+    let mut req_wrong_method: Request = Request::default();
+    req_wrong_method.set_method(Method::Post);
+    req_wrong_method.set_path("/public/hook".to_owned());
+    assert_ne!(
+        slash_eng.evaluate(&req_wrong_method).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+    let mut req_slashes: Request = Request::default();
+    req_slashes.set_method(Method::Get);
+    req_slashes.set_path("///".to_owned());
+    assert_ne!(
+        slash_eng.evaluate(&req_slashes).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+    let mut req_same_len_miss: Request = Request::default();
+    req_same_len_miss.set_method(Method::Get);
+    req_same_len_miss.set_path("/public/miss".to_owned());
+    assert_ne!(
+        slash_eng.evaluate(&req_same_len_miss).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+    let mut big_ex_cfg: FetchMetadataConfig =
+        FetchMetadataConfig::from_preset(FetchMetadataPreset::Strict);
+    for i in 0..10usize {
+        big_ex_cfg = big_ex_cfg.with_exempt_path(
+            FetchMetadataPathRule::exact(format!("/ex_{i:02}")).with_methods(METHOD_BIT_GET),
+        );
+    }
+    big_ex_cfg = big_ex_cfg
+        .with_exempt_path(FetchMetadataPathRule::exact("/ex_post").with_methods(METHOD_BIT_POST));
+    let big_ex_eng: FetchMetadataEngine = FetchMetadataEngine::compile(big_ex_cfg).unwrap();
+    let mut req_bx_miss: Request = Request::default();
+    req_bx_miss.set_method(Method::Get);
+    req_bx_miss.set_path("/ex_99".to_owned());
+    assert_ne!(
+        big_ex_eng.evaluate(&req_bx_miss).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+    let mut req_bx_bad_m: Request = Request::default();
+    req_bx_bad_m.set_method(Method::Post);
+    req_bx_bad_m.set_path("/ex_00".to_owned());
+    assert_ne!(
+        big_ex_eng.evaluate(&req_bx_bad_m).0,
+        FetchMetadataDecision::AllowExemptPath
+    );
+
+    assert_eq!(parse_fetch_dest_bytes(b"serviceworkex"), FetchDest::Unknown);
+    assert_eq!(parse_fetch_dest_bytes(b"sharedworkex"), FetchDest::Unknown);
+    assert_eq!(parse_fetch_dest_bytes(b"12345678"), FetchDest::Unknown);
+    assert_eq!(parse_fetch_dest_bytes(b"123456"), FetchDest::Unknown);
+    assert_eq!(parse_fetch_dest_bytes(b"12345"), FetchDest::Unknown);
+    assert_eq!(parse_fetch_dest_bytes(b"1234"), FetchDest::Unknown);
+    assert_eq!(parse_fetch_mode_bytes(b"123456789"), FetchMode::Unknown);
+    assert_eq!(parse_fetch_mode_bytes(b"12345678"), FetchMode::Unknown);
+    assert_eq!(parse_fetch_mode_bytes(b"1234567"), FetchMode::Unknown);
+    assert_eq!(parse_fetch_mode_bytes(b"1234"), FetchMode::Unknown);
+    assert_eq!(parse_fetch_site_bytes(b"1234567890"), FetchSite::Unknown);
+    assert_eq!(parse_fetch_site_bytes(b"123456789"), FetchSite::Unknown);
+    assert_eq!(parse_fetch_site_bytes(b"1234"), FetchSite::Unknown);
 }

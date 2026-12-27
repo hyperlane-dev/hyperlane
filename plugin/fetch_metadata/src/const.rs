@@ -79,29 +79,177 @@ pub(crate) const ATTR_HEADERS_MAP_KEY: &str = "External(\"fetch_metadata_headers
 /// Preformatted `Context` attribute map key for [`ATTR_FETCH_METADATA_REJECT_PENDING`].
 pub(crate) const ATTR_REJECT_MAP_KEY: &str = "External(\"fetch_metadata_reject_pending\")";
 
-/// Common 10-byte lowercase prefix shared by all four W3C `Sec-Fetch-*` request headers.
-pub(crate) const SEC_FETCH_PREFIX: &[u8; 10] = b"sec-fetch-";
+/// Common 8-byte lowercase prefix `"sec-fetc"` for O(1) `Sec-Fetch-*` detection.
+pub(crate) const SEC_FETCH_PREFIX_U64: u64 = u64::from_ne_bytes(*b"sec-fetc");
+
+/// Remaining 2-byte lowercase prefix `"h-"` for O(1) `Sec-Fetch-*` detection.
+pub(crate) const SEC_FETCH_PREFIX_TAIL_U16: u16 = u16::from_ne_bytes(*b"h-");
+
+/// ASCII case-folding mask for `"sec-fetc"` (0x00 on hyphen lane 3).
+pub(crate) const MASK_SEC_FETCH_PREFIX_U64: u64 =
+    u64::from_ne_bytes([0x20, 0x20, 0x20, 0x00, 0x20, 0x20, 0x20, 0x20]);
+
+/// ASCII case-folding mask for `"h-"` (0x00 on hyphen lane 1).
+pub(crate) const MASK_SEC_FETCH_TAIL_U16: u16 = u16::from_ne_bytes([0x20, 0x00]);
 
 /// Exact byte length of every W3C `Sec-Fetch-{Site,Mode,Dest,User}` header name (`14`).
 pub(crate) const SEC_FETCH_HEADER_LEN: usize = 14;
 
-/// 4-byte suffix of `sec-fetch-site`.
-pub(crate) const SEC_FETCH_SUFFIX_SITE: &[u8; 4] = b"site";
+/// 4-byte native-endian word `"site"`.
+pub(crate) const SEC_FETCH_SUFFIX_SITE_U32: u32 = u32::from_ne_bytes(*b"site");
 
-/// 4-byte suffix of `sec-fetch-mode`.
-pub(crate) const SEC_FETCH_SUFFIX_MODE: &[u8; 4] = b"mode";
+/// 4-byte native-endian word `"mode"`.
+pub(crate) const SEC_FETCH_SUFFIX_MODE_U32: u32 = u32::from_ne_bytes(*b"mode");
 
-/// 4-byte suffix of `sec-fetch-dest`.
-pub(crate) const SEC_FETCH_SUFFIX_DEST: &[u8; 4] = b"dest";
+/// 4-byte native-endian word `"dest"`.
+pub(crate) const SEC_FETCH_SUFFIX_DEST_U32: u32 = u32::from_ne_bytes(*b"dest");
 
-/// 4-byte suffix of `sec-fetch-user`.
-pub(crate) const SEC_FETCH_SUFFIX_USER: &[u8; 4] = b"user";
+/// 4-byte native-endian word `"user"`.
+pub(crate) const SEC_FETCH_SUFFIX_USER_U32: u32 = u32::from_ne_bytes(*b"user");
 
-/// Maximum exact-path exemption count stored in a flat linear slice before falling back to `HashMap`.
+/// 2-byte ASCII lowercase mask for all-letter words.
+pub(crate) const ASCII_CASE_MASK_U16: u16 = 0x2020;
+
+/// 4-byte ASCII lowercase mask for all-letter words.
+pub(crate) const ASCII_CASE_MASK_U32: u32 = 0x2020_2020;
+
+/// 8-byte ASCII lowercase mask for all-letter words.
+pub(crate) const ASCII_CASE_MASK_U64: u64 = 0x2020_2020_2020_2020;
+
+/// ASCII lowercase mask for `"same-sit"` / `"same-ori"` (0x00 on hyphen lane 4).
+pub(crate) const MASK_SAME_HYPHEN_U64: u64 =
+    u64::from_ne_bytes([0x20, 0x20, 0x20, 0x20, 0x00, 0x20, 0x20, 0x20]);
+
+/// ASCII lowercase mask for `"cross-si"` (0x00 on hyphen lane 5).
+pub(crate) const MASK_CROSS_HYPHEN_U64: u64 =
+    u64::from_ne_bytes([0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x20, 0x20]);
+
+/// ASCII lowercase mask for `"no-c"` (0x00 on hyphen lane 2).
+pub(crate) const MASK_NO_HYPHEN_U32: u32 = u32::from_ne_bytes([0x20, 0x20, 0x00, 0x20]);
+
+/// Native-endian 4-byte token words for O(1) Fetch Metadata parsing.
+pub(crate) const WORD_NONE_U32: u32 = u32::from_ne_bytes(*b"none");
+/// Native-endian 4-byte token `"cors"`.
+pub(crate) const WORD_CORS_U32: u32 = u32::from_ne_bytes(*b"cors");
+/// Native-endian 4-byte token `"no-c"`.
+pub(crate) const WORD_NO_C_U32: u32 = u32::from_ne_bytes(*b"no-c");
+/// Native-endian 4-byte token `"igin"`.
+pub(crate) const WORD_IGIN_U32: u32 = u32::from_ne_bytes(*b"igin");
+/// Native-endian 4-byte token `"font"`.
+pub(crate) const WORD_FONT_U32: u32 = u32::from_ne_bytes(*b"font");
+/// Native-endian 4-byte token `"empt"`.
+pub(crate) const WORD_EMPT_U32: u32 = u32::from_ne_bytes(*b"empt");
+/// Native-endian 4-byte token `"embe"`.
+pub(crate) const WORD_EMBE_U32: u32 = u32::from_ne_bytes(*b"embe");
+/// Native-endian 4-byte token `"imag"`.
+pub(crate) const WORD_IMAG_U32: u32 = u32::from_ne_bytes(*b"imag");
+/// Native-endian 4-byte token `"styl"`.
+pub(crate) const WORD_STYL_U32: u32 = u32::from_ne_bytes(*b"styl");
+/// Native-endian 4-byte token `"audi"`.
+pub(crate) const WORD_AUDI_U32: u32 = u32::from_ne_bytes(*b"audi");
+/// Native-endian 4-byte token `"vide"`.
+pub(crate) const WORD_VIDE_U32: u32 = u32::from_ne_bytes(*b"vide");
+/// Native-endian 4-byte token `"fram"`.
+pub(crate) const WORD_FRAM_U32: u32 = u32::from_ne_bytes(*b"fram");
+/// Native-endian 4-byte token `"scri"`.
+pub(crate) const WORD_SCRI_U32: u32 = u32::from_ne_bytes(*b"scri");
+/// Native-endian 4-byte token `"ifra"`.
+pub(crate) const WORD_IFRA_U32: u32 = u32::from_ne_bytes(*b"ifra");
+/// Native-endian 4-byte token `"obje"`.
+pub(crate) const WORD_OBJE_U32: u32 = u32::from_ne_bytes(*b"obje");
+/// Native-endian 4-byte token `"work"`.
+pub(crate) const WORD_WORK_U32: u32 = u32::from_ne_bytes(*b"work");
+/// Native-endian 4-byte token `"repo"`.
+pub(crate) const WORD_REPO_U32: u32 = u32::from_ne_bytes(*b"repo");
+/// Native-endian 4-byte token `"rker"`.
+pub(crate) const WORD_RKER_U32: u32 = u32::from_ne_bytes(*b"rker");
+
+/// Native-endian 2-byte token `"te"`.
+pub(crate) const WORD_TE_U16: u16 = u16::from_ne_bytes(*b"te");
+/// Native-endian 2-byte token `"pt"`.
+pub(crate) const WORD_PT_U16: u16 = u16::from_ne_bytes(*b"pt");
+/// Native-endian 2-byte token `"me"`.
+pub(crate) const WORD_ME_U16: u16 = u16::from_ne_bytes(*b"me");
+/// Native-endian 2-byte token `"ct"`.
+pub(crate) const WORD_CT_U16: u16 = u16::from_ne_bytes(*b"ct");
+/// Native-endian 2-byte token `"er"`.
+pub(crate) const WORD_ER_U16: u16 = u16::from_ne_bytes(*b"er");
+/// Native-endian 2-byte token `"rt"`.
+pub(crate) const WORD_RT_U16: u16 = u16::from_ne_bytes(*b"rt");
+
+/// Packed 5-byte native-endian keys `(first4 as u64) | ((last as u64) << 32)` for single-compare `Sec-Fetch-Dest` matching.
+pub(crate) const KEY_DEST_EMPTY: u64 = (WORD_EMPT_U32 as u64) | ((b'y' as u64) << 32);
+/// Packed 5-byte key `"embed"`.
+pub(crate) const KEY_DEST_EMBED: u64 = (WORD_EMBE_U32 as u64) | ((b'd' as u64) << 32);
+/// Packed 5-byte key `"image"`.
+pub(crate) const KEY_DEST_IMAGE: u64 = (WORD_IMAG_U32 as u64) | ((b'e' as u64) << 32);
+/// Packed 5-byte key `"style"`.
+pub(crate) const KEY_DEST_STYLE: u64 = (WORD_STYL_U32 as u64) | ((b'e' as u64) << 32);
+/// Packed 5-byte key `"audio"`.
+pub(crate) const KEY_DEST_AUDIO: u64 = (WORD_AUDI_U32 as u64) | ((b'o' as u64) << 32);
+/// Packed 5-byte key `"video"`.
+pub(crate) const KEY_DEST_VIDEO: u64 = (WORD_VIDE_U32 as u64) | ((b'o' as u64) << 32);
+/// Packed 5-byte key `"frame"`.
+pub(crate) const KEY_DEST_FRAME: u64 = (WORD_FRAM_U32 as u64) | ((b'e' as u64) << 32);
+
+/// Packed 6-byte native-endian keys `(first4 as u64) | ((last2 as u64) << 32)` for single-compare `Sec-Fetch-Dest` matching.
+pub(crate) const KEY_DEST_SCRIPT: u64 = (WORD_SCRI_U32 as u64) | ((WORD_PT_U16 as u64) << 32);
+/// Packed 6-byte key `"iframe"`.
+pub(crate) const KEY_DEST_IFRAME: u64 = (WORD_IFRA_U32 as u64) | ((WORD_ME_U16 as u64) << 32);
+/// Packed 6-byte key `"object"`.
+pub(crate) const KEY_DEST_OBJECT: u64 = (WORD_OBJE_U32 as u64) | ((WORD_CT_U16 as u64) << 32);
+/// Packed 6-byte key `"worker"`.
+pub(crate) const KEY_DEST_WORKER: u64 = (WORD_WORK_U32 as u64) | ((WORD_ER_U16 as u64) << 32);
+/// Packed 6-byte key `"report"`.
+pub(crate) const KEY_DEST_REPORT: u64 = (WORD_REPO_U32 as u64) | ((WORD_RT_U16 as u64) << 32);
+
+/// Native-endian 8-byte token `"same-sit"`.
+pub(crate) const WORD_SAME_SIT_U64: u64 = u64::from_ne_bytes(*b"same-sit");
+/// Native-endian 8-byte token `"cross-si"`.
+pub(crate) const WORD_CROSS_SI_U64: u64 = u64::from_ne_bytes(*b"cross-si");
+/// Native-endian 8-byte token `"same-ori"`.
+pub(crate) const WORD_SAME_ORI_U64: u64 = u64::from_ne_bytes(*b"same-ori");
+/// Native-endian 8-byte token `"navigate"`.
+pub(crate) const WORD_NAVIGATE_U64: u64 = u64::from_ne_bytes(*b"navigate");
+/// Native-endian 8-byte token `"websocke"`.
+pub(crate) const WORD_WEBSOCKE_U64: u64 = u64::from_ne_bytes(*b"websocke");
+/// Native-endian 8-byte token `"document"`.
+pub(crate) const WORD_DOCUMENT_U64: u64 = u64::from_ne_bytes(*b"document");
+/// Native-endian 8-byte token `"manifest"`.
+pub(crate) const WORD_MANIFEST_U64: u64 = u64::from_ne_bytes(*b"manifest");
+/// Native-endian 8-byte token `"sharedwo"`.
+pub(crate) const WORD_SHAREDWO_U64: u64 = u64::from_ne_bytes(*b"sharedwo");
+/// Native-endian 8-byte token `"servicew"`.
+pub(crate) const WORD_SERVICEW_U64: u64 = u64::from_ne_bytes(*b"servicew");
+/// Native-endian 8-byte token `"ceworker"`.
+pub(crate) const WORD_CEWORKER_U64: u64 = u64::from_ne_bytes(*b"ceworker");
+
+/// Bitflag indicating `Sec-Fetch-Dest` is already present in `Vary`.
+pub(crate) const VARY_BIT_DEST: u8 = 0b001;
+
+/// Bitflag indicating `Sec-Fetch-Mode` is already present in `Vary`.
+pub(crate) const VARY_BIT_MODE: u8 = 0b010;
+
+/// Bitflag indicating `Sec-Fetch-Site` is already present in `Vary`.
+pub(crate) const VARY_BIT_SITE: u8 = 0b100;
+
+/// Bitmask indicating all three Fetch Metadata headers are present in `Vary`.
+pub(crate) const VARY_ALL_BITS: u8 = 0b111;
+
+/// Bitflag indicating decision attribute slot was updated in place.
+pub(crate) const ATTR_BIT_DECISION: u8 = 0b01;
+
+/// Bitflag indicating headers attribute slot was updated in place.
+pub(crate) const ATTR_BIT_HEADERS: u8 = 0b10;
+
+/// Bitmask indicating both Fetch Metadata attributes were updated in place.
+pub(crate) const ATTR_BOTH_BITS: u8 = 0b11;
+
+/// Maximum exact-path exemption count stored in a flat linear slice before falling back to `HashMapXxHash3_64`.
 pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan threshold avoiding SipHash probing on compact attribute/header maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Lowercase `origin` request header key inspected for CORS preflight detection.
 pub(crate) const REQ_HEADER_ORIGIN: &str = "origin";
@@ -275,18 +423,6 @@ pub(crate) const BYTE_PRINTABLE_MAX: u8 = 0x7E;
 /// ASCII DEL byte (`0x7F`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_DEL: u8 = 0x7F;
-
-/// ASCII uppercase `'A'` byte.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(crate) const BYTE_UPPER_A: u8 = b'A';
-
-/// ASCII uppercase `'Z'` byte.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(crate) const BYTE_UPPER_Z: u8 = b'Z';
-
-/// ASCII case-folding bit (`0x20`).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(crate) const BYTE_ASCII_CASE_BIT: u8 = 0x20;
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

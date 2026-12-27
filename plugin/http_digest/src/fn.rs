@@ -37,52 +37,109 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
     }
 }
 
-/// Inserts or updates the [`HttpDigestReport`] attribute in `ctx` reusing the keep-alive map key slot.
+/// Records `byte` into a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Destination bitset.
+/// - `u8` - Byte value to mark.
+#[inline(always)]
+pub(crate) fn path_mask_insert(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << u32::from(byte & 63);
+}
+
+/// Reports whether `byte` is set in a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prefilter bitset.
+/// - `u8` - Byte value to test.
+///
+/// # Returns
+///
+/// - `bool` - `true` when set.
+#[inline(always)]
+pub(crate) fn path_mask_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[usize::from(byte >> 6)] >> u32::from(byte & 63)) & 1) != 0
+}
+
+/// Maps a path byte length to its 64-bit length bitmask bit (`1..=63`, bit 0 marks `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn path_len_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
+/// Inserts or updates the [`HttpDigestReport`] attribute in `ctx` reusing the keep-alive map key slot
+/// and skipping `Arc::clone` via `Arc::ptr_eq` when the exact singleton is already stored.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane request context.
-/// - `ArcAnySendSync` - Pre-cached shared report payload.
+/// - `&'static ArcAnySendSync` - Reference to a pre-cached shared report singleton.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_report_attr_reusing_slot(ctx: &mut Context, report: ArcAnySendSync) {
+pub(crate) fn set_report_attr_reusing_slot(ctx: &mut Context, report: &'static ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_REPORT) {
-        *slot = report;
+    let existing: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut hit: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == ATTR_MAP_KEY_REPORT {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
     } else {
-        let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MAP_KEY_REPORT.to_owned(), report);
+        attrs.get_mut(ATTR_MAP_KEY_REPORT)
+    };
+    if let Some(slot) = existing {
+        if Arc::ptr_eq(slot, report) {
+            return;
+        }
+        *slot = Arc::clone(report);
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_MAP_KEY_REPORT.to_owned(), Arc::clone(report));
     }
 }
 
-/// Returns a pre-cached `Arc` handle for the default skipped [`HttpDigestReport`].
+/// Returns a reference to the pre-cached `Arc` handle for the default skipped [`HttpDigestReport`].
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Shared report attribute value.
+/// - `&'static ArcAnySendSync` - Shared report attribute singleton.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn cached_report_skipped() -> ArcAnySendSync {
-    Arc::clone(REPORT_ARC_SKIPPED.get_or_init(|| Arc::new(HttpDigestReport::default())))
+pub(crate) fn cached_report_skipped() -> &'static ArcAnySendSync {
+    REPORT_ARC_SKIPPED.get_or_init(|| Arc::new(HttpDigestReport::default()))
 }
 
-/// Returns a pre-cached `Arc` handle for a missing-digest [`HttpDigestReport`].
+/// Returns a reference to the pre-cached `Arc` handle for a missing-digest [`HttpDigestReport`].
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Shared report attribute value.
+/// - `&'static ArcAnySendSync` - Shared report attribute singleton.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn cached_report_missing() -> ArcAnySendSync {
-    Arc::clone(REPORT_ARC_MISSING.get_or_init(|| {
+pub(crate) fn cached_report_missing() -> &'static ArcAnySendSync {
+    REPORT_ARC_MISSING.get_or_init(|| {
         Arc::new(HttpDigestReport {
             status: DigestVerifyStatus::Missing,
             algorithm: None,
             header_kind: None,
         })
-    }))
+    })
 }
 
-/// Returns a pre-cached `Arc` handle for a verified [`HttpDigestReport`].
+/// Returns a reference to the pre-cached `Arc` handle for a verified [`HttpDigestReport`].
 ///
 /// # Arguments
 ///
@@ -91,29 +148,29 @@ pub(crate) fn cached_report_missing() -> ArcAnySendSync {
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Shared report attribute value.
+/// - `&'static ArcAnySendSync` - Shared report attribute singleton.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn cached_report_verified(
     alg: DigestAlgorithm,
     header_kind: DigestFieldKind,
-) -> ArcAnySendSync {
+) -> &'static ArcAnySendSync {
     let slot: &'static OnceLock<ArcAnySendSync> = match (alg, header_kind) {
         (DigestAlgorithm::Sha256, DigestFieldKind::ReprDigest) => &REPORT_ARC_VERIFIED_256_RD,
         (DigestAlgorithm::Sha512, DigestFieldKind::ReprDigest) => &REPORT_ARC_VERIFIED_512_RD,
         (DigestAlgorithm::Sha512, _) => &REPORT_ARC_VERIFIED_512_CD,
         (DigestAlgorithm::Sha256, _) => &REPORT_ARC_VERIFIED_256_CD,
     };
-    Arc::clone(slot.get_or_init(|| {
+    slot.get_or_init(|| {
         Arc::new(HttpDigestReport {
             status: DigestVerifyStatus::Verified,
             algorithm: Some(alg),
             header_kind: Some(header_kind),
         })
-    }))
+    })
 }
 
-/// Returns a pre-cached `Arc` handle for a failed [`HttpDigestReport`].
+/// Returns a reference to the pre-cached `Arc` handle for a failed [`HttpDigestReport`].
 ///
 /// # Arguments
 ///
@@ -121,21 +178,21 @@ pub(crate) fn cached_report_verified(
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Shared report attribute value.
+/// - `&'static ArcAnySendSync` - Shared report attribute singleton.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn cached_report_failed(header_kind: DigestFieldKind) -> ArcAnySendSync {
+pub(crate) fn cached_report_failed(header_kind: DigestFieldKind) -> &'static ArcAnySendSync {
     let slot: &'static OnceLock<ArcAnySendSync> = match header_kind {
         DigestFieldKind::ReprDigest => &REPORT_ARC_FAILED_RD,
         _ => &REPORT_ARC_FAILED_CD,
     };
-    Arc::clone(slot.get_or_init(|| {
+    slot.get_or_init(|| {
         Arc::new(HttpDigestReport {
             status: DigestVerifyStatus::Failed,
             algorithm: None,
             header_kind: Some(header_kind),
         })
-    }))
+    })
 }
 
 /// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or 8-byte SWAR.
@@ -546,20 +603,20 @@ unsafe fn sha256_aarch64_rounds_16(
     }
 }
 
-/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using ARMv8 `sha2` instructions.
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into register-resident NEON state `(abcd, efgh)` using ARMv8 `sha2` instructions.
 ///
 /// # Arguments
 ///
-/// - `&mut [u32; 8]` - Running SHA-256 state words.
+/// - `&mut uint32x4_t` - Running SHA-256 state words `a..=d`.
+/// - `&mut uint32x4_t` - Running SHA-256 state words `e..=h`.
 /// - `&[u8; 64]` - 512-bit input block.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
-#[inline]
-fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
+#[inline(always)]
+fn sha256_compress_regs_aarch64(abcd: &mut uint32x4_t, efgh: &mut uint32x4_t, block: &[u8; 64]) {
+    // SAFETY: ARMv8 `sha2` is gated by `cfg(target_feature = "sha2")` and `block` is 64 bytes.
     unsafe {
-        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
-        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
-        let mut abcd: uint32x4_t = abcd0;
-        let mut efgh: uint32x4_t = efgh0;
+        let abcd0: uint32x4_t = *abcd;
+        let efgh0: uint32x4_t = *efgh;
         let ptr: *const u8 = block.as_ptr();
         let mut msg: [uint32x4_t; 4] = [
             vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
@@ -568,31 +625,31 @@ fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
             vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
         ];
         let k: *const u32 = SHA256_K.as_ptr();
-        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
-        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
-        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        sha256_aarch64_rounds_16(abcd, efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(abcd, efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(abcd, efgh, &mut msg, k.add(32));
         let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
-        let prev12: uint32x4_t = abcd;
-        abcd = vsha256hq_u32(abcd, efgh, t12);
-        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let prev12: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t12);
+        *efgh = vsha256h2q_u32(*efgh, prev12, t12);
         let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
-        let prev13: uint32x4_t = abcd;
-        abcd = vsha256hq_u32(abcd, efgh, t13);
-        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let prev13: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t13);
+        *efgh = vsha256h2q_u32(*efgh, prev13, t13);
         let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
-        let prev14: uint32x4_t = abcd;
-        abcd = vsha256hq_u32(abcd, efgh, t14);
-        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let prev14: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t14);
+        *efgh = vsha256h2q_u32(*efgh, prev14, t14);
         let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
-        let prev15: uint32x4_t = abcd;
-        abcd = vsha256hq_u32(abcd, efgh, t15);
-        efgh = vsha256h2q_u32(efgh, prev15, t15);
-        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
-        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+        let prev15: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t15);
+        *efgh = vsha256h2q_u32(*efgh, prev15, t15);
+        *abcd = vaddq_u32(*abcd, abcd0);
+        *efgh = vaddq_u32(*efgh, efgh0);
     }
 }
 
-/// Computes the 32-byte FIPS 180-4 SHA-256 digest of `body` directly via ARMv8 `sha2` hardware instructions.
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of `body` directly via register-resident ARMv8 `sha2` hardware instructions.
 ///
 /// # Arguments
 ///
@@ -605,11 +662,17 @@ fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 fn sha256_hash_aarch64(body: &[u8]) -> [u8; 32] {
-    let mut state: [u32; 8] = SHA256_INIT;
     let bit_len: u64 = (body.len() as u64).wrapping_mul(8);
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = body.as_chunks::<64>();
+    // SAFETY: `SHA256_INIT` has 8 `u32` words; ARMv8 `sha2` is gated by `target_feature`.
+    let (mut abcd, mut efgh): (uint32x4_t, uint32x4_t) = unsafe {
+        (
+            vld1q_u32(SHA256_INIT.as_ptr()),
+            vld1q_u32(SHA256_INIT.as_ptr().add(4)),
+        )
+    };
     for block in blocks {
-        sha256_compress_aarch64(&mut state, block);
+        sha256_compress_regs_aarch64(&mut abcd, &mut efgh, block);
     }
     let rem: usize = rem_slice.len();
     let mut tail0: [u8; 64] = [0u8; 64];
@@ -617,17 +680,20 @@ fn sha256_hash_aarch64(body: &[u8]) -> [u8; 32] {
     tail0[rem] = 0x80;
     if rem < 56 {
         tail0[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        sha256_compress_aarch64(&mut state, &tail0);
+        sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail0);
     } else {
-        sha256_compress_aarch64(&mut state, &tail0);
+        sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail0);
         let mut tail1: [u8; 64] = [0u8; 64];
         tail1[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        sha256_compress_aarch64(&mut state, &tail1);
+        sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail1);
     }
-    let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
-    let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
-    // SAFETY: All 32 bytes are written via eight 4-byte big-endian state words.
+    let mut state: [u32; 8] = [0u32; 8];
+    // SAFETY: `state` holds 8 `u32` words and `out` receives 32 initialized big-endian bytes.
     unsafe {
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+        let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
         ptr.cast::<[u8; 4]>().write(state[0].to_be_bytes());
         ptr.add(4).cast::<[u8; 4]>().write(state[1].to_be_bytes());
         ptr.add(8).cast::<[u8; 4]>().write(state[2].to_be_bytes());
@@ -656,6 +722,9 @@ pub(crate) fn compute_sha256_b64_into<'a>(
     body: &[u8],
     dst: &'a mut [MaybeUninit<u8>; SHA256_B64_LEN],
 ) -> &'a str {
+    if body.is_empty() {
+        return EMPTY_SHA256_B64;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
     {
         let raw: [u8; 32] = sha256_hash_aarch64(body);
@@ -684,6 +753,9 @@ pub(crate) fn compute_sha512_b64_into<'a>(
     body: &[u8],
     dst: &'a mut [MaybeUninit<u8>; SHA512_B64_LEN],
 ) -> &'a str {
+    if body.is_empty() {
+        return EMPTY_SHA512_B64;
+    }
     let computed: Digest = digest(&SHA512, body);
     base64_encode_64_into(computed.as_ref(), dst)
 }
@@ -997,7 +1069,7 @@ pub(crate) fn verify_digest_header_zero_alloc(
     {
         let expected_b64: &[u8] =
             &trimmed_bytes[MEMBER_SHA256_PREFIX.len()..CANONICAL_SHA256_MEMBER_LEN - 1];
-        if !is_valid_base64_bytes(expected_b64) {
+        if body.len() > LARGE_BODY_PRECHECK_THRESHOLD && !is_valid_base64_bytes(expected_b64) {
             return Err(HttpDigestError::MalformedDigest);
         }
         let mut sha256_buf: [MaybeUninit<u8>; SHA256_B64_LEN] =
@@ -1014,7 +1086,7 @@ pub(crate) fn verify_digest_header_zero_alloc(
     {
         let expected_b64: &[u8] =
             &trimmed_bytes[MEMBER_SHA512_PREFIX.len()..CANONICAL_SHA512_MEMBER_LEN - 1];
-        if !is_valid_base64_bytes(expected_b64) {
+        if body.len() > LARGE_BODY_PRECHECK_THRESHOLD && !is_valid_base64_bytes(expected_b64) {
             return Err(HttpDigestError::MalformedDigest);
         }
         let mut sha512_buf: [MaybeUninit<u8>; SHA512_B64_LEN] =
@@ -1195,13 +1267,25 @@ pub(crate) fn set_response_header_reusing_slot(
     name: &str,
     value: &str,
 ) {
-    if let Some(existing) = headers.get_mut(name) {
-        if let Some(slot) = existing.front_mut() {
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut hit: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == name {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(queue) = existing {
+        if let Some(slot) = queue.front_mut() {
             slot.clear();
             slot.push_str(value);
-            existing.truncate(1);
+            queue.truncate(1);
         } else {
-            existing.push_back(value.to_owned());
+            queue.push_back(value.to_owned());
         }
         return;
     }

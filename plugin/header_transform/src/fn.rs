@@ -386,6 +386,67 @@ pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
     (mask, has_root)
 }
 
+/// Tests whether HTTP status `code` (`100..=599`) is set in a 500-bit `[u64; 8]` status bitset.
+///
+/// # Arguments
+///
+/// - `&[u64; 8]` - Compiled 500-bit status bitset.
+/// - `usize` - HTTP status code.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `code` is in `100..=599` and its bit is set.
+#[inline(always)]
+pub(crate) fn status_bitset_contains(bitset: &[u64; 8], code: usize) -> bool {
+    if !(MIN_HTTP_STATUS..=MAX_HTTP_STATUS).contains(&code) {
+        return false;
+    }
+    let idx: usize = code - MIN_HTTP_STATUS;
+    ((bitset[idx >> 6] >> (idx & 63)) & 1) != 0
+}
+
+/// Redacts `item` in place with zero heap allocations on ASCII values and static replacements.
+///
+/// # Arguments
+///
+/// - `&mut String` - Header value buffer to redact in place.
+/// - `usize` - Trailing characters to preserve when `replacement` is `None`.
+/// - `char` - Validated ASCII masking character.
+/// - `&Option<String>` - Optional static replacement token.
+#[inline]
+pub(crate) fn redact_header_value_in_place(
+    item: &mut String,
+    preserve_last: usize,
+    mask_char: char,
+    replacement: &Option<String>,
+) {
+    if let Some(rep) = replacement {
+        item.clear();
+        item.push_str(rep);
+        return;
+    }
+    if preserve_last == 0 {
+        item.clear();
+        item.push_str(DEFAULT_REDACT_REPLACEMENT);
+        return;
+    }
+    if item.is_ascii() {
+        let len: usize = item.len();
+        if len <= preserve_last {
+            item.clear();
+            item.push_str(DEFAULT_REDACT_REPLACEMENT);
+            return;
+        }
+        let mask_count: usize = len - preserve_last;
+        // SAFETY: `item` is pure ASCII and `mask_char` is validated ASCII, preserving UTF-8 validity.
+        unsafe {
+            item.as_bytes_mut()[..mask_count].fill(mask_char as u8);
+        }
+        return;
+    }
+    *item = redact_header_value(item, preserve_last, mask_char, replacement);
+}
+
 /// Redacts a single header value string according to `preserve_last`, `mask_char`, and `replacement`.
 ///
 /// # Arguments
@@ -462,18 +523,17 @@ pub(crate) fn has_matching_header_key(
     if headers.is_empty() {
         return false;
     }
-    if headers.capacity() <= 7 {
-        let llen: usize = lower_name.len();
+    if headers.capacity() <= 16 {
         if is_request {
             for key in headers.keys() {
-                if key.len() == llen && key.as_str() == lower_name {
+                if key.as_str() == lower_name {
                     return true;
                 }
             }
             return false;
         }
         for key in headers.keys() {
-            if key.len() == llen && key.eq_ignore_ascii_case(lower_name) {
+            if key.eq_ignore_ascii_case(lower_name) {
                 return true;
             }
         }
@@ -516,28 +576,27 @@ pub(crate) fn find_matching_header_mut<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.capacity() <= 7 {
-        let llen: usize = lower_name.len();
+    if headers.capacity() <= 16 {
         if is_request {
             for (key, vals) in headers.iter_mut() {
-                if key.len() == llen && key.as_str() == lower_name {
+                if key.as_str() == lower_name {
                     return Some(vals);
                 }
             }
             return None;
         }
         for (key, vals) in headers.iter_mut() {
-            if key.len() == llen && key.eq_ignore_ascii_case(lower_name) {
+            if key.eq_ignore_ascii_case(lower_name) {
                 return Some(vals);
             }
         }
         return None;
     }
-    if headers.contains_key(lower_name) {
+    if is_request {
         return headers.get_mut(lower_name);
     }
-    if is_request {
-        return None;
+    if headers.contains_key(lower_name) {
+        return headers.get_mut(lower_name);
     }
     if headers.contains_key(wire_name) {
         return headers.get_mut(wire_name);
@@ -556,7 +615,6 @@ pub(crate) fn find_matching_header_mut<'a>(
 ///
 /// - `&RequestHeaders` - Header map to inspect.
 /// - `&str` - Pre-lowercased header name.
-/// - `bool` - `true` when operating on lowercase-normalized request headers.
 ///
 /// # Returns
 ///
@@ -565,13 +623,9 @@ pub(crate) fn find_matching_header_mut<'a>(
 pub(crate) fn find_matching_header_key(
     headers: &RequestHeaders,
     lower_name: &str,
-    is_request: bool,
 ) -> Option<String> {
     if headers.contains_key(lower_name) {
         return Some(lower_name.to_owned());
-    }
-    if is_request {
-        return None;
     }
     headers
         .keys()
@@ -612,17 +666,37 @@ pub(crate) fn apply_compiled_action(
                 wire_name.as_str()
             };
             if !is_request && !headers.is_empty() {
-                headers.retain(|k: &String, _: &mut VecDeque<String>| {
-                    k.as_str() == target_key || !k.eq_ignore_ascii_case(lower_name)
+                let mut updated: bool = false;
+                headers.retain(|k: &String, existing: &mut VecDeque<String>| {
+                    if k.as_str() == target_key {
+                        if existing.len() > 1 {
+                            existing.truncate(1);
+                        }
+                        if let Some(first) = existing.front_mut() {
+                            first.clear();
+                            first.push_str(value);
+                        } else {
+                            existing.push_back(value.clone());
+                        }
+                        updated = true;
+                        true
+                    } else {
+                        !k.eq_ignore_ascii_case(lower_name)
+                    }
                 });
+                if !updated {
+                    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                    deque.push_back(value.clone());
+                    headers.insert(target_key.to_owned(), deque);
+                }
+                return (1, 0, 0);
             }
             let existing_slot: Option<&mut VecDeque<String>> = if headers.is_empty() {
                 None
-            } else if headers.capacity() <= 7 {
-                let tlen: usize = target_key.len();
+            } else if headers.capacity() <= 16 {
                 let mut found: Option<&mut VecDeque<String>> = None;
                 for (k, v) in headers.iter_mut() {
-                    if k.len() == tlen && k.as_str() == target_key {
+                    if k.as_str() == target_key {
                         found = Some(v);
                         break;
                     }
@@ -632,7 +706,9 @@ pub(crate) fn apply_compiled_action(
                 headers.get_mut(target_key)
             };
             if let Some(existing) = existing_slot {
-                existing.truncate(1);
+                if existing.len() > 1 {
+                    existing.truncate(1);
+                }
                 if let Some(first) = existing.front_mut() {
                     first.clear();
                     first.push_str(value);
@@ -691,12 +767,18 @@ pub(crate) fn apply_compiled_action(
             (1, 0, 0)
         }
         CompiledAction::Remove { lower_name } => {
+            if headers.is_empty() {
+                return (0, 0, 0);
+            }
             if is_request {
-                if !has_matching_header_key(headers, lower_name, lower_name, true) {
+                if active {
+                    if headers.remove(lower_name.as_str()).is_some() {
+                        return (0, 1, 0);
+                    }
                     return (0, 0, 0);
                 }
-                if active {
-                    headers.remove(lower_name.as_str());
+                if !has_matching_header_key(headers, lower_name, lower_name, true) {
+                    return (0, 0, 0);
                 }
                 return (0, 1, 0);
             }
@@ -720,7 +802,30 @@ pub(crate) fn apply_compiled_action(
             (0, matched, 0)
         }
         CompiledAction::RemovePrefix { lower_prefix } => {
+            if headers.is_empty() {
+                return (0, 0, 0);
+            }
             let mut removed: u64 = 0;
+            let pref_bytes: &[u8] = lower_prefix.as_bytes();
+            if is_request {
+                if active {
+                    headers.retain(|key: &String, _: &mut VecDeque<String>| {
+                        if key.as_bytes().starts_with(pref_bytes) {
+                            removed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                } else {
+                    for key in headers.keys() {
+                        if key.as_bytes().starts_with(pref_bytes) {
+                            removed += 1;
+                        }
+                    }
+                }
+                return (0, removed, 0);
+            }
             if active {
                 headers.retain(|key: &String, _: &mut VecDeque<String>| {
                     if header_starts_with_ci(key, lower_prefix) {
@@ -744,7 +849,23 @@ pub(crate) fn apply_compiled_action(
             to_lower,
             to_wire,
         } => {
-            let src_key: Option<String> = find_matching_header_key(headers, from_lower, is_request);
+            if headers.is_empty() {
+                return (0, 0, 0);
+            }
+            if is_request {
+                if !active {
+                    if has_matching_header_key(headers, from_lower, from_lower, true) {
+                        return (1, 1, 0);
+                    }
+                    return (0, 0, 0);
+                }
+                let Some(moved_values) = headers.remove(from_lower.as_str()) else {
+                    return (0, 0, 0);
+                };
+                headers.insert(to_lower.clone(), moved_values);
+                return (1, 1, 0);
+            }
+            let src_key: Option<String> = find_matching_header_key(headers, from_lower);
             let Some(found_src) = src_key else {
                 return (0, 0, 0);
             };
@@ -753,16 +874,10 @@ pub(crate) fn apply_compiled_action(
             }
             let moved_values: VecDeque<String> =
                 headers.remove(found_src.as_str()).unwrap_or_default();
-            let target_key: &str = if is_request {
-                to_lower.as_str()
-            } else {
-                to_wire.as_str()
-            };
-            if !is_request {
-                headers.retain(|k: &String, _: &mut VecDeque<String>| {
-                    k.as_str() == target_key || !k.eq_ignore_ascii_case(to_lower)
-                });
-            }
+            let target_key: &str = to_wire.as_str();
+            headers.retain(|k: &String, _: &mut VecDeque<String>| {
+                k.as_str() == target_key || !k.eq_ignore_ascii_case(to_lower)
+            });
             headers.insert(target_key.to_owned(), moved_values);
             (1, 1, 0)
         }
@@ -780,8 +895,12 @@ pub(crate) fn apply_compiled_action(
                     redacted = values.len() as u64;
                     if active {
                         for item in values.iter_mut() {
-                            *item =
-                                redact_header_value(item, *preserve_last, *mask_char, replacement);
+                            redact_header_value_in_place(
+                                item,
+                                *preserve_last,
+                                *mask_char,
+                                replacement,
+                            );
                         }
                     }
                 }
@@ -792,8 +911,12 @@ pub(crate) fn apply_compiled_action(
                     redacted += values.len() as u64;
                     if active {
                         for item in values.iter_mut() {
-                            *item =
-                                redact_header_value(item, *preserve_last, *mask_char, replacement);
+                            redact_header_value_in_place(
+                                item,
+                                *preserve_last,
+                                *mask_char,
+                                replacement,
+                            );
                         }
                     }
                 }

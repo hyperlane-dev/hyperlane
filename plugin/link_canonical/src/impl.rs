@@ -69,6 +69,35 @@ impl QueryParamMode {
 
 /// Inherent helpers for [`CompiledParamFilter`].
 impl CompiledParamFilter {
+    /// Checks an already-lowercased parameter name against exact and prefix sets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Lowercased parameter name.
+    /// - `bool` - Whether the exact filter precheck passed.
+    /// - `bool` - Whether the prefix filter precheck passed.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when matched.
+    #[inline]
+    fn matches_lower(&self, lowered: &str, may_exact: bool, may_prefix: bool) -> bool {
+        let Self {
+            exact, prefixes, ..
+        } = self;
+        if may_exact && exact.contains(lowered) {
+            return true;
+        }
+        if may_prefix {
+            for prefix in prefixes.iter() {
+                if lowered.starts_with(prefix.as_ref()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Reports whether `name` matches any exact name or wildcard prefix in this filter (case-insensitive).
     ///
     /// # Arguments
@@ -80,29 +109,48 @@ impl CompiledParamFilter {
     /// - `bool` - `true` when `name` matches the compiled filter.
     #[inline]
     pub(crate) fn matches(&self, name: &str) -> bool {
-        let Self { exact, prefixes } = self;
-        let has_upper: bool = name.bytes().any(|b: u8| b.is_ascii_uppercase());
-        if !has_upper {
-            if exact.contains(name) {
-                return true;
-            }
-            for prefix in prefixes.iter() {
-                if name.starts_with(prefix.as_ref()) {
-                    return true;
-                }
-            }
+        let Self {
+            exact_first_mask,
+            exact_len_mask,
+            prefix_first_mask,
+            prefixes,
+            ..
+        } = self;
+        let bytes: &[u8] = name.as_bytes();
+        if bytes.is_empty() {
             return false;
         }
-        let lowered: String = name.to_ascii_lowercase();
-        if exact.contains(lowered.as_str()) {
-            return true;
+        let first_lower: u8 = bytes[0].to_ascii_lowercase();
+        let may_exact: bool = (*exact_len_mask & len_mask_bit(bytes.len())) != 0
+            && bitset_contains(exact_first_mask, first_lower);
+        let may_prefix: bool =
+            !prefixes.is_empty() && bitset_contains(prefix_first_mask, first_lower);
+        if !may_exact && !may_prefix {
+            return false;
         }
-        for prefix in prefixes.iter() {
-            if lowered.starts_with(prefix.as_ref()) {
-                return true;
+        let has_upper: bool = bytes.iter().any(|b: &u8| b.is_ascii_uppercase());
+        if !has_upper {
+            return self.matches_lower(name, may_exact, may_prefix);
+        }
+        if bytes.len() <= STACK_PARAM_LOWER_CAP {
+            let mut stack: [MaybeUninit<u8>; STACK_PARAM_LOWER_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_PARAM_LOWER_CAP];
+            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut idx: usize = 0;
+            while idx < bytes.len() {
+                // SAFETY: `idx < bytes.len() <= STACK_PARAM_LOWER_CAP`.
+                unsafe {
+                    dst.add(idx).write(bytes[idx].to_ascii_lowercase());
+                }
+                idx += 1;
             }
+            // SAFETY: Lowercasing ASCII bytes of a valid `&str` preserves valid UTF-8.
+            let lowered: &str =
+                unsafe { from_utf8_unchecked(from_raw_parts(dst.cast_const(), bytes.len())) };
+            return self.matches_lower(lowered, may_exact, may_prefix);
         }
-        false
+        let lowered: String = name.to_ascii_lowercase();
+        self.matches_lower(lowered.as_str(), may_exact, may_prefix)
     }
 }
 
@@ -418,14 +466,17 @@ impl LinkCanonicalEngine {
     pub fn new(config: LinkCanonicalConfig) -> Result<Self, LinkCanonicalError> {
         let default_policy: CompiledCanonicalPolicy = config.get_default_policy().compile()?;
         let mut excluded_exact_mask: ByteBitset256 = [0u64; 4];
+        let mut excluded_exact_len_mask: u64 = 0;
         let mut excluded_root_exact: bool = false;
-        let mut excluded_paths: HashSet<Box<str>> = HashSet::new();
+        let mut excluded_paths: HashSetXxHash3_64<Box<str>> =
+            HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
         for raw_path in config.get_excluded_paths() {
             let norm: Box<str> = normalize_path_pattern(raw_path)?;
             if norm.as_ref() == ROOT_PATH {
                 excluded_root_exact = true;
             } else {
                 bitset_set(&mut excluded_exact_mask, norm.as_bytes()[1]);
+                excluded_exact_len_mask |= len_mask_bit(norm.len());
                 let _: bool = excluded_paths.insert(norm);
             }
         }
@@ -443,8 +494,10 @@ impl LinkCanonicalEngine {
         }
         excluded_prefix_vec.sort_unstable_by_key(|a: &Arc<str>| Reverse(a.len()));
         let mut exact_rule_mask: ByteBitset256 = [0u64; 4];
+        let mut exact_rule_len_mask: u64 = 0;
         let mut root_exact_rule: Option<CompiledCanonicalPolicy> = None;
-        let mut exact_rules: HashMap<Box<str>, CompiledCanonicalPolicy> = HashMap::new();
+        let mut exact_rules: HashMapXxHash3_64<Box<str>, CompiledCanonicalPolicy> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prefix_rule_mask: ByteBitset256 = [0u64; 4];
         let mut root_prefix_rule: Option<CompiledCanonicalPolicy> = None;
         let mut prefix_rule_vec: Vec<CompiledPrefixCanonicalRule> = Vec::new();
@@ -457,6 +510,7 @@ impl LinkCanonicalEngine {
                         root_exact_rule = Some(compiled_policy);
                     } else {
                         bitset_set(&mut exact_rule_mask, norm.as_bytes()[1]);
+                        exact_rule_len_mask |= len_mask_bit(norm.len());
                         let _: Option<CompiledCanonicalPolicy> =
                             exact_rules.insert(norm, compiled_policy);
                     }
@@ -492,12 +546,14 @@ impl LinkCanonicalEngine {
                 default_policy,
                 emit_source_header: config.get_emit_source_header(),
                 excluded_exact_mask,
+                excluded_exact_len_mask,
                 excluded_root_exact,
                 excluded_paths,
                 excluded_prefix_mask,
                 excluded_root_prefix,
                 excluded_prefixes: excluded_prefix_vec.into_boxed_slice(),
                 exact_rule_mask,
+                exact_rule_len_mask,
                 root_exact_rule,
                 exact_rules,
                 prefix_rule_mask,
@@ -555,7 +611,8 @@ impl LinkCanonicalEngine {
             }
             return (&inner.default_policy, inner.default_policy.bypass, false);
         }
-        if bitset_contains(&inner.excluded_exact_mask, first_byte)
+        if (inner.excluded_exact_len_mask & len_mask_bit(norm.len())) != 0
+            && bitset_contains(&inner.excluded_exact_mask, first_byte)
             && inner.excluded_paths.contains(norm)
         {
             return (&inner.default_policy, true, false);
@@ -567,7 +624,8 @@ impl LinkCanonicalEngine {
                 }
             }
         }
-        if bitset_contains(&inner.exact_rule_mask, first_byte)
+        if (inner.exact_rule_len_mask & len_mask_bit(norm.len())) != 0
+            && bitset_contains(&inner.exact_rule_mask, first_byte)
             && let Some(rule) = inner.exact_rules.get(norm)
         {
             return (rule, rule.bypass, true);
@@ -601,58 +659,128 @@ impl LinkCanonicalEngine {
         }
         let stripe: &LinkCanonicalTelemetryStripe = &inner.telemetry[current_stripe_index()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        let req_path: &str = ctx.get_request().get_path().as_str();
         let (policy, bypassed, matched_rule): ResolvedCanonicalPolicy<'_> =
-            self.resolve_path_policy(req_path);
+            self.resolve_path_policy(ctx.get_request().get_path().as_str());
         if matched_rule {
             stripe.path_rule_matches.fetch_add(1, Ordering::Relaxed);
         }
         if bypassed {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
-            let mut summary: LinkCanonicalSummary = LinkCanonicalSummary::default();
-            summary.set_source(LinkCanonicalSource::Bypassed);
-            summary.set_bypassed(true);
-            summary.set_matched_rule(matched_rule);
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+            mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                assign_summary_fields(
+                    s,
+                    None,
+                    None,
+                    LinkCanonicalSource::Bypassed,
+                    [matched_rule, false, true, false],
+                );
+            });
             return Status::Continue;
         }
-        let mut summary: LinkCanonicalSummary = LinkCanonicalSummary::default();
-        summary.set_matched_rule(matched_rule);
-        summary.set_audit_only(policy.audit_only);
         if let Some((ref explicit_url, ref explicit_header)) = policy.explicit_url_and_header {
-            summary.set_canonical_url(Some(explicit_url.to_string()));
-            summary.set_link_header_value(Some(explicit_header.to_string()));
-            summary.set_source(if policy.audit_only {
+            let src: LinkCanonicalSource = if policy.audit_only {
                 LinkCanonicalSource::AuditOnly
             } else {
                 LinkCanonicalSource::ExplicitUrl
+            };
+            mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                assign_summary_fields(
+                    s,
+                    Some(explicit_url.as_ref()),
+                    Some(explicit_header.as_ref()),
+                    src,
+                    [matched_rule, policy.audit_only, false, false],
+                );
             });
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
             return Status::Continue;
         }
-        let (built, was_sanitized, rejected_unsafe): (Option<(String, String)>, bool, bool) =
-            build_canonical_url_and_header(ctx, policy);
+        let mut url_stack: [MaybeUninit<u8>; STACK_CANONICAL_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_CANONICAL_BUF_CAP];
+        let mut hdr_stack: [MaybeUninit<u8>; STACK_CANONICAL_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_CANONICAL_BUF_CAP];
+        let mut url_len: usize = 0;
+        let mut hdr_len: usize = 0;
+        let mut heap_pair: Option<(String, String)> = None;
+        let (built_ok, was_sanitized, rejected_unsafe): (bool, bool, bool) =
+            build_canonical_url_and_header_with(ctx, policy, &mut |u: &str, h: &str| {
+                if h.len() <= STACK_CANONICAL_BUF_CAP {
+                    // SAFETY: `u.len() < h.len() <= STACK_CANONICAL_BUF_CAP`.
+                    unsafe {
+                        copy_nonoverlapping(
+                            u.as_ptr(),
+                            url_stack.as_mut_ptr().cast::<u8>(),
+                            u.len(),
+                        );
+                        copy_nonoverlapping(
+                            h.as_ptr(),
+                            hdr_stack.as_mut_ptr().cast::<u8>(),
+                            h.len(),
+                        );
+                    }
+                    url_len = u.len();
+                    hdr_len = h.len();
+                } else {
+                    heap_pair = Some((u.to_owned(), h.to_owned()));
+                }
+            });
         if was_sanitized {
             stripe
                 .unsafe_inputs_sanitized
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if let Some((url, link_header)) = built {
-            summary.set_canonical_url(Some(url));
-            summary.set_link_header_value(Some(link_header));
-            summary.set_source(if policy.audit_only {
+        if built_ok {
+            let src: LinkCanonicalSource = if policy.audit_only {
                 LinkCanonicalSource::AuditOnly
             } else if matched_rule {
                 LinkCanonicalSource::PathRule
             } else {
                 LinkCanonicalSource::Default
-            });
+            };
+            if let Some((ref u, ref h)) = heap_pair {
+                mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                    assign_summary_fields(
+                        s,
+                        Some(u.as_str()),
+                        Some(h.as_str()),
+                        src,
+                        [matched_rule, policy.audit_only, false, false],
+                    );
+                });
+            } else {
+                // SAFETY: `url_stack[..url_len]` and `hdr_stack[..hdr_len]` were copied from valid `&str`s.
+                let (u_str, h_str): (&str, &str) = unsafe {
+                    (
+                        from_utf8_unchecked(from_raw_parts(
+                            url_stack.as_ptr().cast::<u8>(),
+                            url_len,
+                        )),
+                        from_utf8_unchecked(from_raw_parts(
+                            hdr_stack.as_ptr().cast::<u8>(),
+                            hdr_len,
+                        )),
+                    )
+                };
+                mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                    assign_summary_fields(
+                        s,
+                        Some(u_str),
+                        Some(h_str),
+                        src,
+                        [matched_rule, policy.audit_only, false, false],
+                    );
+                });
+            }
         } else {
-            summary.set_rejected_unsafe_input(rejected_unsafe);
-            summary.set_source(LinkCanonicalSource::Bypassed);
-            summary.set_bypassed(true);
+            mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                assign_summary_fields(
+                    s,
+                    None,
+                    None,
+                    LinkCanonicalSource::Bypassed,
+                    [matched_rule, policy.audit_only, true, rejected_unsafe],
+                );
+            });
         }
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
         Status::Continue
     }
 
@@ -673,67 +801,107 @@ impl LinkCanonicalEngine {
         }
         let stripe: &LinkCanonicalTelemetryStripe = &inner.telemetry[current_stripe_index()];
         stripe.responses_checked.fetch_add(1, Ordering::Relaxed);
-        let req_path: &str = ctx.get_request().get_path().as_str();
         let (policy, policy_bypassed, matched_rule): ResolvedCanonicalPolicy<'_> =
-            self.resolve_path_policy(req_path);
-        let existing_summary: Option<LinkCanonicalSummary> = LinkCanonicalPlugin::get_summary(ctx);
-        let (mut summary, has_summary): (LinkCanonicalSummary, bool) = match existing_summary {
-            Some(s) => (s, true),
-            None => {
-                if policy_bypassed {
-                    stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-                let mut fresh: LinkCanonicalSummary = LinkCanonicalSummary::default();
-                fresh.set_matched_rule(matched_rule);
-                fresh.set_audit_only(policy.audit_only);
-                if let Some((ref explicit_url, ref explicit_header)) =
-                    policy.explicit_url_and_header
-                {
-                    fresh.set_canonical_url(Some(explicit_url.to_string()));
-                    fresh.set_link_header_value(Some(explicit_header.to_string()));
-                    fresh.set_source(if policy.audit_only {
-                        LinkCanonicalSource::AuditOnly
-                    } else {
-                        LinkCanonicalSource::ExplicitUrl
-                    });
+            self.resolve_path_policy(ctx.get_request().get_path().as_str());
+        let mut stack_link: [MaybeUninit<u8>; STACK_CANONICAL_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_CANONICAL_BUF_CAP];
+        let mut stack_link_len: usize = 0;
+        let mut heap_link: Option<String> = None;
+        let mut has_summary: bool = false;
+        let mut bypassed: bool = false;
+        let mut audit_only: bool = policy.audit_only;
+        let source: LinkCanonicalSource;
+        let mut has_link_value: bool = false;
+        if let Some(s) = get_summary_ref(ctx) {
+            has_summary = true;
+            bypassed = s.get_bypassed();
+            audit_only = s.get_audit_only();
+            source = s.get_source();
+            if let Some(link_str) = s.try_get_link_header_value() {
+                has_link_value = true;
+                if link_str.len() <= STACK_CANONICAL_BUF_CAP {
+                    // SAFETY: `link_str.len() <= STACK_CANONICAL_BUF_CAP`.
+                    unsafe {
+                        copy_nonoverlapping(
+                            link_str.as_ptr(),
+                            stack_link.as_mut_ptr().cast::<u8>(),
+                            link_str.len(),
+                        );
+                    }
+                    stack_link_len = link_str.len();
                 } else {
-                    let (built, was_sanitized, rejected_unsafe): (
-                        Option<(String, String)>,
-                        bool,
-                        bool,
-                    ) = build_canonical_url_and_header(ctx, policy);
-                    if was_sanitized {
-                        stripe
-                            .unsafe_inputs_sanitized
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    if let Some((url, link_header)) = built {
-                        fresh.set_canonical_url(Some(url));
-                        fresh.set_link_header_value(Some(link_header));
-                        fresh.set_source(if policy.audit_only {
-                            LinkCanonicalSource::AuditOnly
-                        } else if matched_rule {
-                            LinkCanonicalSource::PathRule
-                        } else {
-                            LinkCanonicalSource::Default
-                        });
-                    } else {
-                        fresh.set_rejected_unsafe_input(rejected_unsafe);
-                        fresh.set_bypassed(true);
-                        fresh.set_source(LinkCanonicalSource::Bypassed);
-                    }
+                    heap_link = Some(link_str.clone());
                 }
-                (fresh, false)
             }
-        };
-        if summary.get_bypassed() || summary.try_get_link_header_value().is_none() {
+        } else {
+            if policy_bypassed {
+                stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if let Some((ref _explicit_url, ref explicit_header)) = policy.explicit_url_and_header {
+                has_link_value = true;
+                source = if policy.audit_only {
+                    LinkCanonicalSource::AuditOnly
+                } else {
+                    LinkCanonicalSource::ExplicitUrl
+                };
+                if explicit_header.len() <= STACK_CANONICAL_BUF_CAP {
+                    // SAFETY: `explicit_header.len() <= STACK_CANONICAL_BUF_CAP`.
+                    unsafe {
+                        copy_nonoverlapping(
+                            explicit_header.as_ptr(),
+                            stack_link.as_mut_ptr().cast::<u8>(),
+                            explicit_header.len(),
+                        );
+                    }
+                    stack_link_len = explicit_header.len();
+                } else {
+                    heap_link = Some(explicit_header.to_string());
+                }
+            } else {
+                let (built_ok, was_sanitized, _rejected_unsafe): (bool, bool, bool) =
+                    build_canonical_url_and_header_with(ctx, policy, &mut |_u: &str, h: &str| {
+                        has_link_value = true;
+                        if h.len() <= STACK_CANONICAL_BUF_CAP {
+                            // SAFETY: `h.len() <= STACK_CANONICAL_BUF_CAP`.
+                            unsafe {
+                                copy_nonoverlapping(
+                                    h.as_ptr(),
+                                    stack_link.as_mut_ptr().cast::<u8>(),
+                                    h.len(),
+                                );
+                            }
+                            stack_link_len = h.len();
+                        } else {
+                            heap_link = Some(h.to_owned());
+                        }
+                    });
+                if was_sanitized {
+                    stripe
+                        .unsafe_inputs_sanitized
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if built_ok {
+                    source = if policy.audit_only {
+                        LinkCanonicalSource::AuditOnly
+                    } else if matched_rule {
+                        LinkCanonicalSource::PathRule
+                    } else {
+                        LinkCanonicalSource::Default
+                    };
+                } else {
+                    bypassed = true;
+                    source = LinkCanonicalSource::Bypassed;
+                }
+            }
+        }
+        if bypassed || !has_link_value {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             if inner.emit_source_header {
                 set_response_header_in_place(
                     ctx.get_mut_response().get_mut_headers(),
                     HEADER_X_CANONICAL_SOURCE,
-                    summary.get_source().as_str(),
+                    source.as_str(),
                 );
                 stripe
                     .source_headers_written
@@ -749,8 +917,9 @@ impl LinkCanonicalEngine {
                 .responses_skipped_status
                 .fetch_add(1, Ordering::Relaxed);
             if has_summary {
-                summary.set_skipped_status(true);
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+                mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                    s.set_skipped_status(true);
+                });
             }
             return false;
         }
@@ -775,12 +944,13 @@ impl LinkCanonicalEngine {
                 .responses_skipped_content_type
                 .fetch_add(1, Ordering::Relaxed);
             if has_summary {
-                summary.set_skipped_content_type(true);
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+                mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                    s.set_skipped_content_type(true);
+                });
             }
             return false;
         }
-        if summary.get_audit_only() {
+        if audit_only {
             stripe.responses_audit_only.fetch_add(1, Ordering::Relaxed);
             if inner.emit_source_header {
                 set_response_header_in_place(
@@ -799,46 +969,50 @@ impl LinkCanonicalEngine {
                 .responses_skipped_existing
                 .fetch_add(1, Ordering::Relaxed);
             if has_summary {
-                summary.set_skipped_existing_canonical(true);
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+                mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                    s.set_skipped_existing_canonical(true);
+                });
             }
             return false;
         }
-        let link_val: String = summary
-            .try_get_link_header_value()
-            .clone()
-            .unwrap_or_default();
+        let link_slice: &str = match heap_link {
+            Some(ref owned) => owned.as_str(),
+            // SAFETY: `stack_link[..stack_link_len]` was copied from a valid `&str`.
+            None => unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    stack_link.as_ptr().cast::<u8>(),
+                    stack_link_len,
+                ))
+            },
+        };
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let mut merged: bool = false;
         if has_link {
             if policy.overwrite_existing {
-                set_response_header_in_place(headers, HEADER_LINK, &link_val);
+                set_response_header_in_place(headers, HEADER_LINK, link_slice);
                 stripe
                     .existing_links_overwritten
                     .fetch_add(1, Ordering::Relaxed);
             } else {
-                merge_link_header_in_place(headers, &link_val);
+                merge_link_header_in_place(headers, link_slice);
                 stripe.existing_links_merged.fetch_add(1, Ordering::Relaxed);
                 merged = true;
             }
         } else {
-            set_response_header_in_place(headers, HEADER_LINK, &link_val);
+            set_response_header_in_place(headers, HEADER_LINK, link_slice);
         }
         if inner.emit_source_header {
-            set_response_header_in_place(
-                headers,
-                HEADER_X_CANONICAL_SOURCE,
-                summary.get_source().as_str(),
-            );
+            set_response_header_in_place(headers, HEADER_X_CANONICAL_SOURCE, source.as_str());
             stripe
                 .source_headers_written
                 .fetch_add(1, Ordering::Relaxed);
         }
         stripe.responses_stamped.fetch_add(1, Ordering::Relaxed);
         if has_summary {
-            summary.set_stamped(true);
-            summary.set_merged_existing_link(merged);
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_SUMMARY, Arc::new(summary));
+            mutate_summary_slot_in_place(ctx, &mut |s: &mut LinkCanonicalSummary| {
+                s.set_stamped(true);
+                s.set_merged_existing_link(merged);
+            });
         }
         true
     }
@@ -944,9 +1118,7 @@ impl LinkCanonicalPlugin {
     /// - `Option<LinkCanonicalSummary>` - Cloned summary if stashed on this request.
     #[must_use]
     pub fn get_summary(ctx: &Context) -> Option<LinkCanonicalSummary> {
-        ctx.get_attributes()
-            .get(ATTR_MAP_KEY_SUMMARY)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<LinkCanonicalSummary>().cloned())
+        get_summary_ref(ctx).cloned()
     }
 
     /// Marks the current request as bypassed so the response hook leaves `Link` headers untouched.

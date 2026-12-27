@@ -52,11 +52,30 @@ pub(crate) const MEMBER_SHA512_PREFIX: &str = "sha-512=:";
 /// Separator between multiple RFC 8941 dictionary members.
 pub(crate) const MEMBER_SEPARATOR: &str = ", ";
 
+/// Precomputed RFC 9530 Base64 SHA-256 digest of an empty (`0`-byte) payload.
+pub(crate) const EMPTY_SHA256_B64: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+/// Precomputed RFC 9530 Base64 SHA-512 digest of an empty (`0`-byte) payload.
+pub(crate) const EMPTY_SHA512_B64: &str =
+    "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+
+/// Compact-map threshold below which linear scans beat SipHash lookups.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Body size threshold above which canonical verify pre-validates Base64 before hashing.
+pub(crate) const LARGE_BODY_PRECHECK_THRESHOLD: usize = 4096;
+
 /// Prebuilt frozen HTTP/1.1 `400 Bad Request` JSON wire response with `Want-Content-Digest` hint.
 pub(crate) const FROZEN_400_WIRE: &[u8] = b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json; charset=utf-8\r\ncache-control: no-store\r\nwant-content-digest: sha-256=10, sha-512=5\r\nconnection: keep-alive\r\ncontent-length: 72\r\n\r\n{\"error\":\"invalid_digest\",\"error_description\":\"HTTP digest check failed\"}";
 
+/// Prebuilt frozen HTTP/1.1 `400 Bad Request` `HEAD` wire response (headers only).
+pub(crate) const FROZEN_400_WIRE_HEAD: &[u8] = b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json; charset=utf-8\r\ncache-control: no-store\r\nwant-content-digest: sha-256=10, sha-512=5\r\nconnection: keep-alive\r\ncontent-length: 72\r\n\r\n";
+
 /// Prebuilt frozen HTTP/1.1 `401 Unauthorized` JSON wire response with `Want-Content-Digest` hint.
 pub(crate) const FROZEN_401_WIRE: &[u8] = b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json; charset=utf-8\r\ncache-control: no-store\r\nwant-content-digest: sha-256=10, sha-512=5\r\nconnection: keep-alive\r\ncontent-length: 72\r\n\r\n{\"error\":\"invalid_digest\",\"error_description\":\"HTTP digest check failed\"}";
+
+/// Prebuilt frozen HTTP/1.1 `401 Unauthorized` `HEAD` wire response (headers only).
+pub(crate) const FROZEN_401_WIRE_HEAD: &[u8] = b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json; charset=utf-8\r\ncache-control: no-store\r\nwant-content-digest: sha-256=10, sha-512=5\r\nconnection: keep-alive\r\ncontent-length: 72\r\n\r\n";
 
 /// Error JSON body for rejected digest requests.
 pub(crate) const BODY_REJECT_JSON: &[u8] =

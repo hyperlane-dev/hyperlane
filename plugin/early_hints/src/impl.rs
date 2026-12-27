@@ -585,23 +585,56 @@ impl EarlyHintsEngine {
         let mut exact_map: HashMapXxHash3_64<String, usize> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         exact_map.reserve(config.get_exact_rules().len());
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_first_mask: [u64; 4] = [0u64; 4];
+        let mut exact_root_rule: Option<usize> = None;
         for rule in config.get_exact_rules() {
             let norm_path: String = normalize_route_path(rule.get_path())?;
+            if norm_path.as_str() == ROOT_PATH {
+                if exact_root_rule.is_some() {
+                    return Err(EarlyHintsError::DuplicateRoute);
+                }
+                let rule_idx: usize = rules.len();
+                let compiled: CompiledHintRule = compile_hint_rule(rule, max_links, rule_idx)?;
+                rules.push(compiled);
+                exact_root_rule = Some(rule_idx);
+                continue;
+            }
             if exact_map.contains_key(&norm_path) {
                 return Err(EarlyHintsError::DuplicateRoute);
             }
             let rule_idx: usize = rules.len();
             let compiled: CompiledHintRule = compile_hint_rule(rule, max_links, rule_idx)?;
             rules.push(compiled);
+            let nbytes: &[u8] = norm_path.as_bytes();
+            exact_len_mask |= 1u64 << nbytes.len().min(63);
+            let b1: u8 = nbytes[1];
+            exact_first_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
             exact_map.insert(norm_path, rule_idx);
         }
+        let exact_small: Box<[(Box<str>, usize)]> = if exact_map.len() <= EXACT_LINEAR_THRESHOLD {
+            let small: Box<[(Box<str>, usize)]> = exact_map
+                .drain()
+                .map(|(path, idx): (String, usize)| (path.into_boxed_str(), idx))
+                .collect::<Vec<(Box<str>, usize)>>()
+                .into_boxed_slice();
+            small
+        } else {
+            Box::new([])
+        };
         let mut prefix_nodes: Vec<PrefixTrieNode> = vec![PrefixTrieNode::default()];
         let has_prefixes: bool = !config.get_prefix_rules().is_empty();
+        let mut prefix_root_first_mask: [u64; 4] = [0u64; 4];
         for rule in config.get_prefix_rules() {
             let norm_path: String = normalize_route_path(rule.get_path())?;
             let rule_idx: usize = rules.len();
             let compiled: CompiledHintRule = compile_hint_rule(rule, max_links, rule_idx)?;
             insert_prefix_trie(&mut prefix_nodes, &norm_path, rule_idx)?;
+            let nbytes: &[u8] = norm_path.as_bytes();
+            if nbytes.len() > 1 {
+                let b1: u8 = nbytes[1];
+                prefix_root_first_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+            }
             rules.push(compiled);
         }
         let bot_tokens: Vec<String> = if config.get_custom_bot_tokens().is_empty() {
@@ -624,8 +657,13 @@ impl EarlyHintsEngine {
             inner: Arc::new(EarlyHintsEngineInner {
                 mode: config.get_mode(),
                 rules,
+                exact_small,
                 exact_map,
+                exact_len_mask,
+                exact_first_mask,
+                exact_root_rule,
                 prefix_nodes,
+                prefix_root_first_mask,
                 has_prefixes,
                 allow_head: config.get_allow_head(),
                 require_html_accept: config.get_require_html_accept(),
@@ -665,12 +703,35 @@ impl EarlyHintsEngine {
         } else {
             path
         };
-        if !inner.exact_map.is_empty()
-            && let Some(&idx) = inner.exact_map.get(normalized)
+        let nbytes: &[u8] = normalized.as_bytes();
+        let nlen: usize = nbytes.len();
+        if nlen == 1 && nbytes[0] == BYTE_SLASH {
+            if let Some(root_idx) = inner.exact_root_rule {
+                return Some(root_idx);
+            }
+        } else if nlen >= 2
+            && (inner.exact_len_mask & (1u64 << nlen.min(63))) != 0
+            && (inner.exact_first_mask[(nbytes[1] >> 6) as usize] & (1u64 << (nbytes[1] & 63))) != 0
         {
-            return Some(idx);
+            if !inner.exact_small.is_empty() {
+                for (pat, idx) in inner.exact_small.iter() {
+                    if pat.as_ref() == normalized {
+                        return Some(*idx);
+                    }
+                }
+            } else if let Some(&idx) = inner.exact_map.get(normalized) {
+                return Some(idx);
+            }
         }
         if inner.has_prefixes {
+            if inner.prefix_nodes[0].rule_idx.is_none()
+                && (nlen < 2
+                    || (inner.prefix_root_first_mask[(nbytes[1] >> 6) as usize]
+                        & (1u64 << (nbytes[1] & 63)))
+                        == 0)
+            {
+                return None;
+            }
             return match_prefix_trie(&inner.prefix_nodes, normalized);
         }
         None
@@ -891,9 +952,7 @@ impl EarlyHintsEngine {
             return false;
         };
         let links: &[String] = inner.rules[rule_idx].link_headers.as_slice();
-        for link in links {
-            ctx.get_mut_response().add_header(LINK_HEADER, link);
-        }
+        append_response_links_batch(ctx.get_mut_response().get_mut_headers(), links);
         let stripe: &EarlyHintsTelemetryStripe = &inner.telemetry[select_telemetry_stripe()];
         stripe
             .response_links_injected
@@ -1011,12 +1070,7 @@ impl ServerHook for EarlyHintsRequestHook {
         if let Some(rule_idx) = matched
             && engine.needs_async_wire_send(ctx)
         {
-            let EarlyHintsEngine { inner } = engine;
-            set_attr_reusing_slot(
-                ctx,
-                ATTR_MAP_KEY_PENDING_WIRE,
-                Arc::clone(&inner.rules[rule_idx].matched_rule_arc),
-            );
+            stash_pending_wire_rule(ctx, rule_idx);
             return None;
         }
         Some(Status::Continue)
@@ -1049,14 +1103,7 @@ impl ServerHook for EarlyHintsRequestHook {
     /// - `Status` - Always [`Status::Continue`] so normal request handling proceeds.
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         if let Some(engine) = GLOBAL_EARLY_HINTS.get() {
-            let pending_idx: Option<usize> = if ctx.get_attributes().is_empty() {
-                None
-            } else {
-                ctx.get_mut_attributes()
-                    .remove(ATTR_MAP_KEY_PENDING_WIRE)
-                    .and_then(|any: ArcAnySendSync| any.downcast_ref::<usize>().copied())
-            };
-            if let Some(rule_idx) = pending_idx {
+            if let Some(rule_idx) = take_pending_wire_rule(ctx) {
                 let EarlyHintsEngine { inner } = engine;
                 let wire: &[u8] = &inner.rules[rule_idx].wire_103;
                 let _: Result<(), ResponseError> = stream.try_send(wire).await;

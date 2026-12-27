@@ -291,9 +291,21 @@ impl CompiledTrustedProxies {
                 }
             }
         }
+        let mut v4_inline: [Ipv4CidrRule; INLINE_CIDR_V4_CAP] = [(0, 0); INLINE_CIDR_V4_CAP];
+        let v4_inline_len: usize = v4.len().min(INLINE_CIDR_V4_CAP);
+        v4_inline[..v4_inline_len].copy_from_slice(&v4[..v4_inline_len]);
+        let v4_extra: Box<[Ipv4CidrRule]> = v4[v4_inline_len..].to_vec().into_boxed_slice();
+        let mut v6_inline: [Ipv6CidrRule; INLINE_CIDR_V6_CAP] = [(0, 0); INLINE_CIDR_V6_CAP];
+        let v6_inline_len: usize = v6.len().min(INLINE_CIDR_V6_CAP);
+        v6_inline[..v6_inline_len].copy_from_slice(&v6[..v6_inline_len]);
+        let v6_extra: Box<[Ipv6CidrRule]> = v6[v6_inline_len..].to_vec().into_boxed_slice();
         Ok(Self {
-            v4: v4.into_boxed_slice(),
-            v6: v6.into_boxed_slice(),
+            v4_inline,
+            v4_inline_len,
+            v4_extra,
+            v6_inline,
+            v6_inline_len,
+            v6_extra,
         })
     }
 
@@ -308,11 +320,23 @@ impl CompiledTrustedProxies {
     /// - `bool` - `true` when `ip` belongs to a trusted proxy network.
     #[inline(always)]
     pub(crate) fn is_trusted(&self, ip: IpAddr) -> bool {
-        let Self { v4, v6 } = self;
+        let Self {
+            v4_inline,
+            v4_inline_len,
+            v4_extra,
+            v6_inline,
+            v6_inline_len,
+            v6_extra,
+        } = self;
         match ip {
             IpAddr::V4(addr) => {
                 let bits: u32 = u32::from(addr);
-                for &(net, mask) in v4 {
+                for &(net, mask) in &v4_inline[..*v4_inline_len] {
+                    if (bits & mask) == net {
+                        return true;
+                    }
+                }
+                for &(net, mask) in v4_extra {
                     if (bits & mask) == net {
                         return true;
                     }
@@ -321,7 +345,12 @@ impl CompiledTrustedProxies {
             }
             IpAddr::V6(addr) => {
                 let bits: u128 = u128::from(addr);
-                for &(net, mask) in v6 {
+                for &(net, mask) in &v6_inline[..*v6_inline_len] {
+                    if (bits & mask) == net {
+                        return true;
+                    }
+                }
+                for &(net, mask) in v6_extra {
                     if (bits & mask) == net {
                         return true;
                     }
@@ -353,12 +382,32 @@ impl ForwardedEngine {
             config.get_custom_cidrs(),
         )?;
         let exclude_paths: Box<[String]> = config.get_exclude_paths().clone().into_boxed_slice();
+        let mut exclude_exact_len_mask: u64 = 0;
+        let mut exclude_exact_first_mask: [u64; 4] = [0; 4];
+        let mut exclude_has_root_exact: bool = false;
+        for exact in exclude_paths.iter() {
+            if exact.as_str() == PATH_SLASH {
+                exclude_has_root_exact = true;
+            } else if exact.len() > 1 {
+                exclude_exact_len_mask |= path_len_mask_bit(exact.len());
+                byte_mask_insert(&mut exclude_exact_first_mask, exact.as_bytes()[1]);
+            }
+        }
         let exclude_prefixes: Box<[String]> = config
             .get_exclude_prefixes()
             .iter()
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let mut exclude_prefix_first_mask: [u64; 4] = [0; 4];
+        let mut exclude_has_root_prefix: bool = false;
+        for pref in exclude_prefixes.iter() {
+            if pref.as_str() == PATH_SLASH {
+                exclude_has_root_prefix = true;
+            } else {
+                byte_mask_insert(&mut exclude_prefix_first_mask, pref.as_bytes()[1]);
+            }
+        }
         let mut exclude_methods_mask: u16 = 0;
         for method in config.get_exclude_methods() {
             exclude_methods_mask |= method_bit(method);
@@ -376,7 +425,12 @@ impl ForwardedEngine {
                 trust_x_real_ip: config.get_trust_x_real_ip(),
                 strip_spoofed_headers: config.get_strip_spoofed_headers(),
                 exclude_paths,
+                exclude_exact_len_mask,
+                exclude_exact_first_mask,
+                exclude_has_root_exact,
                 exclude_prefixes,
+                exclude_prefix_first_mask,
+                exclude_has_root_prefix,
                 exclude_methods_mask,
                 has_exclusions,
                 telemetry,
@@ -390,9 +444,17 @@ impl ForwardedEngine {
     ///
     /// - `Self` - Default compiled engine.
     pub(crate) fn default_fallback() -> Self {
+        let mut v4_inline: [Ipv4CidrRule; INLINE_CIDR_V4_CAP] = [(0, 0); INLINE_CIDR_V4_CAP];
+        v4_inline[0] = PRESET_LOOPBACK_V4;
+        let mut v6_inline: [Ipv6CidrRule; INLINE_CIDR_V6_CAP] = [(0, 0); INLINE_CIDR_V6_CAP];
+        v6_inline[0] = PRESET_LOOPBACK_V6;
         let trusted: CompiledTrustedProxies = CompiledTrustedProxies {
-            v4: Box::new([PRESET_LOOPBACK_V4]),
-            v6: Box::new([PRESET_LOOPBACK_V6]),
+            v4_inline,
+            v4_inline_len: 1,
+            v4_extra: Box::new([]),
+            v6_inline,
+            v6_inline_len: 1,
+            v6_extra: Box::new([]),
         };
         let telemetry: Box<[ForwardedTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| ForwardedTelemetryStripe::default()));
@@ -405,7 +467,12 @@ impl ForwardedEngine {
                 trust_x_real_ip: true,
                 strip_spoofed_headers: true,
                 exclude_paths: Box::new([]),
+                exclude_exact_len_mask: 0,
+                exclude_exact_first_mask: [0; 4],
+                exclude_has_root_exact: false,
                 exclude_prefixes: Box::new([]),
+                exclude_prefix_first_mask: [0; 4],
+                exclude_has_root_prefix: false,
                 exclude_methods_mask: 0,
                 has_exclusions: false,
                 telemetry,
@@ -460,7 +527,7 @@ impl ForwardedEngine {
         let Self { inner } = self;
         let canonical_peer: Option<IpAddr> = peer_ip.map(canonicalize_ip);
         let Some(peer) = canonical_peer else {
-            let spoofed: bool = has_any_forwarding_header(headers);
+            let spoofed: bool = spoofable_header_mask(headers) != 0;
             return ForwardedInfo {
                 client_ip: None,
                 peer_ip: None,
@@ -473,7 +540,7 @@ impl ForwardedEngine {
             };
         };
         if !inner.trusted.is_trusted(peer) {
-            let spoofed: bool = has_any_forwarding_header(headers);
+            let spoofed: bool = spoofable_header_mask(headers) != 0;
             return ForwardedInfo {
                 client_ip: Some(peer),
                 peer_ip: Some(peer),
@@ -524,10 +591,14 @@ impl ForwardedEngine {
         let trusted_peer: Option<IpAddr> =
             canonical_peer.filter(|ip: &IpAddr| inner.trusted.is_trusted(*ip));
         let Some(peer) = trusted_peer else {
-            let spoofed: bool = has_any_forwarding_header(ctx.get_request().get_headers());
+            let spoof_mask: u8 = spoofable_header_mask(ctx.get_request().get_headers());
+            let spoofed: bool = spoof_mask != 0;
             stripe.direct_untrusted_peer.fetch_add(1, Ordering::Relaxed);
             if spoofed && inner.mode == ForwardedMode::Enforce && inner.strip_spoofed_headers {
-                strip_forwarding_headers(ctx.get_mut_request().get_mut_headers());
+                strip_forwarding_headers_masked(
+                    ctx.get_mut_request().get_mut_headers(),
+                    spoof_mask,
+                );
                 stripe.spoofed_stripped.fetch_add(1, Ordering::Relaxed);
             }
             let info: ForwardedInfo = ForwardedInfo {
@@ -540,7 +611,7 @@ impl ForwardedEngine {
                 trusted_chain_len: 0,
                 spoofed,
             };
-            Self::store_context_attributes(ctx, &info);
+            store_context_attributes_fast(ctx, &info);
             return Some(info);
         };
         let mut malformed: bool = false;
@@ -574,7 +645,7 @@ impl ForwardedEngine {
             }
             ForwardedSource::DirectPeer => {}
         }
-        Self::store_context_attributes(ctx, &info);
+        store_context_attributes_fast(ctx, &info);
         Some(info)
     }
 
@@ -615,14 +686,32 @@ impl ForwardedEngine {
             return true;
         }
         let path: &str = ctx.get_request().get_path();
-        for exact in inner.exclude_paths.iter() {
-            if exact.as_str() == path {
+        let plen: usize = path.len();
+        if plen == 1 && path.as_bytes()[0] == BYTE_SLASH {
+            return inner.exclude_has_root_exact || inner.exclude_has_root_prefix;
+        }
+        if plen > 1 {
+            let first_after: u8 = path.as_bytes()[1];
+            if (inner.exclude_exact_len_mask & path_len_mask_bit(plen)) != 0
+                && byte_mask_contains(&inner.exclude_exact_first_mask, first_after)
+            {
+                for exact in inner.exclude_paths.iter() {
+                    if exact.as_str() == path {
+                        return true;
+                    }
+                }
+            }
+            if inner.exclude_has_root_prefix {
                 return true;
             }
-        }
-        for prefix in inner.exclude_prefixes.iter() {
-            if path_matches_prefix(path, prefix) {
-                return true;
+            if !inner.exclude_prefixes.is_empty()
+                && byte_mask_contains(&inner.exclude_prefix_first_mask, first_after)
+            {
+                for prefix in inner.exclude_prefixes.iter() {
+                    if path_matches_prefix(path, prefix) {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -646,24 +735,25 @@ impl ForwardedEngine {
         headers: &RequestHeaders,
         malformed: &mut bool,
     ) -> Option<ForwardedInfo> {
+        let extracted: ExtractedForwardHeaders<'_> = extract_forward_headers(headers);
         match inner.precedence {
             ForwardedPrecedence::Rfc7239First => {
-                if let Some(info) = Self::resolve_rfc7239(inner, peer, headers, malformed) {
+                if let Some(info) = Self::resolve_rfc7239(inner, peer, extracted, malformed) {
                     return Some(info);
                 }
-                Self::resolve_x_forwarded(inner, peer, headers, malformed)
+                Self::resolve_x_forwarded(inner, peer, extracted, malformed)
             }
             ForwardedPrecedence::XForwardedFirst => {
-                if let Some(info) = Self::resolve_x_forwarded(inner, peer, headers, malformed) {
+                if let Some(info) = Self::resolve_x_forwarded(inner, peer, extracted, malformed) {
                     return Some(info);
                 }
-                Self::resolve_rfc7239(inner, peer, headers, malformed)
+                Self::resolve_rfc7239(inner, peer, extracted, malformed)
             }
             ForwardedPrecedence::Rfc7239Only => {
-                Self::resolve_rfc7239(inner, peer, headers, malformed)
+                Self::resolve_rfc7239(inner, peer, extracted, malformed)
             }
             ForwardedPrecedence::XForwardedOnly => {
-                Self::resolve_x_forwarded(inner, peer, headers, malformed)
+                Self::resolve_x_forwarded(inner, peer, extracted, malformed)
             }
         }
     }
@@ -674,7 +764,7 @@ impl ForwardedEngine {
     ///
     /// - `&ForwardedEngineInner` - Compiled engine state.
     /// - `IpAddr` - Trusted canonical socket peer IP.
-    /// - `&RequestHeaders` - Request headers.
+    /// - `ExtractedForwardHeaders<'_>` - Pre-extracted forwarding header references.
     /// - `&mut bool` - Set to `true` when `Forwarded` header syntax is malformed.
     ///
     /// # Returns
@@ -683,10 +773,10 @@ impl ForwardedEngine {
     fn resolve_rfc7239(
         inner: &ForwardedEngineInner,
         peer: IpAddr,
-        headers: &RequestHeaders,
+        headers: ExtractedForwardHeaders<'_>,
         malformed: &mut bool,
     ) -> Option<ForwardedInfo> {
-        let values: &VecDeque<String> = headers.get(HEADER_FORWARDED)?;
+        let values: &VecDeque<String> = headers.forwarded?;
         if values.is_empty() {
             return None;
         }
@@ -755,7 +845,7 @@ impl ForwardedEngine {
     ///
     /// - `&ForwardedEngineInner` - Compiled engine state.
     /// - `IpAddr` - Trusted canonical socket peer IP.
-    /// - `&RequestHeaders` - Request headers.
+    /// - `ExtractedForwardHeaders<'_>` - Pre-extracted forwarding header references.
     /// - `&mut bool` - Set to `true` when header syntax or CTL bytes are invalid.
     ///
     /// # Returns
@@ -764,12 +854,13 @@ impl ForwardedEngine {
     fn resolve_x_forwarded(
         inner: &ForwardedEngineInner,
         peer: IpAddr,
-        headers: &RequestHeaders,
+        headers: ExtractedForwardHeaders<'_>,
         malformed: &mut bool,
     ) -> Option<ForwardedInfo> {
-        let proto: Option<String> = Self::extract_x_forwarded_proto(headers, malformed);
-        let host: Option<String> = Self::extract_x_forwarded_host(headers, malformed);
-        if let Some(xff_values) = headers.get(HEADER_X_FORWARDED_FOR)
+        let proto: Option<Cow<'_, str>> =
+            Self::extract_x_forwarded_proto_cow(headers.x_proto, malformed);
+        let host: Option<&str> = Self::extract_x_forwarded_host_ref(headers.x_host, malformed);
+        if let Some(xff_values) = headers.xff
             && !xff_values.is_empty()
         {
             let mut stack_ips: [IpAddr; XFF_STACK_IPS] = [peer; XFF_STACK_IPS];
@@ -819,8 +910,8 @@ impl ForwardedEngine {
                 return Some(ForwardedInfo {
                     client_ip: Some(client_ip),
                     peer_ip: Some(peer),
-                    proto,
-                    host,
+                    proto: proto.map(Cow::into_owned),
+                    host: host.map(str::to_owned),
                     source: ForwardedSource::XForwardedFor,
                     hop_count,
                     trusted_chain_len,
@@ -829,7 +920,7 @@ impl ForwardedEngine {
             }
         }
         if inner.trust_x_real_ip
-            && let Some(real_values) = headers.get(HEADER_X_REAL_IP)
+            && let Some(real_values) = headers.x_real_ip
             && let Some(raw_real) = real_values.back()
         {
             if has_invalid_header_ctl(raw_real.as_bytes()) {
@@ -844,8 +935,8 @@ impl ForwardedEngine {
             return Some(ForwardedInfo {
                 client_ip: Some(ip),
                 peer_ip: Some(peer),
-                proto,
-                host,
+                proto: proto.map(Cow::into_owned),
+                host: host.map(str::to_owned),
                 source: ForwardedSource::XRealIp,
                 hop_count: 1,
                 trusted_chain_len,
@@ -856,8 +947,8 @@ impl ForwardedEngine {
             return Some(ForwardedInfo {
                 client_ip: Some(peer),
                 peer_ip: Some(peer),
-                proto,
-                host,
+                proto: proto.map(Cow::into_owned),
+                host: host.map(str::to_owned),
                 source: ForwardedSource::XForwardedFor,
                 hop_count: 0,
                 trusted_chain_len: 1,
@@ -867,44 +958,48 @@ impl ForwardedEngine {
         None
     }
 
-    /// Extracts and validates the rightmost `X-Forwarded-Proto` header token.
+    /// Extracts and validates the rightmost `X-Forwarded-Proto` header token without unnecessary allocation.
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Request headers.
+    /// - `Option<&'a VecDeque<String>>` - Pre-extracted `X-Forwarded-Proto` values.
     /// - `&mut bool` - Set to `true` when the header value is malformed.
     ///
     /// # Returns
     ///
-    /// - `Option<String>` - Normalized protocol scheme, or `None`.
-    fn extract_x_forwarded_proto(headers: &RequestHeaders, malformed: &mut bool) -> Option<String> {
-        let values: &VecDeque<String> = headers.get(HEADER_X_FORWARDED_PROTO)?;
-        let raw: &String = values.back()?;
+    /// - `Option<Cow<'a, str>>` - Normalized protocol scheme, or `None`.
+    fn extract_x_forwarded_proto_cow<'a>(
+        values: Option<&'a VecDeque<String>>,
+        malformed: &mut bool,
+    ) -> Option<Cow<'a, str>> {
+        let raw: &String = values?.back()?;
         if has_invalid_header_ctl(raw.as_bytes()) {
             *malformed = true;
             return None;
         }
         let token: &str = raw.rsplit(',').next().unwrap_or(raw).trim();
-        let parsed: Option<String> = normalize_forwarded_proto(token);
+        let parsed: Option<Cow<'static, str>> = normalize_forwarded_proto_cow(token);
         if parsed.is_none() {
             *malformed = true;
         }
         parsed
     }
 
-    /// Extracts and validates the rightmost `X-Forwarded-Host` header token.
+    /// Extracts and validates the rightmost `X-Forwarded-Host` header token as a borrowed slice.
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Request headers.
+    /// - `Option<&'a VecDeque<String>>` - Pre-extracted `X-Forwarded-Host` values.
     /// - `&mut bool` - Set to `true` when the header value is malformed.
     ///
     /// # Returns
     ///
-    /// - `Option<String>` - Validated host string, or `None`.
-    fn extract_x_forwarded_host(headers: &RequestHeaders, malformed: &mut bool) -> Option<String> {
-        let values: &VecDeque<String> = headers.get(HEADER_X_FORWARDED_HOST)?;
-        let raw: &String = values.back()?;
+    /// - `Option<&'a str>` - Validated borrowed host slice, or `None`.
+    fn extract_x_forwarded_host_ref<'a>(
+        values: Option<&'a VecDeque<String>>,
+        malformed: &mut bool,
+    ) -> Option<&'a str> {
+        let raw: &String = values?.back()?;
         if has_invalid_header_ctl(raw.as_bytes()) {
             *malformed = true;
             return None;
@@ -914,26 +1009,7 @@ impl ForwardedEngine {
             *malformed = true;
             return None;
         }
-        Some(token.to_owned())
-    }
-
-    /// Publishes resolved client attribution into [`Context`] attributes for downstream middleware and route handlers.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Context` - Active request context.
-    /// - `&ForwardedInfo` - Resolved proxy-chain attribution metadata.
-    fn store_context_attributes(ctx: &mut Context, info: &ForwardedInfo) {
-        if let Some(ip) = info.get_client_ip() {
-            let _: &mut Context = ctx.set_attribute(ATTR_CLIENT_IP, format_ip_fast(ip));
-        }
-        if let Some(proto) = info.try_get_proto() {
-            let _: &mut Context = ctx.set_attribute(ATTR_CLIENT_PROTO, proto.clone());
-        }
-        if let Some(host) = info.try_get_host() {
-            let _: &mut Context = ctx.set_attribute(ATTR_CLIENT_HOST, host.clone());
-        }
-        let _: &mut Context = ctx.set_attribute(ATTR_FORWARDED_INFO, info.clone());
+        Some(token)
     }
 }
 
@@ -989,7 +1065,7 @@ impl ForwardedPlugin {
     ///
     /// - `Option<ForwardedInfo>` - Cloned [`ForwardedInfo`], or `None`.
     pub fn get_info(ctx: &Context) -> Option<ForwardedInfo> {
-        ctx.try_get_attribute(ATTR_FORWARDED_INFO)
+        read_attr_cloned(ctx, ATTR_MAP_KEY_FORWARDED_INFO)
     }
 
     /// Retrieves the resolved canonical client IP string recorded on `ctx`, if any.
@@ -1002,7 +1078,7 @@ impl ForwardedPlugin {
     ///
     /// - `Option<String>` - Client IP string, or `None`.
     pub fn get_client_ip(ctx: &Context) -> Option<String> {
-        ctx.try_get_attribute(ATTR_CLIENT_IP)
+        read_attr_cloned(ctx, ATTR_MAP_KEY_CLIENT_IP)
     }
 
     /// Retrieves the resolved client protocol scheme recorded on `ctx`, if any.
@@ -1015,7 +1091,7 @@ impl ForwardedPlugin {
     ///
     /// - `Option<String>` - Client protocol string, or `None`.
     pub fn get_client_proto(ctx: &Context) -> Option<String> {
-        ctx.try_get_attribute(ATTR_CLIENT_PROTO)
+        read_attr_cloned(ctx, ATTR_MAP_KEY_CLIENT_PROTO)
     }
 
     /// Retrieves the resolved client host recorded on `ctx`, if any.
@@ -1028,7 +1104,7 @@ impl ForwardedPlugin {
     ///
     /// - `Option<String>` - Client host string, or `None`.
     pub fn get_client_host(ctx: &Context) -> Option<String> {
-        ctx.try_get_attribute(ATTR_CLIENT_HOST)
+        read_attr_cloned(ctx, ATTR_MAP_KEY_CLIENT_HOST)
     }
 
     /// Returns a point-in-time aggregated telemetry snapshot from the global engine, or zeroed defaults when uninitialized.

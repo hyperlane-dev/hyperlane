@@ -188,6 +188,45 @@ pub(crate) const BYTE_ZERO: u8 = b'0';
 #[cfg(target_arch = "x86_64")]
 pub(crate) const BYTE_AFTER_SPACE_I8: i8 = 0x21;
 
+/// 64-bit SWAR mask isolating the high bit of each byte lane.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// 64-bit SWAR mask isolating the low 7 bits of each byte lane.
+pub(crate) const SWAR_LO7_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+/// 64-bit SWAR broadcast of ASCII space (`0x20`) across 8 byte lanes.
+pub(crate) const SWAR_SPACE_BYTES: u64 = 0x2020_2020_2020_2020;
+
+/// 64-bit SWAR broadcast of `0x21` across 8 byte lanes for URI control/space checks.
+pub(crate) const SWAR_AFTER_SPACE_BYTES: u64 = 0x2121_2121_2121_2121;
+
+/// 64-bit SWAR broadcast of `0x01` across 8 byte lanes for `0x7F` DEL detection.
+pub(crate) const SWAR_ONE_BYTES: u64 = 0x0101_0101_0101_0101;
+
+/// Byte length of the HTTP `cookie` header name.
+pub(crate) const COOKIE_HEADER_LEN: usize = 6;
+
+/// Native-endian 4-byte lowercase word `"cook"` for O(1) `Cookie` header detection.
+pub(crate) const COOKIE_PREFIX_U32: u32 = u32::from_ne_bytes(*b"cook");
+
+/// Native-endian 2-byte lowercase word `"ie"` for O(1) `Cookie` header detection.
+pub(crate) const COOKIE_SUFFIX_U16: u16 = u16::from_ne_bytes(*b"ie");
+
+/// 4-byte ASCII lowercase bitmask.
+pub(crate) const ASCII_CASE_BIT_U32: u32 = 0x2020_2020;
+
+/// 2-byte ASCII lowercase bitmask.
+pub(crate) const ASCII_CASE_BIT_U16: u16 = 0x2020;
+
+/// Bitmask flag indicating `X-Header-Budget-Used` was updated in place.
+pub(crate) const DIAG_USED_FOUND_BIT: u8 = 0b01;
+
+/// Bitmask flag indicating `X-Header-Guard-Action` was updated in place.
+pub(crate) const DIAG_ACTION_FOUND_BIT: u8 = 0b10;
+
+/// Bitmask indicating both diagnostic headers were updated in place.
+pub(crate) const DIAG_BOTH_FOUND_MASK: u8 = 0b11;
+
 /// Two-digit ASCII decimal lookup pairs for zero-allocation stack integer formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\
