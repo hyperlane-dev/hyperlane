@@ -617,7 +617,7 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac_sha256_with_key(&pre, data)
 }
 
-/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array using a 2-byte LUT.
+/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -626,15 +626,70 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 /// # Returns
 ///
 /// - `[u8; 64]` - Lowercase ASCII hexadecimal bytes.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
     let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
-    let dst: *mut [u8; 2] = out.as_mut_ptr().cast::<[u8; 2]>();
+    #[cfg(target_arch = "aarch64")]
     unsafe {
-        for (idx, &byte) in bytes.iter().enumerate() {
-            dst.add(idx).write(HEX_ENCODE_PAIRS[byte as usize]);
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+        let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let v0: uint8x16_t = vld1q_u8(src);
+        let hi0: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v0));
+        let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v0, mask_lo));
+        vst1q_u8(dst, vzip1q_u8(hi0, lo0));
+        vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
+        let v1: uint8x16_t = vld1q_u8(src.add(16));
+        let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v1));
+        let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v1, mask_lo));
+        vst1q_u8(dst.add(32), vzip1q_u8(hi1, lo1));
+        vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
+        out.assume_init()
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+        let v_nine: __m128i = _mm_set1_epi8(9);
+        let v_alpha: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut chunk_idx: usize = 0;
+        while chunk_idx < 2 {
+            let v: __m128i = _mm_loadu_si128(src.add(chunk_idx * 16).cast::<__m128i>());
+            let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+            let lo_n: __m128i = _mm_and_si128(v, mask_lo);
+            let hi_a: __m128i = _mm_add_epi8(
+                _mm_add_epi8(hi_n, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_alpha),
+            );
+            let lo_a: __m128i = _mm_add_epi8(
+                _mm_add_epi8(lo_n, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_alpha),
+            );
+            _mm_storeu_si128(
+                dst.add(chunk_idx * 32).cast::<__m128i>(),
+                _mm_unpacklo_epi8(hi_a, lo_a),
+            );
+            _mm_storeu_si128(
+                dst.add(chunk_idx * 32 + 16).cast::<__m128i>(),
+                _mm_unpackhi_epi8(hi_a, lo_a),
+            );
+            chunk_idx += 1;
         }
         out.assume_init()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let dst: *mut [u8; 2] = out.as_mut_ptr().cast::<[u8; 2]>();
+        unsafe {
+            for (idx, &byte) in bytes.iter().enumerate() {
+                dst.add(idx).write(HEX_ENCODE_PAIRS[byte as usize]);
+            }
+            out.assume_init()
+        }
     }
 }
 
@@ -1005,57 +1060,74 @@ pub(crate) fn find_session_handle_ref(ctx: &Context) -> Option<&SessionHandle> {
 /// # Returns
 ///
 /// - `bool` - `true` when `CookieBuilder::try_build` would accept `value`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_set_cookie_value(value: &str) -> bool {
     let bytes: &[u8] = value.as_bytes();
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_ctl: uint8x16_t = vdupq_n_u8(0x1F);
-        let v_del: uint8x16_t = vdupq_n_u8(0x7F);
-        let v_q: uint8x16_t = vdupq_n_u8(b'"');
-        let v_c: uint8x16_t = vdupq_n_u8(b',');
-        let v_s: uint8x16_t = vdupq_n_u8(b';');
-        let v_b: uint8x16_t = vdupq_n_u8(b'\\');
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let b1: uint8x16_t = vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del));
-            let b2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_q), vceqq_u8(chunk, v_c));
-            let b3: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_s), vceqq_u8(chunk, v_b));
-            let bad: uint8x16_t = vorrq_u8(vorrq_u8(b1, b2), b3);
-            if vmaxvq_u8(bad) != 0 {
-                return false;
+        unsafe {
+            let bitset: uint8x16_t = vld1q_u8(SET_COOKIE_BAD_BITSET_128.as_ptr());
+            let bit_lut: uint8x16_t = vld1q_u8(NEON_BIT_MASK_LUT.as_ptr());
+            let v7: uint8x16_t = vdupq_n_u8(7);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let row: uint8x16_t = vqtbl1q_u8(bitset, vshrq_n_u8::<3>(chunk));
+                let mask: uint8x16_t = vqtbl1q_u8(bit_lut, vandq_u8(chunk, v7));
+                if vmaxvq_u8(vtstq_u8(row, mask)) != 0 {
+                    return false;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let row: uint8x16_t = vqtbl1q_u8(bitset, vshrq_n_u8::<3>(tail));
+            let mask: uint8x16_t = vqtbl1q_u8(bit_lut, vandq_u8(tail, v7));
+            return vmaxvq_u8(vtstq_u8(row, mask)) == 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
-        let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
-        let v_del: __m128i = _mm_set1_epi8(0x7F);
-        let v_q: __m128i = _mm_set1_epi8(b'"' as i8);
-        let v_c: __m128i = _mm_set1_epi8(b',' as i8);
-        let v_s: __m128i = _mm_set1_epi8(b';' as i8);
-        let v_b: __m128i = _mm_set1_epi8(b'\\' as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let b1: __m128i = _mm_or_si128(
-                _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
-                _mm_cmpeq_epi8(chunk, v_del),
-            );
-            let b2: __m128i = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_c));
-            let b3: __m128i = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_s), _mm_cmpeq_epi8(chunk, v_b));
-            let bad: __m128i = _mm_or_si128(_mm_or_si128(b1, b2), b3);
-            if _mm_movemask_epi8(bad) != 0 {
-                return false;
+        unsafe {
+            let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+            let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+            let v_del: __m128i = _mm_set1_epi8(0x7F);
+            let v_q: __m128i = _mm_set1_epi8(b'"' as i8);
+            let v_c: __m128i = _mm_set1_epi8(b',' as i8);
+            let v_s: __m128i = _mm_set1_epi8(b';' as i8);
+            let v_b: __m128i = _mm_set1_epi8(b'\\' as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let b1: __m128i = _mm_or_si128(
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                    _mm_cmpeq_epi8(chunk, v_del),
+                );
+                let b2: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_c));
+                let b3: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_s), _mm_cmpeq_epi8(chunk, v_b));
+                let bad: __m128i = _mm_or_si128(_mm_or_si128(b1, b2), b3);
+                if _mm_movemask_epi8(bad) != 0 {
+                    return false;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let b1: __m128i = _mm_or_si128(
+                _mm_cmplt_epi8(_mm_add_epi8(tail, v_bias), v_sp_biased),
+                _mm_cmpeq_epi8(tail, v_del),
+            );
+            let b2: __m128i = _mm_or_si128(_mm_cmpeq_epi8(tail, v_q), _mm_cmpeq_epi8(tail, v_c));
+            let b3: __m128i = _mm_or_si128(_mm_cmpeq_epi8(tail, v_s), _mm_cmpeq_epi8(tail, v_b));
+            let bad: __m128i = _mm_or_si128(_mm_or_si128(b1, b2), b3);
+            return _mm_movemask_epi8(bad) == 0;
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         if SET_COOKIE_VALUE_BAD_LUT[bytes[idx] as usize] {
             return false;

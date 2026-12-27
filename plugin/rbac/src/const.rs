@@ -109,3 +109,6 @@ pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Maximum role table size scanned linearly in flat cache-friendly slice without hashing.
 pub(crate) const SMALL_ROLE_LINEAR_LIMIT: usize = 8;
+
+/// Maximum exact route count scanned linearly in a flat slice without hashing.
+pub(crate) const SMALL_EXACT_ROUTE_LINEAR_LIMIT: usize = 16;

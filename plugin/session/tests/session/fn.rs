@@ -688,4 +688,79 @@ async fn test_session_hooks_uninitialized_and_initialized() {
     );
     assert!(!custom_plugin.try_load_sync(&mut reuse_ctx));
     assert!(!custom_plugin.try_load_sync(&mut reuse_ctx));
+
+    let mem_store: Arc<InMemorySessionStore> = Arc::new(InMemorySessionStore::new(16));
+    let secret_bytes: Vec<u8> = b"0123456789abcdef0123456789abcdef".to_vec();
+    let mem_cfg: SessionConfig = SessionConfig::default().with_signing_secret(secret_bytes.clone());
+    let mem_plugin: SessionPlugin =
+        SessionPlugin::from_parts(mem_cfg, mem_store.clone(), Some((*mem_store).clone()));
+
+    let short_sid: String = "short_sid_012345".to_owned();
+    let mut data_map: HashMap<String, String> = HashMap::new();
+    let _: Option<String> = data_map.insert("k".to_owned(), "v".to_owned());
+    let data_arc: Arc<HashMap<String, String>> = Arc::new(data_map);
+    mem_store.save_sync_shared(&short_sid, Arc::clone(&data_arc), 60);
+    let signed_short: String = SessionPlugin::sign_session_cookie(&short_sid, &secret_bytes);
+    let mut ctx_short: Context = Context::default();
+    let _: Option<VecDeque<String>> = ctx_short.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_short}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_short));
+    assert_eq!(
+        SessionPlugin::current(&ctx_short)
+            .unwrap()
+            .get("k")
+            .as_deref(),
+        Some("v")
+    );
+
+    let _: Option<VecDeque<String>> = ctx_short.get_mut_request().get_mut_headers().remove(COOKIE);
+    assert!(mem_plugin.try_load_sync(&mut ctx_short));
+    let shared_attr: ArcAnySendSync = Arc::clone(
+        ctx_short
+            .get_attributes()
+            .get(ATTR_SESSION_HANDLE_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_short));
+    drop(shared_attr);
+    let cloned_handle: SessionHandle = SessionPlugin::current(&ctx_short).unwrap();
+    assert!(mem_plugin.try_load_sync(&mut ctx_short));
+    drop(cloned_handle);
+    let _: Option<ArcAnySendSync> = ctx_short
+        .get_mut_attributes()
+        .insert(ATTR_SESSION_HANDLE_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(mem_plugin.try_load_sync(&mut ctx_short));
+
+    let long_sid: String = "L".repeat(SID_STACK_CAP + 8);
+    mem_store.save_sync_shared(&long_sid, data_arc, 60);
+    let signed_long: String = SessionPlugin::sign_session_cookie(&long_sid, &secret_bytes);
+    let mut ctx_long: Context = Context::default();
+    let _: Option<VecDeque<String>> = ctx_long.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_long}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_long));
+    assert_eq!(SessionPlugin::current(&ctx_long).unwrap().id(), long_sid);
+
+    let missing_signed: String = SessionPlugin::sign_session_cookie("absent_sid", &secret_bytes);
+    let mut ctx_absent: Context = Context::default();
+    let _: Option<VecDeque<String>> = ctx_absent.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={missing_signed}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_absent));
+
+    let ph_sync: SessionHandle =
+        SessionHandle::new("ps".to_owned(), Arc::clone(empty_session_values()), false);
+    let ph_sync_arc: Arc<SessionHandleInner> = Arc::clone(&ph_sync.inner);
+    let _: Result<(), Box<dyn Any + Send>> = thread::spawn(move || {
+        let _g: MutexGuard<'_, SessionState> = ph_sync_arc.state.lock().unwrap();
+        panic!("poison sync");
+    })
+    .join();
+    let mut ctx_poison_in_place: Context = Context::default();
+    ctx_poison_in_place.set_attribute(ATTR_SESSION_HANDLE, ph_sync);
+    assert!(mem_plugin.try_load_sync(&mut ctx_poison_in_place));
 }

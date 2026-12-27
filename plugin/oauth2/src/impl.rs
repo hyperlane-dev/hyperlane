@@ -826,7 +826,7 @@ impl CacheShard {
         }
     }
 
-    /// Looks up a non-expired cached entry under a shared read lock.
+    /// Looks up a non-expired cached entry under a shared read lock without deep-cloning the principal.
     ///
     /// # Arguments
     ///
@@ -835,13 +835,13 @@ impl CacheShard {
     ///
     /// # Returns
     ///
-    /// - `Option<Result<OAuth2Principal, OAuth2RejectReason>>` - Cloned cached result if present and unexpired.
+    /// - `Option<Result<Arc<OAuth2Principal>, OAuth2RejectReason>>` - Cloned shared cached result if present and unexpired.
     #[inline]
     pub(crate) fn get_valid(
         &self,
         token: &str,
         now: u64,
-    ) -> Option<Result<OAuth2Principal, OAuth2RejectReason>> {
+    ) -> Option<Result<Arc<OAuth2Principal>, OAuth2RejectReason>> {
         let Self { entries } = self;
         let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, CacheEntry>> =
             entries.read().unwrap_or_else(PoisonError::into_inner);
@@ -977,6 +977,25 @@ impl OAuth2Engine {
         for raw in config.get_exempt_paths() {
             exempt_exact.push(validate_exact_path(raw)?);
         }
+        let mut exempt_exact_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_exact_has_root: bool = false;
+        let mut exempt_exact_min_len: usize = usize::MAX;
+        let mut exempt_exact_max_len: usize = 0;
+        for path in exempt_exact.iter() {
+            let pb: &[u8] = path.as_bytes();
+            let plen: usize = pb.len();
+            if plen < exempt_exact_min_len {
+                exempt_exact_min_len = plen;
+            }
+            if plen > exempt_exact_max_len {
+                exempt_exact_max_len = plen;
+            }
+            if plen <= 1 {
+                exempt_exact_has_root = true;
+            } else {
+                mask256_set(&mut exempt_exact_mask, pb[1]);
+            }
+        }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_exact.len() > EXACT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -990,8 +1009,22 @@ impl OAuth2Engine {
             };
         let mut exempt_prefixes: Vec<String> =
             Vec::with_capacity(config.get_exempt_prefixes().len());
+        let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_prefix_has_root: bool = false;
+        let mut exempt_prefix_min_len: usize = usize::MAX;
         for raw in config.get_exempt_prefixes() {
-            exempt_prefixes.push(normalize_prefix(raw)?);
+            let norm: String = normalize_prefix(raw)?;
+            let pb: &[u8] = norm.as_bytes();
+            let plen: usize = pb.len();
+            if plen < exempt_prefix_min_len {
+                exempt_prefix_min_len = plen;
+            }
+            if plen <= 1 {
+                exempt_prefix_has_root = true;
+            } else {
+                mask256_set(&mut exempt_prefix_mask, pb[1]);
+            }
+            exempt_prefixes.push(norm);
         }
         let mut scope_bits: HashMapXxHash3_64<String, u8> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
@@ -1080,6 +1113,10 @@ impl OAuth2Engine {
             &www_auth_invalid_request,
             BODY_INVALID_REQUEST,
         );
+        let mut scope_rules_method_union: u16 = 0;
+        for rule in scope_rules.iter() {
+            scope_rules_method_union |= rule.methods_mask;
+        }
         let max_entries_per_shard: usize = max_cache_entries.div_ceil(SHARD_COUNT).max(1);
         let shards: Box<[CacheShard; SHARD_COUNT]> = Box::new(from_fn(|_| CacheShard::new()));
         let telemetry: Box<[OAuth2TelemetryStripe; SHARD_COUNT]> =
@@ -1098,7 +1135,15 @@ impl OAuth2Engine {
             clock_skew_secs: config.get_clock_skew_secs(),
             exempt_small,
             exempt_set,
+            exempt_exact_mask,
+            exempt_exact_has_root,
+            exempt_exact_min_len,
+            exempt_exact_max_len,
             exempt_prefixes: exempt_prefixes.into_boxed_slice(),
+            exempt_prefix_mask,
+            exempt_prefix_has_root,
+            exempt_prefix_min_len,
+            scope_rules_method_union,
             scope_bits,
             scope_rules: scope_rules.into_boxed_slice(),
             introspector,
@@ -1278,11 +1323,10 @@ impl OAuth2Engine {
         let (token, source): (&str, TokenSource) = self.extract_token_ref_from_context(ctx).ok()?;
         let now: u64 = current_unix_secs();
         let shard_idx: usize = (token_hash_u64(token) as usize) & (SHARD_COUNT - 1);
-        let Ok(mut principal) = inner.shards[shard_idx].get_valid(token, now)? else {
+        let Ok(cached_arc) = inner.shards[shard_idx].get_valid(token, now)? else {
             return None;
         };
-        principal.set_source(source);
-        if self.check_scope_rules(ctx, &principal).is_some() {
+        if self.check_scope_rules(ctx, &cached_arc).is_some() {
             return None;
         }
         let stripe: usize = current_telemetry_stripe();
@@ -1292,7 +1336,13 @@ impl OAuth2Engine {
         let _: u64 = inner.telemetry[stripe]
             .allowed
             .fetch_add(1, Ordering::Relaxed);
-        self.attach_principal(ctx, &principal);
+        if cached_arc.get_source() == source {
+            self.attach_principal_arc(ctx, &cached_arc);
+        } else {
+            let mut principal: OAuth2Principal = (*cached_arc).clone();
+            principal.set_source(source);
+            self.attach_principal_arc(ctx, &Arc::new(principal));
+        }
         Some(Status::Continue)
     }
 
@@ -1375,7 +1425,7 @@ impl OAuth2Engine {
         Ok(())
     }
 
-    /// Checks whether `path` matches any globally exempt exact path or prefix.
+    /// Checks whether `path` matches any globally exempt exact path or prefix using 256-bit prefiltering.
     ///
     /// # Arguments
     ///
@@ -1387,17 +1437,34 @@ impl OAuth2Engine {
     #[inline]
     fn is_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
-        if let Some(ref set) = inner.exempt_set {
-            if set.contains(path) {
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if plen >= inner.exempt_exact_min_len
+            && plen <= inner.exempt_exact_max_len
+            && (inner.exempt_exact_has_root || mask256_has(&inner.exempt_exact_mask, pb[1]))
+        {
+            if let Some(ref set) = inner.exempt_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if inner
+                .exempt_small
+                .iter()
+                .any(|p: &String| p.len() == plen && p.as_bytes() == pb)
+            {
                 return true;
             }
-        } else if inner.exempt_small.iter().any(|p: &String| p == path) {
-            return true;
         }
-        inner
-            .exempt_prefixes
-            .iter()
-            .any(|prefix: &String| segment_prefix_matches(path, prefix))
+        if !inner.exempt_prefixes.is_empty()
+            && plen >= inner.exempt_prefix_min_len
+            && (inner.exempt_prefix_has_root || mask256_has(&inner.exempt_prefix_mask, pb[1]))
+        {
+            return inner
+                .exempt_prefixes
+                .iter()
+                .any(|prefix: &String| segment_prefix_matches(path, prefix));
+        }
+        false
     }
 
     /// Extracts and validates an RFC 6750 access token by borrowing directly from `ctx` with zero heap allocation.
@@ -1416,21 +1483,14 @@ impl OAuth2Engine {
     ) -> Result<(&'a str, TokenSource), OAuth2RejectReason> {
         let Self { inner } = self;
         let req_headers: &'a RequestHeaders = ctx.get_request().get_headers();
-        if let Some(auth_header) = req_headers
-            .get(AUTHORIZATION)
-            .and_then(|vals: &VecDeque<String>| vals.front())
-            .map(String::as_str)
+        if let Some(auth_header) = find_header_front_ref(req_headers, AUTHORIZATION)
             && let Some(extracted) = extract_bearer_from_header(auth_header)
         {
             return extracted.map(|tok: &'a str| (tok, TokenSource::Header));
         }
         if inner.allow_query_token
-            && let Some(query_tok) = ctx
-                .get_request()
-                .get_querys()
-                .get(ACCESS_TOKEN_PARAM)
-                .and_then(|vals: &VecDeque<String>| vals.front())
-                .map(String::as_str)
+            && let Some(query_tok) =
+                find_query_front_ref(ctx.get_request().get_querys(), ACCESS_TOKEN_PARAM)
         {
             if !is_valid_bearer_token(query_tok.as_bytes()) {
                 return Err(OAuth2RejectReason::InvalidTokenFormat);
@@ -1438,10 +1498,7 @@ impl OAuth2Engine {
             return Ok((query_tok, TokenSource::Query));
         }
         if inner.allow_form_token
-            && let Some(ct) = req_headers
-                .get(CONTENT_TYPE)
-                .and_then(|vals: &VecDeque<String>| vals.front())
-                .map(String::as_str)
+            && let Some(ct) = find_header_front_ref(req_headers, CONTENT_TYPE)
             && ct.trim_ascii().len() >= FORM_URLENCODED_PREFIX.len()
             && ct.trim_ascii()[..FORM_URLENCODED_PREFIX.len()]
                 .eq_ignore_ascii_case(FORM_URLENCODED_PREFIX)
@@ -1478,10 +1535,7 @@ impl OAuth2Engine {
             }));
         }
         let now: u64 = current_unix_secs();
-        let lookup: Result<
-            (Result<OAuth2Principal, OAuth2RejectReason>, TokenSource),
-            (String, TokenSource),
-        > = match self.extract_token_ref_from_context(ctx) {
+        let lookup: SyncCacheLookup = match self.extract_token_ref_from_context(ctx) {
             Err(reason) => return SyncEval::Done(Box::new(self.finish_rejection(reason, false))),
             Ok((token_ref, source)) => {
                 let shard_idx: usize = (token_hash_u64(token_ref) as usize) & (SHARD_COUNT - 1);
@@ -1498,9 +1552,10 @@ impl OAuth2Engine {
                     .cache_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return match cached {
-                    Ok(mut principal) => {
-                        principal.set_source(source);
-                        if let Some(reason) = self.check_scope_rules(ctx, &principal) {
+                    Ok(cached_arc) => {
+                        if let Some(reason) = self.check_scope_rules(ctx, &cached_arc) {
+                            let mut principal: OAuth2Principal = (*cached_arc).clone();
+                            principal.set_source(source);
                             return SyncEval::Done(Box::new(self.finish_rejection_with_principal(
                                 reason,
                                 true,
@@ -1510,7 +1565,15 @@ impl OAuth2Engine {
                         let _: u64 = inner.telemetry[stripe]
                             .allowed
                             .fetch_add(1, Ordering::Relaxed);
-                        self.attach_principal(ctx, &principal);
+                        let principal: OAuth2Principal = if cached_arc.get_source() == source {
+                            self.attach_principal_arc(ctx, &cached_arc);
+                            (*cached_arc).clone()
+                        } else {
+                            let mut updated: OAuth2Principal = (*cached_arc).clone();
+                            updated.set_source(source);
+                            self.attach_principal_arc(ctx, &Arc::new(updated.clone()));
+                            updated
+                        };
                         SyncEval::Done(Box::new(OAuth2Outcome {
                             allowed: true,
                             bypassed: false,
@@ -1572,9 +1635,10 @@ impl OAuth2Engine {
         let shard_idx: usize = (token_hash_u64(&token) as usize) & (SHARD_COUNT - 1);
         match validated {
             Ok(principal) => {
+                let shared_principal: Arc<OAuth2Principal> = Arc::new(principal.clone());
                 if inner.cache_ttl_secs > 0 {
                     let default_expiry: u64 = now.saturating_add(inner.cache_ttl_secs);
-                    let expires_at_unix: u64 = match principal.get_exp() {
+                    let expires_at_unix: u64 = match shared_principal.get_exp() {
                         Some(exp) => default_expiry.min(exp.saturating_add(inner.clock_skew_secs)),
                         None => default_expiry,
                     };
@@ -1582,7 +1646,7 @@ impl OAuth2Engine {
                         let evicted: u64 = inner.shards[shard_idx].insert_bounded(
                             token,
                             CacheEntry {
-                                state: Ok(principal.clone()),
+                                state: Ok(Arc::clone(&shared_principal)),
                                 expires_at_unix,
                                 referenced: true,
                             },
@@ -1597,14 +1661,14 @@ impl OAuth2Engine {
                         }
                     }
                 }
-                if let Some(reason) = self.check_scope_rules(ctx, &principal) {
+                if let Some(reason) = self.check_scope_rules(ctx, &shared_principal) {
                     return self.finish_rejection_with_principal(reason, false, Some(principal));
                 }
                 let stripe: usize = current_telemetry_stripe();
                 let _: u64 = inner.telemetry[stripe]
                     .allowed
                     .fetch_add(1, Ordering::Relaxed);
-                self.attach_principal(ctx, &principal);
+                self.attach_principal_arc(ctx, &shared_principal);
                 OAuth2Outcome {
                     allowed: true,
                     bypassed: false,
@@ -1727,8 +1791,11 @@ impl OAuth2Engine {
         if inner.scope_rules.is_empty() {
             return None;
         }
-        let path: &str = ctx.get_request().get_path();
         let method_mask: u16 = method_bit(ctx.get_request().get_method());
+        if (inner.scope_rules_method_union & method_mask) == 0 {
+            return None;
+        }
+        let path: &str = ctx.get_request().get_path();
         for rule in inner.scope_rules.iter() {
             if rule.matches(path, method_mask)
                 && !principal.satisfies_mask(rule.required_mask, rule.policy)
@@ -1739,47 +1806,36 @@ impl OAuth2Engine {
         None
     }
 
-    /// Stores [`OAuth2Principal`] in [`Context`] and optionally forwards `X-OAuth2-*` request headers.
+    /// Stores a shared [`Arc<OAuth2Principal>`] in [`Context`] with zero heap allocation on keep-alive connections.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request context.
-    /// - `&OAuth2Principal` - Validated principal.
-    fn attach_principal(&self, ctx: &mut Context, principal: &OAuth2Principal) {
+    /// - `&Arc<OAuth2Principal>` - Shared validated principal handle.
+    fn attach_principal_arc(&self, ctx: &mut Context, principal: &Arc<OAuth2Principal>) {
         let Self { inner } = self;
         if inner.forward_headers {
             let subject: &str = principal.get_subject();
             let scopes: &str = principal.get_scopes_header();
             let req_headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
-            let _: Option<VecDeque<String>> = req_headers.insert(
-                HEADER_OAUTH2_SUBJECT.to_owned(),
-                VecDeque::from([subject.to_owned()]),
-            );
-            let _: Option<VecDeque<String>> = req_headers.insert(
-                HEADER_OAUTH2_SCOPES.to_owned(),
-                VecDeque::from([scopes.to_owned()]),
-            );
-            if let Some(client_id) = principal.get_client_id() {
-                let _: Option<VecDeque<String>> = req_headers.insert(
-                    HEADER_OAUTH2_CLIENT_ID.to_owned(),
-                    VecDeque::from([client_id]),
-                );
+            set_req_header_reuse(req_headers, HEADER_OAUTH2_SUBJECT, subject);
+            set_req_header_reuse(req_headers, HEADER_OAUTH2_SCOPES, scopes);
+            if let Some(ref client_id) = principal.client_id {
+                set_req_header_reuse(req_headers, HEADER_OAUTH2_CLIENT_ID, client_id);
             }
-            if let Some(tenant) = principal.get_tenant() {
-                let _: Option<VecDeque<String>> =
-                    req_headers.insert(HEADER_OAUTH2_TENANT.to_owned(), VecDeque::from([tenant]));
+            if let Some(ref tenant) = principal.tenant {
+                set_req_header_reuse(req_headers, HEADER_OAUTH2_TENANT, tenant);
             }
         }
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_OAUTH2_PRINCIPAL_MAP_KEY)
-            && let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<OAuth2Principal>()
-        {
-            *existing = principal.clone();
+        let cloned: Arc<OAuth2Principal> = Arc::clone(principal);
+        let coerced: ArcAnySendSync = cloned;
+        if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_OAUTH2_PRINCIPAL_MAP_KEY) {
+            *slot = coerced;
             return;
         }
-        let _: &mut Context = ctx.set_attribute(ATTR_OAUTH2_PRINCIPAL, principal.clone());
+        let _: Option<ArcAnySendSync> = ctx
+            .get_mut_attributes()
+            .insert(ATTR_OAUTH2_PRINCIPAL_MAP_KEY.to_owned(), coerced);
     }
 
     /// Records rejection telemetry and builds the final [`OAuth2Outcome`] respecting `Enforce`/`Monitor` mode.
@@ -1897,7 +1953,9 @@ impl OAuth2Plugin {
     ///
     /// - `Option<OAuth2Principal>` - Cloned principal, or `None` when unauthenticated.
     pub fn get_principal(ctx: &Context) -> Option<OAuth2Principal> {
-        ctx.try_get_attribute(ATTR_OAUTH2_PRINCIPAL)
+        find_attr_ref(ctx.get_attributes(), ATTR_OAUTH2_PRINCIPAL_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<OAuth2Principal>())
+            .cloned()
     }
 }
 

@@ -295,7 +295,7 @@ pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32]
     sha256_finalize_32(pre.opad_state, &inner_hash, 64)
 }
 
-/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array using a 2-byte LUT.
+/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -304,15 +304,70 @@ pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32]
 /// # Returns
 ///
 /// - `[u8; 64]` - Lowercase ASCII hexadecimal bytes.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
     let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
-    let dst: *mut [u8; 2] = out.as_mut_ptr().cast::<[u8; 2]>();
+    #[cfg(target_arch = "aarch64")]
     unsafe {
-        for (idx, &byte) in bytes.iter().enumerate() {
-            dst.add(idx).write(HEX_ENCODE_PAIRS[byte as usize]);
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+        let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let v0: uint8x16_t = vld1q_u8(src);
+        let hi0: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v0));
+        let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v0, mask_lo));
+        vst1q_u8(dst, vzip1q_u8(hi0, lo0));
+        vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
+        let v1: uint8x16_t = vld1q_u8(src.add(16));
+        let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v1));
+        let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v1, mask_lo));
+        vst1q_u8(dst.add(32), vzip1q_u8(hi1, lo1));
+        vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
+        out.assume_init()
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+        let v_nine: __m128i = _mm_set1_epi8(9);
+        let v_alpha: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut chunk_idx: usize = 0;
+        while chunk_idx < 2 {
+            let v: __m128i = _mm_loadu_si128(src.add(chunk_idx * 16).cast::<__m128i>());
+            let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+            let lo_n: __m128i = _mm_and_si128(v, mask_lo);
+            let hi_a: __m128i = _mm_add_epi8(
+                _mm_add_epi8(hi_n, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_alpha),
+            );
+            let lo_a: __m128i = _mm_add_epi8(
+                _mm_add_epi8(lo_n, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_alpha),
+            );
+            _mm_storeu_si128(
+                dst.add(chunk_idx * 32).cast::<__m128i>(),
+                _mm_unpacklo_epi8(hi_a, lo_a),
+            );
+            _mm_storeu_si128(
+                dst.add(chunk_idx * 32 + 16).cast::<__m128i>(),
+                _mm_unpackhi_epi8(hi_a, lo_a),
+            );
+            chunk_idx += 1;
         }
         out.assume_init()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let dst: *mut [u8; 2] = out.as_mut_ptr().cast::<[u8; 2]>();
+        unsafe {
+            for (idx, &byte) in bytes.iter().enumerate() {
+                dst.add(idx).write(HEX_ENCODE_PAIRS[byte as usize]);
+            }
+            out.assume_init()
+        }
     }
 }
 
@@ -902,7 +957,8 @@ pub(crate) fn scan_security_headers<'a>(
 /// # Returns
 ///
 /// - `bool` - `true` when `name` exists in `headers`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn resp_headers_contains_key(headers: &ResponseHeaders, name: &str) -> bool {
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let nb: &[u8] = name.as_bytes();

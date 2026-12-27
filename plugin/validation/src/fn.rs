@@ -70,7 +70,8 @@ pub(crate) fn normalize_route_path(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when `path` equals `normalized_prefix` or is nested beneath it.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
     if normalized_prefix == PATH_SLASH {
         return path.starts_with(PATH_SLASH);
@@ -982,15 +983,104 @@ pub(crate) async fn send_problem_h11_wire(
     let _: Result<(), ResponseError> = stream.try_send(&wire[start..]).await;
 }
 
+/// Sets `byte` in a 256-bit four-word lookup bitmask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Destination 256-bit mask.
+/// - `u8` - Byte value to insert.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup bitmask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask256_has(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Parses a plain RFC 8259 JSON integer token directly into `i64` without floating-point parser overhead.
+///
+/// # Arguments
+///
+/// - `&str` - Validated JSON integer token (`-?[0-9]+`).
+///
+/// # Returns
+///
+/// - `Option<i64>` - Parsed signed 64-bit integer when within `i64` bounds.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_json_i64_fast(raw: &str) -> Option<i64> {
+    let bytes: &[u8] = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 18 {
+        return None;
+    }
+    let (neg, digits): (bool, &[u8]) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    let mut acc: i64 = 0;
+    for &b in digits {
+        acc = acc * 10 + i64::from(b - b'0');
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+/// Finds a mutable attribute slot by key, avoiding SipHash on compact attribute maps (`cap <= 16`).
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, slot) in attrs.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
 /// Stashes a [`ValidationFailure`] on `ctx` across `try_handle_sync -> handle`, reusing any existing unique slot in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `ValidationFailure` - Failure to emit in async `handle`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_validation_failure(ctx: &mut Context, failure: ValidationFailure) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_VALIDATION_FAILURE) {
+    if let Some(slot) = find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_VALIDATION_FAILURE) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<Option<ValidationFailure>>()
         {
@@ -1014,12 +1104,11 @@ pub(crate) fn stash_validation_failure(ctx: &mut Context, failure: ValidationFai
 /// # Returns
 ///
 /// - `Option<ValidationFailure>` - Previously stashed failure, if any.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_validation_failure(ctx: &mut Context) -> Option<ValidationFailure> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_VALIDATION_FAILURE)?;
+    let slot: &mut ArcAnySendSync =
+        find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_VALIDATION_FAILURE)?;
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<Option<ValidationFailure>>()
     {

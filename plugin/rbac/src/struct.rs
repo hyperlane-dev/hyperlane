@@ -156,11 +156,29 @@ pub(crate) struct CompiledRbac {
     pub(crate) role_map: HashMapXxHash3_64<String, CompiledRoleBits>,
     /// Compact flat role table scanned linearly when `role_map.len() <= SMALL_ROLE_LINEAR_LIMIT`.
     pub(crate) role_small: Box<[(Box<str>, CompiledRoleBits)]>,
+    /// 256-bit first-byte prefilter mask across all registered role names.
+    pub(crate) role_first_mask: [u64; 4],
+    /// Minimum byte length among registered role names (`usize::MAX` when empty).
+    pub(crate) role_min_len: usize,
+    /// Maximum byte length among registered role names.
+    pub(crate) role_max_len: usize,
     /// `O(1)` permission-name to dense bit index table (`0..256`).
     pub(crate) perm_ids: HashMapXxHash3_64<String, u16>,
     /// `O(1)` exact-path route policy table.
     pub(crate) exact_routes: HashMapXxHash3_64<String, Box<[CompiledRoutePolicy]>>,
-    /// Cached flag skipping exact-route hashing when no exact policies exist.
+    /// Compact flat exact-path route table scanned linearly when `exact_routes.len() <= SMALL_EXACT_ROUTE_LINEAR_LIMIT`.
+    pub(crate) exact_small: Box<[ExactRouteEntry]>,
+    /// 256-bit prefilter mask over byte 1 of every non-root exact route.
+    pub(crate) exact_first_mask: [u64; 4],
+    /// Whether root `"/"` is registered in exact routes.
+    pub(crate) has_root_exact_route: bool,
+    /// Minimum byte length among exact route paths (`usize::MAX` when empty).
+    pub(crate) exact_min_len: usize,
+    /// Maximum byte length among exact route paths.
+    pub(crate) exact_max_len: usize,
+    /// Bitwise union of `method_mask` across all exact route policies.
+    pub(crate) exact_method_union: u16,
+    /// Cached flag skipping exact-route lookup when no exact policies exist.
     pub(crate) has_exact_routes: bool,
     /// Longest-first sorted segment-bounded prefix route policies.
     pub(crate) prefix_routes: Box<[CompiledRoutePolicy]>,
@@ -168,12 +186,18 @@ pub(crate) struct CompiledRbac {
     pub(crate) prefix_first_mask: [u64; 4],
     /// Whether a root `"/"` prefix route policy is present.
     pub(crate) has_root_prefix_route: bool,
+    /// Minimum byte length among prefix route paths (`usize::MAX` when empty).
+    pub(crate) prefix_min_len: usize,
+    /// Bitwise union of `method_mask` across all prefix route policies.
+    pub(crate) prefix_method_union: u16,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
     /// 256-bit prefilter mask over byte 1 of every non-root exempt prefix.
     pub(crate) exempt_first_mask: [u64; 4],
     /// Whether a root `"/"` exempt prefix is present.
     pub(crate) has_root_exempt: bool,
+    /// Minimum byte length among exempt path prefixes (`usize::MAX` when empty).
+    pub(crate) exempt_min_len: usize,
     /// Enforcement mode (`Block` or `Monitor`).
     pub(crate) mode: RbacMode,
     /// Fallback policy for unmatched routes.
@@ -190,6 +214,14 @@ pub(crate) struct CompiledRbac {
     pub(crate) wire_403_explicit: Box<[u8]>,
     /// 32-stripe atomic telemetry table.
     pub(crate) metrics: RbacMetrics,
+}
+
+/// Flat exact-path route bucket entry stored in `exact_small` to avoid hashing on small route tables.
+pub(crate) struct ExactRouteEntry {
+    /// Exact normalized route path.
+    pub(crate) path: Box<str>,
+    /// Compiled policies registered for this exact path.
+    pub(crate) policies: Box<[CompiledRoutePolicy]>,
 }
 
 /// Keep-alive reusable attribute slot carrying a staged synchronous RBAC rejection code.

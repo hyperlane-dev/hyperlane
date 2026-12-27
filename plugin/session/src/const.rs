@@ -60,6 +60,30 @@ pub(crate) const SET_COOKIE_STACK_CAP: usize = 512;
 /// Maximum map capacity eligible for zero-hash linear scan fast paths.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// 16-byte lowercase ASCII hex alphabet loaded directly into NEON table registers.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEX_LOWER_ALPHABET: [u8; 16] = *b"0123456789abcdef";
+
+/// 128-bit ASCII bitset (16 bytes) marking forbidden RFC 6265 `Set-Cookie` value bytes for 6-instruction NEON `vqtbl1q_u8`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const SET_COOKIE_BAD_BITSET_128: [u8; 16] = {
+    let mut table: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if SET_COOKIE_VALUE_BAD_LUT[b] {
+            table[b >> 3] |= 1u8 << (b & 7);
+        }
+        b += 1;
+    }
+    table
+};
+
+/// 8-bit single-bit selection table `[1, 2, 4, 8, 16, 32, 64, 128, ...]` for NEON `vqtbl1q_u8` bitset lookup.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_BIT_MASK_LUT: [u8; 16] = [
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 /// 256-entry 2-byte lowercase hexadecimal lookup table for branchless hex encoding.
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

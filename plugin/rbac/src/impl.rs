@@ -752,16 +752,84 @@ impl CompiledRbac {
             } else {
                 Box::new([])
             };
+        let mut role_first_mask: [u64; 4] = [0u64; 4];
+        let mut role_min_len: usize = usize::MAX;
+        let mut role_max_len: usize = 0;
+        for name in role_map.keys() {
+            let nb: &[u8] = name.as_bytes();
+            let nlen: usize = nb.len();
+            if nlen < role_min_len {
+                role_min_len = nlen;
+            }
+            if nlen > role_max_len {
+                role_max_len = nlen;
+            }
+            let b0: u8 = nb[0];
+            role_first_mask[(b0 >> 6) as usize] |= 1u64 << (b0 & 63);
+        }
         let has_exact_routes: bool = !exact_routes.is_empty();
+        let mut exact_first_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_exact_route: bool = false;
+        let mut exact_min_len: usize = usize::MAX;
+        let mut exact_max_len: usize = 0;
+        let mut exact_method_union: u16 = 0;
+        for (path, policies) in exact_routes.iter() {
+            let pb: &[u8] = path.as_bytes();
+            let plen: usize = pb.len();
+            if plen < exact_min_len {
+                exact_min_len = plen;
+            }
+            if plen > exact_max_len {
+                exact_max_len = plen;
+            }
+            if plen <= 1 {
+                has_root_exact_route = true;
+            } else {
+                let b1: u8 = pb[1];
+                exact_first_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+            }
+            for policy in policies.iter() {
+                exact_method_union |= policy.method_mask;
+            }
+        }
+        let exact_small: Box<[ExactRouteEntry]> =
+            if exact_routes.len() <= SMALL_EXACT_ROUTE_LINEAR_LIMIT {
+                exact_routes
+                    .drain()
+                    .map(
+                        |(path, policies): (String, Box<[CompiledRoutePolicy]>)| ExactRouteEntry {
+                            path: path.into_boxed_str(),
+                            policies,
+                        },
+                    )
+                    .collect::<Vec<ExactRouteEntry>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         let prefix_strs: Vec<&str> = prefix_list
             .iter()
             .map(|p: &CompiledRoutePolicy| p.prefix.as_str())
             .collect();
         let (prefix_first_mask, has_root_prefix_route): ([u64; 4], bool) =
             build_prefix_mask(&prefix_strs);
+        let mut prefix_min_len: usize = usize::MAX;
+        let mut prefix_method_union: u16 = 0;
+        for p in prefix_list.iter() {
+            if p.prefix.len() < prefix_min_len {
+                prefix_min_len = p.prefix.len();
+            }
+            prefix_method_union |= p.method_mask;
+        }
         let exempt_strs: Vec<&str> = exempt_prefixes.iter().map(String::as_str).collect();
         let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
             build_prefix_mask(&exempt_strs);
+        let mut exempt_min_len: usize = usize::MAX;
+        for p in exempt_prefixes.iter() {
+            if p.len() < exempt_min_len {
+                exempt_min_len = p.len();
+            }
+        }
         let roles_header_lower: String = config.get_roles_header().trim().to_ascii_lowercase();
         let tenant_header_lower: String = config.get_tenant_header().trim().to_ascii_lowercase();
         let wire_401: Box<[u8]> = build_error_wire(HttpStatus::Unauthorized, RBAC_401_BODY);
@@ -771,15 +839,27 @@ impl CompiledRbac {
         Ok(Self {
             role_map,
             role_small,
+            role_first_mask,
+            role_min_len,
+            role_max_len,
             perm_ids,
             exact_routes,
+            exact_small,
+            exact_first_mask,
+            has_root_exact_route,
+            exact_min_len,
+            exact_max_len,
+            exact_method_union,
             has_exact_routes,
             prefix_routes: prefix_list.into_boxed_slice(),
             prefix_first_mask,
             has_root_prefix_route,
+            prefix_min_len,
+            prefix_method_union,
             exempt_prefixes,
             exempt_first_mask,
             has_root_exempt,
+            exempt_min_len,
             mode: config.get_mode(),
             default_policy: config.get_default_policy(),
             roles_header_lower,
@@ -806,11 +886,23 @@ impl CompiledRbac {
         let Self {
             role_map,
             role_small,
+            role_first_mask,
+            role_min_len,
+            role_max_len,
             ..
         } = self;
+        let rb: &[u8] = role.as_bytes();
+        let rlen: usize = rb.len();
+        if rlen < *role_min_len || rlen > *role_max_len {
+            return None;
+        }
+        let b0: u8 = rb[0];
+        if (role_first_mask[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) == 0 {
+            return None;
+        }
         if !role_small.is_empty() {
             for (name, bits) in role_small.iter() {
-                if name.as_ref() == role {
+                if name.len() == rlen && name.as_bytes() == rb {
                     return Some(*bits);
                 }
             }
@@ -833,20 +925,50 @@ impl CompiledRbac {
     fn match_policy(&self, path: &str, method_bit: u16) -> Option<&CompiledRoutePolicy> {
         let Self {
             exact_routes,
+            exact_small,
+            exact_first_mask,
+            has_root_exact_route,
+            exact_min_len,
+            exact_max_len,
+            exact_method_union,
             has_exact_routes,
             prefix_routes,
             prefix_first_mask,
             has_root_prefix_route,
+            prefix_min_len,
+            prefix_method_union,
             ..
         } = self;
-        if *has_exact_routes && let Some(bucket) = exact_routes.get(path) {
-            for policy in bucket.iter() {
-                if (policy.method_mask & method_bit) != 0 {
-                    return Some(policy);
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if *has_exact_routes
+            && (*exact_method_union & method_bit) != 0
+            && plen >= *exact_min_len
+            && plen <= *exact_max_len
+            && prefix_mask_may_match(path, exact_first_mask, *has_root_exact_route)
+        {
+            if !exact_small.is_empty() {
+                for entry in exact_small.iter() {
+                    if entry.path.len() == plen && entry.path.as_bytes() == pb {
+                        for policy in entry.policies.iter() {
+                            if (policy.method_mask & method_bit) != 0 {
+                                return Some(policy);
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if let Some(bucket) = exact_routes.get(path) {
+                for policy in bucket.iter() {
+                    if (policy.method_mask & method_bit) != 0 {
+                        return Some(policy);
+                    }
                 }
             }
         }
         if !prefix_routes.is_empty()
+            && (*prefix_method_union & method_bit) != 0
+            && plen >= *prefix_min_len
             && prefix_mask_may_match(path, prefix_first_mask, *has_root_prefix_route)
         {
             return prefix_routes.iter().find(|policy: &&CompiledRoutePolicy| {
@@ -938,6 +1060,7 @@ impl CompiledRbac {
             exempt_prefixes,
             exempt_first_mask,
             has_root_exempt,
+            exempt_min_len,
             default_policy,
             tenant_header_lower,
             metrics,
@@ -947,6 +1070,7 @@ impl CompiledRbac {
             let req: &Request = ctx.get_request();
             let path: &str = req.get_path();
             if !exempt_prefixes.is_empty()
+                && path.len() >= *exempt_min_len
                 && prefix_mask_may_match(path, exempt_first_mask, *has_root_exempt)
                 && exempt_prefixes
                     .iter()
@@ -1097,13 +1221,20 @@ impl RbacPlugin {
         RBAC_PLUGIN.get()
     }
 
-    /// Attaches an authenticated [`RbacSubject`] to `ctx`.
+    /// Attaches an authenticated [`RbacSubject`] to `ctx`, reusing any unique keep-alive slot in place.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Request context.
     /// - `RbacSubject` - Authenticated caller roles.
     pub fn attach_subject(ctx: &mut Context, subject: RbacSubject) {
+        if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_RBAC_SUBJECT_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<RbacSubject>()
+        {
+            *existing = subject;
+            return;
+        }
         ctx.set_attribute(ATTR_RBAC_SUBJECT, subject);
     }
 
@@ -1117,7 +1248,9 @@ impl RbacPlugin {
     ///
     /// - `Option<RbacDecision>` - Recorded authorization decision.
     pub fn decision(ctx: &Context) -> Option<RbacDecision> {
-        ctx.try_get_attribute::<RbacDecision, &str>(ATTR_RBAC_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_RBAC_DECISION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RbacDecision>())
+            .copied()
     }
 
     /// Returns the compiled effective `(allow, deny)` bitsets for a role name, if registered.

@@ -214,6 +214,12 @@ pub(crate) struct CompiledJsonBodySchema {
     pub(crate) prop_index: HashMapXxHash3_64<String, usize>,
     /// Compact flat property table scanned linearly when `properties.len() <= SMALL_JSON_PROP_LIMIT`.
     pub(crate) prop_small: Box<[(Box<str>, usize)]>,
+    /// 256-bit first-byte prefilter mask over declared property names.
+    pub(crate) prop_first_mask: [u64; 4],
+    /// Minimum property name byte length (`usize::MAX` when empty).
+    pub(crate) prop_min_len: usize,
+    /// Maximum property name byte length.
+    pub(crate) prop_max_len: usize,
     /// Bitmask of required property indices in `0..64` for single-cycle completion checks.
     pub(crate) required_mask: u64,
     /// Required property indices `>= 64` for large schemas.
@@ -246,10 +252,34 @@ pub(crate) struct ValidationPluginInner {
     pub(crate) exact_routes: HashMapXxHash3_64<String, Vec<CompiledRouteSchema>>,
     /// Flat exact-path route table scanned linearly when `exact_routes.len() <= SMALL_ROUTE_LINEAR_LIMIT`.
     pub(crate) exact_small: Box<[(Box<str>, Vec<CompiledRouteSchema>)]>,
+    /// 256-bit byte-1 prefilter mask over non-root exact routes.
+    pub(crate) exact_mask: [u64; 4],
+    /// Whether root `"/"` is registered as an exact route.
+    pub(crate) exact_has_root: bool,
+    /// Minimum exact route byte length (`usize::MAX` when empty).
+    pub(crate) exact_min_len: usize,
+    /// Maximum exact route byte length.
+    pub(crate) exact_max_len: usize,
     /// Segment-bounded prefix route schemas sorted by descending prefix length.
     pub(crate) prefix_routes: Vec<CompiledRouteSchema>,
+    /// 256-bit byte-1 prefilter mask over non-root prefix routes.
+    pub(crate) prefix_mask: [u64; 4],
+    /// Whether root `"/"` is registered as a prefix route.
+    pub(crate) prefix_has_root: bool,
+    /// Minimum prefix route byte length (`usize::MAX` when empty).
+    pub(crate) prefix_min_len: usize,
     /// `O(1)` set of exact bypass paths.
     pub(crate) bypass_paths: HashSetXxHash3_64<String>,
+    /// Flat exact bypass path list scanned linearly when count `<= SMALL_BYPASS_LINEAR_LIMIT`.
+    pub(crate) bypass_small: Box<[Box<str>]>,
+    /// 256-bit byte-1 prefilter mask over non-root bypass paths.
+    pub(crate) bypass_mask: [u64; 4],
+    /// Whether root `"/"` is registered as a bypass path.
+    pub(crate) bypass_has_root: bool,
+    /// Minimum bypass path byte length (`usize::MAX` when empty).
+    pub(crate) bypass_min_len: usize,
+    /// Maximum bypass path byte length.
+    pub(crate) bypass_max_len: usize,
     /// 32-stripe cache-line-isolated telemetry counters.
     pub(crate) metrics: ValidationMetrics,
 }

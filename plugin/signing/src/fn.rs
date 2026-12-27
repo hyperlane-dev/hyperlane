@@ -612,7 +612,7 @@ pub(crate) fn decode_signature_hex(raw: &str) -> Option<[u8; 32]> {
     }
 }
 
-/// Compares two byte slices in constant time using 8-byte word XOR accumulation without early exit.
+/// Compares two byte slices in constant time using 16-byte SIMD XOR accumulation without early exit.
 ///
 /// # Arguments
 ///
@@ -624,8 +624,54 @@ pub(crate) fn decode_signature_hex(raw: &str) -> Option<[u8; 32]> {
 /// - `bool` - `true` when lengths and every byte match identically.
 #[inline(never)]
 pub(crate) fn constant_time_eq_bytes(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
+    let len: usize = left.len();
+    if len != right.len() {
         return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let pl: *const u8 = left.as_ptr();
+        let pr: *const u8 = right.as_ptr();
+        unsafe {
+            let mut acc: uint8x16_t = vdupq_n_u8(0);
+            let mut idx: usize = 0;
+            while idx + 16 <= len {
+                let vl: uint8x16_t = vld1q_u8(pl.add(idx));
+                let vr: uint8x16_t = vld1q_u8(pr.add(idx));
+                acc = vorrq_u8(acc, veorq_u8(vl, vr));
+                idx += 16;
+            }
+            if idx < len {
+                let tail_off: usize = len - 16;
+                let vl: uint8x16_t = vld1q_u8(pl.add(tail_off));
+                let vr: uint8x16_t = vld1q_u8(pr.add(tail_off));
+                acc = vorrq_u8(acc, veorq_u8(vl, vr));
+            }
+            return vmaxvq_u8(acc) == 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let pl: *const u8 = left.as_ptr();
+        let pr: *const u8 = right.as_ptr();
+        unsafe {
+            let zero: __m128i = _mm_setzero_si128();
+            let mut acc: __m128i = zero;
+            let mut idx: usize = 0;
+            while idx + 16 <= len {
+                let vl: __m128i = _mm_loadu_si128(pl.add(idx).cast::<__m128i>());
+                let vr: __m128i = _mm_loadu_si128(pr.add(idx).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(vl, vr));
+                idx += 16;
+            }
+            if idx < len {
+                let tail_off: usize = len - 16;
+                let vl: __m128i = _mm_loadu_si128(pl.add(tail_off).cast::<__m128i>());
+                let vr: __m128i = _mm_loadu_si128(pr.add(tail_off).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(vl, vr));
+            }
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) == 0xFFFF;
+        }
     }
     let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
     let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
@@ -1032,7 +1078,117 @@ pub(crate) fn build_reject_wire(body: &[u8]) -> Vec<u8> {
     resp.build()
 }
 
-/// Feeds sorted query entries from `request` directly into `hasher` without heap allocation on single-entry maps.
+/// Builds a 256-bit byte-1 prefilter mask, root-slash flag, and minimum length over normalized prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path prefixes starting with `/`.
+///
+/// # Returns
+///
+/// - `PrefixFilterMeta` - `(byte1_mask, has_root, min_len)`.
+pub(crate) fn build_prefix_filter(prefixes: &[String]) -> PrefixFilterMeta {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    let mut min_len: usize = usize::MAX;
+    for prefix in prefixes {
+        let bytes: &[u8] = prefix.as_bytes();
+        let len: usize = bytes.len();
+        if len < min_len {
+            min_len = len;
+        }
+        if len <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root, min_len)
+}
+
+/// Reports whether `path` passes the 256-bit byte-1 prefix prefilter.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit prefilter mask over prefix byte 1.
+/// - `bool` - Whether a root `"/"` prefix is present.
+/// - `usize` - Minimum length among registered prefixes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match one of the prefixes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn prefix_filter_may_match(
+    path: &str,
+    mask: &[u64; 4],
+    has_root: bool,
+    min_len: usize,
+) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    bytes.len() >= min_len && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Updates or inserts the verified [`SigningIdentity`] in `ctx`, reusing unique keep-alive `String` buffers in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Verified key identifier.
+/// - `u64` - Verified request Unix timestamp in seconds.
+/// - `&str` - Verified request nonce.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_identity_reuse(ctx: &mut Context, key_id: &str, timestamp: u64, nonce: &str) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, slot) in attrs.iter_mut() {
+            if k.len() == ATTR_SIGNING_IDENTITY_MAP_KEY.len()
+                && k.as_bytes() == ATTR_SIGNING_IDENTITY_MAP_KEY.as_bytes()
+            {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_SIGNING_IDENTITY_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<SigningIdentity>()
+        {
+            existing.key_id.clear();
+            existing.key_id.push_str(key_id);
+            existing.timestamp = timestamp;
+            existing.nonce.clear();
+            existing.nonce.push_str(nonce);
+            return;
+        }
+        *slot = Arc::new(SigningIdentity {
+            key_id: key_id.to_owned(),
+            timestamp,
+            nonce: nonce.to_owned(),
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_SIGNING_IDENTITY_MAP_KEY.to_owned(),
+        Arc::new(SigningIdentity {
+            key_id: key_id.to_owned(),
+            timestamp,
+            nonce: nonce.to_owned(),
+        }),
+    );
+}
+
+/// Feeds sorted query entries from `request` directly into `hasher` without heap allocation for up to 16 pairs.
 ///
 /// # Arguments
 ///
@@ -1055,15 +1211,32 @@ pub(crate) fn feed_request_query_sorted(request: &Request, hasher: &mut Sha256St
             }
         }
     }
-    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(querys.len());
+    let mut stack: [(&str, &str); STACK_QUERY_SORT_CAP] = [("", ""); STACK_QUERY_SORT_CAP];
+    let mut stack_len: usize = 0;
+    let mut overflow: Option<Vec<(&str, &str)>> = None;
     for (k, vals) in querys {
         for v in vals {
-            pairs.push((k.as_str(), v.as_str()));
+            let pair: (&str, &str) = (k.as_str(), v.as_str());
+            if let Some(ref mut vec) = overflow {
+                vec.push(pair);
+            } else if stack_len < STACK_QUERY_SORT_CAP {
+                stack[stack_len] = pair;
+                stack_len += 1;
+            } else {
+                let mut vec: Vec<(&str, &str)> = Vec::with_capacity(STACK_QUERY_SORT_CAP * 2);
+                vec.extend_from_slice(&stack[..stack_len]);
+                vec.push(pair);
+                overflow = Some(vec);
+            }
         }
     }
+    let pairs: &mut [(&str, &str)] = match overflow {
+        Some(ref mut vec) => vec.as_mut_slice(),
+        None => &mut stack[..stack_len],
+    };
     pairs.sort_unstable();
     let mut first: bool = true;
-    for (k, v) in pairs {
+    for &(k, v) in pairs.iter() {
         if !first {
             hasher.update(BYTE_AMP);
         }

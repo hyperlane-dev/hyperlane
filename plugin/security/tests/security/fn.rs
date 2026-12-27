@@ -908,4 +908,60 @@ fn test_security_large_host_allowlist_and_csrf_exempt_hash_sets() {
             .insert(HOST.to_owned(), VecDeque::from([host.to_owned()]));
         assert_eq!(edge_plugin.inspect_request(&ctx).is_ok(), expected_ok);
     }
+
+    let mut large_resp: Response = Response::default();
+    for i in 0..20usize {
+        let _: &mut Response = large_resp.set_header(format!("x-pad-{i}"), "1");
+    }
+    let _: &mut Response = large_resp.set_header(X_POWERED_BY, "legacy");
+    assert!(resp_headers_contains_key(
+        large_resp.get_headers(),
+        "x-pad-5"
+    ));
+    assert!(!resp_headers_contains_key(
+        large_resp.get_headers(),
+        "x-nope"
+    ));
+    edge_plugin.apply_headers(&mut large_resp);
+    assert!(!large_resp.get_headers().contains_key(X_POWERED_BY));
+    edge_plugin.apply_headers(&mut large_resp);
+
+    let mut keep_xpb_cfg: SecurityConfig = SecurityConfig::default();
+    let _: &mut SecurityHeadersConfig = keep_xpb_cfg.get_mut_headers().set_remove_powered_by(false);
+    let keep_xpb_plugin: SecurityPlugin = SecurityPlugin::new(keep_xpb_cfg, Vec::new());
+    let mut large_resp2: Response = Response::default();
+    for i in 0..20usize {
+        let _: &mut Response = large_resp2.set_header(format!("x-pad-{i}"), "1");
+    }
+    let _: &mut Response = large_resp2.set_header(X_POWERED_BY, "keep-me");
+    keep_xpb_plugin.apply_headers(&mut large_resp2);
+    assert!(large_resp2.get_headers().contains_key(X_POWERED_BY));
+
+    let mut single_hdr_cfg: SecurityConfig = SecurityConfig::default();
+    let _: &mut SecurityHeadersConfig = single_hdr_cfg
+        .get_mut_headers()
+        .set_hsts(None)
+        .set_content_security_policy(None)
+        .set_x_frame_options(None)
+        .set_referrer_policy(None)
+        .set_permissions_policy(None)
+        .set_coop(None)
+        .set_coep(None)
+        .set_corp(None)
+        .set_x_content_type_options(Some("nosniff".to_owned()));
+    let single_hdr_plugin: SecurityPlugin = SecurityPlugin::new(single_hdr_cfg, Vec::new());
+    let mut single_resp: Response = Response::default();
+    single_hdr_plugin.ensure_response_headers(&mut single_resp);
+    let _: &mut Response = single_resp.set_header("x-same-len12", "v");
+    assert!(!resp_headers_contains_key(
+        single_resp.get_headers(),
+        X_POWERED_BY
+    ));
+    single_hdr_plugin.ensure_response_headers(&mut single_resp);
+    single_hdr_plugin.apply_headers(&mut single_resp);
+    assert!(
+        single_resp
+            .get_headers()
+            .contains_key(X_CONTENT_TYPE_OPTIONS)
+    );
 }

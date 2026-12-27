@@ -175,6 +175,8 @@ pub(crate) struct SigningTelemetryStripe {
 pub(crate) struct SigningEngineInner {
     /// `O(1)` key-ID rotation ring mapping `kid -> CompiledKey`.
     pub(crate) keys: HashMapXxHash3_64<String, CompiledKey>,
+    /// Compact flat key ring scanned linearly when `keys.len() <= SMALL_KEY_LINEAR_LIMIT`.
+    pub(crate) keys_small: Box<[(Box<str>, CompiledKey)]>,
     /// Enforcement mode (`Block` or `Monitor`).
     pub(crate) mode: SigningMode,
     /// Canonical lowercase key-ID header name.
@@ -189,8 +191,20 @@ pub(crate) struct SigningEngineInner {
     pub(crate) signed_headers: Vec<String>,
     /// Normalized segment-bounded include prefixes.
     pub(crate) include_prefixes: Vec<String>,
+    /// 256-bit prefilter mask over byte 1 of non-root include prefixes.
+    pub(crate) include_mask: [u64; 4],
+    /// Whether root `"/"` is present in `include_prefixes`.
+    pub(crate) include_has_root: bool,
+    /// Minimum byte length among `include_prefixes` (`usize::MAX` when empty).
+    pub(crate) include_min_len: usize,
     /// Normalized segment-bounded exempt prefixes.
     pub(crate) exempt_prefixes: Vec<String>,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_mask: [u64; 4],
+    /// Whether root `"/"` is present in `exempt_prefixes`.
+    pub(crate) exempt_has_root: bool,
+    /// Minimum byte length among `exempt_prefixes` (`usize::MAX` when empty).
+    pub(crate) exempt_min_len: usize,
     /// Active HTTP method bitmask.
     pub(crate) method_mask: u16,
     /// Maximum allowed absolute clock skew in seconds.

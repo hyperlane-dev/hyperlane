@@ -28,7 +28,7 @@ pub(crate) fn gateway_now_ms() -> u64 {
         .wrapping_add(u64::from(elapsed.subsec_millis()))
 }
 
-/// Borrows the last value of a lowercased HTTP request header without heap allocation.
+/// Borrows the last value of a lowercased HTTP request header without heap allocation or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -38,12 +38,24 @@ pub(crate) fn gateway_now_ms() -> u64 {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    if req.get_headers().is_empty() {
+    let headers: &'a RequestHeaders = req.get_headers();
+    if headers.is_empty() {
         return None;
     }
-    req.get_headers()
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = lower_key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, values) in headers.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return values.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
@@ -360,7 +372,24 @@ pub(crate) unsafe fn write_ipv4_octet(dst: *mut u8, mut pos: usize, octet: u8) -
 #[inline]
 pub(crate) fn extract_request_connection_tokens(req: &Request) -> HashSet<String> {
     let mut tokens: HashSet<String> = HashSet::new();
-    if let Some(values) = req.get_headers().get(CONNECTION) {
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
+        return tokens;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let cb: &[u8] = CONNECTION.as_bytes();
+        let clen: usize = cb.len();
+        for (k, values) in headers.iter() {
+            if k.len() == clen && k.as_bytes() == cb {
+                for val in values {
+                    collect_custom_connection_tokens(val, &mut tokens);
+                }
+                break;
+            }
+        }
+        return tokens;
+    }
+    if let Some(values) = headers.get(CONNECTION) {
         for val in values {
             collect_custom_connection_tokens(val, &mut tokens);
         }

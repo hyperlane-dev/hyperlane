@@ -37,7 +37,7 @@ use std::arch::x86_64::{
 use std::{
     array::from_fn,
     char::from_u32,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
     ptr::copy_nonoverlapping,

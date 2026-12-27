@@ -262,6 +262,9 @@ pub(crate) const SMALL_JSON_PROP_LIMIT: usize = 8;
 /// Maximum exact route count stored in a flat linear slice avoiding hashing.
 pub(crate) const SMALL_ROUTE_LINEAR_LIMIT: usize = 8;
 
+/// Maximum exact bypass path count stored in a flat linear slice avoiding hashing.
+pub(crate) const SMALL_BYPASS_LINEAR_LIMIT: usize = 8;
+
 /// ASCII `@` byte separating email local and domain parts.
 pub(crate) const BYTE_AT: u8 = b'@';
 

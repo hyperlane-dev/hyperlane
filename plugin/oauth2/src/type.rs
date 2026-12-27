@@ -6,3 +6,10 @@ pub type IntrospectFuture<'a> =
 
 /// 128-bit scope bitmask supporting `O(1)` bitwise `All`/`Any` authorization checks.
 pub type ScopeMask = u128;
+
+/// Cached token introspection state shared by reference across concurrent requests.
+pub(crate) type CachedPrincipalState = Result<Arc<OAuth2Principal>, OAuth2RejectReason>;
+
+/// Outcome of a synchronous cache probe before falling back to async introspection.
+pub(crate) type SyncCacheLookup =
+    Result<(CachedPrincipalState, TokenSource), (String, TokenSource)>;

@@ -202,8 +202,8 @@ pub(crate) struct OAuth2TelemetryStripe {
 /// Cached token introspection decision stored inside a [`CacheShard`].
 #[derive(Clone)]
 pub(crate) struct CacheEntry {
-    /// Cached principal for an active valid token, or rejection reason for a negatively cached token.
-    pub(crate) state: Result<OAuth2Principal, OAuth2RejectReason>,
+    /// Cached shared principal for an active valid token, or rejection reason for a negatively cached token.
+    pub(crate) state: Result<Arc<OAuth2Principal>, OAuth2RejectReason>,
     /// Unix epoch second at which this cache entry expires.
     pub(crate) expires_at_unix: u64,
     /// Clock eviction second-chance reference bit.
@@ -267,8 +267,24 @@ pub(crate) struct OAuth2EngineInner {
     pub(crate) exempt_small: Box<[String]>,
     /// Optional `XxHash3_64` set of globally exempt exact paths when count `> EXACT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit byte-1 prefilter mask over non-root exempt exact paths.
+    pub(crate) exempt_exact_mask: [u64; 4],
+    /// Whether root `"/"` is registered in exempt exact paths.
+    pub(crate) exempt_exact_has_root: bool,
+    /// Minimum byte length among exempt exact paths (`usize::MAX` when empty).
+    pub(crate) exempt_exact_min_len: usize,
+    /// Maximum byte length among exempt exact paths.
+    pub(crate) exempt_exact_max_len: usize,
     /// Normalized segment-bounded globally exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// 256-bit byte-1 prefilter mask over non-root exempt prefixes.
+    pub(crate) exempt_prefix_mask: [u64; 4],
+    /// Whether root `"/"` is registered in exempt prefixes.
+    pub(crate) exempt_prefix_has_root: bool,
+    /// Minimum byte length among exempt prefixes (`usize::MAX` when empty).
+    pub(crate) exempt_prefix_min_len: usize,
+    /// Bitwise union of `methods_mask` across all compiled scope rules.
+    pub(crate) scope_rules_method_union: u16,
     /// Registry mapping known scope names to bit indices `0..128`.
     pub(crate) scope_bits: HashMapXxHash3_64<String, u8>,
     /// Pre-compiled route/method scope authorization rules.

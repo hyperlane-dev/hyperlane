@@ -1146,5 +1146,232 @@ fn test_plugin_lifecycle_and_server_hook() {
             .get_mut_attributes()
             .insert(ATTR_OAUTH2_PRINCIPAL_MAP_KEY.to_owned(), Arc::new(1u8));
         let _: Option<OAuth2Outcome> = eng.try_authorize_sync(&mut ka_ctx);
+
+        let mut large_ctx: Context = make_ctx(Method::Get, "/api/items");
+        assert!(find_header_front_ref(large_ctx.get_request().get_headers(), "x-h").is_none());
+        assert!(find_query_front_ref(large_ctx.get_request().get_querys(), "q").is_none());
+        assert!(find_attr_ref(large_ctx.get_attributes(), "a").is_none());
+        assert!(find_attr_mut(large_ctx.get_mut_attributes(), "a").is_none());
+        for i in 0..20usize {
+            let _: Option<VecDeque<String>> = large_ctx
+                .get_mut_request()
+                .get_mut_headers()
+                .insert(format!("x-hdr-{i}"), VecDeque::from([format!("hv-{i}")]));
+            let _: Option<VecDeque<String>> = large_ctx
+                .get_mut_request()
+                .get_mut_querys()
+                .insert(format!("qp-{i}"), VecDeque::from([format!("qv-{i}")]));
+            large_ctx.set_attribute(format!("at-{i}"), i);
+        }
+        assert_eq!(
+            find_header_front_ref(large_ctx.get_request().get_headers(), "x-hdr-3"),
+            Some("hv-3")
+        );
+        assert_eq!(
+            find_header_front_ref(large_ctx.get_request().get_headers(), "x-absent"),
+            None
+        );
+        assert_eq!(
+            find_query_front_ref(large_ctx.get_request().get_querys(), "qp-3"),
+            Some("qv-3")
+        );
+        assert_eq!(
+            find_query_front_ref(large_ctx.get_request().get_querys(), "qp-absent"),
+            None
+        );
+        assert!(find_attr_ref(large_ctx.get_attributes(), "at-absent").is_none());
+        assert!(find_attr_mut(large_ctx.get_mut_attributes(), "at-absent").is_none());
+        set_req_header_reuse(
+            large_ctx.get_mut_request().get_mut_headers(),
+            "x-hdr-3",
+            "new-v",
+        );
+        set_req_header_reuse(
+            large_ctx.get_mut_request().get_mut_headers(),
+            "x-new-large",
+            "v1",
+        );
+        let _: Option<VecDeque<String>> = large_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert("x-empty-dq".to_owned(), VecDeque::new());
+        set_req_header_reuse(
+            large_ctx.get_mut_request().get_mut_headers(),
+            "x-empty-dq",
+            "filled",
+        );
+        assert_eq!(
+            find_header_front_ref(large_ctx.get_request().get_headers(), "x-empty-dq"),
+            Some("filled")
+        );
+        let mut small_hdr_ctx: Context = make_ctx(Method::Get, "/api");
+        let _: Option<VecDeque<String>> = small_hdr_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert("x-small".to_owned(), VecDeque::from(["v0".to_owned()]));
+        let _: Option<VecDeque<String>> = small_hdr_ctx
+            .get_mut_request()
+            .get_mut_querys()
+            .insert("q-same".to_owned(), VecDeque::from(["1".to_owned()]));
+        let _: Option<ArcAnySendSync> = small_hdr_ctx
+            .get_mut_attributes()
+            .insert("a-same".to_owned(), Arc::new(1u8));
+        assert_eq!(
+            find_header_front_ref(small_hdr_ctx.get_request().get_headers(), "x-other"),
+            None
+        );
+        assert_eq!(
+            find_query_front_ref(small_hdr_ctx.get_request().get_querys(), "q-same"),
+            Some("1")
+        );
+        assert_eq!(
+            find_query_front_ref(small_hdr_ctx.get_request().get_querys(), "q-diff"),
+            None
+        );
+        assert_eq!(
+            find_query_front_ref(small_hdr_ctx.get_request().get_querys(), "q"),
+            None
+        );
+        assert!(find_attr_ref(small_hdr_ctx.get_attributes(), "a-same").is_some());
+        assert!(find_attr_ref(small_hdr_ctx.get_attributes(), "a-diff").is_none());
+        assert!(find_attr_ref(small_hdr_ctx.get_attributes(), "a").is_none());
+        assert!(find_attr_mut(small_hdr_ctx.get_mut_attributes(), "a-same").is_some());
+        assert!(find_attr_mut(small_hdr_ctx.get_mut_attributes(), "a-diff").is_none());
+        assert!(find_attr_mut(small_hdr_ctx.get_mut_attributes(), "a").is_none());
+        set_req_header_reuse(
+            small_hdr_ctx.get_mut_request().get_mut_headers(),
+            "x-small",
+            "v1",
+        );
+
+        let small_ex_eng: OAuth2Engine = OAuth2Engine::new(
+            OAuth2Config::default()
+                .with_exempt_path("/health")
+                .with_exempt_path("/healthz")
+                .with_exempt_prefix("/pub")
+                .with_exempt_prefix("/public-longer"),
+            StaticTokenIntrospector::new(),
+        )
+        .unwrap();
+        let mut ctx_ex_sm_miss: Context = make_ctx(Method::Get, "/hexxxx");
+        assert!(
+            !small_ex_eng
+                .try_authorize_sync(&mut ctx_ex_sm_miss)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_ex_sm_mask: Context = make_ctx(Method::Get, "/zzzzzz");
+        assert!(
+            !small_ex_eng
+                .try_authorize_sync(&mut ctx_ex_sm_mask)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_ex_sm_len: Context = make_ctx(Method::Get, "/he");
+        assert!(
+            !small_ex_eng
+                .try_authorize_sync(&mut ctx_ex_sm_len)
+                .unwrap()
+                .get_allowed()
+        );
+
+        let src_eng: OAuth2Engine = OAuth2Engine::new(
+            OAuth2Config::default()
+                .with_allow_query_token(true)
+                .with_exempt_path("/")
+                .with_exempt_prefix("/")
+                .with_scope_rule(
+                    OAuth2ScopeRule::require_all(["api:write"])
+                        .with_path_prefix("/writes")
+                        .with_methods_mask(method_bit(&Method::Post)),
+                ),
+            StaticTokenIntrospector::new().with_token(
+                "multi_src_tok_0123456789",
+                OAuth2IntrospectionRecord::active("src-user"),
+            ),
+        )
+        .unwrap();
+        let mut ctx_root_ex: Context = make_ctx(Method::Get, "/");
+        assert!(
+            src_eng
+                .try_authorize_sync(&mut ctx_root_ex)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_root_pref_sub: Context = make_ctx(Method::Get, "/sub");
+        assert!(
+            src_eng
+                .try_authorize_sync(&mut ctx_root_pref_sub)
+                .unwrap()
+                .get_allowed()
+        );
+
+        let mut many_ex_cfg: OAuth2Config = OAuth2Config::default()
+            .with_allow_query_token(true)
+            .with_exempt_prefix("/public")
+            .with_scope_rule(
+                OAuth2ScopeRule::require_all(["api:write"])
+                    .with_path_prefix("/writes")
+                    .with_methods_mask(method_bit(&Method::Post)),
+            );
+        for i in 0..12usize {
+            many_ex_cfg = many_ex_cfg.with_exempt_path(format!("/ex/{i}"));
+        }
+        let many_ex_eng: OAuth2Engine = OAuth2Engine::new(
+            many_ex_cfg,
+            StaticTokenIntrospector::new().with_token(
+                "multi_src_tok_0123456789",
+                OAuth2IntrospectionRecord::active("src-user"),
+            ),
+        )
+        .unwrap();
+        let mut ctx_ex_hit: Context = make_ctx(Method::Get, "/ex/5");
+        assert!(
+            many_ex_eng
+                .try_authorize_sync(&mut ctx_ex_hit)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_ex_miss: Context = make_ctx(Method::Get, "/ex/99");
+        put_header(
+            &mut ctx_ex_miss,
+            AUTHORIZATION,
+            "Bearer multi_src_tok_0123456789",
+        );
+        assert!(
+            many_ex_eng
+                .try_authorize_sync(&mut ctx_ex_miss)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_q_src: Context = make_ctx(Method::Get, "/writes/item");
+        let _: Option<VecDeque<String>> = ctx_q_src.get_mut_request().get_mut_querys().insert(
+            "access_token".to_owned(),
+            VecDeque::from(["multi_src_tok_0123456789".to_owned()]),
+        );
+        assert_eq!(
+            many_ex_eng.try_handle_sync_fast(&mut ctx_q_src),
+            Some(Status::Continue)
+        );
+        assert_eq!(
+            OAuth2Plugin::get_principal(&ctx_q_src)
+                .unwrap()
+                .get_source(),
+            TokenSource::Query
+        );
+        let mut ctx_short_p: Context = make_ctx(Method::Get, "/");
+        assert!(
+            !many_ex_eng
+                .try_authorize_sync(&mut ctx_short_p)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_pref_miss: Context = make_ctx(Method::Get, "/private/doc");
+        assert!(
+            !many_ex_eng
+                .try_authorize_sync(&mut ctx_pref_miss)
+                .unwrap()
+                .get_allowed()
+        );
     });
 }

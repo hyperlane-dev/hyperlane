@@ -1420,9 +1420,69 @@ fn static_files_wave14_swar_tail_and_large_headers_coverage() {
     target.push_back("last".to_owned());
     req.get_mut_headers()
         .insert("if-none-match".to_owned(), target);
+    let (ae_val, inm_val, rng_val): (Option<&str>, Option<&str>, Option<&str>) =
+        scan_static_request_headers(&req, true);
+    assert_eq!(ae_val, None);
+    assert_eq!(inm_val, Some("last"));
+    assert_eq!(rng_val, None);
+    let mut ae_q: VecDeque<String> = VecDeque::new();
+    ae_q.push_back("br".to_owned());
+    req.get_mut_headers()
+        .insert("accept-encoding".to_owned(), ae_q);
+    let mut rng_q: VecDeque<String> = VecDeque::new();
+    rng_q.push_back("bytes=0-3".to_owned());
+    req.get_mut_headers().insert("range".to_owned(), rng_q);
     assert_eq!(
-        get_request_header_back_ref(&req, "if-none-match"),
-        Some("last")
+        scan_static_request_headers(&req, true),
+        (Some("br"), Some("last"), Some("bytes=0-3"))
     );
-    assert_eq!(get_request_header_back_ref(&req, "x-missing"), None);
+    assert_eq!(
+        scan_static_request_headers(&req, false),
+        (None, Some("last"), Some("bytes=0-3"))
+    );
+
+    assert_eq!(
+        find_path_special_simd(b"abcdef/ghijklmnopqrstuvwxyz"),
+        Some(6)
+    );
+    assert!(validate_and_decode_relative_with_special("/aaaa\0bbbbccccddddeeee", false).is_none());
+    assert!(validate_and_decode_relative_with_special("/aaaa\\bbbbccccddddeeee", false).is_none());
+    assert!(validate_and_decode_relative_with_special("/aaaa%20bbbbccccddddeeee", false).is_some());
+    assert!(validate_and_decode_relative_with_special("/aaaa%ZZbbbbccccddddeeee", false).is_none());
+    assert!(
+        validate_and_decode_relative_with_special("/aaaa/../bbbbccccddddeeee", false).is_none()
+    );
+    assert!(validate_and_decode_relative_with_special("/0123456789abcdef\0tail", false).is_none());
+    assert!(validate_and_decode_relative_with_special("/0123456789abcdef\\tail", false).is_none());
+    assert!(validate_and_decode_relative_with_special("/0123456789abcdef%20tail", false).is_some());
+    assert!(validate_and_decode_relative_with_special("/0123456789abcdef%ZZtail", false).is_none());
+    assert!(
+        validate_and_decode_relative_with_special("/0123456789abcdef/../tail", false).is_none()
+    );
+    assert!(validate_and_decode_relative_with_special("/0123456789abcdef/sub/..", false).is_none());
+    let mut long_resp: Response = Response::default();
+    let _: &mut Response = long_resp.set_header("x-very-long-custom-response-header", "1");
+    assert!(!has_conflicting_static_headers(long_resp.get_headers()));
+
+    assert_eq!(
+        accept_encoding_mask(AE_COMMON_GZIP_DEFLATE),
+        ENCODING_MASK_GZIP
+    );
+    assert!(validate_and_decode_relative_with_special("/abcdefghijklmnopqrst", false).is_some());
+    assert!(validate_and_decode_relative_with_special("/aaaa/bbbb/cccc/dddd", false).is_some());
+    let mut same_len_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = same_len_req.get_mut_headers().insert(
+        "x-len-15-header".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = same_len_req
+        .get_mut_headers()
+        .insert("x-len-13-hdrs".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = same_len_req
+        .get_mut_headers()
+        .insert("x-len".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        scan_static_request_headers(&same_len_req, true),
+        (None, None, None)
+    );
 }

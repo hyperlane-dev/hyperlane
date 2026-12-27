@@ -914,4 +914,175 @@ fn large_maps_and_ascii_u64_parser_coverage() {
         SigningPlugin::get_outcome(&ctx),
         Some(SigningOutcome::Bypassed)
     );
+
+    assert!(constant_time_eq_bytes(
+        b"0123456789abcdefghij",
+        b"0123456789abcdefghij"
+    ));
+    assert!(!constant_time_eq_bytes(
+        b"0123456789abcdefghij",
+        b"0123456789abcdefghiX"
+    ));
+    assert!(constant_time_eq_bytes(b"0123456789", b"0123456789"));
+    assert!(!constant_time_eq_bytes(b"0123456789", b"X123456789"));
+    assert!(!constant_time_eq_bytes(b"0123456789", b"012345678X"));
+
+    let (root_mask, has_root, min_l): PrefixFilterMeta =
+        build_prefix_filter(&["/".to_owned(), "/api".to_owned()]);
+    assert!(has_root);
+    assert_eq!(min_l, 1);
+    assert!(prefix_filter_may_match(
+        "/anything",
+        &root_mask,
+        has_root,
+        min_l
+    ));
+    let (api_mask, no_root, api_min): PrefixFilterMeta = build_prefix_filter(&["/api".to_owned()]);
+    assert!(!no_root);
+    assert!(!prefix_filter_may_match("/", &api_mask, false, api_min));
+    assert!(!prefix_filter_may_match("/zzz", &api_mask, false, api_min));
+
+    let mut ctx_id_small: Context = Context::default();
+    ctx_id_small.set_attribute("short", 1u8);
+    let same_len_attr_key: String = "x".repeat(ATTR_SIGNING_IDENTITY_MAP_KEY.len());
+    let _: Option<ArcAnySendSync> = ctx_id_small
+        .get_mut_attributes()
+        .insert(same_len_attr_key, Arc::new(1u8));
+    store_identity_reuse(&mut ctx_id_small, "kid-s1", 10, "ns1");
+    store_identity_reuse(&mut ctx_id_small, "kid-s2", 11, "ns2");
+    assert_eq!(
+        SigningPlugin::get_identity(&ctx_id_small)
+            .unwrap()
+            .get_key_id(),
+        "kid-s2"
+    );
+
+    let mut ctx_id_large: Context = Context::default();
+    for i in 0..20usize {
+        ctx_id_large.set_attribute(format!("pad-{i}"), i);
+    }
+    store_identity_reuse(&mut ctx_id_large, "kid-a", 100, "n1");
+    store_identity_reuse(&mut ctx_id_large, "kid-b", 101, "n2");
+    let shared_id: ArcAnySendSync = Arc::clone(
+        ctx_id_large
+            .get_attributes()
+            .get(ATTR_SIGNING_IDENTITY_MAP_KEY)
+            .unwrap(),
+    );
+    store_identity_reuse(&mut ctx_id_large, "kid-c", 102, "n3");
+    drop(shared_id);
+    let _: Option<ArcAnySendSync> = ctx_id_large
+        .get_mut_attributes()
+        .insert(ATTR_SIGNING_IDENTITY_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_identity_reuse(&mut ctx_id_large, "kid-d", 103, "n4");
+    assert_eq!(
+        SigningPlugin::get_identity(&ctx_id_large)
+            .unwrap()
+            .get_key_id(),
+        "kid-d"
+    );
+
+    let mut multi_q_req: Request = Request::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = multi_q_req
+            .get_mut_querys()
+            .insert(format!("k{i:02}"), VecDeque::from([format!("v{i}")]));
+    }
+    let mut sha_q1: Sha256State = Sha256State::new();
+    feed_request_query_sorted(&multi_q_req, &mut sha_q1);
+    let mut single_multi_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = single_multi_req.get_mut_querys().insert(
+        "dup".to_owned(),
+        VecDeque::from(["b".to_owned(), "a".to_owned()]),
+    );
+    let mut sha_q2: Sha256State = Sha256State::new();
+    feed_request_query_sorted(&single_multi_req, &mut sha_q2);
+
+    let long_kid: String = "K".repeat(STACK_IDENTITY_KEY_CAP + 8);
+    let long_nonce: String = "N".repeat(STACK_IDENTITY_NONCE_CAP + 8);
+    let mut many_cfg: SigningConfig = SigningConfig::default()
+        .with_include_prefix("/api/v1")
+        .with_key(SigningKey::new(long_kid.clone(), b"secret-long"));
+    for i in 0..10usize {
+        many_cfg = many_cfg.with_key(SigningKey::new(
+            format!("kid-{i}"),
+            format!("secret-{i}").into_bytes(),
+        ));
+    }
+    let many_plugin: SigningEngine = SigningPlugin::compile(many_cfg).unwrap();
+    let mut ctx_bypass_mask: Context = Context::default();
+    ctx_bypass_mask
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/zzz/1".to_owned());
+    assert_eq!(
+        many_plugin.evaluate_at(&mut ctx_bypass_mask, 1_700_000_000),
+        SigningOutcome::Bypassed
+    );
+    let mut ctx_bypass_prefix: Context = Context::default();
+    ctx_bypass_prefix
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/alpha/1".to_owned());
+    assert_eq!(
+        many_plugin.evaluate_at(&mut ctx_bypass_prefix, 1_700_000_000),
+        SigningOutcome::Bypassed
+    );
+    let mut ctx_long: Context = Context::default();
+    ctx_long
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/api/v1/ok".to_owned());
+    let sig_in: SigningInput<'_> =
+        SigningInput::new("GET", "/api/v1/ok", "1700000000", &long_nonce);
+    let sig_hex: String = SigningPlugin::sign_request(b"secret-long", &sig_in);
+    let _: Option<VecDeque<String>> = ctx_long.get_mut_request().get_mut_headers().insert(
+        DEFAULT_KEY_ID_HEADER.to_owned(),
+        VecDeque::from([long_kid.clone()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_long.get_mut_request().get_mut_headers().insert(
+        DEFAULT_TIMESTAMP_HEADER.to_owned(),
+        VecDeque::from(["1700000000".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_long.get_mut_request().get_mut_headers().insert(
+        DEFAULT_NONCE_HEADER.to_owned(),
+        VecDeque::from([long_nonce.clone()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_long.get_mut_request().get_mut_headers().insert(
+        DEFAULT_SIGNATURE_HEADER.to_owned(),
+        VecDeque::from([sig_hex]),
+    );
+    assert_eq!(
+        many_plugin.evaluate_at(&mut ctx_long, 1_700_000_000),
+        SigningOutcome::Verified
+    );
+    assert_eq!(
+        SigningPlugin::get_identity(&ctx_long).unwrap().get_key_id(),
+        long_kid.as_str()
+    );
+    let mut ctx_unk_key: Context = Context::default();
+    ctx_unk_key
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/api/v1/ok".to_owned());
+    let _: Option<VecDeque<String>> = ctx_unk_key.get_mut_request().get_mut_headers().insert(
+        DEFAULT_KEY_ID_HEADER.to_owned(),
+        VecDeque::from(["unknown-kid".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_unk_key.get_mut_request().get_mut_headers().insert(
+        DEFAULT_TIMESTAMP_HEADER.to_owned(),
+        VecDeque::from(["1700000000".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_unk_key.get_mut_request().get_mut_headers().insert(
+        DEFAULT_NONCE_HEADER.to_owned(),
+        VecDeque::from(["n-unk".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_unk_key.get_mut_request().get_mut_headers().insert(
+        DEFAULT_SIGNATURE_HEADER.to_owned(),
+        VecDeque::from(["0".repeat(64)]),
+    );
+    assert_eq!(
+        many_plugin.evaluate_at(&mut ctx_unk_key, 1_700_000_000),
+        SigningOutcome::RejectedUnknownKey
+    );
 }
