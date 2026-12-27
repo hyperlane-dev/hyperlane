@@ -35,7 +35,7 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::{Future, ready},
     mem::{MaybeUninit, take},
     pin::Pin,

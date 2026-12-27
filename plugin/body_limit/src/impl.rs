@@ -186,14 +186,46 @@ impl BodyLimitPlugin {
         let default_max_bytes: usize = config.get_default_max_bytes();
         let check_content_length: bool = config.get_check_content_length();
         let has_overrides: bool = !prefix_rules.is_empty() || !mime_rules.is_empty();
+        let mut prefix_first_mask: u64 = 0;
+        let mut has_root_prefix: bool = false;
+        let mut min_prefix_len: usize = usize::MAX;
+        for (prefix, _) in &prefix_rules {
+            let pb: &[u8] = prefix.as_bytes();
+            min_prefix_len = min_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_prefix = true;
+            } else {
+                prefix_first_mask |= mask64_bit(pb[1]);
+            }
+        }
+        let mut mime_first_mask: u64 = 0;
+        let mut min_mime_len: usize = usize::MAX;
+        let mut mime_rules_clean: bool = true;
+        for (mime, _) in &mime_rules {
+            let mb: &[u8] = mime.as_bytes();
+            min_mime_len = min_mime_len.min(mb.len());
+            if mb
+                .iter()
+                .any(|&b: &u8| b == b';' || b.is_ascii_whitespace())
+            {
+                mime_rules_clean = false;
+            }
+            mime_first_mask |= mask64_bit(mb[0]) | mask64_bit(mb[0].to_ascii_uppercase());
+        }
         Self {
-            config,
             default_max_bytes,
             check_content_length,
             has_overrides,
+            has_root_prefix,
+            mime_rules_clean,
+            prefix_first_mask,
+            min_prefix_len,
+            mime_first_mask,
+            min_mime_len,
             prefix_rules: prefix_rules.into_boxed_slice(),
             mime_rules: mime_rules.into_boxed_slice(),
             prebuilt_reject_wire,
+            config,
         }
     }
 
@@ -244,6 +276,74 @@ impl BodyLimitPlugin {
         prebuilt_reject_wire
     }
 
+    /// Resolves any matching prefix body limit override using the 256-bit prefilter mask.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matched prefix limit in bytes, or `None`.
+    #[inline(always)]
+    pub(crate) fn match_prefix_limit(&self, path: &str) -> Option<usize> {
+        let Self {
+            prefix_rules,
+            prefix_first_mask,
+            has_root_prefix,
+            min_prefix_len,
+            ..
+        } = self;
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < *min_prefix_len {
+            return None;
+        }
+        if !*has_root_prefix && (*prefix_first_mask & mask64_bit(pb[1])) == 0 {
+            return None;
+        }
+        for (prefix, limit) in prefix_rules.iter() {
+            if path_matches_prefix(path, prefix) {
+                return Some(*limit);
+            }
+        }
+        None
+    }
+
+    /// Resolves any matching MIME body limit override from a raw `Content-Type` slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Content-Type` header value slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matched MIME limit in bytes, or `None`.
+    #[inline(always)]
+    pub(crate) fn match_mime_limit(&self, raw_ct: &str) -> Option<usize> {
+        let Self {
+            mime_rules,
+            mime_rules_clean,
+            mime_first_mask,
+            min_mime_len,
+            ..
+        } = self;
+        let mb: &[u8] = if *mime_rules_clean {
+            raw_ct.trim_ascii().as_bytes()
+        } else {
+            extract_media_type_str(raw_ct)?.as_bytes()
+        };
+        if mb.len() < *min_mime_len || (*mime_first_mask & mask64_bit(mb[0])) == 0 {
+            return None;
+        }
+        for (mime_prefix, limit) in mime_rules.iter() {
+            let mpb: &[u8] = mime_prefix.as_bytes();
+            if mb.len() >= mpb.len() && mb[..mpb.len()].eq_ignore_ascii_case(mpb) {
+                return Some(*limit);
+            }
+        }
+        None
+    }
+
     /// Resolves the effective body limit in bytes for `request`.
     ///
     /// Longest-prefix path override takes precedence over MIME overrides, which
@@ -261,32 +361,20 @@ impl BodyLimitPlugin {
         let Self {
             default_max_bytes,
             has_overrides,
-            prefix_rules,
             mime_rules,
             ..
         } = self;
         if !*has_overrides {
             return *default_max_bytes;
         }
-        if !prefix_rules.is_empty() {
-            let path: &str = request.get_path();
-            for (prefix, limit) in prefix_rules.iter() {
-                if path_matches_prefix(path, prefix) {
-                    return *limit;
-                }
-            }
+        if let Some(limit) = self.match_prefix_limit(request.get_path()) {
+            return limit;
         }
         if !mime_rules.is_empty()
-            && let Some(media) = extract_content_type_media(request)
+            && let Some(raw_ct) = find_header_back(request.get_headers(), CONTENT_TYPE)
+            && let Some(limit) = self.match_mime_limit(raw_ct)
         {
-            for (mime_prefix, limit) in mime_rules.iter() {
-                if media.len() >= mime_prefix.len()
-                    && media.as_bytes()[..mime_prefix.len()]
-                        .eq_ignore_ascii_case(mime_prefix.as_bytes())
-                {
-                    return *limit;
-                }
-            }
+            return limit;
         }
         *default_max_bytes
     }
@@ -318,7 +406,8 @@ impl BodyLimitPlugin {
             };
         }
         if *check_content_length
-            && let Some(declared) = parse_content_length(request)
+            && let Some(raw_cl) = find_header_back(request.get_headers(), CONTENT_LENGTH)
+            && let Some(declared) = parse_content_length_str(raw_cl)
             && declared > limit
         {
             return BodyLimitDecision::Reject {

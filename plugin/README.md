@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**100 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**101 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (100)
+## Official Plugins (101)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-clickjacking-guard`](./clickjacking_guard/README.md)         | `plugin/clickjacking_guard`     | `-145` / `-21`          | Zero-alloc OWASP clickjacking & UI redressing guard (`X-Frame-Options` + CSP `frame-ancestors`), Fetch Metadata `403` wire, stack CSP merge, packed `u64` HTML filter & 32-stripe  |
 | [`hyperlane-plugin-ssrf-guard`](./ssrf_guard/README.md)                         | `plugin/ssrf_guard`             | `-144` / `-22`          | Zero-alloc OWASP SSRF & cloud metadata guard, 16B SIMD prefilter, anti-obfuscation IPv4/IPv6/NAT64/IMDS defense, standalone URL validator, frozen `400`/`403` & 32-stripe stats    |
 | [`hyperlane-plugin-open-redirect-guard`](./open_redirect_guard/README.md)       | `plugin/open_redirect_guard`    | `-143` / `-23`          | Zero-alloc OWASP open-redirect guard for query params/headers & `3xx` `Location`, 16B SIMD percent/CTL/userinfo/backslash defense, `Block`/`SanitizeFallback`, frozen wire & stats |
 | [`hyperlane-plugin-cookie-prefix-guard`](./cookie_prefix_guard/README.md)       | `plugin/cookie_prefix_guard`    | `-142` / `-24`          | Enterprise RFC 6265bis `__Host-`/`__Secure-` inbound cookie guard & outbound `Set-Cookie` hardener, 16B SIMD scan, frozen H1.1 `400` wire, stack normalization & 32-stripe stats   |

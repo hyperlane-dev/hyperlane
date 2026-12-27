@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/hello/hyperlane
 
 ## Workspace Architecture
 
-All 106 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
+All 110 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
@@ -155,7 +155,7 @@ All 106 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rus
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (100)
+### Opt-In Plugin Ecosystem (101)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -177,6 +177,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-chaos`](./plugin/chaos/README.md)                                   | `plugin/chaos/`                  | Zero-alloc chaos fault injection, bps `xoroshiro128++`/`XxHash3_64`, lock-free kill-switch, latency/abort/corrupt & wire                           |
 | [`hyperlane-plugin-circuit-breaker`](./plugin/circuit_breaker/README.md)               | `plugin/circuit_breaker/`        | Route/prefix-scoped lock-free atomic sliding-window 5xx circuit breaker with half-open probe gating & `503`                                        |
 | [`hyperlane-plugin-clear-site-data`](./plugin/clear_site_data/README.md)               | `plugin/clear_site_data/`        | Zero-alloc W3C `Clear-Site-Data` directive bitflags, exact/prefix method rules, HTTPS/2xx guards, dynamic triggers & SIMD                          |
+| [`hyperlane-plugin-clickjacking-guard`](./plugin/clickjacking_guard/README.md)         | `plugin/clickjacking_guard/`     | Zero-alloc OWASP clickjacking guard (`X-Frame-Options` + CSP `frame-ancestors`), Fetch Metadata `403` wire, stack CSP merge & stats                |
 | [`hyperlane-plugin-client-hints`](./plugin/client_hints/README.md)                     | `plugin/client_hints/`           | Zero-alloc RFC 8942 Client Hints negotiation (`Accept-CH`/`Critical-CH`/`Vary`), SIMD hint parser, presets & HTTPS guard                           |
 | [`hyperlane-plugin-compression`](./plugin/compression/README.md)                       | `plugin/compression/`            | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) and `Accept-Encoding` response negotiation                                       |
 | [`hyperlane-plugin-concurrency`](./plugin/concurrency/README.md)                       | `plugin/concurrency/`            | Lock-free atomic global & per-prefix in-flight concurrency limiter, RAII `Context` permits, load shedding `503`                                    |

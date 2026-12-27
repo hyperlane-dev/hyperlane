@@ -467,6 +467,87 @@ pub(crate) fn is_valid_header_value(value: &str) -> bool {
         .all(|b: u8| b == BYTE_TAB || (b >= 0x20 && b != 0x7F))
 }
 
+/// Sets `byte` inside a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to mark.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word lookup mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Reports whether `bytes` contains any ASCII control byte (`<= 0x1F` or `0x7F`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate cookie value byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one forbidden control byte is present.
+#[inline(always)]
+pub(crate) fn has_ctl_bytes_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_ctl: uint8x16_t = vdupq_n_u8(0x1F);
+        let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del));
+            if vmaxvq_u8(bad) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+        let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+        let v_del: __m128i = _mm_set1_epi8(0x7F);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let bad: __m128i = _mm_or_si128(
+                _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                _mm_cmpeq_epi8(chunk, v_del),
+            );
+            if _mm_movemask_epi8(bad) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b <= 0x1F || b == 0x7F {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
 /// Extracts the first valid cookie value matching pre-validated `target_name` directly from a raw `Cookie` header.
 ///
 /// # Arguments
@@ -519,7 +600,7 @@ pub(crate) fn find_cookie_value<'a>(
                         val_end -= 1;
                     }
                     let val_bytes: &[u8] = &bytes[val_start..val_end];
-                    if !val_bytes.iter().any(|&b: &u8| b <= 0x1F || b == 0x7F) {
+                    if !has_ctl_bytes_simd(val_bytes) {
                         return Some(&raw_cookie[val_start..val_end]);
                     }
                 }
@@ -682,10 +763,22 @@ pub(crate) fn build_frozen_reject_wire(
 /// - `Option<Arc<[u8]>>` - Optional pre-baked frozen HTTP/1.1 rejection wire bytes.
 #[inline(always)]
 pub(crate) fn store_security_reject_pending(ctx: &mut Context, wire: Option<Arc<[u8]>>) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_SECURITY_REJECT_MAP_KEY)
-    {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_SECURITY_REJECT_MAP_KEY {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_SECURITY_REJECT_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<SecurityRejectPending>()
         {
@@ -699,7 +792,7 @@ pub(crate) fn store_security_reject_pending(ctx: &mut Context, wire: Option<Arc<
         });
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+    let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_SECURITY_REJECT_MAP_KEY.to_owned(),
         Arc::new(SecurityRejectPending {
             pending: true,
@@ -719,12 +812,22 @@ pub(crate) fn store_security_reject_pending(ctx: &mut Context, wire: Option<Arc<
 /// - `Option<Option<Arc<[u8]>>>` - `Some(wire_opt)` when `try_handle_sync` staged a rejection.
 #[inline(always)]
 pub(crate) fn take_security_reject_pending(ctx: &mut Context) -> Option<Option<Arc<[u8]>>> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_SECURITY_REJECT_MAP_KEY)?;
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, s) in attrs.iter_mut() {
+            if k.as_str() == ATTR_SECURITY_REJECT_MAP_KEY {
+                found = Some(s);
+                break;
+            }
+        }
+        found?
+    } else {
+        attrs.get_mut(ATTR_SECURITY_REJECT_MAP_KEY)?
+    };
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<SecurityRejectPending>()
     {
@@ -735,6 +838,84 @@ pub(crate) fn take_security_reject_pending(ctx: &mut Context) -> Option<Option<A
         return Some(existing.wire.take());
     }
     None
+}
+
+/// Extracts `Host`, CSRF header, and `Cookie` in a single pass on small request header maps (`cap <= 16`).
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `bool` - Whether `Host` header should be extracted.
+/// - `bool` - Whether CSRF header and `Cookie` should be extracted.
+/// - `&str` - Pre-lowercased CSRF header name.
+///
+/// # Returns
+///
+/// - `ScannedSecurityHeaders<'a>` - Borrowed last header value slices.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_security_headers<'a>(
+    request: &'a Request,
+    need_host: bool,
+    need_csrf: bool,
+    csrf_header_lower: &str,
+) -> ScannedSecurityHeaders<'a> {
+    let mut out: ScannedSecurityHeaders<'a> = ScannedSecurityHeaders::default();
+    let headers: &'a RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let host_bytes: &[u8] = HOST.as_bytes();
+        let cookie_bytes: &[u8] = COOKIE.as_bytes();
+        let csrf_bytes: &[u8] = csrf_header_lower.as_bytes();
+        for (k, vals) in headers.iter() {
+            let kb: &[u8] = k.as_bytes();
+            let klen: usize = kb.len();
+            if need_host && klen == host_bytes.len() && kb == host_bytes {
+                out.host = vals.back().map(String::as_str);
+            } else if need_csrf && klen == cookie_bytes.len() && kb == cookie_bytes {
+                out.cookie = vals.back().map(String::as_str);
+            } else if need_csrf && klen == csrf_bytes.len() && kb == csrf_bytes {
+                out.csrf_header = vals.back().map(String::as_str);
+            }
+        }
+        return out;
+    }
+    if need_host {
+        out.host = get_request_header_back_ref(request, HOST);
+    }
+    if need_csrf {
+        out.csrf_header = get_request_header_back_ref(request, csrf_header_lower);
+        out.cookie = get_request_header_back_ref(request, COOKIE);
+    }
+    out
+}
+
+/// Reports whether `headers` contains `name`, avoiding SipHash on small response header maps (`cap <= 16`).
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing response header map.
+/// - `&str` - Target header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `name` exists in `headers`.
+#[inline(always)]
+pub(crate) fn resp_headers_contains_key(headers: &ResponseHeaders, name: &str) -> bool {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nb: &[u8] = name.as_bytes();
+        let nlen: usize = nb.len();
+        for k in headers.keys() {
+            let kb: &[u8] = k.as_bytes();
+            if kb.len() == nlen && kb == nb {
+                return true;
+            }
+        }
+        return false;
+    }
+    headers.contains_key(name)
 }
 
 /// Borrows the last value of request header `lower_name` (or falls back to case-insensitive stack lookup).

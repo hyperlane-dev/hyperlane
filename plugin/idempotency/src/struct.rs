@@ -130,6 +130,12 @@ pub struct IdempotencyPlugin {
     pub(crate) has_unknown_method: bool,
     /// Normalized prefixes requiring an explicit `Idempotency-Key`.
     pub(crate) require_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root required prefixes.
+    pub(crate) require_prefix_mask: [u64; 4],
+    /// Whether a root `"/"` required prefix exists.
+    pub(crate) has_root_require_prefix: bool,
+    /// Minimum byte length among required prefixes.
+    pub(crate) min_require_prefix_len: usize,
     /// Pluggable backing store.
     pub(crate) store: Arc<dyn IdempotencyStore>,
     /// Direct zero-boxing handle when initialized with the built-in [`InMemoryIdempotencyStore`].

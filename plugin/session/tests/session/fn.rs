@@ -643,4 +643,49 @@ async fn test_session_hooks_uninitialized_and_initialized() {
     full_store.inner.purging.store(true, Ordering::Relaxed);
     full_store.save_sync_shared("s2", Arc::clone(&empty_vals), 60);
     full_store.inner.purging.store(false, Ordering::Relaxed);
+
+    assert!(!has_ctl_bytes_simd(b"0123456789abcdef0123"));
+    assert!(has_ctl_bytes_simd(b"012345678\x01abcdef0123"));
+    assert!(has_ctl_bytes_simd(b"012345678\x7fabcdef0123"));
+    assert!(is_valid_set_cookie_value("0123456789abcdef0123"));
+    assert!(!is_valid_set_cookie_value("012345678;abcdef0123"));
+    assert!(!is_valid_set_cookie_value("012345678\"abcdef0123"));
+    assert!(!is_valid_set_cookie_value("012345678,abcdef0123"));
+    assert!(!is_valid_set_cookie_value("012345678\\abcdef0123"));
+    assert!(!is_valid_set_cookie_value("012345678\x01abcdef0123"));
+    assert!(!is_valid_set_cookie_value("012345678\x7fabcdef0123"));
+
+    let mut hdrs_large: RequestHeaders = RequestHeaders::default();
+    assert_eq!(find_cookie_header_back(&hdrs_large), None);
+    let mut hdrs_small: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> =
+        hdrs_small.insert("host".to_owned(), VecDeque::from(["a".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        hdrs_small.insert("accept".to_owned(), VecDeque::from(["*/*".to_owned()]));
+    assert_eq!(find_cookie_header_back(&hdrs_small), None);
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            hdrs_large.insert(format!("x-h-{idx}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert_eq!(find_cookie_header_back(&hdrs_large), None);
+    let _: Option<VecDeque<String>> =
+        hdrs_large.insert(COOKIE.to_owned(), VecDeque::from(["sid=xyz".to_owned()]));
+    assert_eq!(find_cookie_header_back(&hdrs_large), Some("sid=xyz"));
+
+    let mut attrs_large: HashMap<String, ArcAnySendSync> = HashMap::new();
+    assert!(find_attr_slot_mut(&mut attrs_large, "missing").is_none());
+    for idx in 0..20usize {
+        let _: Option<ArcAnySendSync> = attrs_large.insert(format!("k{idx}"), Arc::new(idx));
+    }
+    assert!(find_attr_slot_mut(&mut attrs_large, "missing").is_none());
+    assert!(find_attr_slot_mut(&mut attrs_large, "k5").is_some());
+
+    let custom_plugin: &SessionPlugin = SessionPlugin::get().unwrap();
+    let mut reuse_ctx: Context = Context::default();
+    let _: Option<VecDeque<String>> = reuse_ctx.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}=reuse-sid")]),
+    );
+    assert!(!custom_plugin.try_load_sync(&mut reuse_ctx));
+    assert!(!custom_plugin.try_load_sync(&mut reuse_ctx));
 }

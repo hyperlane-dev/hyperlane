@@ -793,4 +793,119 @@ fn test_security_large_host_allowlist_and_csrf_exempt_hash_sets() {
             .insert(HOST.to_owned(), VecDeque::from([host.to_owned()]));
         assert_eq!(plugin.inspect_request(&ctx).is_ok(), expected_ok);
     }
+
+    assert!(!has_ctl_bytes_simd(b"0123456789abcdef0123"));
+    assert!(has_ctl_bytes_simd(b"012345678\x01abcdef0123"));
+    assert!(has_ctl_bytes_simd(b"012345678\x7fabcdef0123"));
+
+    let mut large_ctx: Context = Context::default();
+    for idx in 0..20usize {
+        large_ctx.set_attribute(format!("k{idx}"), "v".to_owned());
+    }
+    assert!(take_security_reject_pending(&mut large_ctx).is_none());
+    store_security_reject_pending(&mut large_ctx, None);
+    store_security_reject_pending(&mut large_ctx, None);
+    assert!(take_security_reject_pending(&mut large_ctx).is_some());
+    assert!(take_security_reject_pending(&mut large_ctx).is_none());
+
+    let mut large_req: Request = Request::default();
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> = large_req
+            .get_mut_headers()
+            .insert(format!("x-h-{idx}"), VecDeque::from(["1".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> = large_req
+        .get_mut_headers()
+        .insert(HOST.to_owned(), VecDeque::from(["a.example".to_owned()]));
+    let _: Option<VecDeque<String>> = large_req
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["c=1".to_owned()]));
+    let _: Option<VecDeque<String>> = large_req
+        .get_mut_headers()
+        .insert("x-csrf-token".to_owned(), VecDeque::from(["t1".to_owned()]));
+    let s_both: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&large_req, true, true, "x-csrf-token");
+    assert_eq!(s_both.host, Some("a.example"));
+    assert_eq!(s_both.cookie, Some("c=1"));
+    assert_eq!(s_both.csrf_header, Some("t1"));
+    let s_none: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&large_req, false, false, "x-csrf-token");
+    assert_eq!(s_none.host, None);
+
+    let mut small_scan_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = small_scan_req
+        .get_mut_headers()
+        .insert("x-4b".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = small_scan_req
+        .get_mut_headers()
+        .insert("accept".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = small_scan_req
+        .get_mut_headers()
+        .insert("x-other-csrf".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = small_scan_req
+        .get_mut_headers()
+        .insert(HOST.to_owned(), VecDeque::from(["a.example".to_owned()]));
+    let _: Option<VecDeque<String>> = small_scan_req
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["c=1".to_owned()]));
+    let _: Option<VecDeque<String>> = small_scan_req
+        .get_mut_headers()
+        .insert("x-csrf-token".to_owned(), VecDeque::from(["t1".to_owned()]));
+    let s_csrf_only: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&small_scan_req, false, true, "x-csrf-token");
+    assert_eq!(s_csrf_only.host, None);
+    assert_eq!(s_csrf_only.cookie, Some("c=1"));
+    assert_eq!(s_csrf_only.csrf_header, Some("t1"));
+    let s_host_only: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&small_scan_req, true, false, "x-csrf-token");
+    assert_eq!(s_host_only.host, Some("a.example"));
+    assert_eq!(s_host_only.cookie, None);
+
+    let mut csrf_only_cfg: SecurityConfig = SecurityConfig::default();
+    csrf_only_cfg.set_csrf(CsrfConfig::enabled(b"csrf-only-secret".to_vec()));
+    let csrf_only_plugin: SecurityPlugin = SecurityPlugin::new(csrf_only_cfg, Vec::new());
+    let mut csrf_only_ctx: Context = Context::default();
+    csrf_only_ctx.get_mut_request().set_method(Method::Post);
+    csrf_only_ctx
+        .get_mut_request()
+        .set_path("/submit".to_owned());
+    assert!(csrf_only_plugin.inspect_request(&csrf_only_ctx).is_err());
+
+    let mut large_resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            large_resp_hdrs.insert(format!("x-r-{idx}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert!(!resp_headers_contains_key(&large_resp_hdrs, "x-missing"));
+    assert!(resp_headers_contains_key(&large_resp_hdrs, "x-r-5"));
+
+    let mut edge_cfg: SecurityConfig = SecurityConfig::default();
+    edge_cfg
+        .get_mut_guard()
+        .set_allowed_hosts(vec![String::new(), "api.example.test".to_owned()]);
+    let mut edge_csrf: CsrfConfig = CsrfConfig::enabled(b"edge-secret".to_vec());
+    edge_csrf.set_exempt_paths(vec!["/".to_owned(), "/hook".to_owned()]);
+    edge_cfg.set_csrf(edge_csrf);
+    let edge_plugin: SecurityPlugin = SecurityPlugin::new(edge_cfg, Vec::new());
+
+    for (host, path, expected_ok) in [
+        ("", "/", true),
+        ("a", "/", false),
+        ("very-very-long-host.example.test", "/", false),
+        ("zpi.example.test", "/", false),
+        ("api.example.test", "/hook", true),
+        ("api.example.test", "/z", false),
+        ("api.example.test", "/xook", false),
+        ("api.example.test", "/h_no", false),
+        ("api.example.test", "/very/long/path", false),
+    ] {
+        let mut ctx: Context = Context::default();
+        ctx.get_mut_request().set_method(Method::Post);
+        ctx.get_mut_request().set_path(path.to_owned());
+        let _: Option<VecDeque<String>> = ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(HOST.to_owned(), VecDeque::from([host.to_owned()]));
+        assert_eq!(edge_plugin.inspect_request(&ctx).is_ok(), expected_ok);
+    }
 }

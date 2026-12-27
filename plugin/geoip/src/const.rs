@@ -133,6 +133,24 @@ pub(crate) const MAX_IP_HEADER_BYTES: usize = 2048;
 /// Maximum exact exempt paths scanned linearly before upgrading to an `XxHash3_64` hash set.
 pub(crate) const EXEMPT_SET_THRESHOLD: usize = 8;
 
+/// Maximum ASN list length scanned linearly before upgrading to an `XxHash3_64` hash set.
+pub(crate) const ASN_SMALL_THRESHOLD: usize = 8;
+
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Two-digit ASCII decimal lookup pairs for zero-allocation stack ASN formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 /// Maximum IPv4 CIDR prefix length.
 pub(crate) const IPV4_MAX_PREFIX: u8 = 32;
 

@@ -116,12 +116,12 @@ impl UaDfa {
             root_start_hi,
         } = self;
         let t_ptr: *const u32 = transitions.as_ptr();
+        let cm_ptr: *const u8 = class_map.as_ptr();
         let in_ptr: *const u8 = ua_bytes.as_ptr();
         let len: usize = ua_bytes.len();
         let mut idx: usize = 0;
         let mut state: usize = 0;
-        let mut best: u8 = DFA_CLASS_NONE;
-        let mut hints: u8 = 0;
+        let mut acc: u32 = 0;
         while idx < len {
             if state == 0 && idx + 4 <= len {
                 let b0: u8 = ua_bytes[idx];
@@ -147,21 +147,13 @@ impl UaDfa {
             }
             let byte: u8 = unsafe { *in_ptr.add(idx) };
             idx += 1;
-            let sym: usize = usize::from(class_map[usize::from(byte)]);
+            let sym: usize = usize::from(unsafe { *cm_ptr.add(usize::from(byte)) });
             let packed: u32 = unsafe { *t_ptr.add(state + sym) };
             state = (packed & DFA_STATE_OFFSET_MASK) as usize;
-            hints |= ((packed >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
-            let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
-            if out > best {
-                best = out;
-            }
+            acc |= packed;
         }
-        let category: BotCategory = if best == DFA_CLASS_MALICIOUS {
-            BotCategory::MaliciousBot
-        } else {
-            dfa_class_to_category(best)
-        };
-        (category, hints)
+        let hints: u8 = ((acc >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
+        (dfa_acc_to_category(acc), hints)
     }
 
     /// Classifies `ua_bytes` and collects browser-fingerprint hints using 16-byte `x86_64` SSSE3 `pshufb` skipping.
@@ -183,12 +175,12 @@ impl UaDfa {
             root_start_hi,
         } = self;
         let t_ptr: *const u32 = transitions.as_ptr();
+        let cm_ptr: *const u8 = class_map.as_ptr();
         let in_ptr: *const u8 = ua_bytes.as_ptr();
         let len: usize = ua_bytes.len();
         let mut idx: usize = 0;
         let mut state: usize = 0;
-        let mut best: u8 = DFA_CLASS_NONE;
-        let mut hints: u8 = 0;
+        let mut acc: u32 = 0;
         unsafe {
             let vlo_tbl: __m128i = _mm_loadu_si128(root_start_lo.as_ptr().cast::<__m128i>());
             let vhi_tbl: __m128i = _mm_loadu_si128(root_start_hi.as_ptr().cast::<__m128i>());
@@ -211,22 +203,14 @@ impl UaDfa {
                 }
                 let byte: u8 = *in_ptr.add(idx);
                 idx += 1;
-                let sym: usize = usize::from(class_map[usize::from(byte)]);
+                let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
                 let packed: u32 = *t_ptr.add(state + sym);
                 state = (packed & DFA_STATE_OFFSET_MASK) as usize;
-                hints |= ((packed >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
-                let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
-                if out > best {
-                    best = out;
-                }
+                acc |= packed;
             }
         }
-        let category: BotCategory = if best == DFA_CLASS_MALICIOUS {
-            BotCategory::MaliciousBot
-        } else {
-            dfa_class_to_category(best)
-        };
-        (category, hints)
+        let hints: u8 = ((acc >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
+        (dfa_acc_to_category(acc), hints)
     }
 
     /// Dispatches `User-Agent` DFA classification on `x86_64` between SSSE3 `pshufb` and portable scalar kernels.
@@ -293,12 +277,12 @@ impl UaDfa {
                 root_start_hi,
             } = self;
             let t_ptr: *const u32 = transitions.as_ptr();
+            let cm_ptr: *const u8 = class_map.as_ptr();
             let in_ptr: *const u8 = ua_bytes.as_ptr();
             let len: usize = ua_bytes.len();
             let mut idx: usize = 0;
             let mut state: usize = 0;
-            let mut best: u8 = DFA_CLASS_NONE;
-            let mut hints: u8 = 0;
+            let mut acc: u32 = 0;
             unsafe {
                 let vlo_tbl: uint8x16_t = vld1q_u8(root_start_lo.as_ptr());
                 let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
@@ -322,22 +306,14 @@ impl UaDfa {
                     }
                     let byte: u8 = *in_ptr.add(idx);
                     idx += 1;
-                    let sym: usize = usize::from(class_map[usize::from(byte)]);
+                    let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
                     let packed: u32 = *t_ptr.add(state + sym);
                     state = (packed & DFA_STATE_OFFSET_MASK) as usize;
-                    hints |= ((packed >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
-                    let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
-                    if out > best {
-                        best = out;
-                    }
+                    acc |= packed;
                 }
             }
-            let category: BotCategory = if best == DFA_CLASS_MALICIOUS {
-                BotCategory::MaliciousBot
-            } else {
-                dfa_class_to_category(best)
-            };
-            (category, hints)
+            let hints: u8 = ((acc >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
+            (dfa_acc_to_category(acc), hints)
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -448,8 +424,17 @@ impl BotGuardEngineInner {
             allowed_methods,
             exempt_small,
             exempt_set,
+            exempt_first_mask,
+            min_exempt_len,
+            max_exempt_len,
             exempt_prefixes,
+            exempt_prefix_mask,
+            has_root_exempt_prefix,
+            min_exempt_prefix_len,
             include_prefixes,
+            include_prefix_mask,
+            has_root_include_prefix,
+            min_include_prefix_len,
             has_exemption_rules,
             ..
         } = self;
@@ -459,26 +444,39 @@ impl BotGuardEngineInner {
         if !*has_exemption_rules {
             return false;
         }
-        if !include_prefixes.is_empty()
-            && !include_prefixes
-                .iter()
-                .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
-        {
-            return true;
-        }
-        if let Some(set) = exempt_set {
-            if set.contains(path) {
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if !include_prefixes.is_empty() {
+            let can_match_include: bool = plen >= *min_include_prefix_len
+                && (*has_root_include_prefix || (*include_prefix_mask & mask64_bit(pb[1])) != 0);
+            if !can_match_include
+                || !include_prefixes
+                    .iter()
+                    .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+            {
                 return true;
             }
-        } else if exempt_small
-            .iter()
-            .any(|exact: &String| exact.as_str() == path)
-        {
-            return true;
         }
-        exempt_prefixes
-            .iter()
-            .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+        if plen >= *min_exempt_len
+            && plen <= *max_exempt_len
+            && (plen < 2 || (*exempt_first_mask & mask64_bit(pb[1])) != 0)
+        {
+            if let Some(set) = exempt_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if exempt_small
+                .iter()
+                .any(|exact: &String| exact.len() == plen && exact.as_bytes() == pb)
+            {
+                return true;
+            }
+        }
+        plen >= *min_exempt_prefix_len
+            && (*has_root_exempt_prefix || (*exempt_prefix_mask & mask64_bit(pb[1])) != 0)
+            && exempt_prefixes
+                .iter()
+                .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
     }
 
     /// Computes composite bot risk score (`0..=100`) from category and header-anomaly bitmask.
@@ -505,6 +503,9 @@ impl BotGuardEngineInner {
             weight_http10_browser,
             ..
         } = self;
+        if anomaly_mask == ANOMALY_NONE && category == BotCategory::Standard {
+            return 0;
+        }
         if category == BotCategory::MaliciousBot {
             return MAX_RISK_SCORE;
         }
@@ -516,6 +517,9 @@ impl BotGuardEngineInner {
         } else {
             0
         };
+        if anomaly_mask == ANOMALY_NONE {
+            return score.min(MAX_RISK_SCORE);
+        }
         if (anomaly_mask & ANOMALY_MISSING_UA) != 0 {
             score = score.saturating_add(*weight_missing_ua);
         }
@@ -668,6 +672,45 @@ impl BotGuardEngine {
         let has_exemption_rules: bool = !normalized_exempt_paths.is_empty()
             || !normalized_exempt_prefixes.is_empty()
             || !normalized_include_prefixes.is_empty();
+        let mut exempt_first_mask: u64 = 0;
+        let mut min_exempt_len: usize = usize::MAX;
+        let mut max_exempt_len: usize = 0;
+        for path in &normalized_exempt_paths {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < min_exempt_len {
+                min_exempt_len = pb.len();
+            }
+            if pb.len() > max_exempt_len {
+                max_exempt_len = pb.len();
+            }
+            if pb.len() >= 2 {
+                exempt_first_mask |= mask64_bit(pb[1]);
+            }
+        }
+        let mut exempt_prefix_mask: u64 = 0;
+        let mut has_root_exempt_prefix: bool = false;
+        let mut min_exempt_prefix_len: usize = usize::MAX;
+        for prefix in &normalized_exempt_prefixes {
+            let pb: &[u8] = prefix.as_bytes();
+            min_exempt_prefix_len = min_exempt_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_exempt_prefix = true;
+            } else {
+                exempt_prefix_mask |= mask64_bit(pb[1]);
+            }
+        }
+        let mut include_prefix_mask: u64 = 0;
+        let mut has_root_include_prefix: bool = false;
+        let mut min_include_prefix_len: usize = usize::MAX;
+        for prefix in &normalized_include_prefixes {
+            let pb: &[u8] = prefix.as_bytes();
+            min_include_prefix_len = min_include_prefix_len.min(pb.len());
+            if pb.len() == 1 {
+                has_root_include_prefix = true;
+            } else {
+                include_prefix_mask |= mask64_bit(pb[1]);
+            }
+        }
         let (exempt_small, exempt_set): CompiledExemptPaths =
             if normalized_exempt_paths.len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -733,8 +776,17 @@ impl BotGuardEngine {
                 has_exemption_rules,
                 exempt_small,
                 exempt_set,
+                exempt_first_mask,
+                min_exempt_len,
+                max_exempt_len,
                 exempt_prefixes: normalized_exempt_prefixes.into_boxed_slice(),
+                exempt_prefix_mask,
+                has_root_exempt_prefix,
+                min_exempt_prefix_len,
                 include_prefixes: normalized_include_prefixes.into_boxed_slice(),
+                include_prefix_mask,
+                has_root_include_prefix,
+                min_include_prefix_len,
                 allowed_methods: config.get_allowed_methods(),
                 reject_content_type: reject_ct.to_owned(),
                 block_body: config.get_block_body().clone(),
@@ -789,8 +841,10 @@ impl BotGuardEngine {
                 decision: BotGuardDecision::Exempted,
             };
         }
-        let ua_opt: Option<&str> = first_header_value(ctx.get_request().get_headers(), USER_AGENT);
-        let (category, ua_hints): (BotCategory, u8) = match ua_opt {
+        let need_proxy: bool = inner.rate_max_requests > 0 && inner.trust_proxy_headers;
+        let scanned: ScannedBotHeaders<'_> =
+            scan_bot_headers(ctx.get_request().get_headers(), need_proxy);
+        let (category, ua_hints): (BotCategory, u8) = match scanned.user_agent {
             Some(ua) => inner.ua_dfa.classify_with_hints(ua.as_bytes()),
             None => (BotCategory::Standard, 0),
         };
@@ -806,9 +860,9 @@ impl BotGuardEngine {
             }
             BotCategory::Standard => {}
         }
-        let mut anomaly_mask: u16 = compute_header_anomalies_with_hints(
+        let mut anomaly_mask: u16 = compute_header_anomalies_from_scan(
             ctx.get_request(),
-            ua_opt,
+            &scanned,
             inner.max_ua_len,
             ua_hints,
         );
@@ -821,10 +875,10 @@ impl BotGuardEngine {
             category == BotCategory::VerifiedCrawler && inner.trust_verified_crawlers;
         if inner.rate_max_requests > 0 && !bypass_rate {
             let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
-            let key_hash: u64 = compute_client_key_hash(
+            let key_hash: u64 = compute_client_key_hash_from_scan(
                 peer_addr,
-                ctx.get_request().get_headers(),
-                inner.trust_proxy_headers,
+                scanned.x_forwarded_for,
+                scanned.x_real_ip,
             );
             let shard_idx: usize = (key_hash as usize) & RATE_SHARD_MASK;
             let now_ms: u64 = monotonic_millis();
@@ -878,9 +932,8 @@ impl BotGuardEngine {
         if inner.mode == BotGuardMode::TagHeader {
             inner.apply_tag_headers(ctx, assessment);
         }
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY)
+        if let Some(slot) =
+            find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY)
             && let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<BotAssessment>()
         {
@@ -1018,7 +1071,9 @@ impl BotGuardPlugin {
     ///
     /// - `Option<BotAssessment>` - Stored bot assessment, or `None`.
     pub fn get_assessment(ctx: &Context) -> Option<BotAssessment> {
-        ctx.try_get_attribute(ATTR_BOT_GUARD_ASSESSMENT)
+        find_attr_ref(ctx.get_attributes(), ATTR_BOT_GUARD_ASSESSMENT_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<BotAssessment>())
+            .copied()
     }
 }
 

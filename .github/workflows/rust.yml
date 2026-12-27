@@ -500,6 +500,7 @@ jobs:
             "hyperlane-plugin-chaos"
             "hyperlane-plugin-circuit-breaker"
             "hyperlane-plugin-clear-site-data"
+            "hyperlane-plugin-clickjacking-guard"
             "hyperlane-plugin-client-hints"
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"

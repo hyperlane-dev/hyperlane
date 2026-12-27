@@ -57,6 +57,9 @@ pub(crate) const COOKIE_TEMPLATE_VALUE: &str = "x";
 /// Stack buffer capacity in bytes for formatting outgoing `Set-Cookie` headers without heap allocation.
 pub(crate) const SET_COOKIE_STACK_CAP: usize = 512;
 
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// 256-entry 2-byte lowercase hexadecimal lookup table for branchless hex encoding.
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

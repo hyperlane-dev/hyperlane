@@ -130,6 +130,9 @@ pub(crate) const RATE_SHARD_MASK: usize = RATE_SHARD_COUNT - 1;
 /// Maximum exact exempt paths scanned linearly before upgrading to an `XxHash3_64` hash set.
 pub(crate) const EXEMPT_SET_THRESHOLD: usize = 8;
 
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// DFA output code indicating no signature matched.
 pub(crate) const DFA_CLASS_NONE: u8 = 0;
 
@@ -156,13 +159,19 @@ pub(crate) const UA_HINT_CHROME_EDGE: u8 = 1 << 1;
 pub(crate) const UA_HINT_FIREFOX: u8 = 1 << 2;
 
 /// Bit shift packing the 3-bit [`UA_HINT_*`](crate) mask into each pre-multiplied DFA transition entry.
-pub(crate) const DFA_HINT_SHIFT: u32 = 27;
+pub(crate) const DFA_HINT_SHIFT: u32 = 26;
 
 /// Bitmask extracting the 3-bit [`UA_HINT_*`](crate) mask after shifting right by [`DFA_HINT_SHIFT`].
 pub(crate) const DFA_HINT_MASK: u32 = 0x07;
 
-/// Bit shift packing the 2-bit [`DFA_CLASS_*`](crate) output code into the top bits of each pre-multiplied DFA transition entry.
-pub(crate) const DFA_CLASS_SHIFT: u32 = 30;
+/// One-hot transition flag marking a [`BotCategory::VerifiedCrawler`](crate::BotCategory::VerifiedCrawler) match.
+pub(crate) const DFA_FLAG_VERIFIED: u32 = 1u32 << 29;
+
+/// One-hot transition flag marking a [`BotCategory::HeadlessAutomation`](crate::BotCategory::HeadlessAutomation) match.
+pub(crate) const DFA_FLAG_HEADLESS: u32 = 1u32 << 30;
+
+/// One-hot transition flag marking a [`BotCategory::MaliciousBot`](crate::BotCategory::MaliciousBot) match.
+pub(crate) const DFA_FLAG_MALICIOUS: u32 = 1u32 << 31;
 
 /// Bitmask extracting the pre-multiplied state row offset from a packed DFA transition entry.
 pub(crate) const DFA_STATE_OFFSET_MASK: u32 = (1u32 << DFA_HINT_SHIFT) - 1;

@@ -61,7 +61,21 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     &path_bytes[..plen] == p_bytes
 }
 
-/// Borrows the last value of lowercased request header `name`, avoiding hashing on single-header maps.
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[inline(always)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
+/// Borrows the last value of lowercased request header `name`, avoiding hashing on tiny maps.
 ///
 /// # Arguments
 ///
@@ -101,33 +115,38 @@ pub(crate) fn find_header_back<'a>(headers: &'a RequestHeaders, name: &str) -> O
 pub(crate) fn stash_body_limit_reject(ctx: &mut Context) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let token: ArcAnySendSync = body_limit_reject_token();
-    if !attrs.is_empty()
-        && let Some(slot) = attrs.get_mut(ATTR_BODY_LIMIT_REJECT_MAP_KEY)
-    {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_BODY_LIMIT_REJECT_MAP_KEY {
+                *slot = token;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(ATTR_BODY_LIMIT_REJECT_MAP_KEY) {
         *slot = token;
         return;
     }
     let _: Option<ArcAnySendSync> = attrs.insert(ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(), token);
 }
 
-/// Parses an ASCII base-10 `Content-Length` header value without allocating.
+/// Parses an ASCII base-10 `Content-Length` header value slice without allocating.
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
+/// - `&str` - Raw `Content-Length` header value slice.
 ///
 /// # Returns
 ///
-/// - `Option<usize>` - Parsed declared length, if present and valid.
+/// - `Option<usize>` - Parsed declared length, if valid.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
-    let raw: &str = find_header_back(request.get_headers(), CONTENT_LENGTH)?;
+pub(crate) fn parse_content_length_str(raw: &str) -> Option<usize> {
     let bytes: &[u8] = raw.trim_ascii().as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return None;
     }
-    if bytes.len() <= 18 {
+    if len <= 18 {
         let mut acc: usize = 0;
         for &b in bytes {
             let digit: u8 = b.wrapping_sub(ASCII_ZERO);
@@ -149,7 +168,27 @@ pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
     Some(acc)
 }
 
-/// Extracts the base MIME media type (before any `;` parameter) without allocating.
+/// Extracts the base MIME media type (before any `;` parameter) from a raw `Content-Type` slice.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Content-Type` header value slice.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Trimmed media type slice, if non-empty.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_media_type_str(raw_ct: &str) -> Option<&str> {
+    let raw: &str = raw_ct.trim_ascii();
+    let media: &str = match raw.as_bytes().iter().position(|&b: &u8| b == b';') {
+        Some(idx) => raw[..idx].trim_ascii(),
+        None => raw,
+    };
+    if media.is_empty() { None } else { Some(media) }
+}
+
+/// Parses an ASCII base-10 `Content-Length` header value from `request` without allocating.
 ///
 /// # Arguments
 ///
@@ -157,14 +196,24 @@ pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
 ///
 /// # Returns
 ///
-/// - `Option<&str>` - Lower/raw trimmed media type slice, if `Content-Type` is present.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+/// - `Option<usize>` - Parsed declared length, if present and valid.
+#[cfg(test)]
+pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
+    let raw: &str = find_header_back(request.get_headers(), CONTENT_LENGTH)?;
+    parse_content_length_str(raw)
+}
+
+/// Extracts the base MIME media type (before any `;` parameter) from `request` without allocating.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Trimmed media type slice, if `Content-Type` is present.
+#[cfg(test)]
 pub(crate) fn extract_content_type_media(request: &Request) -> Option<&str> {
-    let raw: &str = find_header_back(request.get_headers(), CONTENT_TYPE)?.trim_ascii();
-    let media: &str = match raw.as_bytes().iter().position(|&b: &u8| b == b';') {
-        Some(idx) => raw[..idx].trim_ascii(),
-        None => raw,
-    };
-    if media.is_empty() { None } else { Some(media) }
+    let raw: &str = find_header_back(request.get_headers(), CONTENT_TYPE)?;
+    extract_media_type_str(raw)
 }

@@ -49,3 +49,6 @@ pub(crate) const PERMIT_POOL_CAP: usize = 16;
 
 /// Maximum recycled `(String, Arc<ConcurrencyPermit>)` context map entries retained per thread.
 pub(crate) const ATTR_ENTRY_POOL_CAP: usize = 8;
+
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;

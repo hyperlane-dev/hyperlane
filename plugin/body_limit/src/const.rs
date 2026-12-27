@@ -19,3 +19,6 @@ pub(crate) const ASCII_SLASH: u8 = b'/';
 
 /// ASCII digit zero byte (`0`).
 pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// Maximum map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;

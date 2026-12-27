@@ -987,10 +987,8 @@ impl SessionPlugin {
         values: Arc<HashMap<String, String>>,
         existed: bool,
     ) -> SessionHandle {
-        if !ctx.get_attributes().is_empty()
-            && let Some(slot) = ctx
-                .get_mut_attributes()
-                .get_mut(ATTR_SESSION_HANDLE_MAP_KEY)
+        if let Some(slot) =
+            find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_SESSION_HANDLE_MAP_KEY)
         {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<SessionHandle>()
@@ -1042,14 +1040,7 @@ impl SessionPlugin {
         let Self {
             config, compiled, ..
         } = self;
-        let headers: &RequestHeaders = ctx.get_request().get_headers();
-        if headers.is_empty() {
-            return None;
-        }
-        let raw_cookie: &'a str = headers
-            .get(COOKIE)
-            .and_then(|values: &VecDeque<String>| values.back())
-            .map(String::as_str)?;
+        let raw_cookie: &'a str = find_cookie_header_back(ctx.get_request().get_headers())?;
         let raw_val: &'a str = find_cookie_value_trusted(
             raw_cookie,
             config.get_cookie_name(),
@@ -1137,10 +1128,15 @@ impl SessionPlugin {
                 Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false);
             return true;
         };
-        ctx.get_mut_attributes().insert(
-            ATTR_SESSION_PENDING_SID_MAP_KEY.to_owned(),
-            Arc::new(PendingSessionId { sid }),
-        );
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_SESSION_PENDING_SID_MAP_KEY) {
+            *slot = Arc::new(PendingSessionId { sid });
+        } else {
+            attrs.insert(
+                ATTR_SESSION_PENDING_SID_MAP_KEY.to_owned(),
+                Arc::new(PendingSessionId { sid }),
+            );
+        }
         false
     }
 

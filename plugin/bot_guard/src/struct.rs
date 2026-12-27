@@ -269,10 +269,28 @@ pub(crate) struct BotGuardEngineInner {
     pub(crate) exempt_small: Box<[String]>,
     /// Optional `XxHash3_64` exact exempt path set when count exceeds [`EXEMPT_SET_THRESHOLD`].
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exact exempt paths.
+    pub(crate) exempt_first_mask: u64,
+    /// Minimum byte length among exact exempt paths.
+    pub(crate) min_exempt_len: usize,
+    /// Maximum byte length among exact exempt paths.
+    pub(crate) max_exempt_len: usize,
     /// Segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
+    pub(crate) exempt_prefix_mask: u64,
+    /// Whether a root `"/"` exempt prefix exists.
+    pub(crate) has_root_exempt_prefix: bool,
+    /// Minimum byte length among exempt prefixes.
+    pub(crate) min_exempt_prefix_len: usize,
     /// Optional segment-bounded included path prefixes.
     pub(crate) include_prefixes: Box<[String]>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root included prefixes.
+    pub(crate) include_prefix_mask: u64,
+    /// Whether a root `"/"` included prefix exists.
+    pub(crate) has_root_include_prefix: bool,
+    /// Minimum byte length among included prefixes.
+    pub(crate) min_include_prefix_len: usize,
     /// Active HTTP method bitmask.
     pub(crate) allowed_methods: u16,
     /// `Content-Type` header emitted on rejected responses.
@@ -309,3 +327,18 @@ pub struct BotGuardPlugin;
 #[derive(Clone, Copy, Debug, Default)]
 #[request_middleware(-123)]
 pub struct BotGuardHook;
+
+/// Borrowed bot-detection headers extracted from incoming request headers.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannedBotHeaders<'a> {
+    /// Borrowed first `User-Agent` value, if present.
+    pub(crate) user_agent: Option<&'a str>,
+    /// Whether `Accept` header is present with at least one value.
+    pub(crate) has_accept: bool,
+    /// Whether `Accept-Language` header is present with at least one value.
+    pub(crate) has_accept_language: bool,
+    /// Borrowed first `X-Forwarded-For` value when proxy rate-key extraction is active.
+    pub(crate) x_forwarded_for: Option<&'a str>,
+    /// Borrowed first `X-Real-IP` value when proxy rate-key extraction is active.
+    pub(crate) x_real_ip: Option<&'a str>,
+}

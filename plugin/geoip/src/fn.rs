@@ -364,7 +364,17 @@ pub(crate) fn fast_parse_ipv4(bytes: &[u8]) -> Option<Ipv4Addr> {
 /// - `Option<IpAddr>` - Canonicalized IP address, or `None` when invalid or obfuscated.
 #[inline(always)]
 pub(crate) fn parse_forwarded_ip_token(raw: &str) -> Option<IpAddr> {
-    let trimmed: &str = raw.trim().trim_matches('"').trim();
+    let trimmed: &str = raw.trim_ascii();
+    let bytes: &[u8] = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0].is_ascii_digit()
+        && let Some(v4) = fast_parse_ipv4(bytes)
+    {
+        return Some(IpAddr::V4(v4));
+    }
+    let trimmed: &str = trimmed.trim_matches('"').trim_ascii();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case(FORWARDED_UNKNOWN)
         || trimmed.starts_with('_')
@@ -788,18 +798,31 @@ pub(crate) fn compile_geo_db(entries: &[GeoCidrEntry]) -> Result<GeoCidrDb, GeoI
     })
 }
 
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[inline(always)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
 /// Finds the first header value matching `target_name` ignoring ASCII letter case.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Request header map.
+/// - `&'a RequestHeaders` - Request header map.
 /// - `&str` - Lowercase ASCII header name to search for.
 ///
 /// # Returns
 ///
-/// - `Option<&VecDeque<String>>` - Matched header value list, if present.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+/// - `Option<&'a VecDeque<String>>` - Matched header value list, if present.
+#[cfg(test)]
 pub(crate) fn find_header_values<'a>(
     headers: &'a RequestHeaders,
     target_name: &str,
@@ -819,21 +842,55 @@ pub(crate) fn find_header_values<'a>(
     None
 }
 
-/// Extracts a single valid IP address from a single-value forwarding header (`CF-Connecting-IP` / `X-Real-IP`).
+/// Case-insensitive fallback scan collecting any mixed-case GeoIP forwarding headers in one pass.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming request headers.
-/// - `&str` - Lowercase header name to inspect.
+/// - `&'a RequestHeaders` - Incoming request headers.
+/// - `&GeoIpEngineInner` - Compiled GeoIP engine holding proxy trust flags.
+///
+/// # Returns
+///
+/// - `ScannedGeoProxyHeaders<'a>` - Borrowed forwarding header value queues.
+#[cold]
+pub(crate) fn scan_geo_proxy_headers_ci<'a>(
+    headers: &'a RequestHeaders,
+    inner: &GeoIpEngineInner,
+) -> ScannedGeoProxyHeaders<'a> {
+    let mut out: ScannedGeoProxyHeaders<'a> = ScannedGeoProxyHeaders::default();
+    for (name, values) in headers.iter() {
+        match name.len() {
+            9 => {
+                if inner.trust_forwarded && name.eq_ignore_ascii_case(FORWARDED) {
+                    out.forwarded = Some(values);
+                } else if inner.trust_x_real_ip && name.eq_ignore_ascii_case(X_REAL_IP) {
+                    out.x_real_ip = Some(values);
+                }
+            }
+            15 if inner.trust_x_forwarded_for && name.eq_ignore_ascii_case(X_FORWARDED_FOR) => {
+                out.x_forwarded_for = Some(values);
+            }
+            16 if inner.trust_cf_connecting_ip && name.eq_ignore_ascii_case(CF_CONNECTING_IP) => {
+                out.cf_connecting_ip = Some(values);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extracts a single valid IP address from a pre-located single-value forwarding header queue.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Header values queue.
 ///
 /// # Returns
 ///
 /// - `Option<IpAddr>` - Canonicalized client IP, if valid.
-pub(crate) fn extract_single_header_ip(
-    headers: &RequestHeaders,
-    header_name: &str,
-) -> Option<IpAddr> {
-    let values: &VecDeque<String> = find_header_values(headers, header_name)?;
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_single_header_ip_values(values: &VecDeque<String>) -> Option<IpAddr> {
     let last: &String = values.back()?;
     if last.len() > MAX_IP_HEADER_BYTES || !is_valid_header_value_bytes(last.as_bytes()) {
         return None;
@@ -841,23 +898,22 @@ pub(crate) fn extract_single_header_ip(
     parse_forwarded_ip_token(last)
 }
 
-/// Peels `X-Forwarded-For` right-to-left skipping trusted proxies up to `max_trusted_hops`.
+/// Peels `X-Forwarded-For` values right-to-left skipping trusted proxies up to `max_trusted_hops`.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming request headers.
+/// - `&VecDeque<String>` - `X-Forwarded-For` header values queue.
 /// - `&TrustedProxyTable` - Compiled trusted proxy CIDRs.
 /// - `usize` - Maximum trusted hops to peel.
 ///
 /// # Returns
 ///
 /// - `Option<IpAddr>` - Resolved client IP from `X-Forwarded-For`, if present and valid.
-pub(crate) fn peel_x_forwarded_for(
-    headers: &RequestHeaders,
+pub(crate) fn peel_x_forwarded_for_values(
+    values: &VecDeque<String>,
     trusted: &TrustedProxyTable,
     max_trusted_hops: usize,
 ) -> Option<IpAddr> {
-    let values: &VecDeque<String> = find_header_values(headers, X_FORWARDED_FOR)?;
     let mut hops_peeled: usize = 0;
     let mut last_valid: Option<IpAddr> = None;
     for header_val in values.iter().rev() {
@@ -899,23 +955,22 @@ pub(crate) fn parse_forwarded_element_for(element: &str) -> Option<IpAddr> {
     None
 }
 
-/// Peels RFC 7239 `Forwarded` (`for=...`) right-to-left skipping trusted proxies up to `max_trusted_hops`.
+/// Peels RFC 7239 `Forwarded` (`for=...`) values right-to-left skipping trusted proxies up to `max_trusted_hops`.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming request headers.
+/// - `&VecDeque<String>` - `Forwarded` header values queue.
 /// - `&TrustedProxyTable` - Compiled trusted proxy CIDRs.
 /// - `usize` - Maximum trusted hops to peel.
 ///
 /// # Returns
 ///
 /// - `Option<IpAddr>` - Resolved client IP, if present and valid.
-pub(crate) fn peel_forwarded_header(
-    headers: &RequestHeaders,
+pub(crate) fn peel_forwarded_header_values(
+    values: &VecDeque<String>,
     trusted: &TrustedProxyTable,
     max_trusted_hops: usize,
 ) -> Option<IpAddr> {
-    let values: &VecDeque<String> = find_header_values(headers, FORWARDED)?;
     let mut hops_peeled: usize = 0;
     let mut last_valid: Option<IpAddr> = None;
     for header_val in values.iter().rev() {
@@ -938,6 +993,9 @@ pub(crate) fn peel_forwarded_header(
 
 /// Extracts the canonicalized client IP from peer socket address and configured trusted-proxy headers.
 ///
+/// Checks exact lowercase `XxHash3_64` header keys first in priority order to avoid full-map scans on
+/// standard HTTP requests, falling back to a single case-insensitive scan only when exact keys are absent.
+///
 /// # Arguments
 ///
 /// - `Option<SocketAddr>` - Direct TCP/QUIC peer socket address, when available.
@@ -958,31 +1016,58 @@ pub(crate) fn resolve_client_ip(
         return Some((peer_ip, false));
     }
     if inner.trust_cf_connecting_ip
-        && let Some(ip) = extract_single_header_ip(headers, CF_CONNECTING_IP)
+        && let Some(cf_vals) = headers.get(CF_CONNECTING_IP)
+        && let Some(ip) = extract_single_header_ip_values(cf_vals)
     {
         return Some((ip, true));
     }
     if inner.trust_x_forwarded_for
+        && let Some(xff_vals) = headers.get(X_FORWARDED_FOR)
         && let Some(ip) =
-            peel_x_forwarded_for(headers, &inner.trusted_proxies, inner.max_trusted_hops)
+            peel_x_forwarded_for_values(xff_vals, &inner.trusted_proxies, inner.max_trusted_hops)
     {
         return Some((ip, true));
     }
     if inner.trust_forwarded
+        && let Some(fwd_vals) = headers.get(FORWARDED)
         && let Some(ip) =
-            peel_forwarded_header(headers, &inner.trusted_proxies, inner.max_trusted_hops)
+            peel_forwarded_header_values(fwd_vals, &inner.trusted_proxies, inner.max_trusted_hops)
     {
         return Some((ip, true));
     }
     if inner.trust_x_real_ip
-        && let Some(ip) = extract_single_header_ip(headers, X_REAL_IP)
+        && let Some(real_vals) = headers.get(X_REAL_IP)
+        && let Some(ip) = extract_single_header_ip_values(real_vals)
+    {
+        return Some((ip, true));
+    }
+    let scanned: ScannedGeoProxyHeaders<'_> = scan_geo_proxy_headers_ci(headers, inner);
+    if let Some(cf_vals) = scanned.cf_connecting_ip
+        && let Some(ip) = extract_single_header_ip_values(cf_vals)
+    {
+        return Some((ip, true));
+    }
+    if let Some(xff_vals) = scanned.x_forwarded_for
+        && let Some(ip) =
+            peel_x_forwarded_for_values(xff_vals, &inner.trusted_proxies, inner.max_trusted_hops)
+    {
+        return Some((ip, true));
+    }
+    if let Some(fwd_vals) = scanned.forwarded
+        && let Some(ip) =
+            peel_forwarded_header_values(fwd_vals, &inner.trusted_proxies, inner.max_trusted_hops)
+    {
+        return Some((ip, true));
+    }
+    if let Some(real_vals) = scanned.x_real_ip
+        && let Some(ip) = extract_single_header_ip_values(real_vals)
     {
         return Some((ip, true));
     }
     Some((peer_ip, false))
 }
 
-/// Formats a `u32` ASN into a caller-owned stack buffer without heap allocation.
+/// Formats a `u32` ASN into a caller-owned stack buffer without heap allocation using a two-digit LUT.
 ///
 /// # Arguments
 ///
@@ -996,13 +1081,21 @@ pub(crate) fn resolve_client_ip(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_asn_stack(mut asn: u32, buf: &mut [u8; 16]) -> &str {
     let mut cursor: usize = buf.len();
-    loop {
+    while asn >= 100 {
+        let pair: usize = ((asn % 100) as usize) * 2;
+        asn /= 100;
+        cursor -= 2;
+        buf[cursor] = DEC_DIGITS_LUT[pair];
+        buf[cursor + 1] = DEC_DIGITS_LUT[pair + 1];
+    }
+    if asn < 10 {
         cursor -= 1;
-        buf[cursor] = BYTE_ZERO + (asn % 10) as u8;
-        asn /= 10;
-        if asn == 0 {
-            break;
-        }
+        buf[cursor] = BYTE_ZERO + (asn as u8);
+    } else {
+        let pair: usize = (asn as usize) * 2;
+        cursor -= 2;
+        buf[cursor] = DEC_DIGITS_LUT[pair];
+        buf[cursor + 1] = DEC_DIGITS_LUT[pair + 1];
     }
     // SAFETY: Every byte written into `buf[cursor..]` is an ASCII digit (`'0'..='9'`).
     unsafe { from_utf8_unchecked(&buf[cursor..]) }
@@ -1130,6 +1223,36 @@ pub(crate) fn set_request_header(req: &mut Request, key: &str, value: &str) {
     set_request_header_lower_reused(req, &key.to_ascii_lowercase(), value);
 }
 
+/// Finds an immutable attribute reference by `map_key`, avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
 /// Stores `lookup` in `ctx`, reusing the keep-alive attribute slot in place when uniquely owned.
 ///
 /// # Arguments
@@ -1139,16 +1262,30 @@ pub(crate) fn set_request_header(req: &mut Request, key: &str, value: &str) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_geo_lookup(ctx: &mut Context, lookup: GeoLookup) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_GEO_INFO_MAP_KEY)
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_GEO_INFO_MAP_KEY {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_GEO_INFO_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<GeoLookup>()
     {
         *existing = lookup;
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_GEO_INFO_MAP_KEY.to_owned(), Arc::new(lookup));
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_GEO_INFO_MAP_KEY.to_owned(), Arc::new(lookup));
 }
 
 /// Returns the current worker thread's telemetry stripe inside `telemetry`.
