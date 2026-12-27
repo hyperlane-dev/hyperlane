@@ -798,4 +798,53 @@ fn test_wave14_branch_coverage() {
     }
     stash_rate_limit_rejected(&mut large_ctx);
     assert!(take_rate_limit_staged(&mut large_ctx).is_some());
+    assert!(take_rate_limit_staged(&mut large_ctx).is_none());
+
+    assert_eq!(ceil_nanos_to_secs(0), 0);
+    assert_eq!(ceil_nanos_to_secs(1), 1);
+    let mut ip_uninit_buf: [MaybeUninit<u8>; IP_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); IP_STACK_BUF_LEN];
+    assert_eq!(
+        format_ip_stack_uninit(IpAddr::V4(Ipv4Addr::new(192, 16, 1, 0)), &mut ip_uninit_buf),
+        "192.16.1.0"
+    );
+    assert_eq!(
+        format_ip_stack_uninit(IpAddr::V6(Ipv6Addr::LOCALHOST), &mut ip_uninit_buf),
+        "::1"
+    );
+
+    let multi_shard: ShardedRateLimiter =
+        ShardedRateLimiter::new(RateLimitPolicy::new(10, 60_000).with_burst(10));
+    let mut same_shard_keys: Vec<String> = Vec::new();
+    let mut probe_idx: usize = 0;
+    while same_shard_keys.len() < 4 {
+        let candidate: String = format!("sk-{probe_idx}");
+        if rate_limit_shard_index(&candidate) == 0 {
+            same_shard_keys.push(candidate);
+        }
+        probe_idx += 1;
+    }
+    for key in &same_shard_keys {
+        assert!(multi_shard.check_direct(key).get_allowed());
+    }
+    assert!(multi_shard.check_direct(&same_shard_keys[0]).get_allowed());
+
+    let root_slot: OnceLock<RateLimitPlugin> = OnceLock::new();
+    let root_plugin: &RateLimitPlugin = RateLimitPlugin::init_in(
+        &root_slot,
+        RateLimitPolicy::new(5, 10_000).with_exempt_paths(["/", "/healthz"]),
+    );
+    let mut root_ctx: Context = Context::default();
+    root_ctx.get_mut_request().set_path("/".to_owned());
+    assert!(root_plugin.is_path_exempt(&root_ctx));
+    let scoped_slot: OnceLock<RateLimitPlugin> = OnceLock::new();
+    let scoped_plugin: &RateLimitPlugin = RateLimitPlugin::init_in(
+        &scoped_slot,
+        RateLimitPolicy::new(5, 10_000).with_exempt_paths(["/healthz"]),
+    );
+    assert!(!scoped_plugin.is_path_exempt(&root_ctx));
+    root_ctx.get_mut_request().set_path("/zzz".to_owned());
+    assert!(!scoped_plugin.is_path_exempt(&root_ctx));
+    root_ctx.get_mut_request().set_path("/h_other".to_owned());
+    assert!(!scoped_plugin.is_path_exempt(&root_ctx));
 }

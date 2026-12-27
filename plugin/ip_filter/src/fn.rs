@@ -62,6 +62,62 @@ pub(crate) fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+/// Parses one decimal IPv4 octet starting at `idx`, rejecting leading zeros and values above `255`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full ASCII token bytes.
+/// - `&mut usize` - Running byte cursor advanced past the parsed octet.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Parsed octet (`0..=255`), or `None` if malformed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_ipv4_octet_fast(bytes: &[u8], idx: &mut usize) -> Option<u8> {
+    let len: usize = bytes.len();
+    let i: usize = *idx;
+    if i >= len {
+        return None;
+    }
+    let d0: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
+    if d0 >= 10 {
+        return None;
+    }
+    if d0 == 0 {
+        if i + 1 < len && bytes[i + 1].wrapping_sub(ASCII_ZERO) < 10 {
+            return None;
+        }
+        *idx = i + 1;
+        return Some(0);
+    }
+    if i + 1 >= len {
+        *idx = i + 1;
+        return Some(d0);
+    }
+    let d1: u8 = bytes[i + 1].wrapping_sub(ASCII_ZERO);
+    if d1 >= 10 {
+        *idx = i + 1;
+        return Some(d0);
+    }
+    let val2: u32 = u32::from(d0) * 10 + u32::from(d1);
+    if i + 2 >= len {
+        *idx = i + 2;
+        return Some(val2 as u8);
+    }
+    let d2: u8 = bytes[i + 2].wrapping_sub(ASCII_ZERO);
+    if d2 >= 10 {
+        *idx = i + 2;
+        return Some(val2 as u8);
+    }
+    let val3: u32 = val2 * 10 + u32::from(d2);
+    if val3 > 255 || (i + 3 < len && bytes[i + 3].wrapping_sub(ASCII_ZERO) < 10) {
+        return None;
+    }
+    *idx = i + 3;
+    Some(val3 as u8)
+}
+
 /// Fast zero-allocation parser for decimal IPv4 addresses with optional `:port` suffix.
 ///
 /// Rejects leading zeros (`"01"`) to match [`Ipv4Addr::from_str`] semantics strictly.
@@ -80,47 +136,24 @@ pub(crate) fn parse_ipv4_or_port_fast(bytes: &[u8]) -> Option<Ipv4Addr> {
         return None;
     }
     let mut idx: usize = 0;
-    let mut octets: [u8; 4] = [0u8; 4];
-    let mut part: usize = 0;
-    while part < 4 {
-        if idx >= len {
-            return None;
-        }
-        let first: u8 = bytes[idx];
-        if !first.is_ascii_digit() {
-            return None;
-        }
-        let mut val: u32 = u32::from(first - ASCII_ZERO);
-        idx += 1;
-        if first == ASCII_ZERO {
-            if idx < len && bytes[idx].is_ascii_digit() {
-                return None;
-            }
-        } else {
-            let mut digits: usize = 1;
-            while idx < len && bytes[idx].is_ascii_digit() {
-                digits += 1;
-                if digits > 3 {
-                    return None;
-                }
-                val = val * 10 + u32::from(bytes[idx] - ASCII_ZERO);
-                idx += 1;
-            }
-            if val > 255 {
-                return None;
-            }
-        }
-        octets[part] = val as u8;
-        if part < 3 {
-            if idx >= len || bytes[idx] != ASCII_DOT {
-                return None;
-            }
-            idx += 1;
-        }
-        part += 1;
+    let o0: u8 = parse_ipv4_octet_fast(bytes, &mut idx)?;
+    if bytes[idx] != ASCII_DOT {
+        return None;
     }
+    idx += 1;
+    let o1: u8 = parse_ipv4_octet_fast(bytes, &mut idx)?;
+    if idx >= len || bytes[idx] != ASCII_DOT {
+        return None;
+    }
+    idx += 1;
+    let o2: u8 = parse_ipv4_octet_fast(bytes, &mut idx)?;
+    if idx >= len || bytes[idx] != ASCII_DOT {
+        return None;
+    }
+    idx += 1;
+    let o3: u8 = parse_ipv4_octet_fast(bytes, &mut idx)?;
     if idx == len {
-        return Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]));
+        return Some(Ipv4Addr::new(o0, o1, o2, o3));
     }
     if bytes[idx] != ASCII_COLON {
         return None;
@@ -131,17 +164,17 @@ pub(crate) fn parse_ipv4_or_port_fast(bytes: &[u8]) -> Option<Ipv4Addr> {
     }
     let mut port: u32 = 0;
     while idx < len {
-        let b: u8 = bytes[idx];
-        if !b.is_ascii_digit() {
+        let d: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
+        if d >= 10 {
             return None;
         }
-        port = port * 10 + u32::from(b - ASCII_ZERO);
+        port = port * 10 + u32::from(d);
         if port > u32::from(u16::MAX) {
             return None;
         }
         idx += 1;
     }
-    Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]))
+    Some(Ipv4Addr::new(o0, o1, o2, o3))
 }
 
 /// Parses an already-trimmed address token byte slice from `X-Forwarded-For`, `X-Real-IP`, or RFC 7239 `Forwarded`.
@@ -273,7 +306,7 @@ pub(crate) fn mask64_bit(byte: u8) -> u64 {
     1u64 << (byte & 63)
 }
 
-/// Looks up a request header's values slice in `O(1)` using normalized lowercase header keys.
+/// Looks up a request header's values slice using linear scan on small maps to avoid SipHash.
 ///
 /// # Arguments
 ///
@@ -292,10 +325,12 @@ pub(crate) fn find_header_values<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.len() == 1 {
-        let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
-        if key.as_str() == lower_name {
-            return Some(vals);
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_name.len();
+        for (key, vals) in headers.iter() {
+            if key.len() == target_len && key.as_str() == lower_name {
+                return Some(vals);
+            }
         }
         return None;
     }
@@ -381,20 +416,33 @@ pub(crate) fn peel_xff_right_to_left(
     let mut last_valid: Option<IpAddr> = None;
     let mut peeled: usize = 0;
     for header_val in values.iter().rev() {
-        for raw_token in header_val.as_bytes().rsplit(|&b: &u8| b == ASCII_COMMA) {
-            let trimmed: &[u8] = trim_ascii_bytes(raw_token);
-            if trimmed.is_empty() {
-                continue;
+        let bytes: &[u8] = header_val.as_bytes();
+        let mut end: usize = bytes.len();
+        while end > 0 {
+            let mut start: usize = end;
+            while start > 0 && bytes[start - 1] != ASCII_COMMA {
+                start -= 1;
             }
-            let Some(ip) = parse_forwarded_ip_bytes(trimmed) else {
-                return last_valid;
-            };
-            last_valid = Some(ip);
-            if trusted_proxies.contains_canonical(ip) && peeled < max_hops {
-                peeled += 1;
-                continue;
+            let mut lo: usize = start;
+            let mut hi: usize = end;
+            while lo < hi && bytes[lo].is_ascii_whitespace() {
+                lo += 1;
             }
-            return Some(ip);
+            while hi > lo && bytes[hi - 1].is_ascii_whitespace() {
+                hi -= 1;
+            }
+            if lo < hi {
+                let Some(ip) = parse_forwarded_ip_bytes(&bytes[lo..hi]) else {
+                    return last_valid;
+                };
+                last_valid = Some(ip);
+                if trusted_proxies.contains_canonical(ip) && peeled < max_hops {
+                    peeled += 1;
+                } else {
+                    return Some(ip);
+                }
+            }
+            end = start.saturating_sub(1);
         }
     }
     last_valid

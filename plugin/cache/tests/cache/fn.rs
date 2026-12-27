@@ -1370,4 +1370,48 @@ fn test_cache_wave15_large_maps_simd_and_shard_edges() {
     }
     assert!(cache.get_sync(&keys[5]).is_some());
     assert!(cache.get_sync("missing-key").is_none());
+
+    let mut big_scan_resp: Response = Response::default();
+    for i in 0..24usize {
+        big_scan_resp.set_header(format!("x-r-{i}"), format!("v-{i}"));
+    }
+    big_scan_resp
+        .set_header(CACHE_CONTROL, "max-age=12")
+        .set_header(VARY, " * ")
+        .set_header(HEADER_X_CACHE, "HIT")
+        .set_header("via", "1.1 edge")
+        .set_header("x-other", "val");
+    assert_eq!(
+        scan_response_cache_headers(&big_scan_resp),
+        (Some("max-age=12"), true, true)
+    );
+    let mut small_scan_resp: Response = Response::default();
+    assert_eq!(response_header_back(&small_scan_resp, CACHE_CONTROL), None);
+    small_scan_resp.set_header("via", "1.1");
+    assert_eq!(response_header_back(&small_scan_resp, CACHE_CONTROL), None);
+    assert_eq!(response_header_back(&small_scan_resp, "via"), Some("1.1"));
+
+    assert_eq!(
+        parse_cache_control(Some(
+            "immutable, public, , no-transform, must-revalidate, stale-while-revalidate=60, s-maxage=bad, max-age=bad, max-age=15"
+        )),
+        (true, Some(15_000))
+    );
+    assert!(etag_matches_if_none_match("\"other\", *", "\"tag\""));
+
+    let local_p: CachePlugin = CachePlugin::new_local(CacheConfig::default());
+    let mut ctx_hdr_lens: Context = Context::default();
+    put_cache_key(&mut ctx_hdr_lens, Cow::Borrowed("/hdr-lens"));
+    ctx_hdr_lens
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_header("via", "1.1")
+        .set_header("x-other", "ok")
+        .set_header(HEADER_X_CACHE, "STALE")
+        .set_header(AGE, "5")
+        .set_body(b"payload".as_slice());
+    assert_eq!(
+        CacheResponseHook::try_handle_sync_with(&local_p, &mut ctx_hdr_lens),
+        Some(Status::Continue)
+    );
 }

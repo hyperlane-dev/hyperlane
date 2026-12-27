@@ -889,6 +889,61 @@ pub(crate) fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     ((d0 | d1) | (d2 | d3)) == 0
 }
 
+/// Decodes 16 ASCII base64/base64url bytes into 12 raw bytes at `dst` using ARM64 NEON `vqtbl4q_u8`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Source pointer with at least 16 readable ASCII bytes.
+/// - `*mut u8` - Destination pointer with capacity for at least 12 bytes.
+/// - `uint8x16x4_t` - 64-byte primary NEON lookup table (`val | 0x80` for valid entries).
+/// - `uint8x16_t` - 16-byte upper NEON lookup table (`val | 0x80` for valid entries).
+/// - `u8` - Primary ASCII table base offset (`0x2D` for base64url, `0x2B` for standard base64).
+/// - `uint8x16_t` - Compaction shuffle indices.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all 16 input bytes were valid and 12 bytes were written.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn decode_base64_16_neon(
+    src: *const u8,
+    dst: *mut u8,
+    lo64: uint8x16x4_t,
+    hi16: uint8x16_t,
+    base_off: u8,
+    compact_idx: uint8x16_t,
+) -> bool {
+    unsafe {
+        let v: uint8x16_t = vld1q_u8(src);
+        let lo_part: uint8x16_t = vqtbl4q_u8(lo64, vsubq_u8(v, vdupq_n_u8(base_off)));
+        let hi_part: uint8x16_t = vqtbl1q_u8(hi16, vsubq_u8(v, vdupq_n_u8(base_off + 64)));
+        let mapped: uint8x16_t = vorrq_u8(lo_part, hi_part);
+        if vminvq_u8(mapped) < 0x80 {
+            return false;
+        }
+        let w: uint32x4_t = vreinterpretq_u32_u8(vandq_u8(mapped, vdupq_n_u8(0x3F)));
+        let ab: uint32x4_t = vorrq_u32(
+            vshlq_n_u32::<2>(vandq_u32(w, vdupq_n_u32(0x0000_003F))),
+            vshrq_n_u32::<12>(vandq_u32(w, vdupq_n_u32(0x0000_3000))),
+        );
+        let bc: uint32x4_t = vorrq_u32(
+            vshlq_n_u32::<4>(vandq_u32(w, vdupq_n_u32(0x0000_0F00))),
+            vshrq_n_u32::<10>(vandq_u32(w, vdupq_n_u32(0x003C_0000))),
+        );
+        let cd: uint32x4_t = vorrq_u32(
+            vshlq_n_u32::<6>(vandq_u32(w, vdupq_n_u32(0x0003_0000))),
+            vshrq_n_u32::<8>(vandq_u32(w, vdupq_n_u32(0x3F00_0000))),
+        );
+        let packed: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(ab, bc), cd));
+        let out_vec: uint8x16_t = vqtbl1q_u8(packed, compact_idx);
+        vst1_u8(dst, vget_low_u8(out_vec));
+        let tail4: u32 = vgetq_lane_u32::<2>(vreinterpretq_u32_u8(out_vec));
+        dst.add(8).cast::<u32>().write_unaligned(tail4);
+        true
+    }
+}
+
 /// Appends unpadded RFC 4648 base64url bytes of `input` directly into `out`.
 ///
 /// # Arguments
@@ -899,32 +954,90 @@ pub(crate) fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub(crate) fn base64url_encode_into(input: &[u8], out: &mut Vec<u8>) {
     let encoded_len: usize = (input.len() * 4).div_ceil(3);
     let start: usize = out.len();
-    out.resize(start + encoded_len, 0u8);
-    let dst: &mut [u8] = &mut out[start..];
-    let (triples, rem): (&[[u8; 3]], &[u8]) = input.as_chunks::<3>();
-    let full_out: usize = triples.len() * 4;
-    let (dst_quads, _): (&mut [[u8; 4]], &mut [u8]) = dst[..full_out].as_chunks_mut::<4>();
-    for (chunk, dst_quad) in triples.iter().zip(dst_quads.iter_mut()) {
-        let triple: u32 = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
-        dst_quad[0] = BASE64URL_ALPHABET[((triple >> 18) & 0x3F) as usize];
-        dst_quad[1] = BASE64URL_ALPHABET[((triple >> 12) & 0x3F) as usize];
-        dst_quad[2] = BASE64URL_ALPHABET[((triple >> 6) & 0x3F) as usize];
-        dst_quad[3] = BASE64URL_ALPHABET[(triple & 0x3F) as usize];
-    }
-    let tail: &mut [u8] = &mut dst[full_out..];
-    if rem.len() == 1 {
-        let val: u32 = (rem[0] as u32) << 16;
-        tail[0] = BASE64URL_ALPHABET[((val >> 18) & 0x3F) as usize];
-        tail[1] = BASE64URL_ALPHABET[((val >> 12) & 0x3F) as usize];
-    } else if rem.len() == 2 {
-        let val: u32 = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
-        tail[0] = BASE64URL_ALPHABET[((val >> 18) & 0x3F) as usize];
-        tail[1] = BASE64URL_ALPHABET[((val >> 12) & 0x3F) as usize];
-        tail[2] = BASE64URL_ALPHABET[((val >> 6) & 0x3F) as usize];
+    out.reserve(encoded_len);
+    // SAFETY: We reserved `encoded_len` spare bytes and initialize every byte in `0..encoded_len`.
+    unsafe {
+        let dst_base: *mut u8 = out.as_mut_ptr().add(start);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let (in_pos, mut out_pos): (usize, usize) = {
+            let mut ip: usize = 0;
+            let mut op: usize = 0;
+            let in_len: usize = input.len();
+            if in_len >= 16 {
+                let src_base: *const u8 = input.as_ptr();
+                let alpha_ptr: *const u8 = BASE64URL_ALPHABET.as_ptr();
+                let alpha64: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(alpha_ptr),
+                    vld1q_u8(alpha_ptr.add(16)),
+                    vld1q_u8(alpha_ptr.add(32)),
+                    vld1q_u8(alpha_ptr.add(48)),
+                );
+                let shuf: uint8x16_t = vld1q_u8(B64_ENC_SHUFFLE.as_ptr());
+                let v_m1: uint32x4_t = vdupq_n_u32(0x0000_3F00);
+                let v_m2: uint32x4_t = vdupq_n_u32(0x003F_0000);
+                let v_m3: uint32x4_t = vdupq_n_u32(0x3F00_0000);
+                while ip + 16 <= in_len {
+                    let raw: uint8x16_t = vld1q_u8(src_base.add(ip));
+                    let t: uint32x4_t = vreinterpretq_u32_u8(vqtbl1q_u8(raw, shuf));
+                    let i0: uint32x4_t = vshrq_n_u32::<18>(t);
+                    let i1: uint32x4_t = vandq_u32(vshrq_n_u32::<4>(t), v_m1);
+                    let i2: uint32x4_t = vandq_u32(vshlq_n_u32::<10>(t), v_m2);
+                    let i3: uint32x4_t = vandq_u32(vshlq_n_u32::<24>(t), v_m3);
+                    let idx6: uint8x16_t =
+                        vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(i0, i1), vorrq_u32(i2, i3)));
+                    let ascii: uint8x16_t = vqtbl4q_u8(alpha64, idx6);
+                    vst1q_u8(dst_base.add(op), ascii);
+                    ip += 12;
+                    op += 16;
+                }
+            }
+            (ip, op)
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let (in_pos, mut out_pos): (usize, usize) = (0, 0);
+        let (triples, rem): (&[[u8; 3]], &[u8]) = input[in_pos..].as_chunks::<3>();
+        for chunk in triples {
+            let triple: u32 =
+                ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+            dst_base
+                .add(out_pos)
+                .write(BASE64URL_ALPHABET[((triple >> 18) & 0x3F) as usize]);
+            dst_base
+                .add(out_pos + 1)
+                .write(BASE64URL_ALPHABET[((triple >> 12) & 0x3F) as usize]);
+            dst_base
+                .add(out_pos + 2)
+                .write(BASE64URL_ALPHABET[((triple >> 6) & 0x3F) as usize]);
+            dst_base
+                .add(out_pos + 3)
+                .write(BASE64URL_ALPHABET[(triple & 0x3F) as usize]);
+            out_pos += 4;
+        }
+        if rem.len() == 1 {
+            let val: u32 = (rem[0] as u32) << 16;
+            dst_base
+                .add(out_pos)
+                .write(BASE64URL_ALPHABET[((val >> 18) & 0x3F) as usize]);
+            dst_base
+                .add(out_pos + 1)
+                .write(BASE64URL_ALPHABET[((val >> 12) & 0x3F) as usize]);
+        } else if rem.len() == 2 {
+            let val: u32 = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            dst_base
+                .add(out_pos)
+                .write(BASE64URL_ALPHABET[((val >> 18) & 0x3F) as usize]);
+            dst_base
+                .add(out_pos + 1)
+                .write(BASE64URL_ALPHABET[((val >> 12) & 0x3F) as usize]);
+            dst_base
+                .add(out_pos + 2)
+                .write(BASE64URL_ALPHABET[((val >> 6) & 0x3F) as usize]);
+        }
+        out.set_len(start + encoded_len);
     }
 }
 
-/// Decodes base64 or base64url bytes into an uninitialized slice using a 256-byte lookup table.
+/// Decodes base64 or base64url bytes into an uninitialized slice using NEON SIMD and a 256-byte LUT fallback.
 ///
 /// # Arguments
 ///
@@ -948,11 +1061,54 @@ pub(crate) fn decode_base64_into_uninit(
     if out.len() < decoded_len {
         return None;
     }
-    let (quads, rem): (&[[u8; 4]], &[u8]) = bytes.as_chunks::<4>();
-    let mut pos: usize = quads.len() * 3;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let (in_pos, out_pos): (usize, usize) = if bytes.len() >= 16 {
+        let mut ip: usize = 0;
+        let mut op: usize = 0;
+        let is_url: bool = table.as_ptr() == BASE64URL_DECODE_TABLE.as_ptr();
+        let (lo_arr, hi_arr, base_off): (&[u8; 64], &[u8; 16], u8) = if is_url {
+            (&B64URL_NEON_LO64, &B64URL_NEON_HI16, 0x2D)
+        } else {
+            (&B64STD_NEON_LO64, &B64STD_NEON_HI16, 0x2B)
+        };
+        unsafe {
+            let lp: *const u8 = lo_arr.as_ptr();
+            let lo64: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lp),
+                vld1q_u8(lp.add(16)),
+                vld1q_u8(lp.add(32)),
+                vld1q_u8(lp.add(48)),
+            );
+            let hi16: uint8x16_t = vld1q_u8(hi_arr.as_ptr());
+            let compact: uint8x16_t = vld1q_u8(B64_DEC_COMPACT.as_ptr());
+            let src_ptr: *const u8 = bytes.as_ptr();
+            let dst_ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            while ip + 16 <= bytes.len() {
+                if !decode_base64_16_neon(
+                    src_ptr.add(ip),
+                    dst_ptr.add(op),
+                    lo64,
+                    hi16,
+                    base_off,
+                    compact,
+                ) {
+                    return None;
+                }
+                ip += 16;
+                op += 12;
+            }
+        }
+        (ip, op)
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let (in_pos, out_pos): (usize, usize) = (0, 0);
+    let (quads, rem): (&[[u8; 4]], &[u8]) = bytes[in_pos..].as_chunks::<4>();
+    let quad_bytes: usize = quads.len() * 3;
     let mut invalid: u8 = 0;
     let (dst_triples, _): (&mut [[MaybeUninit<u8>; 3]], &mut [MaybeUninit<u8>]) =
-        out[..pos].as_chunks_mut::<3>();
+        out[out_pos..out_pos + quad_bytes].as_chunks_mut::<3>();
     for (chunk, dst) in quads.iter().zip(dst_triples.iter_mut()) {
         let a: u8 = table[chunk[0] as usize];
         let b: u8 = table[chunk[1] as usize];
@@ -967,6 +1123,7 @@ pub(crate) fn decode_base64_into_uninit(
     if (invalid & 0x80) != 0 {
         return None;
     }
+    let mut pos: usize = out_pos + quad_bytes;
     if rem.len() == 2 {
         let a: u8 = table[rem[0] as usize];
         let b: u8 = table[rem[1] as usize];
@@ -1025,34 +1182,10 @@ pub(crate) fn decode_base64url_32(input: &str) -> Option<[u8; 32]> {
     if trimmed.len() != HMAC_SIG_B64_LEN {
         return None;
     }
-    let mut out: [u8; 32] = [0u8; 32];
-    let mut invalid: u8 = 0;
-    let mut i: usize = 0;
-    let mut dst: usize = 0;
-    while i < 40 {
-        let a: u8 = BASE64URL_DECODE_TABLE[trimmed[i] as usize];
-        let b: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 1] as usize];
-        let c: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 2] as usize];
-        let d: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 3] as usize];
-        invalid |= (a | b) | (c | d);
-        let quad: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        out[dst] = ((quad >> 16) & 0xFF) as u8;
-        out[dst + 1] = ((quad >> 8) & 0xFF) as u8;
-        out[dst + 2] = (quad & 0xFF) as u8;
-        i += 4;
-        dst += 3;
-    }
-    let a: u8 = BASE64URL_DECODE_TABLE[trimmed[40] as usize];
-    let b: u8 = BASE64URL_DECODE_TABLE[trimmed[41] as usize];
-    let c: u8 = BASE64URL_DECODE_TABLE[trimmed[42] as usize];
-    invalid |= (a | b) | c;
-    if (invalid & 0x80) != 0 {
-        return None;
-    }
-    let tail: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
-    out[30] = ((tail >> 16) & 0xFF) as u8;
-    out[31] = ((tail >> 8) & 0xFF) as u8;
-    Some(out)
+    let mut out: [MaybeUninit<u8>; 32] = [MaybeUninit::uninit(); 32];
+    let _: usize = decode_base64_into_uninit(trimmed, &BASE64URL_DECODE_TABLE, &mut out)?;
+    // SAFETY: `decode_base64_into_uninit` decoded all 43 base64url bytes into exactly 32 initialized bytes.
+    Some(unsafe { out.map(|b: MaybeUninit<u8>| b.assume_init()) })
 }
 
 /// Decodes unpadded (or padded) base64 / base64url text into raw bytes.
@@ -1119,6 +1252,9 @@ pub(crate) fn auth_reject_token(kind: AuthRejectKind) -> ArcAnySendSync {
 #[inline(always)]
 pub(crate) fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     let len: usize = bytes.len();
+    if pos < len && bytes[pos] > ASCII_SPACE {
+        return pos;
+    }
     while pos < len {
         let b: u8 = bytes[pos];
         if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR {

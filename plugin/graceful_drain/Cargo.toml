@@ -1,0 +1,28 @@
+[package]
+name = "hyperlane-plugin-graceful-drain"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise graceful drain middleware for Hyperlane featuring a lock-free atomic drain lifecycle state machine (Serving/SoftDraining/HardDraining/Drained) with monotonic epoch and auto-escalation deadlines, instant Serving fast path, HTTP/1.1 Connection: close keep-alive pool recycling, frozen 503 Service Unavailable wire frames (full and HEAD) with HTTP/2 and HTTP/3 fallback, 256-bit first-byte exempt path prefilters with segment-bounded rules, constant-time bypass tokens, 5 enterprise presets, keep-alive Context slot reuse, and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = [
+    "http",
+    "graceful-drain",
+    "rolling-deploy",
+    "kubernetes",
+    "middleware",
+]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

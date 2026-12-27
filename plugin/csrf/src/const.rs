@@ -187,19 +187,14 @@ pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {
 };
 
 /// Lowercase ASCII hexadecimal digits.
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) const HEX_DIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// ASCII `'0'` byte boundary for hex decoding.
 pub(crate) const BYTE_ASCII_ZERO: u8 = b'0';
 
-/// ASCII `'9'` byte boundary for hex decoding.
-pub(crate) const BYTE_ASCII_NINE: u8 = b'9';
-
 /// ASCII `'a'` byte boundary for lowercase hex decoding.
 pub(crate) const BYTE_ASCII_LOWER_A: u8 = b'a';
-
-/// ASCII `'f'` byte boundary for lowercase hex decoding.
-pub(crate) const BYTE_ASCII_LOWER_F: u8 = b'f';
 
 /// ASCII `'A'` byte boundary for uppercase hex decoding and SIMD lowercasing.
 pub(crate) const BYTE_ASCII_UPPER_A: u8 = b'A';
@@ -220,8 +215,38 @@ pub(crate) const ASCII_AFTER_UPPER_Z: i8 = (b'Z' + 1) as i8;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
 
-/// ASCII `'F'` byte boundary for uppercase hex decoding.
-pub(crate) const BYTE_ASCII_UPPER_F: u8 = b'F';
+/// Maximum trusted-origin count scanned linearly with a 64-bit length mask before hashing.
+pub(crate) const TRUSTED_ORIGIN_SMALL_LIMIT: usize = 8;
+
+/// Sentinel value inside [`HEX_DECODE_LUT`] indicating a non-hex byte.
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const HEX_DECODE_INVALID: u8 = 0x80;
+
+/// Branchless 256-entry ASCII hex nibble lookup table (`0..=15` or [`HEX_DECODE_INVALID`]).
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [HEX_DECODE_INVALID; 256];
+    let mut i: usize = 0;
+    while i < 10 {
+        table[(BYTE_ASCII_ZERO as usize) + i] = i as u8;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 6 {
+        table[(BYTE_ASCII_LOWER_A as usize) + j] = (10 + j) as u8;
+        table[(BYTE_ASCII_UPPER_A as usize) + j] = (10 + j) as u8;
+        j += 1;
+    }
+    table
+};
+
+/// Constant HMAC-SHA256 outer SHA-256 padding words `w[8..12]` (`0x80` after 32-byte inner digest).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+pub(crate) const HMAC_OUTER_PAD_M2: [u32; 4] = [0x8000_0000, 0, 0, 0];
+
+/// Constant HMAC-SHA256 outer SHA-256 padding words `w[12..16]` (`768` total bits = 96 bytes).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+pub(crate) const HMAC_OUTER_PAD_M3: [u32; 4] = [0, 0, 0, 768];
 
 /// ASCII `'?'` query delimiter byte.
 pub(crate) const BYTE_QUERY_MARK: u8 = b'?';
@@ -230,6 +255,7 @@ pub(crate) const BYTE_QUERY_MARK: u8 = b'?';
 pub(crate) const BYTE_FRAGMENT_HASH: u8 = b'#';
 
 /// Precomputed 2-byte lowercase ASCII hex pairs for every byte `0x00..=0xFF`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
     let mut b: usize = 0;

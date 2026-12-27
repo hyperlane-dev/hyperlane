@@ -1133,19 +1133,22 @@ impl CacheResponseHook {
         let resp: &Response = ctx.get_response();
         let status: usize = resp.get_status_code();
         let body_len: usize = resp.get_body().len();
+        let (cc_header, vary_star, has_x_cache): (Option<&str>, bool, bool) =
+            scan_response_cache_headers(resp);
         if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
-            let (cc_ok, ttl_override): (bool, Option<u64>) =
-                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
-            let vary_star: bool =
-                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim_ascii() == "*");
+            let (cc_ok, ttl_override): (bool, Option<u64>) = parse_cache_control(cc_header);
             if cc_ok && !vary_star {
                 let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
                 if ttl_ms > 0 {
                     let mut headers: Vec<(String, String)> =
                         Vec::with_capacity(resp.get_headers().len());
                     for (name, values) in resp.get_headers() {
-                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
-                            && !name.eq_ignore_ascii_case(AGE)
+                        let is_x_cache: bool = name.len() == HEADER_X_CACHE.len()
+                            && name.eq_ignore_ascii_case(HEADER_X_CACHE);
+                        let is_age: bool =
+                            name.len() == AGE.len() && name.eq_ignore_ascii_case(AGE);
+                        if !is_x_cache
+                            && !is_age
                             && let Some(last) = values.back()
                         {
                             headers.push((name.clone(), last.clone()));
@@ -1161,7 +1164,7 @@ impl CacheResponseHook {
                 }
             }
         }
-        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
+        if config.get_emit_diagnostic_headers() && !has_x_cache {
             ctx.get_mut_response()
                 .set_header(HEADER_X_CACHE, X_CACHE_MISS);
         }
@@ -1191,19 +1194,22 @@ impl CacheResponseHook {
         let resp: &Response = ctx.get_response();
         let status: usize = resp.get_status_code();
         let body_len: usize = resp.get_body().len();
+        let (cc_header, vary_star, has_x_cache): (Option<&str>, bool, bool) =
+            scan_response_cache_headers(resp);
         if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
-            let (cc_ok, ttl_override): (bool, Option<u64>) =
-                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
-            let vary_star: bool =
-                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim_ascii() == "*");
+            let (cc_ok, ttl_override): (bool, Option<u64>) = parse_cache_control(cc_header);
             if cc_ok && !vary_star {
                 let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
                 if ttl_ms > 0 {
                     let mut headers: Vec<(String, String)> =
                         Vec::with_capacity(resp.get_headers().len());
                     for (name, values) in resp.get_headers() {
-                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
-                            && !name.eq_ignore_ascii_case(AGE)
+                        let is_x_cache: bool = name.len() == HEADER_X_CACHE.len()
+                            && name.eq_ignore_ascii_case(HEADER_X_CACHE);
+                        let is_age: bool =
+                            name.len() == AGE.len() && name.eq_ignore_ascii_case(AGE);
+                        if !is_x_cache
+                            && !is_age
                             && let Some(last) = values.back()
                         {
                             headers.push((name.clone(), last.clone()));
@@ -1215,7 +1221,7 @@ impl CacheResponseHook {
                 }
             }
         }
-        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
+        if config.get_emit_diagnostic_headers() && !has_x_cache {
             ctx.get_mut_response()
                 .set_header(HEADER_X_CACHE, X_CACHE_MISS);
         }

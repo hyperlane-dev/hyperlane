@@ -525,6 +525,7 @@ jobs:
             "hyperlane-plugin-forwarded"
             "hyperlane-plugin-gateway"
             "hyperlane-plugin-geoip"
+            "hyperlane-plugin-graceful-drain"
             "hyperlane-plugin-graphql"
             "hyperlane-plugin-grpc"
             "hyperlane-plugin-header-size-guard"

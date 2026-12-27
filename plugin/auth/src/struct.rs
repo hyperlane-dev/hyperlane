@@ -37,8 +37,8 @@ pub(crate) struct HmacSha256Key {
 
 /// Stack-backed `io::Write` buffer spilling to the heap only when payload exceeds `JWT_STACK_ENCODE_CAP`.
 pub(crate) struct StackJsonBuf {
-    /// Inline stack storage for typical JWT claim payloads.
-    pub(crate) stack: [u8; JWT_STACK_ENCODE_CAP],
+    /// Uninitialized inline stack storage for typical JWT claim payloads.
+    pub(crate) stack: [MaybeUninit<u8>; JWT_STACK_ENCODE_CAP],
     /// Number of valid bytes in `stack` when `heap` is `None`.
     pub(crate) len: usize,
     /// Heap fallback used only for payloads exceeding `JWT_STACK_ENCODE_CAP`.
@@ -169,24 +169,24 @@ pub struct AuthConfig {
 /// Process-wide [`AuthPlugin`] singleton storing [`AuthConfig`] and the active [`Authenticator`].
 #[derive(Clone)]
 pub struct AuthPlugin {
-    /// Authorization and path-exclusion configuration.
-    pub(crate) config: AuthConfig,
-    /// Active authenticator implementation.
-    pub(crate) authenticator: Arc<dyn Authenticator>,
-    /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
-    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
-    pub(crate) exempt_first_mask: [u64; 4],
-    /// Whether a root `"/"` exempt path is configured.
-    pub(crate) has_root_exempt: bool,
     /// Cached flag indicating whether any exempt paths are configured.
     pub(crate) has_exempt_paths: bool,
     /// Cached flag indicating whether RBAC role checks are configured.
     pub(crate) has_required_roles: bool,
+    /// Whether a root `"/"` exempt path is configured.
+    pub(crate) has_root_exempt: bool,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Active authenticator implementation.
+    pub(crate) authenticator: Arc<dyn Authenticator>,
+    /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Pre-serialized `401 Unauthorized` wire response including configured `WWW-Authenticate`.
     pub(crate) prebuilt_401_wire: Vec<u8>,
     /// Pre-serialized `403 Forbidden` wire response.
     pub(crate) prebuilt_403_wire: Vec<u8>,
+    /// Authorization and path-exclusion configuration.
+    pub(crate) config: AuthConfig,
 }
 
 /// Opt-in [`ServerHook`] authenticating incoming requests and populating [`ATTR_AUTH_PRINCIPAL`].

@@ -910,4 +910,40 @@ fn test_ip_filter_wave10_slot_reuse_and_large_attrs() {
         CompiledIpFilter::compile(IpFilterConfig::default().with_exempt_paths(many_exempts));
     assert!(set_exempt.is_path_exempt("/exempt-0"));
     assert!(!set_exempt.is_path_exempt("/exempt-x"));
+
+    assert_eq!(
+        parse_ipv4_or_port_fast(b"1.2.3.4"),
+        Some(Ipv4Addr::new(1, 2, 3, 4))
+    );
+    assert_eq!(parse_ipv4_or_port_fast(b"100x200"), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"100.200"), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"1.2.100"), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"100.200x"), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"1.2x3.4"), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"1.2.3x4"), None);
+    assert_eq!(
+        parse_ipv4_or_port_fast(b"1.2.3.4:8080"),
+        Some(Ipv4Addr::new(1, 2, 3, 4))
+    );
+    assert_eq!(parse_ipv4_or_port_fast(b"1.2.3.4:"), None);
+    assert_eq!(parse_ipv4_or_port_fast(b"1.2.3.4x80"), None);
+    assert_eq!(parse_forwarded_ip_bytes(b"\xff\xfe"), None);
+    assert_eq!(
+        parse_forwarded_ip_bytes(b"2001:db8::1"),
+        Some(IpAddr::from_str("2001:db8::1").unwrap())
+    );
+
+    let mut large_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        large_hdrs.insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert!(find_header_values(&large_hdrs, "x-h-3").is_some());
+    assert!(find_header_values(&large_hdrs, "x-missing").is_none());
+
+    let trusted: CidrTable = CidrTable::from_nets(&[IpNet::parse("10.0.0.0/8").unwrap()]);
+    let xff_ws: VecDeque<String> = VecDeque::from(["  203.0.113.5  , ,  10.0.0.1  ".to_owned()]);
+    assert_eq!(
+        peel_xff_right_to_left(&xff_ws, &trusted, 4),
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+    );
 }

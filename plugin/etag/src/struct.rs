@@ -18,20 +18,26 @@ pub struct EtagConfig {
 
 /// Precompiled ETag engine backing [`EtagRequestHook`] and [`EtagResponseHook`].
 pub struct EtagPlugin {
-    /// Retained configuration.
-    pub(crate) config: EtagConfig,
-    /// Normalized exempt prefixes.
-    pub(crate) exempt_prefixes: Box<[String]>,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
-    pub(crate) exempt_first_mask: [u64; 4],
+    /// Cached generated tag strength.
+    pub(crate) strength: EtagStrength,
+    /// Cached minimum body length eligible for automatic ETag computation.
+    pub(crate) min_body_bytes: usize,
+    /// Whether any exempt prefixes are configured.
+    pub(crate) has_exempt: bool,
     /// Whether a root `"/"` exempt prefix is configured.
     pub(crate) has_root_exempt: bool,
+    /// Cached `If-Match` enforcement toggle.
+    pub(crate) enforce_if_match: bool,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_first_mask: [u64; 4],
+    /// Normalized exempt prefixes.
+    pub(crate) exempt_prefixes: Box<[String]>,
     /// Optional optimistic-locking validator for `If-Match` requests.
     pub(crate) validator: Option<Arc<dyn EtagValidator>>,
-    /// Prebuilt `412 Precondition Failed` wire response.
-    pub(crate) precondition_failed_wire: Vec<u8>,
     /// Precomputed ETag value for empty response bodies avoiding redundant hashing.
     pub(crate) empty_etag: String,
+    /// Prebuilt `412 Precondition Failed` wire response.
+    pub(crate) precondition_failed_wire: Vec<u8>,
 }
 
 /// Opt-in request middleware enforcing `If-Match` preconditions (`412 Precondition Failed`).

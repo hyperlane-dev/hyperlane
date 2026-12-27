@@ -360,3 +360,72 @@ pub(crate) const SHA256_K: [u32; 64] = [
     0xbef9_a3f7,
     0xc671_78f2,
 ];
+
+/// NEON `vqtbl1q_u8` index shuffle expanding 12 raw input bytes into 4 big-endian 24-bit triples.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64_ENC_SHUFFLE: [u8; 16] =
+    [2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255];
+
+/// NEON `vqtbl1q_u8` index shuffle compacting 4 unpacked 3-byte triples into 12 contiguous bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64_DEC_COMPACT: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0];
+
+/// NEON 64-byte base64url decode table for ASCII `0x2D..=0x6C` (`val | 0x80` when valid, `0` when invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_NEON_LO64: [u8; 64] = {
+    let mut t: [u8; 64] = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 64 {
+        let v: u8 = BASE64URL_DECODE_TABLE[0x2D + i];
+        if v < 64 {
+            t[i] = v | 0x80;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// NEON 16-byte base64url decode table for ASCII `0x6D..=0x7C` (`val | 0x80` when valid, `0` when invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_NEON_HI16: [u8; 16] = {
+    let mut t: [u8; 16] = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        let v: u8 = BASE64URL_DECODE_TABLE[0x6D + i];
+        if v < 64 {
+            t[i] = v | 0x80;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// NEON 64-byte standard base64 decode table for ASCII `0x2B..=0x6A` (`val | 0x80` when valid, `0` when invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64STD_NEON_LO64: [u8; 64] = {
+    let mut t: [u8; 64] = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 64 {
+        let v: u8 = BASE64_STD_DECODE_TABLE[0x2B + i];
+        if v < 64 {
+            t[i] = v | 0x80;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// NEON 16-byte standard base64 decode table for ASCII `0x6B..=0x7A` (`val | 0x80` when valid, `0` when invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64STD_NEON_HI16: [u8; 16] = {
+    let mut t: [u8; 16] = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        let v: u8 = BASE64_STD_DECODE_TABLE[0x6B + i];
+        if v < 64 {
+            t[i] = v | 0x80;
+        }
+        i += 1;
+    }
+    t
+};

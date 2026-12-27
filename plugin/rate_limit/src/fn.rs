@@ -17,7 +17,7 @@ pub(crate) fn rate_limit_shard_index(key: &str) -> usize {
     (((h >> 32) ^ h) as usize) & (RATE_LIMIT_SHARD_COUNT - 1)
 }
 
-/// Converts nanoseconds upward to whole seconds (minimum `1` when `nanos > 0`).
+/// Converts nanoseconds upward to whole seconds (minimum `1` when `nanos > 0`) without hardware division.
 ///
 /// # Arguments
 ///
@@ -34,7 +34,33 @@ pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
     if nanos <= NANOS_PER_SEC {
         return 1;
     }
-    nanos.div_ceil(NANOS_PER_SEC)
+    let n: u64 = nanos - 1;
+    let t: u64 = ((u128::from(n) * u128::from(NANOS_PER_SEC_MULT)) >> 64) as u64;
+    ((((n - t) >> 1) + t) >> NANOS_PER_SEC_SHIFT) + 1
+}
+
+/// Builds a 256-bit first-segment byte prefilter mask covering configured exact exempt paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Configured exact exempt paths.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool)` - `(first_byte_mask, has_short_or_root_entry)`.
+pub(crate) fn build_exempt_mask(paths: &[String]) -> ([u64; 4], bool) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    for path in paths {
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = bytes[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root)
 }
 
 /// Formats an unsigned 64-bit integer into `buf` without heap allocation or prior zero-initialization using a 2-digit LUT.
@@ -276,6 +302,87 @@ pub(crate) fn write_octet(octet: u8, buf: &mut [u8], pos: usize) -> usize {
     }
     buf[pos] = BYTE_ZERO + octet;
     pos + 1
+}
+
+/// Appends one decimal octet (`0..=255`) into an uninitialized stack buffer at `pos`.
+///
+/// # Arguments
+///
+/// - `u8` - Octet value.
+/// - `*mut u8` - Destination byte buffer pointer.
+/// - `usize` - Starting write offset.
+///
+/// # Returns
+///
+/// - `usize` - Updated write offset.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn write_octet_ptr(octet: u8, dst: *mut u8, pos: usize) -> usize {
+    unsafe {
+        if octet >= 100 {
+            let hundreds: u8 = octet / 100;
+            let rem: usize = ((octet - hundreds * 100) as usize) * 2;
+            dst.add(pos).write(BYTE_ZERO + hundreds);
+            dst.add(pos + 1).write(DEC_DIGITS_LUT[rem]);
+            dst.add(pos + 2).write(DEC_DIGITS_LUT[rem + 1]);
+            return pos + 3;
+        }
+        if octet >= 10 {
+            let pair: usize = (octet as usize) * 2;
+            dst.add(pos).write(DEC_DIGITS_LUT[pair]);
+            dst.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+            return pos + 2;
+        }
+        dst.add(pos).write(BYTE_ZERO + octet);
+        pos + 1
+    }
+}
+
+/// Formats `ip` into an uninitialized stack buffer without zero-initialization or heap allocation.
+///
+/// # Arguments
+///
+/// - `IpAddr` - Peer IP address.
+/// - `&mut [MaybeUninit<u8>; IP_STACK_BUF_LEN]` - Uninitialized stack byte buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed formatted IP string slice inside `buf`.
+#[inline]
+pub(crate) fn format_ip_stack_uninit(
+    ip: IpAddr,
+    buf: &mut [MaybeUninit<u8>; IP_STACK_BUF_LEN],
+) -> &str {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets: [u8; 4] = v4.octets();
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: Every byte in `0..pos` is written with valid ASCII digits or dots.
+            unsafe {
+                let mut pos: usize = write_octet_ptr(octets[0], dst, 0);
+                dst.add(pos).write(BYTE_DOT);
+                pos = write_octet_ptr(octets[1], dst, pos + 1);
+                dst.add(pos).write(BYTE_DOT);
+                pos = write_octet_ptr(octets[2], dst, pos + 1);
+                dst.add(pos).write(BYTE_DOT);
+                pos = write_octet_ptr(octets[3], dst, pos + 1);
+                from_utf8_unchecked(from_raw_parts(dst.cast_const(), pos))
+            }
+        }
+        IpAddr::V6(v6) => {
+            let initialized: &mut [u8; IP_STACK_BUF_LEN] = unsafe {
+                buf.as_mut_ptr().write_bytes(0, 1);
+                &mut *buf.as_mut_ptr().cast::<[u8; IP_STACK_BUF_LEN]>()
+            };
+            let mut writer: StackFmtWriter<'_> = StackFmtWriter {
+                buf: initialized,
+                len: 0,
+            };
+            let _: fmt::Result = write!(&mut writer, "{v6}");
+            let written: usize = writer.len;
+            from_utf8(&initialized[..written]).unwrap_or(FALLBACK_CLIENT_KEY)
+        }
+    }
 }
 
 /// Formats `ip` into `buf` without heap allocation.

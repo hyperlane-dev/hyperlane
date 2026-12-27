@@ -392,13 +392,18 @@ impl AhoCorasickDfa {
         let stride: usize = usize::from(next_class);
         if patterns.is_empty() {
             return Self {
+                use_teddy: false,
+                teddy_b0_lo: [0u8; 16],
+                teddy_b0_hi: [0u8; 16],
+                teddy_b1_lo: [0u8; 16],
+                teddy_b1_hi: [0u8; 16],
+                root_start_lo: [0u8; 16],
+                root_start_hi: [0u8; 16],
                 class_map,
                 stride,
                 transitions: vec![0u32; stride].into_boxed_slice(),
                 outputs: vec![NO_MATCH].into_boxed_slice(),
                 rules: Vec::new().into_boxed_slice(),
-                root_start_lo: [0u8; 16],
-                root_start_hi: [0u8; 16],
             };
         }
         let mut transitions: Vec<u32> = vec![0u32; stride];
@@ -473,14 +478,39 @@ impl AhoCorasickDfa {
                 }
             }
         }
+        let use_teddy: bool = patterns.iter().all(|pat: &Vec<u8>| pat.len() >= 2);
+        let mut teddy_b0_lo: [u8; 16] = [0u8; 16];
+        let mut teddy_b0_hi: [u8; 16] = [0u8; 16];
+        let mut teddy_b1_lo: [u8; 16] = [0u8; 16];
+        let mut teddy_b1_hi: [u8; 16] = [0u8; 16];
+        if use_teddy {
+            let mut seen_bigrams: Vec<(u8, u8)> = Vec::new();
+            for pat in &patterns {
+                let f0: u8 = pat[0] | 0x20;
+                let f1: u8 = pat[1] | 0x20;
+                if !seen_bigrams.contains(&(f0, f1)) {
+                    let bucket_bit: u8 = 1u8 << (seen_bigrams.len() & 7);
+                    seen_bigrams.push((f0, f1));
+                    teddy_b0_lo[(f0 & 0x0F) as usize] |= bucket_bit;
+                    teddy_b0_hi[(f0 >> 4) as usize] |= bucket_bit;
+                    teddy_b1_lo[(f1 & 0x0F) as usize] |= bucket_bit;
+                    teddy_b1_hi[(f1 >> 4) as usize] |= bucket_bit;
+                }
+            }
+        }
         Self {
+            use_teddy,
+            teddy_b0_lo,
+            teddy_b0_hi,
+            teddy_b1_lo,
+            teddy_b1_hi,
+            root_start_lo,
+            root_start_hi,
             class_map,
             stride,
             transitions: transitions.into_boxed_slice(),
             outputs: outputs.into_boxed_slice(),
             rules: rules.into_boxed_slice(),
-            root_start_lo,
-            root_start_hi,
         }
     }
 
@@ -517,18 +547,25 @@ impl AhoCorasickDfa {
         outputs.len()
     }
 
-    /// Advances one DFA step for `byte` and returns the matched rule metadata if accepting.
+    /// Scans `input` from byte offset `start_idx` using streaming percent-decoding and `+`-to-space decoding.
     ///
     /// # Arguments
     ///
-    /// - `&mut usize` - Active DFA state index.
-    /// - `u8` - Input byte to consume.
+    /// - `&[u8]` - Full input byte slice.
+    /// - `usize` - Starting byte offset where `state == 0`.
+    /// - `bool` - Whether `+` is decoded as ASCII space (`true` for query components).
     ///
     /// # Returns
     ///
-    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata if the target state accepts.
-    #[inline(always)]
-    fn step(&self, state: &mut usize, byte: u8) -> Option<&CompiledRuleMeta> {
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[cold]
+    #[inline(never)]
+    fn find_decoded_streaming_from(
+        &self,
+        input: &[u8],
+        mut idx: usize,
+        decode_plus: bool,
+    ) -> Option<&CompiledRuleMeta> {
         let Self {
             class_map,
             stride,
@@ -537,18 +574,399 @@ impl AhoCorasickDfa {
             rules,
             ..
         } = self;
-        let cls: usize = usize::from(class_map[usize::from(byte)]);
-        let raw: u32 = transitions[*state + cls];
-        let next_offset: usize = (raw & WAF_STATE_OFFSET_MASK) as usize;
-        *state = next_offset;
-        if (raw & WAF_ACCEPT_BIT) != 0 {
-            let hit: u32 = outputs[next_offset / *stride];
-            return Some(&rules[hit as usize]);
+        let stride_val: usize = *stride;
+        let t_ptr: *const u32 = transitions.as_ptr();
+        let in_ptr: *const u8 = input.as_ptr();
+        let len: usize = input.len();
+        let mut state: usize = 0;
+        while idx < len {
+            let raw: u8 = unsafe { *in_ptr.add(idx) };
+            let byte: u8 = if raw == BYTE_PERCENT && idx + 2 < len {
+                if let (Some(hi), Some(lo)) =
+                    (hex_nibble(input[idx + 1]), hex_nibble(input[idx + 2]))
+                {
+                    idx += 3;
+                    (hi << 4) | lo
+                } else {
+                    idx += 1;
+                    raw
+                }
+            } else if decode_plus && raw == BYTE_PLUS {
+                idx += 1;
+                BYTE_SPACE
+            } else {
+                idx += 1;
+                raw
+            };
+            let cls: usize = usize::from(class_map[usize::from(byte)]);
+            let raw_t: u32 = unsafe { *t_ptr.add(state + cls) };
+            state = (raw_t & WAF_STATE_OFFSET_MASK) as usize;
+            if (raw_t & WAF_ACCEPT_BIT) != 0 {
+                let hit: u32 = outputs[state / stride_val];
+                return Some(&rules[hit as usize]);
+            }
         }
         None
     }
 
-    /// Scans `input` in a single zero-allocation `O(n)` pass with streaming percent-decoding.
+    /// Verifies a candidate starting at `idx` using raw DFA steps until returning to `state == 0`, accepting, or hitting a URL-decode trigger.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Full input byte slice.
+    /// - `usize` - Candidate start index (`state == 0`).
+    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
+    /// - `bool` - Whether `+` is decoded as ASCII space.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<&CompiledRuleMeta>, usize>` - `Ok(Some(rule))` on match, `Ok(None)` when DFA returned cleanly, or `Err(next_idx)` giving the new `state == 0` cursor.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn verify_from_root(
+        &self,
+        input: &[u8],
+        start_idx: usize,
+        check_decode: bool,
+        decode_plus: bool,
+    ) -> Result<Option<&CompiledRuleMeta>, usize> {
+        let Self {
+            class_map,
+            stride,
+            transitions,
+            outputs,
+            rules,
+            ..
+        } = self;
+        let stride_val: usize = *stride;
+        let t_ptr: *const u32 = transitions.as_ptr();
+        let in_ptr: *const u8 = input.as_ptr();
+        let len: usize = input.len();
+        let mut idx: usize = start_idx;
+        let mut state: usize = 0;
+        while idx < len {
+            let byte: u8 = unsafe { *in_ptr.add(idx) };
+            if check_decode && (byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS)) {
+                return Ok(self.find_decoded_streaming_from(input, start_idx, decode_plus));
+            }
+            idx += 1;
+            let cls: usize = usize::from(class_map[usize::from(byte)]);
+            let raw_t: u32 = unsafe { *t_ptr.add(state + cls) };
+            state = (raw_t & WAF_STATE_OFFSET_MASK) as usize;
+            if (raw_t & WAF_ACCEPT_BIT) != 0 {
+                let hit: u32 = outputs[state / stride_val];
+                return Ok(Some(&rules[hit as usize]));
+            }
+            if state == 0 {
+                return Err(idx);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Scans `input` using 2-byte 8-bucket Teddy SIMD (`aarch64` NEON) fused with single-pass URL-decode detection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to inspect.
+    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming URL-decode fallback.
+    /// - `bool` - Whether `+` is decoded as ASCII space.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn find_teddy_aarch64(
+        &self,
+        input: &[u8],
+        check_decode: bool,
+        decode_plus: bool,
+    ) -> Option<&CompiledRuleMeta> {
+        let Self {
+            teddy_b0_lo,
+            teddy_b0_hi,
+            teddy_b1_lo,
+            teddy_b1_hi,
+            ..
+        } = self;
+        let len: usize = input.len();
+        if len < 2 {
+            return None;
+        }
+        let in_ptr: *const u8 = input.as_ptr();
+        let mut idx: usize = 0;
+        if len >= 17 {
+            unsafe {
+                let vb0_lo: uint8x16_t = vld1q_u8(teddy_b0_lo.as_ptr());
+                let vb0_hi: uint8x16_t = vld1q_u8(teddy_b0_hi.as_ptr());
+                let vb1_lo: uint8x16_t = vld1q_u8(teddy_b1_lo.as_ptr());
+                let vb1_hi: uint8x16_t = vld1q_u8(teddy_b1_hi.as_ptr());
+                let v0f: uint8x16_t = vdupq_n_u8(0x0F);
+                let v20: uint8x16_t = vdupq_n_u8(0x20);
+                let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+                let vplus: uint8x16_t = vdupq_n_u8(BYTE_PLUS);
+                while idx + 1 < len {
+                    let (base, skip_bits): (usize, u32) = if idx + 17 <= len {
+                        (idx, 0)
+                    } else {
+                        let tail_start: usize = len - 17;
+                        (tail_start, ((idx - tail_start) << 2) as u32)
+                    };
+                    let c0: uint8x16_t = vld1q_u8(in_ptr.add(base));
+                    let c1: uint8x16_t = vld1q_u8(in_ptr.add(base + 1));
+                    let f0: uint8x16_t = vorrq_u8(c0, v20);
+                    let f1: uint8x16_t = vorrq_u8(c1, v20);
+                    let m0: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vb0_lo, vandq_u8(f0, v0f)),
+                        vqtbl1q_u8(vb0_hi, vshrq_n_u8::<4>(f0)),
+                    );
+                    let m1: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vb1_lo, vandq_u8(f1, v0f)),
+                        vqtbl1q_u8(vb1_hi, vshrq_n_u8::<4>(f1)),
+                    );
+                    let mut hits: uint8x16_t = vandq_u8(m0, m1);
+                    if check_decode {
+                        let pct_hit: uint8x16_t = vorrq_u8(vceqq_u8(c0, vpct), vceqq_u8(c1, vpct));
+                        hits = vorrq_u8(hits, pct_hit);
+                        if decode_plus {
+                            let plus_hit: uint8x16_t =
+                                vorrq_u8(vceqq_u8(c0, vplus), vceqq_u8(c1, vplus));
+                            hits = vorrq_u8(hits, plus_hit);
+                        }
+                    }
+                    if vmaxvq_u8(hits) == 0 {
+                        if skip_bits != 0 {
+                            return None;
+                        }
+                        idx += 16;
+                        continue;
+                    }
+                    let nz: uint8x16_t = vtstq_u8(hits, hits);
+                    let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(nz),
+                    ))) >> skip_bits;
+                    if mask64 == 0 {
+                        return None;
+                    }
+                    let cand: usize = idx + (mask64.trailing_zeros() >> 2) as usize;
+                    match self.verify_from_root(input, cand, check_decode, decode_plus) {
+                        Ok(res) => return res,
+                        Err(next_idx) => idx = next_idx,
+                    }
+                }
+                return None;
+            }
+        }
+        let Self {
+            class_map,
+            stride,
+            transitions,
+            outputs,
+            rules,
+            ..
+        } = self;
+        let stride_val: usize = *stride;
+        let t_ptr: *const u32 = transitions.as_ptr();
+        let mut state: usize = 0;
+        while idx < len {
+            let byte: u8 = unsafe { *in_ptr.add(idx) };
+            if check_decode && (byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS)) {
+                return self.find_decoded_streaming_from(input, 0, decode_plus);
+            }
+            idx += 1;
+            let cls: usize = usize::from(class_map[usize::from(byte)]);
+            let raw_t: u32 = unsafe { *t_ptr.add(state + cls) };
+            state = (raw_t & WAF_STATE_OFFSET_MASK) as usize;
+            if (raw_t & WAF_ACCEPT_BIT) != 0 {
+                let hit: u32 = outputs[state / stride_val];
+                return Some(&rules[hit as usize]);
+            }
+        }
+        None
+    }
+
+    /// Scans `input` using 2-byte 8-bucket Teddy scalar fallback fused with URL-decode detection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to inspect.
+    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
+    /// - `bool` - Whether `+` is decoded as ASCII space.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline]
+    fn find_teddy_scalar(
+        &self,
+        input: &[u8],
+        check_decode: bool,
+        decode_plus: bool,
+    ) -> Option<&CompiledRuleMeta> {
+        let Self {
+            teddy_b0_lo,
+            teddy_b0_hi,
+            teddy_b1_lo,
+            teddy_b1_hi,
+            ..
+        } = self;
+        let len: usize = input.len();
+        if len < 2 {
+            return None;
+        }
+        let in_ptr: *const u8 = input.as_ptr();
+        let mut idx: usize = 0;
+        while idx + 1 < len {
+            let b0: u8 = unsafe { *in_ptr.add(idx) };
+            let b1: u8 = unsafe { *in_ptr.add(idx + 1) };
+            if check_decode
+                && (b0 == BYTE_PERCENT
+                    || b1 == BYTE_PERCENT
+                    || (decode_plus && (b0 == BYTE_PLUS || b1 == BYTE_PLUS)))
+            {
+                return self.find_decoded_streaming_from(input, idx, decode_plus);
+            }
+            let f0: u8 = b0 | 0x20;
+            let f1: u8 = b1 | 0x20;
+            let m0: u8 = teddy_b0_lo[(f0 & 0x0F) as usize] & teddy_b0_hi[(f0 >> 4) as usize];
+            let m1: u8 = teddy_b1_lo[(f1 & 0x0F) as usize] & teddy_b1_hi[(f1 >> 4) as usize];
+            if (m0 & m1) != 0 {
+                match self.verify_from_root(input, idx, check_decode, decode_plus) {
+                    Ok(res) => return res,
+                    Err(next_idx) => idx = next_idx,
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        None
+    }
+
+    /// Scans `input` using 2-byte 8-bucket Teddy `x86_64` SSSE3 `pshufb` fused with URL-decode detection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to inspect.
+    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
+    /// - `bool` - Whether `+` is decoded as ASCII space.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn find_teddy_ssse3(
+        &self,
+        input: &[u8],
+        check_decode: bool,
+        decode_plus: bool,
+    ) -> Option<&CompiledRuleMeta> {
+        let Self {
+            teddy_b0_lo,
+            teddy_b0_hi,
+            teddy_b1_lo,
+            teddy_b1_hi,
+            ..
+        } = self;
+        let len: usize = input.len();
+        if len < 2 {
+            return None;
+        }
+        let in_ptr: *const u8 = input.as_ptr();
+        let mut idx: usize = 0;
+        if len >= 17 {
+            unsafe {
+                let vb0_lo: __m128i = _mm_loadu_si128(teddy_b0_lo.as_ptr().cast::<__m128i>());
+                let vb0_hi: __m128i = _mm_loadu_si128(teddy_b0_hi.as_ptr().cast::<__m128i>());
+                let vb1_lo: __m128i = _mm_loadu_si128(teddy_b1_lo.as_ptr().cast::<__m128i>());
+                let vb1_hi: __m128i = _mm_loadu_si128(teddy_b1_hi.as_ptr().cast::<__m128i>());
+                let v0f: __m128i = _mm_set1_epi8(0x0F);
+                let v20: __m128i = _mm_set1_epi8(0x20);
+                let vzero: __m128i = _mm_setzero_si128();
+                let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+                let vplus: __m128i = _mm_set1_epi8(BYTE_PLUS as i8);
+                while idx + 1 < len {
+                    let (base, skip): (usize, usize) = if idx + 17 <= len {
+                        (idx, 0)
+                    } else {
+                        let tail_start: usize = len - 17;
+                        (tail_start, idx - tail_start)
+                    };
+                    let c0: __m128i = _mm_loadu_si128(in_ptr.add(base).cast::<__m128i>());
+                    let c1: __m128i = _mm_loadu_si128(in_ptr.add(base + 1).cast::<__m128i>());
+                    let f0: __m128i = _mm_or_si128(c0, v20);
+                    let f1: __m128i = _mm_or_si128(c1, v20);
+                    let m0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vb0_lo, _mm_and_si128(f0, v0f)),
+                        _mm_shuffle_epi8(vb0_hi, _mm_and_si128(_mm_srli_epi16(f0, 4), v0f)),
+                    );
+                    let m1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vb1_lo, _mm_and_si128(f1, v0f)),
+                        _mm_shuffle_epi8(vb1_hi, _mm_and_si128(_mm_srli_epi16(f1, 4), v0f)),
+                    );
+                    let mut hits: __m128i = _mm_and_si128(m0, m1);
+                    if check_decode {
+                        let pct_hit: __m128i =
+                            _mm_or_si128(_mm_cmpeq_epi8(c0, vpct), _mm_cmpeq_epi8(c1, vpct));
+                        hits = _mm_or_si128(hits, pct_hit);
+                        if decode_plus {
+                            let plus_hit: __m128i =
+                                _mm_or_si128(_mm_cmpeq_epi8(c0, vplus), _mm_cmpeq_epi8(c1, vplus));
+                            hits = _mm_or_si128(hits, plus_hit);
+                        }
+                    }
+                    let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
+                    let hit_mask: u32 = ((!zero_mask as u32) & 0xFFFF) >> skip;
+                    if hit_mask == 0 {
+                        if skip != 0 {
+                            return None;
+                        }
+                        idx += 16;
+                        continue;
+                    }
+                    let cand: usize = idx + (hit_mask.trailing_zeros() as usize);
+                    match self.verify_from_root(input, cand, check_decode, decode_plus) {
+                        Ok(res) => return res,
+                        Err(next_idx) => idx = next_idx,
+                    }
+                }
+                return None;
+            }
+        }
+        self.find_teddy_scalar(input, check_decode, decode_plus)
+    }
+
+    /// Dispatches 2-byte Teddy scanning between `x86_64` SSSE3 and scalar paths.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to inspect.
+    /// - `bool` - Whether `%` (and `+` when `decode_plus`) should trigger streaming fallback.
+    /// - `bool` - Whether `+` is decoded as ASCII space.
+    /// - `bool` - Whether to execute the SSSE3 kernel (`true`) or scalar fallback (`false`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn find_teddy_x86_or_scalar(
+        &self,
+        input: &[u8],
+        check_decode: bool,
+        decode_plus: bool,
+        use_ssse3: bool,
+    ) -> Option<&CompiledRuleMeta> {
+        if use_ssse3 {
+            unsafe { self.find_teddy_ssse3(input, check_decode, decode_plus) }
+        } else {
+            self.find_teddy_scalar(input, check_decode, decode_plus)
+        }
+    }
+
+    /// Scans `input` in a single zero-allocation `O(n)` pass fusing 2-byte Teddy SIMD with streaming percent-decoding.
     ///
     /// # Arguments
     ///
@@ -567,36 +985,22 @@ impl AhoCorasickDfa {
         if self.is_empty() || input.is_empty() {
             return None;
         }
-        if !needs_url_decode_simd(input, decode_plus) {
-            return self.find_raw(input);
-        }
-        let len: usize = input.len();
-        let mut state: usize = 0;
-        let mut idx: usize = 0;
-        while idx < len {
-            let raw: u8 = input[idx];
-            let byte: u8 = if raw == BYTE_PERCENT && idx + 2 < len {
-                if let (Some(hi), Some(lo)) =
-                    (hex_nibble(input[idx + 1]), hex_nibble(input[idx + 2]))
-                {
-                    idx += 3;
-                    (hi << 4) | lo
-                } else {
-                    idx += 1;
-                    raw
-                }
-            } else if decode_plus && raw == BYTE_PLUS {
-                idx += 1;
-                BYTE_SPACE
-            } else {
-                idx += 1;
-                raw
-            };
-            if let Some(meta) = self.step(&mut state, byte) {
-                return Some(meta);
+        let Self { use_teddy, .. } = self;
+        if *use_teddy {
+            #[cfg(target_arch = "aarch64")]
+            {
+                return self.find_teddy_aarch64(input, true, decode_plus);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                return self.find_teddy_x86_or_scalar(input, true, decode_plus, has_x86_ssse3());
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                return self.find_teddy_scalar(input, true, decode_plus);
             }
         }
-        None
+        self.find_decoded_streaming_from(input, 0, decode_plus)
     }
 
     /// Scans raw `input` bytes using 4-byte unrolled nibble-LUT root-state skipping (portable fallback).
@@ -619,6 +1023,7 @@ impl AhoCorasickDfa {
             rules,
             root_start_lo,
             root_start_hi,
+            ..
         } = self;
         let stride_val: usize = *stride;
         let t_ptr: *const u32 = transitions.as_ptr();
@@ -682,6 +1087,7 @@ impl AhoCorasickDfa {
             rules,
             root_start_lo,
             root_start_hi,
+            ..
         } = self;
         let stride_val: usize = *stride;
         let t_ptr: *const u32 = transitions.as_ptr();
@@ -782,6 +1188,21 @@ impl AhoCorasickDfa {
         if self.is_empty() || input.is_empty() {
             return None;
         }
+        let Self { use_teddy, .. } = self;
+        if *use_teddy {
+            #[cfg(target_arch = "aarch64")]
+            {
+                return self.find_teddy_aarch64(input, false, false);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                return self.find_teddy_x86_or_scalar(input, false, false, has_x86_ssse3());
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                return self.find_teddy_scalar(input, false, false);
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         {
             let Self {
@@ -792,6 +1213,7 @@ impl AhoCorasickDfa {
                 rules,
                 root_start_lo,
                 root_start_hi,
+                ..
             } = self;
             let stride_val: usize = *stride;
             let t_ptr: *const u32 = transitions.as_ptr();
@@ -804,38 +1226,57 @@ impl AhoCorasickDfa {
                 let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
                 let v0f: uint8x16_t = vdupq_n_u8(0x0F);
                 while idx < len {
-                    if state == 0 && len >= 16 {
-                        if idx + 16 <= len {
-                            let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                            let lo: uint8x16_t = vandq_u8(chunk, v0f);
-                            let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
-                            let hits: uint8x16_t =
-                                vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
-                            let nz: uint8x16_t = vtstq_u8(hits, hits);
-                            let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
-                                vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
-                            ));
-                            if mask64 == 0 {
-                                idx += 16;
-                                continue;
+                    if state == 0 {
+                        if len >= 16 {
+                            if idx + 16 <= len {
+                                let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                                let lo: uint8x16_t = vandq_u8(chunk, v0f);
+                                let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
+                                let hits: uint8x16_t =
+                                    vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
+                                if vmaxvq_u8(hits) == 0 {
+                                    idx += 16;
+                                    continue;
+                                }
+                                let nz: uint8x16_t = vtstq_u8(hits, hits);
+                                let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                                    vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                                ));
+                                idx += (mask64.trailing_zeros() >> 2) as usize;
+                            } else {
+                                let tail_start: usize = len - 16;
+                                let skip_bits: u32 = ((idx - tail_start) << 2) as u32;
+                                let chunk: uint8x16_t = vld1q_u8(in_ptr.add(tail_start));
+                                let lo: uint8x16_t = vandq_u8(chunk, v0f);
+                                let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
+                                let hits: uint8x16_t =
+                                    vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
+                                if vmaxvq_u8(hits) == 0 {
+                                    return None;
+                                }
+                                let nz: uint8x16_t = vtstq_u8(hits, hits);
+                                let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                                    vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                                )) >> skip_bits;
+                                if mask64 == 0 {
+                                    return None;
+                                }
+                                idx += (mask64.trailing_zeros() >> 2) as usize;
                             }
-                            idx += (mask64.trailing_zeros() >> 2) as usize;
                         } else {
-                            let tail_start: usize = len - 16;
-                            let skip_bits: u32 = ((idx - tail_start) << 2) as u32;
-                            let chunk: uint8x16_t = vld1q_u8(in_ptr.add(tail_start));
-                            let lo: uint8x16_t = vandq_u8(chunk, v0f);
-                            let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
-                            let hits: uint8x16_t =
-                                vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
-                            let nz: uint8x16_t = vtstq_u8(hits, hits);
-                            let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
-                                vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
-                            )) >> skip_bits;
-                            if mask64 == 0 {
+                            while idx < len {
+                                let b: u8 = *in_ptr.add(idx);
+                                if (root_start_lo[(b & 0x0F) as usize]
+                                    & root_start_hi[(b >> 4) as usize])
+                                    != 0
+                                {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                            if idx >= len {
                                 return None;
                             }
-                            idx += (mask64.trailing_zeros() >> 2) as usize;
                         }
                     }
                     let byte: u8 = *in_ptr.add(idx);

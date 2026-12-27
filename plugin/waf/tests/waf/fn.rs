@@ -398,22 +398,98 @@ async fn test_waf_hook_lifecycle_and_end_to_end_server() {
     assert!(exempt_resp.starts_with("HTTP/1.1 200 OK"));
     control.shutdown().await;
     control.wait().await;
-    assert!(!needs_url_decode_simd(b"0123456789abcdef", true));
-    assert!(!needs_url_decode_simd(b"0123456789abcdefghij", true));
-    assert!(!needs_url_decode_simd(
-        b"0123456789abcdef0123456789abcdef",
-        true
-    ));
-    assert!(needs_url_decode_simd(b"0123456789abcdef0123+5678", true));
-    assert!(!needs_url_decode_simd(b"0123456789abcdefghij", false));
-    assert!(!needs_url_decode_simd(
-        b"0123456789abcdef0123456789abcdef",
-        false
-    ));
-    assert!(needs_url_decode_simd(b"0123456789abcdef0123%2067", false));
-    assert!(!needs_url_decode_simd(b"01234567", true));
-    assert!(needs_url_decode_simd(b"0123456+", true));
-    assert!(needs_url_decode_simd(b"0123456%", false));
+    let waf_eng_probe: WafEngine = WafEngine::new(WafConfig::default());
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdef", true)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdefghij", true)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdef0123456789abcdef", true)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdef0123+5678", true)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdefghij", false)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdef0123456789abcdef", false)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456789abcdef0123%2067", false)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"01234567", true)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456+", true)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"0123456%", false)
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"zzzzzzzzzzzzzzzzzzz%3cscript%3e", false)
+            .is_some()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"zzzzzzzzzzzzzzzzzzzunion+select", true)
+            .is_some()
+    );
+    assert!(
+        waf_eng_probe
+            .payload_dfa
+            .find_decoded(b"abc%zzdef", false)
+            .is_none()
+    );
+    assert!(waf_eng_probe.ua_dfa.find_raw(b"curl/8.7.1").is_none());
+    assert!(
+        waf_eng_probe
+            .ua_dfa
+            .find_raw(b"zzzzzzzzzzzzzzzzzzzz")
+            .is_none()
+    );
+    assert!(
+        waf_eng_probe
+            .ua_dfa
+            .find_raw(b"zzzzzzzzzzzzzzzzzzsqlmap")
+            .is_some()
+    );
     let no_ua_eng: WafEngine = WafEngine::new(WafConfig::default().with_scanner_ua(false));
     let mut no_ua_req: Request = Request::default();
     no_ua_req.get_mut_headers().insert(
@@ -480,6 +556,68 @@ async fn test_waf_hook_lifecycle_and_end_to_end_server() {
     let mut small_other: Context = Context::default();
     small_other.set_attribute("other", 1u8);
     assert!(WafEngine::get_match(&small_other).is_none());
+
+    let short_rule_entries: Vec<(String, String, WafCategory)> = vec![
+        (
+            "r-one".to_owned(),
+            "q".to_owned(),
+            WafCategory::SqlInjection,
+        ),
+        (
+            "r-two".to_owned(),
+            "ab".to_owned(),
+            WafCategory::CrossSiteScripting,
+        ),
+    ];
+    let dfa_one: AhoCorasickDfa = AhoCorasickDfa::compile(&short_rule_entries);
+    assert!(dfa_one.find_raw(b"01234567890123456789012345").is_none());
+    assert!(dfa_one.find_raw(b"0123456789ax0123456789").is_none());
+    assert!(dfa_one.find_raw(b"012345678901234567ax").is_none());
+    assert!(dfa_one.find_raw(b"01234567890123456789q").is_some());
+    assert!(
+        dfa_one
+            .find_raw(b"0123456789012345678901234567890q")
+            .is_some()
+    );
+    assert!(dfa_one.find_raw(b"xyz").is_none());
+    assert!(dfa_one.find_raw(b"axz").is_none());
+    assert!(dfa_one.find_raw(b"abz").is_some());
+    assert!(
+        dfa_one
+            .find_decoded(b"01234567890123456789", false)
+            .is_none()
+    );
+    assert!(dfa_one.find_decoded(b"0123456789%71", false).is_some());
+
+    let two_byte_entries: Vec<(String, String, WafCategory)> = vec![(
+        "r-xss".to_owned(),
+        "<script".to_owned(),
+        WafCategory::CrossSiteScripting,
+    )];
+    let dfa_two: AhoCorasickDfa = AhoCorasickDfa::compile(&two_byte_entries);
+    assert!(dfa_two.find_raw(b"a").is_none());
+    assert!(dfa_two.find_decoded(b"a", false).is_none());
+    assert!(
+        dfa_two
+            .find_decoded(b"01234567890123456<scr%69pt", false)
+            .is_some()
+    );
+    assert!(
+        dfa_two
+            .find_decoded(b"01234567890123456<scr+ipt", true)
+            .is_none()
+    );
+    assert!(
+        dfa_two
+            .find_decoded(b"01234567890123456<scr", false)
+            .is_none()
+    );
+    assert!(dfa_two.find_raw(b"01234567890123456<scr").is_none());
+    assert!(dfa_two.find_raw(b"0123456789<sc_0123456789").is_none());
+    assert!(dfa_two.find_raw(b"0123456789<sc_012345678901").is_none());
+    assert!(dfa_two.find_raw(b"01234567890123456789012345").is_none());
+    assert!(dfa_two.find_raw(b"012345<sc_0123456789").is_none());
+    assert!(dfa_two.find_raw(b"012345678901234<sc_").is_none());
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -493,13 +631,85 @@ fn test_waf_dfa_x86_ssse3_and_scalar_parity() {
     let dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&entries);
     let clean: &[u8] = b"0123456789012345678901234567890123456789";
     let short_clean: &[u8] = b"abc";
+    let tiny_clean: &[u8] = b"a";
     let dirty: &[u8] = b"01234567890123456789<script>alert(1)</script>";
+    let encoded_pct: &[u8] = b"01234567890123456789%3Cscript%3E";
+    let encoded_plus: &[u8] = b"01234567890123456789+<script>";
+    let false_pos: &[u8] = b"01234567890123456789<sc_harmless_payload_12345";
     assert!(dfa.find_raw_x86_or_scalar(clean, false).is_none());
     assert!(dfa.find_raw_x86_or_scalar(short_clean, false).is_none());
     assert!(dfa.find_raw_x86_or_scalar(dirty, false).is_some());
+    assert!(
+        dfa.find_teddy_x86_or_scalar(tiny_clean, true, true, false)
+            .is_none()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(clean, false, false, false)
+            .is_none()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(clean, true, true, false)
+            .is_none()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(false_pos, false, false, false)
+            .is_none()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(dirty, false, false, false)
+            .is_some()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(encoded_pct, true, false, false)
+            .is_some()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(b"%3Cscript%3E", true, false, false)
+            .is_some()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(encoded_plus, true, true, false)
+            .is_some()
+    );
+    assert!(
+        dfa.find_teddy_x86_or_scalar(b"+<script>", true, true, false)
+            .is_some()
+    );
     if has_x86_ssse3() {
         assert!(dfa.find_raw_x86_or_scalar(clean, true).is_none());
         assert!(dfa.find_raw_x86_or_scalar(short_clean, true).is_none());
         assert!(dfa.find_raw_x86_or_scalar(dirty, true).is_some());
+        assert!(
+            dfa.find_teddy_x86_or_scalar(tiny_clean, true, true, true)
+                .is_none()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(short_clean, true, true, true)
+                .is_none()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(clean, false, false, true)
+                .is_none()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(clean, true, true, true)
+                .is_none()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(false_pos, false, false, true)
+                .is_none()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(dirty, false, false, true)
+                .is_some()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(encoded_pct, true, false, true)
+                .is_some()
+        );
+        assert!(
+            dfa.find_teddy_x86_or_scalar(encoded_plus, true, true, true)
+                .is_some()
+        );
     }
 }

@@ -495,13 +495,16 @@ impl ShardedRateLimiter {
         let emission_div: FastDiv64 = FastDiv64::new(emission_interval_ns);
         let window_div: FastDiv64 = FastDiv64::new(window_ns);
         let last_seen_step_ns: u64 = (window_ns >> 3).min(NANOS_PER_SEC);
+        let is_fixed_window: bool = policy.get_algorithm() == RateLimitAlgorithm::FixedWindow;
+        let effective_limit: u64 = if is_fixed_window { rpw } else { burst };
         let shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| RateLimitShard {
                 map: RwLock::new(HashMap::default()),
             }));
         Self {
             inner: Arc::new(ShardedRateLimiterInner {
-                policy,
+                is_fixed_window,
+                effective_limit,
                 epoch: Instant::now(),
                 emission_interval_ns,
                 emission_div,
@@ -509,11 +512,12 @@ impl ShardedRateLimiter {
                 window_ns,
                 window_div,
                 last_seen_step_ns,
+                shards,
                 key_count: PaddedAtomicUsize {
                     value: AtomicUsize::new(0),
                 },
                 purging: AtomicBool::new(false),
-                shards,
+                policy,
             }),
         }
     }
@@ -541,22 +545,23 @@ impl ShardedRateLimiter {
     #[inline(always)]
     fn eval_entry(&self, entry: &BucketEntry, now_ns: u64) -> RateLimitDecision {
         let Self { inner } = self;
-        match inner.policy.get_algorithm() {
-            RateLimitAlgorithm::Gcra => entry.check_gcra(
+        if inner.is_fixed_window {
+            entry.check_fixed_window(
+                now_ns,
+                inner.window_ns,
+                inner.window_div,
+                inner.effective_limit,
+                inner.last_seen_step_ns,
+            )
+        } else {
+            entry.check_gcra(
                 now_ns,
                 inner.emission_interval_ns,
                 inner.emission_div,
                 inner.burst_tolerance_ns,
-                inner.policy.get_burst().max(1),
+                inner.effective_limit,
                 inner.last_seen_step_ns,
-            ),
-            RateLimitAlgorithm::FixedWindow => entry.check_fixed_window(
-                now_ns,
-                inner.window_ns,
-                inner.window_div,
-                inner.policy.get_requests_per_window().max(1),
-                inner.last_seen_step_ns,
-            ),
+            )
         }
     }
 
@@ -720,7 +725,7 @@ impl ShardedRateLimiter {
         let now_ns: u64 = inner.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let idx: usize = rate_limit_shard_index(key);
         if let Ok(read_map) = inner.shards[idx].map.read() {
-            if read_map.len() == 1 {
+            if read_map.len() <= SHARD_LINEAR_SCAN_LIMIT {
                 for (existing_key, existing) in read_map.iter() {
                     if existing_key.as_str() == key {
                         return self.eval_entry(existing, now_ns);
@@ -956,15 +961,21 @@ impl RateLimitPlugin {
         let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
         let exempt_path_set: Option<HashSet<String>> =
             Self::build_exempt_path_set(policy.get_exempt_paths());
+        let has_exempt_paths: bool = !policy.get_exempt_paths().is_empty();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_exempt_mask(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
-            policy,
-            store,
+            has_exempt_paths,
+            has_root_exempt,
+            expected_limit,
+            exempt_first_mask,
             fast_store: Some(limiter),
             preformatted_limit,
             prebuilt_429_prefix,
-            expected_limit,
-            key_extractor,
             exempt_path_set,
+            store,
+            key_extractor,
+            policy,
         })
     }
 
@@ -995,15 +1006,21 @@ impl RateLimitPlugin {
             build_prebuilt_429_prefix(policy.get_include_headers(), preformatted_limit.as_str());
         let exempt_path_set: Option<HashSet<String>> =
             Self::build_exempt_path_set(policy.get_exempt_paths());
+        let has_exempt_paths: bool = !policy.get_exempt_paths().is_empty();
+        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
+            build_exempt_mask(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
-            policy,
-            store,
+            has_exempt_paths,
+            has_root_exempt,
+            expected_limit,
+            exempt_first_mask,
             fast_store: None,
             preformatted_limit,
             prebuilt_429_prefix,
-            expected_limit,
-            key_extractor,
             exempt_path_set,
+            store,
+            key_extractor,
+            policy,
         })
     }
 
@@ -1124,18 +1141,33 @@ impl RateLimitPlugin {
     #[inline(always)]
     pub(crate) fn is_path_exempt(&self, ctx: &Context) -> bool {
         let Self {
+            has_exempt_paths,
+            has_root_exempt,
+            exempt_first_mask,
             policy,
             exempt_path_set,
             ..
         } = self;
+        if !*has_exempt_paths {
+            return false;
+        }
+        let path: &str = ctx.get_request().get_path();
+        if !*has_root_exempt {
+            let p_bytes: &[u8] = path.as_bytes();
+            if p_bytes.len() < 2
+                || (exempt_first_mask[(p_bytes[1] >> 6) as usize] & (1u64 << (p_bytes[1] & 63)))
+                    == 0
+            {
+                return false;
+            }
+        }
         if let Some(set) = exempt_path_set {
-            return set.contains(ctx.get_request().get_path());
+            return set.contains(path);
         }
-        let exempt_paths: &Vec<String> = policy.get_exempt_paths();
-        !exempt_paths.is_empty() && {
-            let path: &str = ctx.get_request().get_path();
-            exempt_paths.iter().any(|exempt: &String| exempt == path)
-        }
+        policy
+            .get_exempt_paths()
+            .iter()
+            .any(|exempt: &String| exempt.as_str() == path)
     }
 
     /// Evaluates one request against the configured store without touching `ctx.get_response()`.
@@ -1161,9 +1193,10 @@ impl RateLimitPlugin {
             ..
         } = self;
         if let Some(limiter) = fast_store {
-            let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
+            let mut ip_buf: [MaybeUninit<u8>; IP_STACK_BUF_LEN] =
+                [MaybeUninit::uninit(); IP_STACK_BUF_LEN];
             let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
-                format_ip_stack(addr.ip(), &mut ip_buf)
+                format_ip_stack_uninit(addr.ip(), &mut ip_buf)
             } else {
                 FALLBACK_CLIENT_KEY
             };

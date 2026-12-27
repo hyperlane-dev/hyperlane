@@ -40,6 +40,12 @@ pub(crate) const BYTE_LBRACKET: u8 = b'[';
 /// ASCII right bracket byte `']'` for IPv6 origin hosts.
 pub(crate) const BYTE_RBRACKET: u8 = b']';
 
+/// Common lowercase HTTPS origin scheme prefix for zero-scan fast host extraction.
+pub(crate) const SCHEME_HTTPS_PREFIX: &[u8] = b"https://";
+
+/// Common lowercase HTTP origin scheme prefix for zero-scan fast host extraction.
+pub(crate) const SCHEME_HTTP_PREFIX: &[u8] = b"http://";
+
 /// Static HTTP/1.1 preflight `204 No Content` status line and `Access-Control-Allow-Origin: ` prefix.
 pub(crate) const PREFLIGHT_WIRE_STATUS_ORIGIN: &[u8] =
     b"HTTP/1.1 204 No Content\r\naccess-control-allow-origin: ";

@@ -175,16 +175,42 @@ impl EtagPlugin {
             .set_header(CONTENT_TYPE, DEFAULT_PRECONDITION_CONTENT_TYPE)
             .set_body(DEFAULT_PRECONDITION_BODY);
         let precondition_failed_wire: Vec<u8> = r412.build();
-        let empty_etag: String = EtagPlugin::compute_etag(&[], config.get_strength());
+        let strength: EtagStrength = config.get_strength();
+        let min_body_bytes: usize = config.get_min_body_bytes();
+        let enforce_if_match: bool = config.get_enforce_if_match();
+        let has_exempt: bool = !exempt_prefixes.is_empty();
+        let empty_etag: String = EtagPlugin::compute_etag(&[], strength);
         Self {
-            config,
-            exempt_prefixes,
-            exempt_first_mask,
+            strength,
+            min_body_bytes,
+            has_exempt,
             has_root_exempt,
+            enforce_if_match,
+            exempt_first_mask,
+            exempt_prefixes,
             validator,
-            precondition_failed_wire,
             empty_etag,
+            precondition_failed_wire,
         }
+    }
+
+    /// Initializes `slot` once with `config` and an optional [`EtagValidator`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Target singleton storage slot.
+    /// - `EtagConfig` - ETag configuration.
+    /// - `Option<Arc<dyn EtagValidator>>` - Optional optimistic concurrency validator.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_in(
+        slot: &OnceLock<Self>,
+        config: EtagConfig,
+        validator: Option<Arc<dyn EtagValidator>>,
+    ) -> &Self {
+        slot.get_or_init(|| Self::new(config, validator))
     }
 
     /// Initializes the global [`EtagPlugin`] singleton once.
@@ -197,7 +223,7 @@ impl EtagPlugin {
     ///
     /// - `&'static Self` - Reference to the global plugin.
     pub fn init(config: EtagConfig) -> &'static Self {
-        ETAG_PLUGIN.get_or_init(|| Self::new(config, None))
+        Self::init_in(&ETAG_PLUGIN, config, None)
     }
 
     /// Initializes the global [`EtagPlugin`] singleton with a custom [`EtagValidator`].
@@ -214,7 +240,7 @@ impl EtagPlugin {
         config: EtagConfig,
         validator: Arc<dyn EtagValidator>,
     ) -> &'static Self {
-        ETAG_PLUGIN.get_or_init(|| Self::new(config, Some(validator)))
+        Self::init_in(&ETAG_PLUGIN, config, Some(validator))
     }
 
     /// Returns the initialized global [`EtagPlugin`], if configured.
@@ -239,9 +265,11 @@ impl EtagPlugin {
     #[inline(always)]
     pub fn check_if_match(&self, request: &Request) -> bool {
         let Self {
-            config, validator, ..
+            enforce_if_match,
+            validator,
+            ..
         } = self;
-        if !config.get_enforce_if_match() {
+        if !*enforce_if_match {
             return true;
         }
         let Some(val_impl) = validator else {
@@ -305,7 +333,9 @@ impl EtagPlugin {
     #[inline]
     pub fn apply_response(&self, ctx: &mut Context) -> bool {
         let Self {
-            config,
+            strength,
+            min_body_bytes,
+            has_exempt,
             exempt_prefixes,
             exempt_first_mask,
             has_root_exempt,
@@ -317,7 +347,7 @@ impl EtagPlugin {
         if !method.is_get() && !method.is_head() {
             return false;
         }
-        if !exempt_prefixes.is_empty()
+        if *has_exempt
             && exempt_mask_may_match(request.get_path(), exempt_first_mask, *has_root_exempt)
             && exempt_prefixes
                 .iter()
@@ -336,7 +366,7 @@ impl EtagPlugin {
             has_req_headers && matches_if_none_match_fast(request, tag)
         } else {
             let body: &[u8] = response.get_body();
-            if body.len() < config.get_min_body_bytes() {
+            if body.len() < *min_body_bytes {
                 return false;
             }
             if body.is_empty() {
@@ -348,17 +378,17 @@ impl EtagPlugin {
                 };
                 let is_match: bool =
                     has_req_headers && matches_if_none_match_opaque(request, opaque);
-                upsert_resp_header_fast(ctx.get_mut_response(), ETAG, tag);
+                ctx.get_mut_response().set_header(ETAG, tag);
                 is_match
             } else {
                 let digest: u64 = EtagPlugin::hash_entity_bytes(body);
-                match config.get_strength() {
+                match *strength {
                     EtagStrength::Strong => {
                         let buf: [u8; 18] = format_strong_etag_stack(digest);
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf);
-                        upsert_resp_header_fast(ctx.get_mut_response(), ETAG, tag);
+                        ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
                     EtagStrength::Weak => {
@@ -366,7 +396,7 @@ impl EtagPlugin {
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool =
                             has_req_headers && matches_if_none_match_opaque(request, &buf[2..]);
-                        upsert_resp_header_fast(ctx.get_mut_response(), ETAG, tag);
+                        ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
                 }
