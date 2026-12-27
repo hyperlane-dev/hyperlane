@@ -11,7 +11,75 @@ pub(crate) fn current_telemetry_stripe() -> usize {
     THREAD_TELEMETRY_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Reports whether `bytes` contains any forbidden HTTP header control byte (`< 0x20` except `HTAB`, or `0x7F` `DEL`) using 16-byte SIMD.
+/// Converts a raw budget limit (`0` = unlimited) into a branchless runtime ceiling (`usize::MAX`).
+///
+/// # Arguments
+///
+/// - `usize` - Configured budget limit where `0` disables the limit.
+///
+/// # Returns
+///
+/// - `usize` - `usize::MAX` when unlimited, or the configured ceiling.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn compile_budget_limit(raw: usize) -> usize {
+    if raw == 0 { usize::MAX } else { raw }
+}
+
+/// Reports whether a 6-byte header name matches `"cookie"` ASCII case-insensitively via word operations.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Header name byte slice whose length has already been verified equal to `6`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `bytes` equals `"cookie"` ignoring ASCII case.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_cookie_header_name_6(bytes: &[u8]) -> bool {
+    let ptr: *const u8 = bytes.as_ptr();
+    // SAFETY: Caller guarantees `bytes.len() == COOKIE_HEADER_LEN` (6), so offsets 0..4 and 4..6 are in bounds.
+    let prefix: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | ASCII_CASE_BIT_U32;
+    let suffix: u16 = unsafe { ptr.add(4).cast::<u16>().read_unaligned() } | ASCII_CASE_BIT_U16;
+    prefix == COOKIE_PREFIX_U32 && suffix == COOKIE_SUFFIX_U16
+}
+
+/// Reports whether any byte in an 8-byte SWAR word is `< 0x20` (including `HTAB`) or `== 0x7F`.
+///
+/// # Arguments
+///
+/// - `u64` - Unaligned 8-byte word loaded from a header slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` if any lane is `< 0x20` or `0x7F`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn swar_has_header_ctl_or_tab(word: u64) -> bool {
+    let low: u64 = !((word | SWAR_HI_BITS) - SWAR_SPACE_BYTES);
+    let del: u64 = (word & SWAR_LO7_BITS) + SWAR_ONE_BYTES;
+    ((low | del) & !word & SWAR_HI_BITS) != 0
+}
+
+/// Reports whether any byte in an 8-byte SWAR word is `<= 0x20` or `== 0x7F`.
+///
+/// # Arguments
+///
+/// - `u64` - Unaligned 8-byte word loaded from a URI slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` if any lane is `<= 0x20` or `0x7F`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn swar_has_uri_ctl(word: u64) -> bool {
+    let low_or_sp: u64 = !((word | SWAR_HI_BITS) - SWAR_AFTER_SPACE_BYTES);
+    let del: u64 = (word & SWAR_LO7_BITS) + SWAR_ONE_BYTES;
+    ((low_or_sp | del) & !word & SWAR_HI_BITS) != 0
+}
+
+/// Reports whether `bytes` contains any forbidden HTTP header control byte (`< 0x20` except `HTAB`, or `0x7F` `DEL`) using 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -24,42 +92,65 @@ pub(crate) fn current_telemetry_stripe() -> usize {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_forbidden_header_ctl(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-        let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
-        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
-            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
-            if vmaxvq_u8(bad) != 0 {
-                return true;
+    let ptr: *const u8 = bytes.as_ptr();
+    if len >= 16 {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `len >= 16`, so all 16-byte loads at `idx` (`idx + 16 < len`) and `len - 16` stay within `bytes`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(tail, vspace), vceqq_u8(tail, vtab));
+            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(tail, vdel));
+            return vmaxvq_u8(bad) != 0;
         }
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vzero: __m128i = _mm_set1_epi8(0);
-        let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
-        let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
-        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `len >= 16`, so all 16-byte loads at `idx` (`idx + 16 < len`) and `len - 16` stay within `bytes`.
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+            let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
             let is_low: __m128i =
-                _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
-            let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
-            let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-            if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
-                return true;
-            }
-            idx += 16;
+                _mm_andnot_si128(_mm_cmplt_epi8(tail, vzero), _mm_cmplt_epi8(tail, vspace));
+            let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(tail, vtab), is_low);
+            let is_del: __m128i = _mm_cmpeq_epi8(tail, vdel);
+            return _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0;
         }
     }
+    if len >= 8 {
+        // SAFETY: `len >= 8`, so unaligned 8-byte reads at `0` and `len - 8` are in bounds.
+        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
+        let w1: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() };
+        if !swar_has_header_ctl_or_tab(w0) && !swar_has_header_ctl_or_tab(w1) {
+            return false;
+        }
+    }
+    let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
         if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
@@ -70,7 +161,7 @@ pub(crate) fn has_forbidden_header_ctl(bytes: &[u8]) -> bool {
     false
 }
 
-/// Reports whether `bytes` contains any forbidden URI control or whitespace byte (`<= 0x20` or `0x7F` `DEL`) using 16-byte SIMD.
+/// Reports whether `bytes` contains any forbidden URI control or whitespace byte (`<= 0x20` or `0x7F` `DEL`) using 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -83,40 +174,61 @@ pub(crate) fn has_forbidden_header_ctl(bytes: &[u8]) -> bool {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_forbidden_uri_ctl(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
-            if vmaxvq_u8(bad) != 0 {
-                return true;
+    let ptr: *const u8 = bytes.as_ptr();
+    if len >= 16 {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `len >= 16`, so all 16-byte loads at `idx` (`idx + 16 < len`) and `len - 16` stay within `bytes`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let bad: uint8x16_t = vorrq_u8(vcleq_u8(tail, vspace), vceqq_u8(tail, vdel));
+            return vmaxvq_u8(bad) != 0;
         }
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vzero: __m128i = _mm_set1_epi8(0);
-        let vafter_space: __m128i = _mm_set1_epi8(BYTE_AFTER_SPACE_I8);
-        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `len >= 16`, so all 16-byte loads at `idx` (`idx + 16 < len`) and `len - 16` stay within `bytes`.
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vafter_space: __m128i = _mm_set1_epi8(BYTE_AFTER_SPACE_I8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low_or_sp: __m128i = _mm_andnot_si128(
+                    _mm_cmplt_epi8(chunk, vzero),
+                    _mm_cmplt_epi8(chunk, vafter_space),
+                );
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(is_low_or_sp, is_del)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
             let is_low_or_sp: __m128i = _mm_andnot_si128(
-                _mm_cmplt_epi8(chunk, vzero),
-                _mm_cmplt_epi8(chunk, vafter_space),
+                _mm_cmplt_epi8(tail, vzero),
+                _mm_cmplt_epi8(tail, vafter_space),
             );
-            let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-            if _mm_movemask_epi8(_mm_or_si128(is_low_or_sp, is_del)) != 0 {
-                return true;
-            }
-            idx += 16;
+            let is_del: __m128i = _mm_cmpeq_epi8(tail, vdel);
+            return _mm_movemask_epi8(_mm_or_si128(is_low_or_sp, is_del)) != 0;
         }
     }
+    if len >= 8 {
+        // SAFETY: `len >= 8`, so unaligned 8-byte reads at `0` and `len - 8` are in bounds.
+        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
+        let w1: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() };
+        return swar_has_uri_ctl(w0) || swar_has_uri_ctl(w1);
+    }
+    let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
         if b <= BYTE_SPACE || b == BYTE_DEL {
@@ -471,14 +583,18 @@ pub(crate) fn find_attr_ref<'a>(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_budget_summary(ctx: &mut Context, summary: HeaderBudgetSummary) {
-    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HEADER_BUDGET_SUMMARY_MAP_KEY)
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, ATTR_HEADER_BUDGET_SUMMARY_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<HeaderBudgetSummary>()
     {
         *existing = summary;
         return;
     }
-    ctx.set_attribute(ATTR_HEADER_BUDGET_SUMMARY, summary);
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_HEADER_BUDGET_SUMMARY_MAP_KEY.to_owned(),
+        Arc::new(summary),
+    );
 }
 
 /// Reads the evaluated [`HeaderBudgetSummary`] from `ctx` with zero allocation.
@@ -503,8 +619,8 @@ pub(crate) fn read_budget_summary(ctx: &Context) -> Option<HeaderBudgetSummary> 
 ///
 /// - `&mut Context` - Active request context.
 /// - `HeaderSizeGuardViolation` - Detected violation to flush asynchronously.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(crate) fn stash_guard_reject(ctx: &mut Context, violation: HeaderSizeGuardViolation) {
     if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_HEADER_GUARD_REJECT_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
@@ -532,8 +648,8 @@ pub(crate) fn stash_guard_reject(ctx: &mut Context, violation: HeaderSizeGuardVi
 /// # Returns
 ///
 /// - `Option<HeaderSizeGuardViolation>` - Pending rejection violation, if staged.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(crate) fn take_guard_reject(ctx: &mut Context) -> Option<HeaderSizeGuardViolation> {
     let slot: &mut ArcAnySendSync =
         find_attr_mut(ctx.get_mut_attributes(), ATTR_HEADER_GUARD_REJECT_MAP_KEY)?;
@@ -547,31 +663,56 @@ pub(crate) fn take_guard_reject(ctx: &mut Context) -> Option<HeaderSizeGuardViol
     None
 }
 
-/// Sets or updates a single response header in place on small response maps, avoiding SipHash and reallocation.
+/// Updates or inserts both diagnostic headers in a single scan on small response header maps.
 ///
 /// # Arguments
 ///
 /// - `&mut Response` - Target HTTP response.
-/// - `&str` - Lowercased response header name.
-/// - `&str` - Header value string to assign.
+/// - `&str` - Decimal byte budget string for `X-Header-Budget-Used`.
+/// - `&str` - Static action label for `X-Header-Guard-Action`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn upsert_response_header_fast(response: &mut Response, name: &str, value: &str) {
+pub(crate) fn upsert_diagnostic_headers_fast(
+    response: &mut Response,
+    used_str: &str,
+    action_str: &str,
+) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: u8 = 0;
         for (k, vals) in headers.iter_mut() {
-            if k.as_str() == name {
+            let key: &str = k.as_str();
+            let val_opt: Option<&str> = if key == HEADER_X_HEADER_BUDGET_USED {
+                found |= DIAG_USED_FOUND_BIT;
+                Some(used_str)
+            } else if key == HEADER_X_HEADER_GUARD_ACTION {
+                found |= DIAG_ACTION_FOUND_BIT;
+                Some(action_str)
+            } else {
+                None
+            };
+            if let Some(val) = val_opt {
                 if let Some(slot) = vals.back_mut() {
                     slot.clear();
-                    slot.push_str(value);
+                    slot.push_str(val);
                 } else {
-                    vals.push_back(value.to_owned());
+                    vals.push_back(val.to_owned());
                 }
-                return;
+                if found == DIAG_BOTH_FOUND_MASK {
+                    return;
+                }
             }
         }
+        if (found & DIAG_USED_FOUND_BIT) == 0 {
+            response.set_header(HEADER_X_HEADER_BUDGET_USED, used_str);
+        }
+        if (found & DIAG_ACTION_FOUND_BIT) == 0 {
+            response.set_header(HEADER_X_HEADER_GUARD_ACTION, action_str);
+        }
+        return;
     }
-    response.set_header(name, value);
+    response.set_header(HEADER_X_HEADER_BUDGET_USED, used_str);
+    response.set_header(HEADER_X_HEADER_GUARD_ACTION, action_str);
 }
 
 /// Computes serialized query string byte length (`k=v&k2=v2`) and optionally scans keys/values for URI CTL smuggling.

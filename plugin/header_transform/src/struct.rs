@@ -128,10 +128,10 @@ pub(crate) struct CompiledScope {
     pub(crate) has_path_filter: bool,
     /// Active HTTP method bitmask.
     pub(crate) methods_mask: u16,
-    /// Active HTTP response status-class bitmask.
-    pub(crate) status_class_mask: u8,
-    /// Sorted unique exact HTTP status codes for binary search when non-empty.
-    pub(crate) exact_statuses: Box<[usize]>,
+    /// Pre-compiled 500-bit status bitset covering `100..=599` (unifies `status_class_mask` and `exact_statuses`).
+    pub(crate) status_bitset: [u64; 8],
+    /// Fast flag skipping status bitset checks when all valid statuses `100..=599` are matched.
+    pub(crate) match_all_statuses: bool,
 }
 
 /// Pre-compiled transformation rule combining validated action and `O(1)` scope matcher.
@@ -158,6 +158,12 @@ pub(crate) struct HeaderTransformEngineInner {
     pub(crate) has_root_exempt: bool,
     /// Fast flag skipping global exemption checks when no exemptions exist.
     pub(crate) has_exemptions: bool,
+    /// Bitwise union of `methods_mask` across all request rules for `O(1)` early bypass.
+    pub(crate) req_methods_union: u16,
+    /// Bitwise union of `methods_mask` across all response rules for `O(1)` early bypass.
+    pub(crate) resp_methods_union: u16,
+    /// Bitwise union of `status_bitset` across all response rules for `O(1)` early bypass.
+    pub(crate) resp_status_union: [u64; 8],
     /// Whether any request rule inspects the request path.
     pub(crate) req_needs_path: bool,
     /// Whether any response rule inspects the request path.

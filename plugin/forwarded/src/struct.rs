@@ -158,10 +158,33 @@ pub(crate) struct ForwardedElementRef<'a> {
 
 /// Precompiled bitmask tables for fast `O(N)` zero-allocation IPv4 and IPv6 CIDR matching.
 pub(crate) struct CompiledTrustedProxies {
-    /// Compiled IPv4 `(network, mask)` pairs.
-    pub(crate) v4: Box<[Ipv4CidrRule]>,
-    /// Compiled IPv6 `(network, mask)` pairs.
-    pub(crate) v6: Box<[Ipv6CidrRule]>,
+    /// Inline IPv4 `(network, mask)` rules covering loopback and RFC 1918 presets without indirection.
+    pub(crate) v4_inline: [Ipv4CidrRule; INLINE_CIDR_V4_CAP],
+    /// Number of active inline IPv4 rules (`0..=INLINE_CIDR_V4_CAP`).
+    pub(crate) v4_inline_len: usize,
+    /// Overflow IPv4 rules beyond [`INLINE_CIDR_V4_CAP`].
+    pub(crate) v4_extra: Box<[Ipv4CidrRule]>,
+    /// Inline IPv6 `(network, mask)` rules covering loopback and private presets without indirection.
+    pub(crate) v6_inline: [Ipv6CidrRule; INLINE_CIDR_V6_CAP],
+    /// Number of active inline IPv6 rules (`0..=INLINE_CIDR_V6_CAP`).
+    pub(crate) v6_inline_len: usize,
+    /// Overflow IPv6 rules beyond [`INLINE_CIDR_V6_CAP`].
+    pub(crate) v6_extra: Box<[Ipv6CidrRule]>,
+}
+
+/// Borrowed forwarding header references extracted in a single pass over compact request maps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExtractedForwardHeaders<'a> {
+    /// Borrowed `forwarded` header values.
+    pub(crate) forwarded: Option<&'a VecDeque<String>>,
+    /// Borrowed `x-forwarded-for` header values.
+    pub(crate) xff: Option<&'a VecDeque<String>>,
+    /// Borrowed `x-forwarded-proto` header values.
+    pub(crate) x_proto: Option<&'a VecDeque<String>>,
+    /// Borrowed `x-forwarded-host` header values.
+    pub(crate) x_host: Option<&'a VecDeque<String>>,
+    /// Borrowed `x-real-ip` header values.
+    pub(crate) x_real_ip: Option<&'a VecDeque<String>>,
 }
 
 /// Shared immutable compiled state backing [`ForwardedEngine`].
@@ -180,8 +203,18 @@ pub(crate) struct ForwardedEngineInner {
     pub(crate) strip_spoofed_headers: bool,
     /// Exact excluded request paths.
     pub(crate) exclude_paths: Box<[String]>,
+    /// 64-bit length bitmask over exact excluded paths.
+    pub(crate) exclude_exact_len_mask: u64,
+    /// 256-bit first-byte-after-slash mask over exact excluded paths.
+    pub(crate) exclude_exact_first_mask: [u64; 4],
+    /// Whether `"/"` is an exact excluded path.
+    pub(crate) exclude_has_root_exact: bool,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// 256-bit first-byte-after-slash mask over non-root excluded prefixes.
+    pub(crate) exclude_prefix_first_mask: [u64; 4],
+    /// Whether `"/"` is an excluded prefix.
+    pub(crate) exclude_has_root_prefix: bool,
     /// Bitmask of excluded HTTP methods for `O(1)` lookup.
     pub(crate) exclude_methods_mask: u16,
     /// Precomputed flag indicating whether any exclusion rule is configured.

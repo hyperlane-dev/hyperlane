@@ -19,8 +19,35 @@ pub const DEFAULT_MAX_LINKS_PER_RULE: usize = 32;
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 
+/// Maximum exact route count stored in a flat linear slice before using `HashMapXxHash3_64`.
+pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
+
 /// Maximum prefix trie node child count scanned via a flat array before using `HashMapXxHash3_64`.
 pub(crate) const PREFIX_SMALL_CHILDREN_MAX: usize = 8;
+
+/// 8-byte ASCII lowercase bitmask for all-letter tokens.
+pub(crate) const ASCII_CASE_MASK_U64: u64 = 0x2020_2020_2020_2020;
+
+/// Native-endian 8-byte word `"document"` for O(1) `Sec-Fetch-Dest` verification.
+pub(crate) const WORD_DOCUMENT_U64: u64 = u64::from_ne_bytes(*b"document");
+
+/// Native-endian 8-byte prefix `"xmlhttpr"` for O(1) `X-Requested-With` verification.
+pub(crate) const WORD_XMLHTTPR_U64: u64 = u64::from_ne_bytes(*b"xmlhttpr");
+
+/// Native-endian 8-byte suffix `"prequest"` for O(1) `X-Requested-With` verification.
+pub(crate) const WORD_PREQUEST_U64: u64 = u64::from_ne_bytes(*b"prequest");
+
+/// Byte length of `"accept"` header name (`6`).
+pub(crate) const LEN_ACCEPT_HEADER: usize = 6;
+
+/// Byte length of `"user-agent"` header name (`10`).
+pub(crate) const LEN_USER_AGENT_HEADER: usize = 10;
+
+/// Byte length of `"sec-fetch-dest"` header name (`14`).
+pub(crate) const LEN_SEC_FETCH_DEST_HEADER: usize = 14;
+
+/// Byte length of `"x-requested-with"` header name (`16`).
+pub(crate) const LEN_X_REQUESTED_WITH_HEADER: usize = 16;
 
 /// Small-map capacity threshold avoiding SipHash on compact header and attribute maps.
 pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
@@ -39,12 +66,6 @@ pub(crate) const MIME_TEXT_HTML: &[u8] = b"text/html";
 
 /// Wildcard media type substring optionally accepted in `Accept` headers.
 pub(crate) const MIME_WILDCARD: &[u8] = b"*/*";
-
-/// Fetch destination token identifying top-level document navigations.
-pub(crate) const FETCH_DEST_DOCUMENT: &str = "document";
-
-/// `X-Requested-With` value identifying legacy AJAX/XHR calls.
-pub(crate) const XHR_TOKEN: &str = "xmlhttprequest";
 
 /// Default lowercase bot User-Agent substrings excluded from Early Hints.
 pub(crate) const DEFAULT_BOT_TOKENS: [&str; 6] =

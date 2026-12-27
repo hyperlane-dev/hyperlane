@@ -685,7 +685,115 @@ pub(crate) fn accepts_html_values(values: Option<&VecDeque<String>>, allow_wildc
     false
 }
 
-/// Evaluates `Sec-Fetch-Dest` values slice for document navigation eligibility.
+/// Stashes a pending HTTP/1.1 `103` wire rule index in `ctx`, reusing any unique keep-alive slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `usize` - Matched compiled rule index awaiting wire flush.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_pending_wire_rule(ctx: &mut Context, rule_idx: usize) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == ATTR_MAP_KEY_PENDING_WIRE {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_PENDING_WIRE)
+    };
+    if let Some(slot) = existing_slot
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(pending) = any_mut.downcast_mut::<PendingWireRule>()
+    {
+        pending.rule_idx = Some(rule_idx);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_MAP_KEY_PENDING_WIRE.to_owned(),
+        Arc::new(PendingWireRule {
+            rule_idx: Some(rule_idx),
+        }),
+    );
+}
+
+/// Consumes any staged pending HTTP/1.1 `103` wire rule index from `ctx`, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Staged rule index, if pending.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn take_pending_wire_rule(ctx: &mut Context) -> Option<usize> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == ATTR_MAP_KEY_PENDING_WIRE {
+                found = Some(v);
+                break;
+            }
+        }
+        found?
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_PENDING_WIRE)?
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(pending) = any_mut.downcast_mut::<PendingWireRule>()
+    {
+        return pending.rule_idx.take();
+    }
+    None
+}
+
+/// Appends all RFC 8288 `Link` header values onto `response` with a single header-map lookup.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable HTTP response headers map.
+/// - `&[String]` - Pre-formatted `Link` header values to append.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn append_response_links_batch(headers: &mut ResponseHeaders, links: &[String]) {
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, deque) in headers.iter_mut() {
+            if k.as_str() == LINK_HEADER {
+                deque.reserve(links.len());
+                for link in links {
+                    deque.push_back(link.clone());
+                }
+                return;
+            }
+        }
+    } else if let Some(deque) = headers.get_mut(LINK_HEADER) {
+        deque.reserve(links.len());
+        for link in links {
+            deque.push_back(link.clone());
+        }
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(links.len());
+    for link in links {
+        deque.push_back(link.clone());
+    }
+    let _: Option<VecDeque<String>> = headers.insert(LINK_HEADER.to_owned(), deque);
+}
+
+/// Evaluates `Sec-Fetch-Dest` values slice for document navigation eligibility using O(1) word compare.
 ///
 /// # Arguments
 ///
@@ -701,14 +809,21 @@ pub(crate) fn is_document_fetch_dest_values(values: Option<&VecDeque<String>>) -
         return true;
     };
     for value in values {
-        if !value.trim().eq_ignore_ascii_case(FETCH_DEST_DOCUMENT) {
+        let trimmed: &[u8] = value.as_bytes().trim_ascii();
+        if trimmed.len() != 8 {
+            return false;
+        }
+        // SAFETY: `trimmed.len() == 8`, so an unaligned 8-byte load is in bounds.
+        let word: u64 =
+            unsafe { trimmed.as_ptr().cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+        if word != WORD_DOCUMENT_U64 {
             return false;
         }
     }
     true
 }
 
-/// Evaluates `X-Requested-With` values slice for `XMLHttpRequest`.
+/// Evaluates `X-Requested-With` values slice for `XMLHttpRequest` using O(1) word compares.
 ///
 /// # Arguments
 ///
@@ -724,14 +839,22 @@ pub(crate) fn is_xhr_values(values: Option<&VecDeque<String>>) -> bool {
         return false;
     };
     for value in values {
-        if value.trim().eq_ignore_ascii_case(XHR_TOKEN) {
-            return true;
+        let trimmed: &[u8] = value.as_bytes().trim_ascii();
+        if trimmed.len() == 14 {
+            let ptr: *const u8 = trimmed.as_ptr();
+            // SAFETY: `trimmed.len() == 14`, so offsets 0..8 and 6..14 are in bounds.
+            let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            let w1: u64 =
+                unsafe { ptr.add(6).cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            if w0 == WORD_XMLHTTPR_U64 && w1 == WORD_PREQUEST_U64 {
+                return true;
+            }
         }
     }
     false
 }
 
-/// Extracts `(Accept, Sec-Fetch-Dest, X-Requested-With, User-Agent)` in a single linear pass for compact maps.
+/// Extracts `(Accept, Sec-Fetch-Dest, X-Requested-With, User-Agent)` in a single length-dispatched pass for compact maps.
 ///
 /// # Arguments
 ///
@@ -757,15 +880,14 @@ pub(crate) fn extract_gating_headers<'a>(headers: &'a RequestHeaders) -> GatingH
         let mut xhr: Option<&'a VecDeque<String>> = None;
         let mut ua: Option<&'a VecDeque<String>> = None;
         for (k, v) in headers.iter() {
-            let ks: &str = k.as_str();
-            if ks == ACCEPT {
-                accept = Some(v);
-            } else if ks == SEC_FETCH_DEST_HEADER {
-                dest = Some(v);
-            } else if ks == X_REQUESTED_WITH_HEADER {
-                xhr = Some(v);
-            } else if ks == USER_AGENT {
-                ua = Some(v);
+            match k.len() {
+                LEN_ACCEPT_HEADER if k.as_str() == ACCEPT => accept = Some(v),
+                LEN_USER_AGENT_HEADER if k.as_str() == USER_AGENT => ua = Some(v),
+                LEN_SEC_FETCH_DEST_HEADER if k.as_str() == SEC_FETCH_DEST_HEADER => dest = Some(v),
+                LEN_X_REQUESTED_WITH_HEADER if k.as_str() == X_REQUESTED_WITH_HEADER => {
+                    xhr = Some(v);
+                }
+                _ => {}
             }
         }
         return GatingHeaders {
@@ -863,21 +985,30 @@ fn contains_any_bot_teddy_neon(
             );
             let hit: uint8x16_t = vandq_u8(m0, m1);
             if vmaxvq_u8(hit) != 0 {
-                let mut lanes: [u8; 16] = [0u8; 16];
-                vst1q_u8(lanes.as_mut_ptr(), hit);
-                for (lane_off, &bucket_mask) in lanes.iter().enumerate() {
-                    if bucket_mask == 0 {
-                        continue;
-                    }
-                    let pos: usize = idx + lane_off;
-                    for (t_idx, tok) in bot_tokens.iter().enumerate() {
-                        if (bucket_mask & (1u8 << (t_idx & 7))) != 0 {
-                            let tb: &[u8] = tok.as_bytes();
-                            if pos + tb.len() <= len && haystack[pos..pos + tb.len()] == *tb {
-                                return true;
+                let hit_u64: [u64; 2] = [
+                    vgetq_lane_u64(vreinterpretq_u64_u8(hit), 0),
+                    vgetq_lane_u64(vreinterpretq_u64_u8(hit), 1),
+                ];
+                let mut half: usize = 0;
+                while half < 2 {
+                    let mut word: u64 = hit_u64[half];
+                    let base_off: usize = half << 3;
+                    while word != 0 {
+                        let lane_off: usize = (word.trailing_zeros() as usize) >> 3;
+                        let shift: usize = lane_off << 3;
+                        let bucket_mask: u8 = (word >> shift) as u8;
+                        word &= !(0xFFu64 << shift);
+                        let pos: usize = idx + base_off + lane_off;
+                        for (t_idx, tok) in bot_tokens.iter().enumerate() {
+                            if (bucket_mask & (1u8 << (t_idx & 7))) != 0 {
+                                let tb: &[u8] = tok.as_bytes();
+                                if pos + tb.len() <= len && haystack[pos..pos + tb.len()] == *tb {
+                                    return true;
+                                }
                             }
                         }
                     }
+                    half += 1;
                 }
             }
             if idx == limit {

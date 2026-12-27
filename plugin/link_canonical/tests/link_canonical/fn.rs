@@ -1141,4 +1141,159 @@ fn branch_coverage_edge_cases() {
             .map(String::as_str),
         Some("fresh-entry")
     );
+
+    assert_eq!(normalize_request_path(""), ROOT_PATH);
+    let param_filter: CompiledParamFilter =
+        compile_param_filter(&["id".to_owned(), "utm_*".to_owned()]).unwrap();
+    assert!(!param_filter.matches(""));
+    assert!(!param_filter.matches("ix"));
+    assert!(!param_filter.matches("uother"));
+    assert!(param_filter.matches("ID"));
+    assert!(!param_filter.matches("IX"));
+    assert!(param_filter.matches("UTM_SOURCE"));
+    assert!(!param_filter.matches("UOTHER"));
+    let long_upper_match: String = format!("UTM_{}", "A".repeat(140));
+    assert!(param_filter.matches(&long_upper_match));
+    let long_upper_miss: String = format!("UOTHER_{}", "A".repeat(140));
+    assert!(!param_filter.matches(&long_upper_miss));
+
+    let mut excl_and_rule_cfg: LinkCanonicalConfig = LinkCanonicalConfig::default();
+    excl_and_rule_cfg.set_excluded_paths(vec!["/healthz".to_owned()]);
+    excl_and_rule_cfg.set_path_rules(vec![LinkCanonicalPathRule::exact(
+        "/product",
+        LinkCanonicalPolicy::default(),
+    )]);
+    let ear_eng: LinkCanonicalEngine = LinkCanonicalEngine::new(excl_and_rule_cfg).unwrap();
+    let mut ctx_m1: Context = make_context("example.com", "/otherxx", 200);
+    let _: Status = ear_eng.evaluate_request(&mut ctx_m1);
+    let mut ctx_m2: Context = make_context("example.com", "/headers", 200);
+    let _: Status = ear_eng.evaluate_request(&mut ctx_m2);
+    let mut ctx_m3: Context = make_context("example.com", "/profile", 200);
+    let _: Status = ear_eng.evaluate_request(&mut ctx_m3);
+
+    let long_path: String = format!("/{}", "a".repeat(600));
+    let mut long_ctx: Context = make_context("example.com", &long_path, 200);
+    let def_eng: LinkCanonicalEngine =
+        LinkCanonicalEngine::new(LinkCanonicalConfig::default()).unwrap();
+    let _: Status = def_eng.evaluate_request(&mut long_ctx);
+    assert!(def_eng.apply_response(&mut long_ctx));
+    let mut long_nosum_ctx: Context = make_context("example.com", &long_path, 200);
+    assert!(def_eng.apply_response(&mut long_nosum_ctx));
+
+    let mut long_exp_pol: LinkCanonicalPolicy = LinkCanonicalPolicy::default();
+    long_exp_pol.set_explicit_canonical_url(Some(format!(
+        "{}{}",
+        concat!("https:", "//", "example.com/"),
+        "b".repeat(600)
+    )));
+    let mut long_exp_cfg: LinkCanonicalConfig = LinkCanonicalConfig::default();
+    long_exp_cfg.set_default_policy(long_exp_pol);
+    let long_exp_eng: LinkCanonicalEngine = LinkCanonicalEngine::new(long_exp_cfg).unwrap();
+    let mut long_exp_ctx: Context = make_context("example.com", "/x", 200);
+    assert!(long_exp_eng.apply_response(&mut long_exp_ctx));
+
+    let mut q_overflow_cfg: LinkCanonicalConfig = LinkCanonicalConfig::default();
+    q_overflow_cfg
+        .get_mut_default_policy()
+        .set_query_param_mode(QueryParamMode::StripDenylist(vec!["utm_*".to_owned()]));
+    let q_ov_eng: LinkCanonicalEngine = LinkCanonicalEngine::new(q_overflow_cfg).unwrap();
+    let mut ctx_bad_drop_q: Context = make_context("example.com", "/ok", 200);
+    add_query(&mut ctx_bad_drop_q, "utm_\r\nbad", Some("1"));
+    let _: Status = q_ov_eng.evaluate_request(&mut ctx_bad_drop_q);
+    assert!(!q_ov_eng.apply_response(&mut ctx_bad_drop_q));
+    let mut ctx_bad_key_q: Context = make_context("example.com", "/ok", 200);
+    add_query(&mut ctx_bad_key_q, "k bad", Some("1"));
+    let _: Status = q_ov_eng.evaluate_request(&mut ctx_bad_key_q);
+    assert!(q_ov_eng.apply_response(&mut ctx_bad_key_q));
+    let mut ctx_bad_val_q: Context = make_context("example.com", "/ok", 200);
+    add_query(&mut ctx_bad_val_q, "k", Some("v bad"));
+    let _: Status = q_ov_eng.evaluate_request(&mut ctx_bad_val_q);
+    assert!(q_ov_eng.apply_response(&mut ctx_bad_val_q));
+    let mut ctx_q_long: Context = make_context("example.com", "/ok", 200);
+    add_query(&mut ctx_q_long, "k", Some(&"v".repeat(520)));
+    let _: Status = q_ov_eng.evaluate_request(&mut ctx_q_long);
+    assert!(q_ov_eng.apply_response(&mut ctx_q_long));
+    let mut ctx_q_many: Context = make_context("example.com", "/ok", 200);
+    for i in 0..18usize {
+        add_query(&mut ctx_q_many, &format!("p{i:02}"), Some("1"));
+    }
+    let _: Status = q_ov_eng.evaluate_request(&mut ctx_q_many);
+    assert!(q_ov_eng.apply_response(&mut ctx_q_many));
+
+    let mut shared_sum_ctx: Context = make_context("example.com", "/ka", 200);
+    shared_sum_ctx.set_attribute("unrelated_key", 1u8);
+    let _: Status = def_eng.evaluate_request(&mut shared_sum_ctx);
+    let shared_arc: ArcAnySendSync = Arc::clone(
+        shared_sum_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_SUMMARY)
+            .unwrap(),
+    );
+    let _: Status = def_eng.evaluate_request(&mut shared_sum_ctx);
+    drop(shared_arc);
+    let mut large_attr_ctx: Context = make_context("example.com", "/ka2", 200);
+    for i in 0..20usize {
+        large_attr_ctx.set_attribute(format!("la_{i}"), i);
+    }
+    assert!(get_summary_ref(&large_attr_ctx).is_none());
+    let _: Status = def_eng.evaluate_request(&mut large_attr_ctx);
+    assert!(get_summary_ref(&large_attr_ctx).is_some());
+    let _: Status = def_eng.evaluate_request(&mut large_attr_ctx);
+    set_context_attr_reusing_slot(
+        &mut large_attr_ctx,
+        ATTR_MAP_KEY_SUMMARY,
+        Arc::new(LinkCanonicalSummary::default()),
+    );
+    set_context_attr_reusing_slot(
+        &mut large_attr_ctx,
+        "External(\"other_fresh_key\")",
+        Arc::new(1u8),
+    );
+    let mut small_attr_other: Context = Context::default();
+    small_attr_other.set_attribute("unrelated", 1u8);
+    set_context_attr_reusing_slot(
+        &mut small_attr_other,
+        ATTR_MAP_KEY_SUMMARY,
+        Arc::new(LinkCanonicalSummary::default()),
+    );
+    let mut push_buf: Vec<u8> = Vec::new();
+    let mut san: bool = false;
+    push_sanitized_url_bytes(&mut push_buf, b"clean", false, &mut san);
+    assert!(!san);
+    assert_eq!(push_buf, b"clean");
+
+    let mut slow_cold_cfg: LinkCanonicalConfig = LinkCanonicalConfig::default();
+    slow_cold_cfg.set_excluded_prefixes(vec!["/ex1".to_owned(), "/ex-longer".to_owned()]);
+    slow_cold_cfg
+        .get_mut_default_policy()
+        .set_base_origin(Some(concat!("https:", "//", "slow.example.com").to_owned()));
+    slow_cold_cfg
+        .get_mut_default_policy()
+        .set_trailing_slash_mode(TrailingSlashMode::Append);
+    slow_cold_cfg
+        .get_mut_default_policy()
+        .set_query_param_mode(QueryParamMode::KeepAllowlist(vec![
+            "a".to_owned(),
+            "b".to_owned(),
+        ]));
+    let slow_cold_eng: LinkCanonicalEngine = LinkCanonicalEngine::new(slow_cold_cfg).unwrap();
+    let mut slow_ctx: Context = make_context("ignored.example.com", "/bad path", 200);
+    add_query(&mut slow_ctx, "a", None);
+    add_query(&mut slow_ctx, "b", None);
+    add_query(&mut slow_ctx, "drop_me", Some("1"));
+    let _: Status = slow_cold_eng.evaluate_request(&mut slow_ctx);
+    assert!(slow_cold_eng.apply_response(&mut slow_ctx));
+
+    let mut big_set_hdrs: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        big_set_hdrs.insert(format!("x-s-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    set_response_header_in_place(&mut big_set_hdrs, HEADER_LINK, "v1");
+    set_response_header_in_place(&mut big_set_hdrs, HEADER_LINK, "v2");
+    let mut small_merge_other: ResponseHeaders = ResponseHeaders::default();
+    small_merge_other.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    merge_link_header_in_place(&mut small_merge_other, "v1");
+    let mut small_get_other: Context = Context::default();
+    small_get_other.set_attribute("unrelated", 1u8);
+    assert!(get_summary_ref(&small_get_other).is_none());
 }

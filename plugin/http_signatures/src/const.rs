@@ -110,6 +110,19 @@ pub(crate) const STACK_SIGNATURE_BASE_CAP: usize = 2048;
 /// Maximum number of covered components accepted in a single `Signature-Input` inner list.
 pub(crate) const MAX_COVERED_COMPONENTS: usize = 32;
 
+/// Preformatted `Context` attributes map key for [`ATTR_VERIFIED_SIGNATURE_KEY`].
+pub(crate) const ATTR_MAP_KEY_VERIFIED: &str =
+    "External(\"hyperlane_plugin_http_signatures_verified\")";
+
+/// Compact-map threshold below which linear scans beat SipHash lookups.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack buffer capacity for zero-allocation `@signature-params` and `Signature-Input` assembly.
+pub(crate) const STACK_SIG_PARAMS_CAP: usize = 512;
+
+/// Stack buffer capacity for zero-allocation `Signature` header assembly (`label=:<88B b64>:`).
+pub(crate) const STACK_SIG_HEADER_CAP: usize = 160;
+
 /// Internal context attribute key storing keep-alive reusable pending rejection state.
 pub(crate) const ATTR_PENDING_REJECT_KEY: &str = "hyperlane_plugin_http_signatures_pending_reject";
 

@@ -157,6 +157,18 @@ pub(crate) struct HttpDigestEngineInner {
     pub(crate) exclude_paths: Box<[String]>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// Fast flag skipping path exclusion checks when no path/prefix exclusions exist.
+    pub(crate) has_path_exclusions: bool,
+    /// 64-bit length mask over exact excluded paths.
+    pub(crate) exclude_exact_len_mask: u64,
+    /// 256-bit first-byte-after-slash mask over exact excluded paths.
+    pub(crate) exclude_exact_first_mask: [u64; 4],
+    /// Whether `"/"` is an exact excluded path.
+    pub(crate) exclude_has_root_exact: bool,
+    /// 256-bit first-byte-after-slash mask over non-root excluded prefixes.
+    pub(crate) exclude_prefix_first_mask: [u64; 4],
+    /// Whether `"/"` is an excluded prefix.
+    pub(crate) exclude_has_root_prefix: bool,
     /// Excluded HTTP methods.
     pub(crate) exclude_methods: Box<[Method]>,
     /// Precomputed bitmask of excluded standard HTTP methods for `O(1)` checks.

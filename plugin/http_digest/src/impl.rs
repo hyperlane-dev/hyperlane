@@ -395,16 +395,34 @@ impl HttpDigestEngine {
             other => other,
         };
         let mut exclude_paths: Vec<String> = Vec::with_capacity(raw_exclude_paths.len());
+        let mut exclude_exact_len_mask: u64 = 0;
+        let mut exclude_exact_first_mask: [u64; 4] = [0u64; 4];
+        let mut exclude_has_root_exact: bool = false;
         for raw_path in raw_exclude_paths {
             if !raw_path.starts_with('/') {
                 return Err(HttpDigestError::InvalidPath(raw_path));
             }
+            if raw_path.as_str() == "/" {
+                exclude_has_root_exact = true;
+            } else {
+                exclude_exact_len_mask |= path_len_bit(raw_path.len());
+                path_mask_insert(&mut exclude_exact_first_mask, raw_path.as_bytes()[1]);
+            }
             exclude_paths.push(raw_path);
         }
         let mut exclude_prefixes: Vec<String> = Vec::with_capacity(raw_exclude_prefixes.len());
+        let mut exclude_prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut exclude_has_root_prefix: bool = false;
         for raw_prefix in raw_exclude_prefixes {
-            exclude_prefixes.push(normalize_route_prefix(raw_prefix.as_str())?);
+            let norm: String = normalize_route_prefix(raw_prefix.as_str())?;
+            if norm.as_str() == "/" {
+                exclude_has_root_prefix = true;
+            } else {
+                path_mask_insert(&mut exclude_prefix_first_mask, norm.as_bytes()[1]);
+            }
+            exclude_prefixes.push(norm);
         }
+        let has_path_exclusions: bool = !exclude_paths.is_empty() || !exclude_prefixes.is_empty();
         let mut exclude_methods_mask: u16 = 0;
         for method in &exclude_methods {
             exclude_methods_mask |= method_to_bit(method);
@@ -423,6 +441,12 @@ impl HttpDigestEngine {
             overwrite_existing,
             exclude_paths: exclude_paths.into_boxed_slice(),
             exclude_prefixes: exclude_prefixes.into_boxed_slice(),
+            has_path_exclusions,
+            exclude_exact_len_mask,
+            exclude_exact_first_mask,
+            exclude_has_root_exact,
+            exclude_prefix_first_mask,
+            exclude_has_root_prefix,
             exclude_methods: exclude_methods.into_boxed_slice(),
             exclude_methods_mask,
             telemetry,
@@ -522,17 +546,38 @@ impl HttpDigestEngine {
     #[inline]
     pub fn is_path_excluded(&self, path: &str) -> bool {
         let inner: &HttpDigestEngineInner = self.inner_ref();
-        if inner
-            .exclude_paths
-            .iter()
-            .any(|exempt: &String| exempt.as_str() == path)
-        {
-            return true;
+        if !inner.has_path_exclusions {
+            return false;
         }
-        inner
-            .exclude_prefixes
-            .iter()
-            .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() == 1 && pb[0] == b'/' {
+            return inner.exclude_has_root_exact || inner.exclude_has_root_prefix;
+        }
+        if pb.len() > 1 {
+            let first_after: u8 = pb[1];
+            if (inner.exclude_exact_len_mask & path_len_bit(pb.len())) != 0
+                && path_mask_contains(&inner.exclude_exact_first_mask, first_after)
+                && inner
+                    .exclude_paths
+                    .iter()
+                    .any(|exempt: &String| exempt.as_str() == path)
+            {
+                return true;
+            }
+            if inner.exclude_has_root_prefix {
+                return true;
+            }
+            if !inner.exclude_prefixes.is_empty()
+                && path_mask_contains(&inner.exclude_prefix_first_mask, first_after)
+                && inner
+                    .exclude_prefixes
+                    .iter()
+                    .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reports whether `method` is excluded from incoming digest verification.
@@ -597,6 +642,28 @@ impl HttpDigestEngine {
         if headers.is_empty() {
             return None;
         }
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut cd: Option<&'a str> = None;
+            let mut rd: Option<&'a str> = None;
+            for (k, vals) in headers.iter() {
+                if k.as_str() == HEADER_CONTENT_DIGEST {
+                    cd = vals.front().map(String::as_str);
+                } else if k.as_str() == HEADER_REPR_DIGEST {
+                    rd = vals.front().map(String::as_str);
+                }
+            }
+            return match inner.verify_header {
+                DigestFieldKind::ContentDigest => {
+                    cd.map(|v: &'a str| (DigestFieldKind::ContentDigest, v))
+                }
+                DigestFieldKind::ReprDigest => {
+                    rd.map(|v: &'a str| (DigestFieldKind::ReprDigest, v))
+                }
+                DigestFieldKind::Both => cd
+                    .map(|v: &'a str| (DigestFieldKind::ContentDigest, v))
+                    .or_else(|| rd.map(|v: &'a str| (DigestFieldKind::ReprDigest, v))),
+            };
+        }
         match inner.verify_header {
             DigestFieldKind::ContentDigest => headers
                 .get(HEADER_CONTENT_DIGEST)
@@ -635,12 +702,28 @@ impl HttpDigestEngine {
         ctx: &Context,
         target_kind: DigestFieldKind,
     ) -> WantDigestPreferences {
+        let headers: &RequestHeaders = ctx.get_request().get_headers();
+        if headers.is_empty() {
+            return WantDigestPreferences::default();
+        }
         let header_name: &str = match target_kind {
             DigestFieldKind::ReprDigest => HEADER_WANT_REPR_DIGEST,
             _ => HEADER_WANT_CONTENT_DIGEST,
         };
+        let values_opt: Option<&VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut hit: Option<&VecDeque<String>> = None;
+            for (k, v) in headers.iter() {
+                if k.as_str() == header_name {
+                    hit = Some(v);
+                    break;
+                }
+            }
+            hit
+        } else {
+            headers.get(header_name)
+        };
         let mut acc: WantDigestPreferences = WantDigestPreferences::default();
-        if let Some(values) = ctx.get_request().get_headers().get(header_name) {
+        if let Some(values) = values_opt {
             for raw in values {
                 merge_want_preferences(&mut acc, parse_want_digest_header(raw.as_str()));
             }
@@ -762,13 +845,20 @@ impl HttpDigestEngine {
         };
         if !inner.overwrite_existing {
             let headers: &ResponseHeaders = ctx.get_response().get_headers();
-            if !headers.is_empty()
-                && (headers.contains_key(header_name)
-                    || headers
-                        .keys()
-                        .any(|k: &String| k.eq_ignore_ascii_case(header_name)))
-            {
-                return (false, false);
+            if !headers.is_empty() {
+                let exists: bool = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                    headers.keys().any(|k: &String| {
+                        k.len() == header_name.len() && k.eq_ignore_ascii_case(header_name)
+                    })
+                } else {
+                    headers.contains_key(header_name)
+                        || headers
+                            .keys()
+                            .any(|k: &String| k.eq_ignore_ascii_case(header_name))
+                };
+                if exists {
+                    return (false, false);
+                }
             }
         }
         let prefs: WantDigestPreferences = Self::extract_want_preferences(ctx, kind);
@@ -842,31 +932,43 @@ impl HttpDigestEngine {
         let mut emitted: usize = 0;
         let mut stack: [MaybeUninit<u8>; DIGEST_HEADER_STACK_CAP] =
             [const { MaybeUninit::uninit() }; DIGEST_HEADER_STACK_CAP];
-        if cd_256 || cd_512 {
+        if (cd_256 || cd_512) && (rd_256 || rd_512) && cd_256 == rd_256 && cd_512 == rd_512 {
             let val: &str = format_precomputed_digest_stack(
                 if cd_256 { s256 } else { None },
                 if cd_512 { s512 } else { None },
                 &mut stack,
             );
-            set_response_header_reusing_slot(
-                ctx.get_mut_response().get_mut_headers(),
-                HEADER_CONTENT_DIGEST,
-                val,
-            );
-            emitted += 1;
-        }
-        if rd_256 || rd_512 {
-            let val: &str = format_precomputed_digest_stack(
-                if rd_256 { s256 } else { None },
-                if rd_512 { s512 } else { None },
-                &mut stack,
-            );
-            set_response_header_reusing_slot(
-                ctx.get_mut_response().get_mut_headers(),
-                HEADER_REPR_DIGEST,
-                val,
-            );
-            emitted += 1;
+            let hdrs: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            set_response_header_reusing_slot(hdrs, HEADER_CONTENT_DIGEST, val);
+            set_response_header_reusing_slot(hdrs, HEADER_REPR_DIGEST, val);
+            emitted = 2;
+        } else {
+            if cd_256 || cd_512 {
+                let val: &str = format_precomputed_digest_stack(
+                    if cd_256 { s256 } else { None },
+                    if cd_512 { s512 } else { None },
+                    &mut stack,
+                );
+                set_response_header_reusing_slot(
+                    ctx.get_mut_response().get_mut_headers(),
+                    HEADER_CONTENT_DIGEST,
+                    val,
+                );
+                emitted += 1;
+            }
+            if rd_256 || rd_512 {
+                let val: &str = format_precomputed_digest_stack(
+                    if rd_256 { s256 } else { None },
+                    if rd_512 { s512 } else { None },
+                    &mut stack,
+                );
+                set_response_header_reusing_slot(
+                    ctx.get_mut_response().get_mut_headers(),
+                    HEADER_REPR_DIGEST,
+                    val,
+                );
+                emitted += 1;
+            }
         }
         stripe.signed.fetch_add(emitted as u64, Ordering::Relaxed);
         emitted
@@ -882,14 +984,31 @@ impl HttpDigestEngine {
     /// # Returns
     ///
     /// - `Result<(), ResponseError>` - Transport write result.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn send_rejection(
         &self,
         stream: &mut Stream,
         ctx: &mut Context,
     ) -> Result<(), ResponseError> {
+        let is_head: bool = ctx.get_request().get_method().is_head();
         let (status, wire): (HttpStatus, &[u8]) = match self.inner_ref().failure_action {
-            DigestFailureAction::Reject401 => (HttpStatus::Unauthorized, FROZEN_401_WIRE),
-            _ => (HttpStatus::BadRequest, FROZEN_400_WIRE),
+            DigestFailureAction::Reject401 => (
+                HttpStatus::Unauthorized,
+                if is_head {
+                    FROZEN_401_WIRE_HEAD
+                } else {
+                    FROZEN_401_WIRE
+                },
+            ),
+            _ => (
+                HttpStatus::BadRequest,
+                if is_head {
+                    FROZEN_400_WIRE_HEAD
+                } else {
+                    FROZEN_400_WIRE
+                },
+            ),
         };
         ctx.get_mut_response()
             .set_status_code(status.code())

@@ -13,6 +13,27 @@ pub const ATTR_FORWARDED_INFO: &str = "forwarded_info";
 /// Default maximum trusted proxy hops peeled right-to-left before stopping.
 pub const DEFAULT_MAX_TRUSTED_HOPS: usize = 8;
 
+/// Preformatted `Context` attributes map key for [`ATTR_CLIENT_IP`].
+pub(crate) const ATTR_MAP_KEY_CLIENT_IP: &str = "External(\"client_ip\")";
+
+/// Preformatted `Context` attributes map key for [`ATTR_CLIENT_PROTO`].
+pub(crate) const ATTR_MAP_KEY_CLIENT_PROTO: &str = "External(\"client_proto\")";
+
+/// Preformatted `Context` attributes map key for [`ATTR_CLIENT_HOST`].
+pub(crate) const ATTR_MAP_KEY_CLIENT_HOST: &str = "External(\"client_host\")";
+
+/// Preformatted `Context` attributes map key for [`ATTR_FORWARDED_INFO`].
+pub(crate) const ATTR_MAP_KEY_FORWARDED_INFO: &str = "External(\"forwarded_info\")";
+
+/// Compact-map threshold below which linear scans beat SipHash lookups.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Inline IPv4 CIDR slot capacity inside [`super::CompiledTrustedProxies`].
+pub(crate) const INLINE_CIDR_V4_CAP: usize = 4;
+
+/// Inline IPv6 CIDR slot capacity inside [`super::CompiledTrustedProxies`].
+pub(crate) const INLINE_CIDR_V6_CAP: usize = 4;
+
 /// Lowercase RFC 7239 `Forwarded` request header name.
 pub(crate) const HEADER_FORWARDED: &str = "forwarded";
 

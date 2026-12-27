@@ -54,7 +54,7 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, COOKIE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
         Request, RequestHeaders, RequestQuerys, Response, ResponseError, ResponseHeaders,
         ServerHook, Status, Stream, request_middleware, response_middleware,
     },

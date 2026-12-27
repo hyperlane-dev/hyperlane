@@ -678,10 +678,16 @@ fn test_global_plugin_and_server_hook_end_to_end() {
         let snap: ForwardedMetricsSnapshot = ForwardedPlugin::snapshot();
         assert!(snap.get_resolved_rfc7239() >= 1);
         assert!(snap.get_resolved_x_forwarded() >= 1);
-        assert_eq!(normalize_forwarded_proto("abcde").as_deref(), Some("abcde"));
-        assert_eq!(normalize_forwarded_proto("abcd").as_deref(), Some("abcd"));
-        assert_eq!(normalize_forwarded_proto("abc").as_deref(), Some("abc"));
-        assert_eq!(normalize_forwarded_proto("ab").as_deref(), Some("ab"));
+        assert_eq!(
+            normalize_forwarded_proto_cow("abcde").as_deref(),
+            Some("abcde")
+        );
+        assert_eq!(
+            normalize_forwarded_proto_cow("abcd").as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(normalize_forwarded_proto_cow("abc").as_deref(), Some("abc"));
+        assert_eq!(normalize_forwarded_proto_cow("ab").as_deref(), Some("ab"));
         assert_eq!(parse_forwarded_for_ip("01.2.3.4"), None);
         assert_eq!(parse_forwarded_for_ip("300.1.2.3"), None);
         assert_eq!(parse_forwarded_for_ip("1..2.3"), None);
@@ -692,8 +698,12 @@ fn test_global_plugin_and_server_hook_end_to_end() {
         assert_eq!(parse_forwarded_for_ip("1.2.3.4:8080"), Some(v4(1, 2, 3, 4)));
         assert_eq!(parse_forwarded_for_ip("1.2x3.4"), None);
         assert!(parse_forwarded_for_ip("2001:db8::1").is_some());
-        assert_eq!(format_ip_fast(v4(1, 23, 145, 9)), "1.23.145.9");
-        assert!(format_ip_fast(IpAddr::V6(Ipv6Addr::LOCALHOST)).contains("::1"));
+        let mut v4_fmt_buf: [MaybeUninit<u8>; 16] = [const { MaybeUninit::uninit() }; 16];
+        assert_eq!(
+            format_ipv4_stack(Ipv4Addr::new(1, 23, 145, 9), &mut v4_fmt_buf),
+            "1.23.145.9"
+        );
+        assert!(format_ipv6_cold(Ipv6Addr::LOCALHOST).contains("::1"));
         let spill_eng: ForwardedEngine = ForwardedEngine::compile(
             ForwardedConfig::default()
                 .with_trusted_preset(TrustedProxyPreset::PrivateRfc1918)
@@ -733,5 +743,216 @@ fn test_global_plugin_and_server_hook_end_to_end() {
         assert!(is_valid_forwarded_host("sub.domain.example.com"));
         assert!(!is_valid_forwarded_host("sub!valid.example.com"));
         assert!(!is_valid_forwarded_host("bad host.example.com"));
+
+        assert!(!path_matches_prefix("/a", "/api/v1"));
+        let empty_attr_ctx: Context = Context::default();
+        assert!(ForwardedPlugin::get_client_ip(&empty_attr_ctx).is_none());
+        let mut large_attr_ctx: Context = Context::default();
+        for i in 0..20usize {
+            large_attr_ctx.set_attribute(format!("pad_{i}"), i);
+        }
+        assert!(ForwardedPlugin::get_client_ip(&large_attr_ctx).is_none());
+
+        let mut ka_ctx: Context = make_ctx_with_headers(
+            Method::Get,
+            "/ka",
+            &[(
+                "forwarded",
+                "for=203.0.113.10;proto=https;host=a.example.com",
+            )],
+        );
+        ka_ctx.set_attribute("unrelated_first", 1u8);
+        let ka_eng: ForwardedEngine = ForwardedEngine::compile(ForwardedConfig::default()).unwrap();
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut ka_ctx);
+        ka_ctx.set_attribute("extra_k", 1u8);
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut ka_ctx);
+        let shared_ip: ArcAnySendSync =
+            Arc::clone(ka_ctx.get_attributes().get(ATTR_MAP_KEY_CLIENT_IP).unwrap());
+        let shared_info: ArcAnySendSync = Arc::clone(
+            ka_ctx
+                .get_attributes()
+                .get(ATTR_MAP_KEY_FORWARDED_INFO)
+                .unwrap(),
+        );
+        ka_ctx.get_mut_request().get_mut_headers().clear();
+        ka_ctx.get_mut_request().get_mut_headers().insert(
+            HEADER_FORWARDED.to_owned(),
+            VecDeque::from(["for=\"[2001:db8::5]\"".to_owned()]),
+        );
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut ka_ctx);
+        drop(shared_ip);
+        drop(shared_info);
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut ka_ctx);
+        ka_ctx.get_mut_request().get_mut_headers().insert(
+            HEADER_FORWARDED.to_owned(),
+            VecDeque::from(["for=203.0.113.11;proto=http;host=b.example.com".to_owned()]),
+        );
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut ka_ctx);
+        ka_ctx.get_mut_request().get_mut_headers().clear();
+        let _: Option<ForwardedInfo> = ka_eng.process(None, &mut ka_ctx);
+
+        let mut large_ka: Context = make_ctx_with_headers(
+            Method::Get,
+            "/lka",
+            &[(
+                "forwarded",
+                "for=203.0.113.12;proto=https;host=c.example.com",
+            )],
+        );
+        for i in 0..20usize {
+            large_ka.set_attribute(format!("lk_{i}"), i);
+        }
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut large_ka);
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(127, 0, 0, 1)), &mut large_ka);
+        large_ka.get_mut_request().get_mut_headers().clear();
+        let _: Option<ForwardedInfo> = ka_eng.process(None, &mut large_ka);
+
+        let mut small_hdrs_mix: RequestHeaders = RequestHeaders::default();
+        small_hdrs_mix.insert("x-len-nin".to_owned(), VecDeque::from(["1".to_owned()]));
+        small_hdrs_mix.insert(
+            "x-len-fifteen-1".to_owned(),
+            VecDeque::from(["1".to_owned()]),
+        );
+        small_hdrs_mix.insert(
+            "x-len-sixteen-12".to_owned(),
+            VecDeque::from(["1".to_owned()]),
+        );
+        small_hdrs_mix.insert(
+            "x-len-seventeen-1".to_owned(),
+            VecDeque::from(["1".to_owned()]),
+        );
+        small_hdrs_mix.insert(
+            "x-forwarded-port".to_owned(),
+            VecDeque::from(["443".to_owned()]),
+        );
+        small_hdrs_mix.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+        let extracted_small: ExtractedForwardHeaders<'_> = extract_forward_headers(&small_hdrs_mix);
+        assert!(extracted_small.forwarded.is_none());
+        let mask_small: u8 = spoofable_header_mask(&small_hdrs_mix);
+        assert_ne!(mask_small, 0);
+        strip_forwarding_headers_masked(&mut small_hdrs_mix, mask_small);
+        assert!(!small_hdrs_mix.contains_key("x-forwarded-port"));
+
+        let mut large_hdrs_mix: RequestHeaders = RequestHeaders::default();
+        for i in 0..20usize {
+            large_hdrs_mix.insert(format!("x-lh-{i}"), VecDeque::from(["1".to_owned()]));
+        }
+        large_hdrs_mix.insert(
+            HEADER_FORWARDED.to_owned(),
+            VecDeque::from(["for=1.2.3.4".to_owned()]),
+        );
+        large_hdrs_mix.insert(HEADER_X_FORWARDED_FOR.to_owned(), VecDeque::new());
+        large_hdrs_mix.insert(
+            "x-forwarded-port".to_owned(),
+            VecDeque::from(["443".to_owned()]),
+        );
+        let extracted_large: ExtractedForwardHeaders<'_> = extract_forward_headers(&large_hdrs_mix);
+        assert!(extracted_large.forwarded.is_some());
+        let mask_large: u8 = spoofable_header_mask(&large_hdrs_mix);
+        assert_ne!(mask_large, 0);
+        strip_forwarding_headers_masked(&mut large_hdrs_mix, mask_large);
+        assert!(!large_hdrs_mix.contains_key(HEADER_FORWARDED));
+
+        let mut extra_cidr_cfg: ForwardedConfig =
+            ForwardedConfig::default().with_trusted_preset(TrustedProxyPreset::CustomCidrs);
+        for octet in 1..=6u8 {
+            extra_cidr_cfg = extra_cidr_cfg
+                .with_trusted_cidr(format!("10.0.{octet}.0/24"))
+                .with_trusted_cidr(format!("2001:db8:{octet}::/48"));
+        }
+        let extra_cidr_eng: ForwardedEngine = ForwardedEngine::compile(extra_cidr_cfg).unwrap();
+        let mut extra_hdrs: RequestHeaders = RequestHeaders::default();
+        extra_hdrs.insert(
+            HEADER_X_FORWARDED_FOR.to_owned(),
+            VecDeque::from(["203.0.113.7".to_owned()]),
+        );
+        assert_eq!(
+            extra_cidr_eng
+                .resolve(Some(v4(10, 0, 6, 1)), &extra_hdrs)
+                .get_client_ip(),
+            Some(v4(203, 0, 113, 7))
+        );
+        assert_eq!(
+            extra_cidr_eng
+                .resolve(Some(v4(10, 0, 99, 1)), &extra_hdrs)
+                .get_client_ip(),
+            Some(v4(10, 0, 99, 1))
+        );
+        let v6_hit: IpAddr = "2001:db8:6::1".parse().unwrap();
+        let v6_miss: IpAddr = "2001:db8:99::1".parse().unwrap();
+        assert_eq!(
+            extra_cidr_eng
+                .resolve(Some(v6_hit), &extra_hdrs)
+                .get_client_ip(),
+            Some(v4(203, 0, 113, 7))
+        );
+        assert_eq!(
+            extra_cidr_eng
+                .resolve(Some(v6_miss), &extra_hdrs)
+                .get_client_ip(),
+            Some(v6_miss)
+        );
+
+        let ex_root_eng: ForwardedEngine = ForwardedEngine::compile(
+            ForwardedConfig::default()
+                .with_exclude_path("/")
+                .with_exclude_path("")
+                .with_exclude_path("/healthz")
+                .with_exclude_prefix("/api"),
+        )
+        .unwrap();
+        for (p, expect_none) in [
+            ("/", true),
+            ("", false),
+            ("x", false),
+            ("/headers", false),
+            ("/otherxx", false),
+            ("/app", false),
+        ] {
+            let mut ec: Context = make_ctx_with_headers(Method::Get, p, &[]);
+            assert_eq!(
+                ex_root_eng
+                    .process(Some(v4(127, 0, 0, 1)), &mut ec)
+                    .is_none(),
+                expect_none
+            );
+        }
+        let ex_nonroot_eng: ForwardedEngine = ForwardedEngine::compile(
+            ForwardedConfig::default()
+                .with_exclude_path("/healthz")
+                .with_exclude_prefix("/"),
+        )
+        .unwrap();
+        let mut ec_nr: Context = make_ctx_with_headers(Method::Get, "/", &[]);
+        assert!(
+            ex_nonroot_eng
+                .process(Some(v4(127, 0, 0, 1)), &mut ec_nr)
+                .is_none()
+        );
+        let ex_only_path_eng: ForwardedEngine =
+            ForwardedEngine::compile(ForwardedConfig::default().with_exclude_path("/healthz"))
+                .unwrap();
+        let mut ec_op1: Context = make_ctx_with_headers(Method::Get, "/", &[]);
+        assert!(
+            ex_only_path_eng
+                .process(Some(v4(127, 0, 0, 1)), &mut ec_op1)
+                .is_some()
+        );
+        let mut ec_op2: Context = make_ctx_with_headers(Method::Get, "/other", &[]);
+        assert!(
+            ex_only_path_eng
+                .process(Some(v4(127, 0, 0, 1)), &mut ec_op2)
+                .is_some()
+        );
+
+        let mut parsed_out: Vec<ForwardedElement> = Vec::new();
+        assert!(parse_rfc7239_header_into(
+            "for=1.2.3.4;foo=bar;by=10.0.0.1;host=bad!host;badkey=1",
+            &mut parsed_out
+        ));
+        assert!(parse_rfc7239_header_into(
+            "for=1.2.3.4;abc=1;abcd=2;abcde=3;ab=4",
+            &mut parsed_out
+        ));
     });
 }

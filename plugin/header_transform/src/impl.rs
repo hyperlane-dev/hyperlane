@@ -583,7 +583,7 @@ impl CompiledScope {
             exclude_prefixes,
             methods_mask,
             status_class_mask,
-            mut exact_statuses,
+            exact_statuses,
         } = scope;
         let mut compiled_prefixes: Vec<String> = Vec::with_capacity(path_prefixes.len());
         for prefix in path_prefixes {
@@ -622,8 +622,24 @@ impl CompiledScope {
                 return Err(HeaderTransformError::InvalidStatusCode(code));
             }
         }
-        exact_statuses.sort_unstable();
-        exact_statuses.dedup();
+        let mut status_bitset: [u64; 8] = [0u64; 8];
+        let mut all_set: bool = true;
+        let mut code: usize = MIN_HTTP_STATUS;
+        while code <= MAX_HTTP_STATUS {
+            let class_ok: bool = (status_class_mask & status_to_class_bit(code)) != 0;
+            let matched: bool = if exact_statuses.is_empty() {
+                class_ok
+            } else {
+                exact_statuses.contains(&code) || (status_class_mask != 0 && class_ok)
+            };
+            if matched {
+                let idx: usize = code - MIN_HTTP_STATUS;
+                status_bitset[idx >> 6] |= 1u64 << (idx & 63);
+            } else {
+                all_set = false;
+            }
+            code += 1;
+        }
         Ok(Self {
             path_prefixes: compiled_prefixes.into_boxed_slice(),
             exact_small,
@@ -635,8 +651,8 @@ impl CompiledScope {
             has_root_include,
             has_path_filter,
             methods_mask,
-            status_class_mask,
-            exact_statuses: exact_statuses.into_boxed_slice(),
+            status_bitset,
+            match_all_statuses: all_set,
         })
     }
 
@@ -664,22 +680,17 @@ impl CompiledScope {
             has_root_include,
             has_path_filter,
             methods_mask,
-            status_class_mask,
-            exact_statuses,
+            status_bitset,
+            match_all_statuses,
         } = self;
         if (*methods_mask & method_bit) == 0 {
             return false;
         }
-        if let Some(code) = status_code {
-            let class_ok: bool = (*status_class_mask & status_to_class_bit(code)) != 0;
-            let exact_ok: bool = exact_statuses.binary_search(&code).is_ok();
-            if exact_statuses.is_empty() {
-                if !class_ok {
-                    return false;
-                }
-            } else if !exact_ok && (*status_class_mask == 0 || !class_ok) {
-                return false;
-            }
+        if let Some(code) = status_code
+            && !*match_all_statuses
+            && !status_bitset_contains(status_bitset, code)
+        {
+            return false;
         }
         if !*has_path_filter {
             return true;
@@ -788,12 +799,28 @@ impl HeaderTransformEngine {
                 HeaderTransformPhase::Response => resp_rules.push(compiled_rule),
             }
         }
-        let req_needs_path: bool = req_rules
-            .iter()
-            .any(|rule: &CompiledRule| rule.scope.has_path_filter);
-        let resp_needs_path: bool = resp_rules
-            .iter()
-            .any(|rule: &CompiledRule| rule.scope.has_path_filter);
+        let mut req_methods_union: u16 = 0;
+        let mut req_needs_path: bool = false;
+        for rule in req_rules.iter() {
+            req_methods_union |= rule.scope.methods_mask;
+            if rule.scope.has_path_filter {
+                req_needs_path = true;
+            }
+        }
+        let mut resp_methods_union: u16 = 0;
+        let mut resp_status_union: [u64; 8] = [0u64; 8];
+        let mut resp_needs_path: bool = false;
+        for rule in resp_rules.iter() {
+            resp_methods_union |= rule.scope.methods_mask;
+            let mut w: usize = 0;
+            while w < 8 {
+                resp_status_union[w] |= rule.scope.status_bitset[w];
+                w += 1;
+            }
+            if rule.scope.has_path_filter {
+                resp_needs_path = true;
+            }
+        }
         let telemetry: Box<[HeaderTransformTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| {
                 HeaderTransformTelemetryStripe::default()
@@ -807,6 +834,9 @@ impl HeaderTransformEngine {
                 exempt_first_mask,
                 has_root_exempt,
                 has_exemptions,
+                req_methods_union,
+                resp_methods_union,
+                resp_status_union,
                 req_needs_path,
                 resp_needs_path,
                 req_rules: req_rules.into_boxed_slice(),
@@ -1033,8 +1063,9 @@ impl HeaderTransformEngine {
             return outcome;
         }
         let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
-        let path_exempt: bool = self.is_globally_exempt(ctx.get_request().get_path());
-        if path_exempt {
+        if (inner.req_methods_union & method_bit) == 0
+            || self.is_globally_exempt(ctx.get_request().get_path())
+        {
             let outcome: HeaderTransformOutcome = HeaderTransformOutcome {
                 transformed: false,
                 headers_set: 0,
@@ -1046,50 +1077,47 @@ impl HeaderTransformEngine {
             return outcome;
         }
         let active: bool = inner.mode == HeaderTransformMode::Active;
-        let mut path_stack: [MaybeUninit<u8>; PATH_STACK_CAP] =
-            [MaybeUninit::uninit(); PATH_STACK_CAP];
-        let mut path_stack_len: usize = 0;
-        let mut path_heap: Option<String> = None;
-        if inner.req_needs_path {
-            let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
-            if path_bytes.len() <= PATH_STACK_CAP {
-                unsafe {
-                    copy_nonoverlapping(
-                        path_bytes.as_ptr(),
-                        path_stack.as_mut_ptr().cast::<u8>(),
-                        path_bytes.len(),
-                    );
-                }
-                path_stack_len = path_bytes.len();
-            } else {
-                path_heap = Some(ctx.get_request().get_path().clone());
-            }
-        }
-        let path_str: &str = if !inner.req_needs_path {
-            ""
-        } else if let Some(ref owned) = path_heap {
-            owned.as_str()
-        } else {
-            unsafe {
-                from_utf8_unchecked(from_raw_parts(
-                    path_stack.as_ptr().cast::<u8>(),
-                    path_stack_len,
-                ))
-            }
-        };
-        let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
         let mut total_set: u64 = 0;
         let mut total_removed: u64 = 0;
         let mut total_redacted: u64 = 0;
-        for rule in inner.req_rules.iter() {
-            if !rule.scope.matches(path_str, method_bit, None) {
-                continue;
+        let mut base: usize = 0;
+        while base < inner.req_rules.len() {
+            let chunk_end: usize = (base + 64).min(inner.req_rules.len());
+            let mut match_mask: u64 = 0;
+            {
+                let path_ref: &str = if inner.req_needs_path {
+                    ctx.get_request().get_path().as_str()
+                } else {
+                    ""
+                };
+                let mut idx: usize = base;
+                while idx < chunk_end {
+                    if inner.req_rules[idx]
+                        .scope
+                        .matches(path_ref, method_bit, None)
+                    {
+                        match_mask |= 1u64 << (idx - base);
+                    }
+                    idx += 1;
+                }
             }
-            let (s, rem, red): (u64, u64, u64) =
-                apply_compiled_action(headers, &rule.action, true, active);
-            total_set += s;
-            total_removed += rem;
-            total_redacted += red;
+            if match_mask != 0 {
+                let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
+                while match_mask != 0 {
+                    let off: usize = match_mask.trailing_zeros() as usize;
+                    match_mask &= match_mask - 1;
+                    let (s, rem, red): (u64, u64, u64) = apply_compiled_action(
+                        headers,
+                        &inner.req_rules[base + off].action,
+                        true,
+                        active,
+                    );
+                    total_set += s;
+                    total_removed += rem;
+                    total_redacted += red;
+                }
+            }
+            base = chunk_end;
         }
         let transformed: bool = total_set
             .saturating_add(total_removed)
@@ -1130,7 +1158,11 @@ impl HeaderTransformEngine {
             return outcome;
         }
         let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
-        if self.is_globally_exempt(ctx.get_request().get_path()) {
+        let status_code: usize = ctx.get_response().get_status_code();
+        if (inner.resp_methods_union & method_bit) == 0
+            || !status_bitset_contains(&inner.resp_status_union, status_code)
+            || self.is_globally_exempt(ctx.get_request().get_path())
+        {
             let outcome: HeaderTransformOutcome = HeaderTransformOutcome {
                 transformed: false,
                 headers_set: 0,
@@ -1141,52 +1173,48 @@ impl HeaderTransformEngine {
             self.record_telemetry(false, &outcome);
             return outcome;
         }
-        let status_code: usize = ctx.get_response().get_status_code();
         let active: bool = inner.mode == HeaderTransformMode::Active;
-        let mut path_stack: [MaybeUninit<u8>; PATH_STACK_CAP] =
-            [MaybeUninit::uninit(); PATH_STACK_CAP];
-        let mut path_stack_len: usize = 0;
-        let mut path_heap: Option<String> = None;
-        if inner.resp_needs_path {
-            let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
-            if path_bytes.len() <= PATH_STACK_CAP {
-                unsafe {
-                    copy_nonoverlapping(
-                        path_bytes.as_ptr(),
-                        path_stack.as_mut_ptr().cast::<u8>(),
-                        path_bytes.len(),
-                    );
-                }
-                path_stack_len = path_bytes.len();
-            } else {
-                path_heap = Some(ctx.get_request().get_path().clone());
-            }
-        }
-        let path_str: &str = if !inner.resp_needs_path {
-            ""
-        } else if let Some(ref owned) = path_heap {
-            owned.as_str()
-        } else {
-            unsafe {
-                from_utf8_unchecked(from_raw_parts(
-                    path_stack.as_ptr().cast::<u8>(),
-                    path_stack_len,
-                ))
-            }
-        };
-        let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let mut total_set: u64 = 0;
         let mut total_removed: u64 = 0;
         let mut total_redacted: u64 = 0;
-        for rule in inner.resp_rules.iter() {
-            if !rule.scope.matches(path_str, method_bit, Some(status_code)) {
-                continue;
+        let mut base: usize = 0;
+        while base < inner.resp_rules.len() {
+            let chunk_end: usize = (base + 64).min(inner.resp_rules.len());
+            let mut match_mask: u64 = 0;
+            {
+                let path_ref: &str = if inner.resp_needs_path {
+                    ctx.get_request().get_path().as_str()
+                } else {
+                    ""
+                };
+                let mut idx: usize = base;
+                while idx < chunk_end {
+                    if inner.resp_rules[idx]
+                        .scope
+                        .matches(path_ref, method_bit, Some(status_code))
+                    {
+                        match_mask |= 1u64 << (idx - base);
+                    }
+                    idx += 1;
+                }
             }
-            let (s, rem, red): (u64, u64, u64) =
-                apply_compiled_action(headers, &rule.action, false, active);
-            total_set += s;
-            total_removed += rem;
-            total_redacted += red;
+            if match_mask != 0 {
+                let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+                while match_mask != 0 {
+                    let off: usize = match_mask.trailing_zeros() as usize;
+                    match_mask &= match_mask - 1;
+                    let (s, rem, red): (u64, u64, u64) = apply_compiled_action(
+                        headers,
+                        &inner.resp_rules[base + off].action,
+                        false,
+                        active,
+                    );
+                    total_set += s;
+                    total_removed += rem;
+                    total_redacted += red;
+                }
+            }
+            base = chunk_end;
         }
         let transformed: bool = total_set
             .saturating_add(total_removed)

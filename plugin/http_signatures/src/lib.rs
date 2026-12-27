@@ -39,9 +39,10 @@ use std::arch::x86_64::{
 };
 
 use std::{
+    any::Any,
     array::from_fn,
-    cell::{RefCell, RefMut},
-    collections::VecDeque,
+    cell::{Ref, RefCell, RefMut},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     hash::{BuildHasherDefault, Hasher},
@@ -50,7 +51,7 @@ use std::{
     slice,
     str::from_utf8_unchecked,
     sync::{
-        Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread_local,

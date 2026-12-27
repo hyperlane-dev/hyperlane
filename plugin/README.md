@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**121 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**122 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (121)
+## Official Plugins (122)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-graphql-depth`](./graphql_depth/README.md)                   | `plugin/graphql_depth`          | `-167` / `-72`          | Zero-AST streaming SIMD GraphQL depth, complexity, alias, directive, batch & introspection DoS guard, fragment cycle detection, frozen `400`/`413`/`429` wire & 32-stripe stats    |
 | [`hyperlane-plugin-geo-fence`](./geo_fence/README.md)                           | `plugin/geo_fence`              | `-166` / `-71`          | Zero-alloc geographic perimeter, embargo & GDPR residency guard, 676-bit country bitmap, DIR-16 trusted-proxy gate, route overrides, frozen `451`/`403`/`3xx` wire & telemetry     |
 | [`hyperlane-plugin-ip-reputation`](./ip_reputation/README.md)                   | `plugin/ip_reputation`          | `-164` / `-2`           | Zero-alloc DIR-16 IPv4 & `/8` radix CSR IPv6 CIDR threat-intelligence, Tor/VPN/proxy/datacenter/botnet scoring, allowlist bypass, SIMD proxy peeling, frozen `429`/`403` & stats   |
 | [`hyperlane-plugin-cost-attribution`](./cost_attribution/README.md)             | `plugin/cost_attribution`       | `-163` / `-3`           | Lock-free 64-shard per-tenant FinOps metering & chargeback, fixed-point `u64` credits, route/byte/compute/status weights, SIMD tenant check, soft/hard `402`/`429` wire & stats    |

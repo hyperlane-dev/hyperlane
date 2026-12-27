@@ -570,13 +570,13 @@ impl HeaderSizeGuardEngine {
             prefix: Box::from(""),
             enabled: config.get_enabled(),
             monitor_only: config.get_monitor_only(),
-            max_header_count: config.get_max_header_count(),
-            max_header_name_bytes: config.get_max_header_name_bytes(),
-            max_header_value_bytes: config.get_max_header_value_bytes(),
-            max_total_header_bytes: config.get_max_total_header_bytes(),
-            max_cookie_bytes: config.get_max_cookie_bytes(),
-            max_uri_bytes: config.get_max_uri_bytes(),
-            max_query_bytes: config.get_max_query_bytes(),
+            max_header_count: compile_budget_limit(config.get_max_header_count()),
+            max_header_name_bytes: compile_budget_limit(config.get_max_header_name_bytes()),
+            max_header_value_bytes: compile_budget_limit(config.get_max_header_value_bytes()),
+            max_total_header_bytes: compile_budget_limit(config.get_max_total_header_bytes()),
+            max_cookie_bytes: compile_budget_limit(config.get_max_cookie_bytes()),
+            max_uri_bytes: compile_budget_limit(config.get_max_uri_bytes()),
+            max_query_bytes: compile_budget_limit(config.get_max_query_bytes()),
             reject_control_chars: config.get_reject_control_chars(),
         };
         let mut compiled_rules: Vec<CompiledBudgetRule> =
@@ -589,25 +589,25 @@ impl HeaderSizeGuardEngine {
                 monitor_only: rule.get_monitor_only().unwrap_or(default_rule.monitor_only),
                 max_header_count: rule
                     .get_max_header_count()
-                    .unwrap_or(default_rule.max_header_count),
+                    .map_or(default_rule.max_header_count, compile_budget_limit),
                 max_header_name_bytes: rule
                     .get_max_header_name_bytes()
-                    .unwrap_or(default_rule.max_header_name_bytes),
+                    .map_or(default_rule.max_header_name_bytes, compile_budget_limit),
                 max_header_value_bytes: rule
                     .get_max_header_value_bytes()
-                    .unwrap_or(default_rule.max_header_value_bytes),
+                    .map_or(default_rule.max_header_value_bytes, compile_budget_limit),
                 max_total_header_bytes: rule
                     .get_max_total_header_bytes()
-                    .unwrap_or(default_rule.max_total_header_bytes),
+                    .map_or(default_rule.max_total_header_bytes, compile_budget_limit),
                 max_cookie_bytes: rule
                     .get_max_cookie_bytes()
-                    .unwrap_or(default_rule.max_cookie_bytes),
+                    .map_or(default_rule.max_cookie_bytes, compile_budget_limit),
                 max_uri_bytes: rule
                     .get_max_uri_bytes()
-                    .unwrap_or(default_rule.max_uri_bytes),
+                    .map_or(default_rule.max_uri_bytes, compile_budget_limit),
                 max_query_bytes: rule
                     .get_max_query_bytes()
-                    .unwrap_or(default_rule.max_query_bytes),
+                    .map_or(default_rule.max_query_bytes, compile_budget_limit),
                 reject_control_chars: rule
                     .get_reject_control_chars()
                     .unwrap_or(default_rule.reject_control_chars),
@@ -666,6 +666,10 @@ impl HeaderSizeGuardEngine {
         let (excluded_first_mask, has_root_exclusion): PrefixFilterMask =
             build_prefix_filter_mask(&excluded_all_refs);
         let has_exclusions: bool = !excluded_all_refs.is_empty();
+        let mut excluded_exact_len_mask: u64 = 0;
+        for exact in excluded_exact_vec.iter() {
+            excluded_exact_len_mask |= 1u64 << exact.len().min(63);
+        }
         let (excluded_small, excluded_set): CompiledStringSet =
             compile_string_set(excluded_exact_vec, EXACT_LINEAR_THRESHOLD);
         let excluded_prefixes: Box<[Box<str>]> = excluded_prefix_vec
@@ -701,6 +705,7 @@ impl HeaderSizeGuardEngine {
                 emit_diagnostic_headers: config.get_emit_diagnostic_headers(),
                 excluded_small,
                 excluded_set,
+                excluded_exact_len_mask,
                 excluded_prefixes,
                 excluded_first_mask,
                 has_root_exclusion,
@@ -733,14 +738,16 @@ impl HeaderSizeGuardEngine {
         {
             return false;
         }
-        if let Some(ref set) = inner.excluded_set {
-            if set.contains(path) {
-                return true;
-            }
-        } else {
-            for exact in inner.excluded_small.iter() {
-                if exact.as_ref() == path {
+        if (inner.excluded_exact_len_mask & (1u64 << path.len().min(63))) != 0 {
+            if let Some(ref set) = inner.excluded_set {
+                if set.contains(path) {
                     return true;
+                }
+            } else {
+                for exact in inner.excluded_small.iter() {
+                    if exact.as_ref() == path {
+                        return true;
+                    }
                 }
             }
         }
@@ -845,33 +852,27 @@ impl HeaderSizeGuardEngine {
         } else {
             path_bytes.len()
         };
-        if violation.is_none() && rule.max_query_bytes > 0 && query_bytes > rule.max_query_bytes {
+        if violation.is_none() && query_bytes > rule.max_query_bytes {
             violation = Some(HeaderSizeGuardViolation::QueryTooLong);
         }
-        if violation.is_none() && rule.max_uri_bytes > 0 && uri_bytes > rule.max_uri_bytes {
+        if violation.is_none() && uri_bytes > rule.max_uri_bytes {
             violation = Some(HeaderSizeGuardViolation::UriTooLong);
         }
         let headers: &RequestHeaders = request.get_headers();
         let mut header_count: usize = 0;
         let mut total_header_bytes: usize = 0;
         let mut cookie_bytes: usize = 0;
-        let cookie_bytes_ref: &[u8] = COOKIE.as_bytes();
-        let cookie_len: usize = cookie_bytes_ref.len();
         for (name, values) in headers {
             let name_bytes: &[u8] = name.as_bytes();
             let name_len: usize = name_bytes.len();
             if violation.is_none() && check_ctl && has_forbidden_header_ctl(name_bytes) {
                 violation = Some(HeaderSizeGuardViolation::ControlCharDetected);
             }
-            if violation.is_none()
-                && rule.max_header_name_bytes > 0
-                && name_len > rule.max_header_name_bytes
-            {
+            if violation.is_none() && name_len > rule.max_header_name_bytes {
                 violation = Some(HeaderSizeGuardViolation::HeaderNameTooLong);
             }
             let is_cookie: bool =
-                name_len == cookie_len && name_bytes.eq_ignore_ascii_case(cookie_bytes_ref);
-            let value_exempt: bool = self.is_header_value_exempt(name.as_str());
+                name_len == COOKIE_HEADER_LEN && is_cookie_header_name_6(name_bytes);
             for val in values {
                 let val_bytes: &[u8] = val.as_bytes();
                 let val_len: usize = val_bytes.len();
@@ -883,21 +884,15 @@ impl HeaderSizeGuardEngine {
                 if violation.is_none() {
                     if check_ctl && has_forbidden_header_ctl(val_bytes) {
                         violation = Some(HeaderSizeGuardViolation::ControlCharDetected);
-                    } else if rule.max_header_count > 0 && header_count > rule.max_header_count {
+                    } else if header_count > rule.max_header_count {
                         violation = Some(HeaderSizeGuardViolation::HeaderCountExceeded);
-                    } else if !value_exempt
-                        && rule.max_header_value_bytes > 0
-                        && val_len > rule.max_header_value_bytes
+                    } else if val_len > rule.max_header_value_bytes
+                        && !self.is_header_value_exempt(name.as_str())
                     {
                         violation = Some(HeaderSizeGuardViolation::HeaderValueTooLong);
-                    } else if is_cookie
-                        && rule.max_cookie_bytes > 0
-                        && cookie_bytes > rule.max_cookie_bytes
-                    {
+                    } else if is_cookie && cookie_bytes > rule.max_cookie_bytes {
                         violation = Some(HeaderSizeGuardViolation::CookieBytesExceeded);
-                    } else if rule.max_total_header_bytes > 0
-                        && total_header_bytes > rule.max_total_header_bytes
-                    {
+                    } else if total_header_bytes > rule.max_total_header_bytes {
                         violation = Some(HeaderSizeGuardViolation::TotalHeaderBytesExceeded);
                     }
                 }
@@ -932,7 +927,6 @@ impl HeaderSizeGuardEngine {
     pub fn process_request_sync(&self, ctx: &mut Context) -> Option<Status> {
         let Self { inner } = self;
         let stripe: &HeaderSizeGuardTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
-        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         let summary: HeaderBudgetSummary = self.evaluate_request(ctx.get_request());
         store_budget_summary(ctx, summary);
         match summary.action {
@@ -997,8 +991,7 @@ impl HeaderSizeGuardEngine {
                 (HEADER_X_HEADER_GUARD_ACTION, action_str),
             ]);
         } else {
-            upsert_response_header_fast(response, HEADER_X_HEADER_BUDGET_USED, used_str);
-            upsert_response_header_fast(response, HEADER_X_HEADER_GUARD_ACTION, action_str);
+            upsert_diagnostic_headers_fast(response, used_str, action_str);
         }
         inner.telemetry[current_telemetry_stripe()]
             .diagnostic_headers_emitted
@@ -1013,6 +1006,8 @@ impl HeaderSizeGuardEngine {
     /// - `&mut Stream` - Active connection stream.
     /// - `&mut Context` - Active request/response context.
     /// - `HeaderSizeGuardViolation` - Detected violation determining status code and wire frame.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn send_rejection(
         &self,
         stream: &mut Stream,
@@ -1073,7 +1068,6 @@ impl HeaderSizeGuardEngine {
         let Self { inner } = self;
         let mut snap: HeaderSizeGuardMetricsSnapshot = HeaderSizeGuardMetricsSnapshot::default();
         for stripe in inner.telemetry.iter() {
-            snap.total_requests += stripe.total_requests.load(Ordering::Relaxed);
             snap.allowed_total += stripe.allowed_total.load(Ordering::Relaxed);
             snap.monitored_total += stripe.monitored_total.load(Ordering::Relaxed);
             snap.rejected_431_total += stripe.rejected_431_total.load(Ordering::Relaxed);
@@ -1083,6 +1077,12 @@ impl HeaderSizeGuardEngine {
             snap.diagnostic_headers_emitted +=
                 stripe.diagnostic_headers_emitted.load(Ordering::Relaxed);
         }
+        snap.total_requests = snap.allowed_total
+            + snap.monitored_total
+            + snap.rejected_431_total
+            + snap.rejected_414_total
+            + snap.rejected_400_total
+            + snap.bypassed_total;
         snap
     }
 }

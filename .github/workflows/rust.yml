@@ -532,6 +532,7 @@ jobs:
             "hyperlane-plugin-geoip"
             "hyperlane-plugin-graceful-drain"
             "hyperlane-plugin-graphql"
+            "hyperlane-plugin-graphql-depth"
             "hyperlane-plugin-grpc"
             "hyperlane-plugin-header-size-guard"
             "hyperlane-plugin-header-transform"

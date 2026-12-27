@@ -24,9 +24,10 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
+    any::Any,
     array::from_fn,
     borrow::Cow,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
@@ -55,6 +56,9 @@ use std::arch::x86_64::{
 };
 
 use {
-    hyperlane::{Context, Method, RequestHeaders, ServerHook, Status, Stream, request_middleware},
+    hyperlane::{
+        ArcAnySendSync, Context, Method, RequestHeaders, ServerHook, Status, Stream,
+        request_middleware,
+    },
     lombok_macros::*,
 };

@@ -118,79 +118,61 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// Compares two byte slices for ASCII case-insensitive equality using compile-time 16-byte NEON/SSE2 or 8-byte scalar/SWAR folding.
+/// Reports whether an 11-byte slice equals `"same-origin"` ASCII case-insensitively via word ops.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - First byte slice to compare.
-/// - `&[u8]` - Second byte slice to compare.
+/// - `&[u8]` - 11-byte slice.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when both slices have identical length and ASCII case-insensitive bytes.
+/// - `bool` - `true` when equal ignoring ASCII case.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn eq_ignore_ascii_case_simd(left: &[u8], right: &[u8]) -> bool {
-    let len: usize = left.len();
-    if len != right.len() {
-        return false;
-    }
-    let mut idx: usize = 0;
-    #[cfg(target_arch = "aarch64")]
-    {
-        let lptr: *const u8 = left.as_ptr();
-        let rptr: *const u8 = right.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
-            let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
-            let vcase: uint8x16_t = vdupq_n_u8(BYTE_ASCII_CASE_BIT);
-            while idx + 16 <= len {
-                let lc: uint8x16_t = vld1q_u8(lptr.add(idx));
-                let rc: uint8x16_t = vld1q_u8(rptr.add(idx));
-                let l_upper: uint8x16_t = vandq_u8(vcgeq_u8(lc, va), vcleq_u8(lc, vz));
-                let r_upper: uint8x16_t = vandq_u8(vcgeq_u8(rc, va), vcleq_u8(rc, vz));
-                let l_low: uint8x16_t = vorrq_u8(lc, vandq_u8(l_upper, vcase));
-                let r_low: uint8x16_t = vorrq_u8(rc, vandq_u8(r_upper, vcase));
-                if vminvq_u8(vceqq_u8(l_low, r_low)) == 0 {
-                    return false;
-                }
-                idx += 16;
-            }
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let lptr: *const u8 = left.as_ptr();
-        let rptr: *const u8 = right.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let va_m1: __m128i = _mm_set1_epi8((BYTE_UPPER_A - 1) as i8);
-            let vz_p1: __m128i = _mm_set1_epi8((BYTE_UPPER_Z + 1) as i8);
-            let vcase: __m128i = _mm_set1_epi8(BYTE_ASCII_CASE_BIT as i8);
-            while idx + 16 <= len {
-                let lc: __m128i = _mm_loadu_si128(lptr.add(idx).cast::<__m128i>());
-                let rc: __m128i = _mm_loadu_si128(rptr.add(idx).cast::<__m128i>());
-                let l_upper: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(lc, va_m1), _mm_cmplt_epi8(lc, vz_p1));
-                let r_upper: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(rc, va_m1), _mm_cmplt_epi8(rc, vz_p1));
-                let l_low: __m128i = _mm_or_si128(lc, _mm_and_si128(l_upper, vcase));
-                let r_low: __m128i = _mm_or_si128(rc, _mm_and_si128(r_upper, vcase));
-                if _mm_movemask_epi8(_mm_cmpeq_epi8(l_low, r_low)) != 0xFFFF {
-                    return false;
-                }
-                idx += 16;
-            }
-        }
-    }
-    while idx < len {
-        if !left[idx].eq_ignore_ascii_case(&right[idx]) {
-            return false;
-        }
-        idx += 1;
-    }
-    true
+pub(crate) fn eq_same_origin_11(bytes: &[u8]) -> bool {
+    let ptr: *const u8 = bytes.as_ptr();
+    // SAFETY: Caller guarantees `bytes.len() == 11`, so offsets 0..8 and 7..11 are in bounds.
+    let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | MASK_SAME_HYPHEN_U64;
+    let w1: u32 = unsafe { ptr.add(7).cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+    ((w0 ^ WORD_SAME_ORI_U64) | ((w1 ^ WORD_IGIN_U32) as u64)) == 0
+}
+
+/// Reports whether a 10+ byte slice starts with `"sec-fetch-"` ASCII case-insensitively.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Slice of length `>= 10`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when prefix equals `"sec-fetch-"` ignoring ASCII case.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn eq_sec_fetch_prefix_ci(bytes: &[u8]) -> bool {
+    let ptr: *const u8 = bytes.as_ptr();
+    // SAFETY: Caller guarantees `bytes.len() >= 10`, so offsets 0..8 and 8..10 are in bounds.
+    let p8: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | MASK_SEC_FETCH_PREFIX_U64;
+    let p2: u16 = unsafe { ptr.add(8).cast::<u16>().read_unaligned() } | MASK_SEC_FETCH_TAIL_U16;
+    ((p8 ^ SEC_FETCH_PREFIX_U64) | ((p2 ^ SEC_FETCH_PREFIX_TAIL_U16) as u64)) == 0
+}
+
+/// Reports whether a 14-byte lowercase header name starts with `"sec-fetch-"`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Slice of length `SEC_FETCH_HEADER_LEN` (14).
+///
+/// # Returns
+///
+/// - `bool` - `true` when prefix equals `"sec-fetch-"`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn eq_sec_fetch_prefix_exact(bytes: &[u8]) -> bool {
+    let ptr: *const u8 = bytes.as_ptr();
+    // SAFETY: Caller guarantees `bytes.len() == 14`, so offsets 0..8 and 8..10 are in bounds.
+    let p8: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
+    let p2: u16 = unsafe { ptr.add(8).cast::<u16>().read_unaligned() };
+    ((p8 ^ SEC_FETCH_PREFIX_U64) | ((p2 ^ SEC_FETCH_PREFIX_TAIL_U16) as u64)) == 0
 }
 
 /// Validates that `bytes` consists solely of printable ASCII bytes (`0x20..=0x7E` or `0x21..=0x7E`) using 16-byte NEON/SSE2 or 8-byte SWAR.
@@ -328,30 +310,24 @@ pub(crate) fn prefix_matches_segment(path: &str, prefix: &str) -> bool {
     pbytes.len() == pref_bytes.len() || pbytes[pref_bytes.len()] == BYTE_SLASH
 }
 
-/// Borrows the last value of lowercase request header `lower_key` without allocating.
+/// Records `path`'s first segment byte into a 256-bit prefilter mask or sets `has_root`.
 ///
 /// # Arguments
 ///
-/// - `&'a Request` - Incoming HTTP request.
-/// - `&str` - Canonical lowercase header name.
-///
-/// # Returns
-///
-/// - `Option<&'a str>` - Borrowed last header value if present.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn get_request_header_last<'a>(
-    request: &'a Request,
-    lower_key: &str,
-) -> Option<&'a str> {
-    request
-        .get_headers()
-        .get(lower_key)
-        .and_then(|values: &VecDeque<String>| values.back())
-        .map(String::as_str)
+/// - `&str` - Normalized path or prefix starting with `/`.
+/// - `&mut [u64; 4]` - 256-bit first-byte prefilter mask.
+/// - `&mut bool` - Root-path presence flag.
+pub(crate) fn record_exempt_first_byte(path: &str, mask: &mut [u64; 4], has_root: &mut bool) {
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() <= 1 {
+        *has_root = true;
+    } else {
+        let b: u8 = bytes[1];
+        mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
 }
 
-/// Parses a trimmed `Sec-Fetch-Site` header byte slice into a typed [`FetchSite`].
+/// Parses a trimmed `Sec-Fetch-Site` header byte slice into a typed [`FetchSite`] using O(1) word ops.
 ///
 /// # Arguments
 ///
@@ -364,22 +340,43 @@ pub(crate) fn get_request_header_last<'a>(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_fetch_site_bytes(raw: &[u8]) -> FetchSite {
     let trimmed: &[u8] = raw.trim_ascii();
+    let ptr: *const u8 = trimmed.as_ptr();
     match trimmed.len() {
-        4 if eq_ignore_ascii_case_simd(trimmed, TOKEN_SITE_NONE.as_bytes()) => FetchSite::None,
-        9 if eq_ignore_ascii_case_simd(trimmed, TOKEN_SITE_SAME_SITE.as_bytes()) => {
-            FetchSite::SameSite
+        4 => {
+            // SAFETY: Length is exactly 4.
+            let w: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            if w == WORD_NONE_U32 {
+                FetchSite::None
+            } else {
+                FetchSite::Unknown
+            }
         }
-        10 if eq_ignore_ascii_case_simd(trimmed, TOKEN_SITE_CROSS_SITE.as_bytes()) => {
-            FetchSite::CrossSite
+        9 => {
+            // SAFETY: Length is exactly 9.
+            let w: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | MASK_SAME_HYPHEN_U64;
+            if ((w ^ WORD_SAME_SIT_U64) | (((trimmed[8] | 0x20) ^ b'e') as u64)) == 0 {
+                FetchSite::SameSite
+            } else {
+                FetchSite::Unknown
+            }
         }
-        11 if eq_ignore_ascii_case_simd(trimmed, TOKEN_SITE_SAME_ORIGIN.as_bytes()) => {
-            FetchSite::SameOrigin
+        10 => {
+            // SAFETY: Length is exactly 10.
+            let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | MASK_CROSS_HYPHEN_U64;
+            let w1: u16 =
+                unsafe { ptr.add(8).cast::<u16>().read_unaligned() } | ASCII_CASE_MASK_U16;
+            if ((w0 ^ WORD_CROSS_SI_U64) | ((w1 ^ WORD_TE_U16) as u64)) == 0 {
+                FetchSite::CrossSite
+            } else {
+                FetchSite::Unknown
+            }
         }
+        11 if eq_same_origin_11(trimmed) => FetchSite::SameOrigin,
         _ => FetchSite::Unknown,
     }
 }
 
-/// Parses a trimmed `Sec-Fetch-Mode` header byte slice into a typed [`FetchMode`].
+/// Parses a trimmed `Sec-Fetch-Mode` header byte slice into a typed [`FetchMode`] using O(1) word ops.
 ///
 /// # Arguments
 ///
@@ -392,23 +389,52 @@ pub(crate) fn parse_fetch_site_bytes(raw: &[u8]) -> FetchSite {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_fetch_mode_bytes(raw: &[u8]) -> FetchMode {
     let trimmed: &[u8] = raw.trim_ascii();
+    let ptr: *const u8 = trimmed.as_ptr();
     match trimmed.len() {
-        4 if eq_ignore_ascii_case_simd(trimmed, TOKEN_MODE_CORS.as_bytes()) => FetchMode::Cors,
-        7 if eq_ignore_ascii_case_simd(trimmed, TOKEN_MODE_NO_CORS.as_bytes()) => FetchMode::NoCors,
-        8 if eq_ignore_ascii_case_simd(trimmed, TOKEN_MODE_NAVIGATE.as_bytes()) => {
-            FetchMode::Navigate
+        4 => {
+            // SAFETY: Length is exactly 4.
+            let w: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            if w == WORD_CORS_U32 {
+                FetchMode::Cors
+            } else {
+                FetchMode::Unknown
+            }
         }
-        9 if eq_ignore_ascii_case_simd(trimmed, TOKEN_MODE_WEBSOCKET.as_bytes()) => {
-            FetchMode::Websocket
+        7 => {
+            // SAFETY: Length is exactly 7, so offsets 0..4 and 3..7 are in bounds.
+            let w0: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | MASK_NO_HYPHEN_U32;
+            let w1: u32 =
+                unsafe { ptr.add(3).cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            if ((w0 ^ WORD_NO_C_U32) | (w1 ^ WORD_CORS_U32)) == 0 {
+                FetchMode::NoCors
+            } else {
+                FetchMode::Unknown
+            }
         }
-        11 if eq_ignore_ascii_case_simd(trimmed, TOKEN_MODE_SAME_ORIGIN.as_bytes()) => {
-            FetchMode::SameOrigin
+        8 => {
+            // SAFETY: Length is exactly 8.
+            let w: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            if w == WORD_NAVIGATE_U64 {
+                FetchMode::Navigate
+            } else {
+                FetchMode::Unknown
+            }
         }
+        9 => {
+            // SAFETY: Length is exactly 9.
+            let w: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            if ((w ^ WORD_WEBSOCKE_U64) | (((trimmed[8] | 0x20) ^ b't') as u64)) == 0 {
+                FetchMode::Websocket
+            } else {
+                FetchMode::Unknown
+            }
+        }
+        11 if eq_same_origin_11(trimmed) => FetchMode::SameOrigin,
         _ => FetchMode::Unknown,
     }
 }
 
-/// Parses a trimmed `Sec-Fetch-Dest` header byte slice into a typed [`FetchDest`].
+/// Parses a trimmed `Sec-Fetch-Dest` header byte slice into a typed [`FetchDest`] using O(1) word dispatch.
 ///
 /// # Arguments
 ///
@@ -421,59 +447,158 @@ pub(crate) fn parse_fetch_mode_bytes(raw: &[u8]) -> FetchMode {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_fetch_dest_bytes(raw: &[u8]) -> FetchDest {
     let trimmed: &[u8] = raw.trim_ascii();
+    let ptr: *const u8 = trimmed.as_ptr();
     match trimmed.len() {
-        4 if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_FONT.as_bytes()) => FetchDest::Font,
-        5 => {
-            if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_EMPTY.as_bytes()) {
-                FetchDest::Empty
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_IMAGE.as_bytes()) {
-                FetchDest::Image
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_STYLE.as_bytes()) {
-                FetchDest::Style
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_AUDIO.as_bytes()) {
-                FetchDest::Audio
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_VIDEO.as_bytes()) {
-                FetchDest::Video
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_EMBED.as_bytes()) {
-                FetchDest::Embed
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_FRAME.as_bytes()) {
-                FetchDest::Frame
+        4 => {
+            // SAFETY: Length is exactly 4.
+            let w: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            if w == WORD_FONT_U32 {
+                FetchDest::Font
             } else {
                 FetchDest::Unknown
+            }
+        }
+        5 => {
+            // SAFETY: Length is exactly 5.
+            let w: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            let key: u64 = (w as u64) | (((trimmed[4] | 0x20) as u64) << 32);
+            match key {
+                KEY_DEST_EMPTY => FetchDest::Empty,
+                KEY_DEST_EMBED => FetchDest::Embed,
+                KEY_DEST_IMAGE => FetchDest::Image,
+                KEY_DEST_STYLE => FetchDest::Style,
+                KEY_DEST_AUDIO => FetchDest::Audio,
+                KEY_DEST_VIDEO => FetchDest::Video,
+                KEY_DEST_FRAME => FetchDest::Frame,
+                _ => FetchDest::Unknown,
             }
         }
         6 => {
-            if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_SCRIPT.as_bytes()) {
-                FetchDest::Script
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_IFRAME.as_bytes()) {
-                FetchDest::Iframe
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_OBJECT.as_bytes()) {
-                FetchDest::Object
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_WORKER.as_bytes()) {
-                FetchDest::Worker
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_REPORT.as_bytes()) {
-                FetchDest::Report
-            } else {
-                FetchDest::Unknown
+            // SAFETY: Length is exactly 6.
+            let w0: u32 = unsafe { ptr.cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            let w1: u16 =
+                unsafe { ptr.add(4).cast::<u16>().read_unaligned() } | ASCII_CASE_MASK_U16;
+            let key: u64 = (w0 as u64) | ((w1 as u64) << 32);
+            match key {
+                KEY_DEST_SCRIPT => FetchDest::Script,
+                KEY_DEST_IFRAME => FetchDest::Iframe,
+                KEY_DEST_OBJECT => FetchDest::Object,
+                KEY_DEST_WORKER => FetchDest::Worker,
+                KEY_DEST_REPORT => FetchDest::Report,
+                _ => FetchDest::Unknown,
             }
         }
         8 => {
-            if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_DOCUMENT.as_bytes()) {
+            // SAFETY: Length is exactly 8.
+            let w: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            if w == WORD_DOCUMENT_U64 {
                 FetchDest::Document
-            } else if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_MANIFEST.as_bytes()) {
+            } else if w == WORD_MANIFEST_U64 {
                 FetchDest::Manifest
             } else {
                 FetchDest::Unknown
             }
         }
-        12 if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_SHARED_WORKER.as_bytes()) => {
-            FetchDest::SharedWorker
+        12 => {
+            // SAFETY: Length is exactly 12.
+            let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            let w1: u32 =
+                unsafe { ptr.add(8).cast::<u32>().read_unaligned() } | ASCII_CASE_MASK_U32;
+            if ((w0 ^ WORD_SHAREDWO_U64) | ((w1 ^ WORD_RKER_U32) as u64)) == 0 {
+                FetchDest::SharedWorker
+            } else {
+                FetchDest::Unknown
+            }
         }
-        13 if eq_ignore_ascii_case_simd(trimmed, TOKEN_DEST_SERVICE_WORKER.as_bytes()) => {
-            FetchDest::ServiceWorker
+        13 => {
+            // SAFETY: Length is exactly 13, so offsets 0..8 and 5..13 are in bounds.
+            let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            let w1: u64 =
+                unsafe { ptr.add(5).cast::<u64>().read_unaligned() } | ASCII_CASE_MASK_U64;
+            if ((w0 ^ WORD_SERVICEW_U64) | (w1 ^ WORD_CEWORKER_U64)) == 0 {
+                FetchDest::ServiceWorker
+            } else {
+                FetchDest::Unknown
+            }
         }
         _ => FetchDest::Unknown,
     }
+}
+
+/// Extracts all W3C Fetch Metadata headers (and optionally CORS preflight presence) in a single pass.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `bool` - When `true`, also checks for non-empty `Origin` and `Access-Control-Request-Method` headers.
+///
+/// # Returns
+///
+/// - `(FetchMetadataHeaders, bool)` - Parsed headers and whether CORS preflight headers are both present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_fetch_metadata_and_preflight(
+    request: &Request,
+    check_preflight: bool,
+) -> (FetchMetadataHeaders, bool) {
+    let headers: &RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return (FetchMetadataHeaders::default(), false);
+    }
+    let mut site: Option<FetchSite> = None;
+    let mut mode: Option<FetchMode> = None;
+    let mut dest: Option<FetchDest> = None;
+    let mut user_activated: bool = false;
+    let mut has_origin: bool = false;
+    let mut has_acrm: bool = false;
+    for (key, vals) in headers.iter() {
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        if klen == SEC_FETCH_HEADER_LEN {
+            if !eq_sec_fetch_prefix_exact(kb) {
+                continue;
+            }
+            let Some(val) = vals.back().map(String::as_str) else {
+                continue;
+            };
+            // SAFETY: `kb.len() == 14`, so offset 10..14 is in bounds.
+            let suffix: u32 = unsafe { kb.as_ptr().add(10).cast::<u32>().read_unaligned() };
+            match suffix {
+                SEC_FETCH_SUFFIX_SITE_U32 => {
+                    site = Some(parse_fetch_site_bytes(val.as_bytes()));
+                }
+                SEC_FETCH_SUFFIX_MODE_U32 => {
+                    mode = Some(parse_fetch_mode_bytes(val.as_bytes()));
+                }
+                SEC_FETCH_SUFFIX_DEST_U32 => {
+                    dest = Some(parse_fetch_dest_bytes(val.as_bytes()));
+                }
+                SEC_FETCH_SUFFIX_USER_U32 => {
+                    user_activated = val.trim_ascii() == TOKEN_USER_TRUE;
+                }
+                _ => {}
+            }
+        } else if check_preflight {
+            if key.as_str() == REQ_HEADER_ORIGIN {
+                has_origin = vals
+                    .back()
+                    .is_some_and(|val: &String| !val.trim_ascii().is_empty());
+            } else if key.as_str() == REQ_HEADER_ACRM {
+                has_acrm = vals
+                    .back()
+                    .is_some_and(|val: &String| !val.trim_ascii().is_empty());
+            }
+        }
+    }
+    (
+        FetchMetadataHeaders {
+            site,
+            mode,
+            dest,
+            user_activated,
+        },
+        has_origin && has_acrm,
+    )
 }
 
 /// Extracts all W3C Fetch Metadata headers from `request` in a single pass.
@@ -488,61 +613,7 @@ pub(crate) fn parse_fetch_dest_bytes(raw: &[u8]) -> FetchDest {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn extract_fetch_metadata_headers(request: &Request) -> FetchMetadataHeaders {
-    let headers: &RequestHeaders = request.get_headers();
-    if headers.is_empty() {
-        return FetchMetadataHeaders::default();
-    }
-    let mut site: Option<FetchSite> = None;
-    let mut mode: Option<FetchMode> = None;
-    let mut dest: Option<FetchDest> = None;
-    let mut user_activated: bool = false;
-    for (key, vals) in headers.iter() {
-        let kb: &[u8] = key.as_bytes();
-        if kb.len() != SEC_FETCH_HEADER_LEN || &kb[..10] != SEC_FETCH_PREFIX {
-            continue;
-        }
-        let Some(val) = vals.back().map(String::as_str) else {
-            continue;
-        };
-        let suffix: &[u8] = &kb[10..];
-        if suffix == SEC_FETCH_SUFFIX_SITE {
-            site = Some(parse_fetch_site_bytes(val.as_bytes()));
-        } else if suffix == SEC_FETCH_SUFFIX_MODE {
-            mode = Some(parse_fetch_mode_bytes(val.as_bytes()));
-        } else if suffix == SEC_FETCH_SUFFIX_DEST {
-            dest = Some(parse_fetch_dest_bytes(val.as_bytes()));
-        } else if suffix == SEC_FETCH_SUFFIX_USER {
-            user_activated = val.trim_ascii() == TOKEN_USER_TRUE;
-        }
-    }
-    FetchMetadataHeaders {
-        site,
-        mode,
-        dest,
-        user_activated,
-    }
-}
-
-/// Checks whether `request` is a CORS preflight request (`OPTIONS` carrying non-empty `Origin` and `Access-Control-Request-Method`).
-///
-/// # Arguments
-///
-/// - `&Request` - Incoming HTTP request.
-///
-/// # Returns
-///
-/// - `bool` - `true` when the request satisfies CORS preflight criteria.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn is_cors_preflight_request(request: &Request) -> bool {
-    if !request.get_method().is_options() {
-        return false;
-    }
-    let has_origin: bool = get_request_header_last(request, REQ_HEADER_ORIGIN)
-        .is_some_and(|val: &str| !val.trim_ascii().is_empty());
-    let has_acrm: bool = get_request_header_last(request, REQ_HEADER_ACRM)
-        .is_some_and(|val: &str| !val.trim_ascii().is_empty());
-    has_origin && has_acrm
+    extract_fetch_metadata_and_preflight(request, false).0
 }
 
 /// Reports whether `dest` is a forbidden embeddable navigation target (`object`, `embed`, `iframe`, or `frame`) under W3C Resource Isolation Policy.
@@ -563,7 +634,7 @@ pub(crate) fn is_forbidden_nav_dest(dest: FetchDest) -> bool {
     )
 }
 
-/// Prebuilds a frozen HTTP/1.1 rejection response byte buffer for zero-allocation hot-path blocks.
+/// Prebuilds a frozen HTTP/1.1 rejection response byte buffer (full or `HEAD`) for zero-allocation hot-path blocks.
 ///
 /// # Arguments
 ///
@@ -571,6 +642,7 @@ pub(crate) fn is_forbidden_nav_dest(dest: FetchDest) -> bool {
 /// - `&str` - Validated `Content-Type` header value.
 /// - `&[u8]` - Rejection body payload bytes.
 /// - `bool` - Whether to include `Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site`.
+/// - `bool` - When `true`, omits the body bytes for `HEAD` responses while preserving `Content-Length`.
 ///
 /// # Returns
 ///
@@ -580,6 +652,7 @@ pub(crate) fn build_reject_wire_response(
     content_type: &str,
     body: &[u8],
     inject_vary: bool,
+    is_head: bool,
 ) -> Box<[u8]> {
     let reason: &'static str = HttpStatus::phrase_ref(status_code);
     let vary_section: &str = if inject_vary { WIRE_VARY_LINE } else { "" };
@@ -587,24 +660,27 @@ pub(crate) fn build_reject_wire_response(
         "{WIRE_HTTP11_PREFIX}{status_code} {reason}{WIRE_CONTENT_TYPE_LINE}{content_type}{WIRE_CONTENT_LENGTH_LINE}{}{vary_section}{WIRE_KEEP_ALIVE_END}",
         body.len()
     );
-    let mut wire: Vec<u8> = Vec::with_capacity(head.len() + body.len());
+    let body_cap: usize = if is_head { 0 } else { body.len() };
+    let mut wire: Vec<u8> = Vec::with_capacity(head.len() + body_cap);
     wire.extend_from_slice(head.as_bytes());
-    wire.extend_from_slice(body);
+    if !is_head {
+        wire.extend_from_slice(body);
+    }
     wire.into_boxed_slice()
 }
 
-/// Checks whether `vary_val` already lists `token` (ASCII case-insensitive) or wildcard `*` using SIMD comma scanning.
+/// Scans an existing `Vary` value in a single pass, returning a 3-bit mask of present Fetch Metadata tokens or `VARY_ALL_BITS` for `*`.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Existing `Vary` header value bytes.
-/// - `&[u8]` - Candidate `Vary` token bytes.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `token` is already present or `Vary` is `*`.
+/// - `u8` - Bitmask of [`VARY_BIT_DEST`], [`VARY_BIT_MODE`], and [`VARY_BIT_SITE`].
 #[inline]
-pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
+pub(crate) fn scan_vary_fetch_metadata_mask(vary_val: &[u8]) -> u8 {
+    let mut found: u8 = 0;
     let mut rest: &[u8] = vary_val;
     loop {
         let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
@@ -612,11 +688,25 @@ pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
             None => (rest, &[]),
         };
         let trimmed: &[u8] = part.trim_ascii();
-        if trimmed == VARY_WILDCARD.as_bytes() || eq_ignore_ascii_case_simd(trimmed, token) {
-            return true;
+        if trimmed == VARY_WILDCARD.as_bytes() {
+            return VARY_ALL_BITS;
+        }
+        if trimmed.len() == SEC_FETCH_HEADER_LEN && eq_sec_fetch_prefix_ci(trimmed) {
+            // SAFETY: `trimmed.len() == 14`, so offset 10..14 is in bounds.
+            let suffix: u32 = unsafe { trimmed.as_ptr().add(10).cast::<u32>().read_unaligned() }
+                | ASCII_CASE_MASK_U32;
+            match suffix {
+                SEC_FETCH_SUFFIX_DEST_U32 => found |= VARY_BIT_DEST,
+                SEC_FETCH_SUFFIX_MODE_U32 => found |= VARY_BIT_MODE,
+                SEC_FETCH_SUFFIX_SITE_U32 => found |= VARY_BIT_SITE,
+                _ => {}
+            }
+            if found == VARY_ALL_BITS {
+                return VARY_ALL_BITS;
+            }
         }
         if next.is_empty() {
-            return false;
+            return found;
         }
         rest = next;
     }
@@ -624,8 +714,8 @@ pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
 
 /// Injects or deduplicates `Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site` on `response`.
 ///
-/// Uses a zero-allocation frozen header insert when `Vary` is absent and a 256-byte `MaybeUninit`
-/// stack merge buffer when extending an existing `Vary` value.
+/// Uses a zero-allocation frozen header insert when `Vary` is absent and a single-pass
+/// 256-byte `MaybeUninit` stack merge buffer when extending an existing `Vary` value.
 ///
 /// # Arguments
 ///
@@ -643,7 +733,19 @@ pub(crate) fn merge_fetch_metadata_vary(response: &mut Response) -> bool {
         let _: Option<VecDeque<String>> = headers.insert(VARY.to_owned(), deque);
         return true;
     }
-    let Some(values) = headers.get_mut(VARY) else {
+    let values_opt: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == VARY {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get_mut(VARY)
+    };
+    let Some(values) = values_opt else {
         let _: &mut Response = response.set_header(VARY, DEFAULT_FETCH_METADATA_VARY);
         return true;
     };
@@ -653,35 +755,33 @@ pub(crate) fn merge_fetch_metadata_vary(response: &mut Response) -> bool {
     };
     let existing: &[u8] = last.as_bytes();
     let trimmed_existing: &[u8] = existing.trim_ascii();
-    if trimmed_existing == VARY_WILDCARD.as_bytes() {
-        return false;
-    }
     if trimmed_existing.is_empty() {
         last.clear();
         last.push_str(DEFAULT_FETCH_METADATA_VARY);
         return true;
     }
+    let found_mask: u8 = scan_vary_fetch_metadata_mask(existing);
+    if found_mask == VARY_ALL_BITS {
+        return false;
+    }
     let mut stack_buf: [MaybeUninit<u8>; VARY_MERGE_STACK_CAP] =
         [MaybeUninit::uninit(); VARY_MERGE_STACK_CAP];
     let mut stack_len: usize = 0;
-    let mut appended_any: bool = false;
-    for token in VARY_FETCH_METADATA_TOKENS {
-        let tok_bytes: &[u8] = token.as_bytes();
-        if vary_contains_token_simd(existing, tok_bytes) {
-            continue;
+    let bits: [u8; 3] = [VARY_BIT_DEST, VARY_BIT_MODE, VARY_BIT_SITE];
+    let mut idx: usize = 0;
+    while idx < 3 {
+        if (found_mask & bits[idx]) == 0 {
+            let tok_bytes: &[u8] = VARY_FETCH_METADATA_TOKENS[idx].as_bytes();
+            // SAFETY: Total serialized length with `", "` separators is at most 51 bytes (`<= VARY_MERGE_STACK_CAP = 256`).
+            unsafe {
+                let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+                copy_nonoverlapping(COMMA_SPACE.as_ptr(), dst.add(stack_len), COMMA_SPACE.len());
+                stack_len += COMMA_SPACE.len();
+                copy_nonoverlapping(tok_bytes.as_ptr(), dst.add(stack_len), tok_bytes.len());
+                stack_len += tok_bytes.len();
+            }
         }
-        appended_any = true;
-        // SAFETY: `VARY_FETCH_METADATA_TOKENS` total serialized length with `", "` separators is at most 51 bytes (`<= VARY_MERGE_STACK_CAP = 256`).
-        unsafe {
-            let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
-            copy_nonoverlapping(COMMA_SPACE.as_ptr(), dst.add(stack_len), COMMA_SPACE.len());
-            stack_len += COMMA_SPACE.len();
-            copy_nonoverlapping(tok_bytes.as_ptr(), dst.add(stack_len), tok_bytes.len());
-            stack_len += tok_bytes.len();
-        }
-    }
-    if !appended_any {
-        return false;
+        idx += 1;
     }
     // SAFETY: Every byte in `0..stack_len` was initialized with valid ASCII `COMMA_SPACE` and Fetch Metadata header tokens.
     let suffix: &str =
@@ -709,7 +809,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -736,7 +836,7 @@ pub(crate) fn find_attr_mut<'a>(
     attrs: &'a mut HashMap<String, ArcAnySendSync>,
     map_key: &str,
 ) -> Option<&'a mut ArcAnySendSync> {
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter_mut() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -747,33 +847,28 @@ pub(crate) fn find_attr_mut<'a>(
     attrs.get_mut(map_key)
 }
 
-/// Inserts or updates a `Copy` attribute value in place, reusing unique keep-alive `Arc` slots.
+/// Updates an existing attribute slot in place when unique, or replaces the `Arc` otherwise.
 ///
 /// # Arguments
 ///
-/// - `&mut HashMap<String, ArcAnySendSync>` - Context attribute map.
-/// - `&str` - Preformatted `External("...")` map key.
+/// - `&mut ArcAnySendSync` - Existing attribute slot.
 /// - `T` - Value to store.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn put_attr_copy<T>(attrs: &mut HashMap<String, ArcAnySendSync>, map_key: &str, value: T)
+pub(crate) fn assign_attr_slot<T>(slot: &mut ArcAnySendSync, value: T)
 where
     T: Copy + Send + Sync + 'static,
 {
-    if let Some(slot) = find_attr_mut(attrs, map_key) {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<T>()
-        {
-            *existing = value;
-        } else {
-            *slot = Arc::new(value);
-        }
-        return;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<T>()
+    {
+        *existing = value;
+    } else {
+        *slot = Arc::new(value);
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(value));
 }
 
-/// Stores both [`FetchMetadataDecision`] and [`FetchMetadataHeaders`] on `ctx`, reusing keep-alive `Arc` slots in place.
+/// Stores both [`FetchMetadataDecision`] and [`FetchMetadataHeaders`] on `ctx` in a single small-map scan.
 ///
 /// # Arguments
 ///
@@ -788,26 +883,68 @@ pub(crate) fn put_fetch_metadata_attrs(
     headers: FetchMetadataHeaders,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    put_attr_copy(attrs, ATTR_DECISION_MAP_KEY, decision);
-    put_attr_copy(attrs, ATTR_HEADERS_MAP_KEY, headers);
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut found: u8 = 0;
+        for (key, slot) in attrs.iter_mut() {
+            let ks: &str = key.as_str();
+            if ks == ATTR_DECISION_MAP_KEY {
+                assign_attr_slot(slot, decision);
+                found |= ATTR_BIT_DECISION;
+            } else if ks == ATTR_HEADERS_MAP_KEY {
+                assign_attr_slot(slot, headers);
+                found |= ATTR_BIT_HEADERS;
+            }
+            if found == ATTR_BOTH_BITS {
+                return;
+            }
+        }
+        if (found & ATTR_BIT_DECISION) == 0 {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ATTR_DECISION_MAP_KEY.to_owned(), Arc::new(decision));
+        }
+        if (found & ATTR_BIT_HEADERS) == 0 {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ATTR_HEADERS_MAP_KEY.to_owned(), Arc::new(headers));
+        }
+        return;
+    }
+    if let Some(slot) = attrs.get_mut(ATTR_DECISION_MAP_KEY) {
+        assign_attr_slot(slot, decision);
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_DECISION_MAP_KEY.to_owned(), Arc::new(decision));
+    }
+    if let Some(slot) = attrs.get_mut(ATTR_HEADERS_MAP_KEY) {
+        assign_attr_slot(slot, headers);
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_HEADERS_MAP_KEY.to_owned(), Arc::new(headers));
+    }
 }
 
-/// Marks `ctx` with a zero-sized rejection marker staged by [`FetchMetadataRequestHook::try_handle_sync`].
+/// Marks `ctx` with a reusable rejection marker staged by [`FetchMetadataRequestHook::try_handle_sync`].
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(crate) fn store_reject_pending(ctx: &mut Context) {
-    let marker: ArcAnySendSync =
-        Arc::clone(REJECT_PENDING_ARC.get_or_init(|| Arc::new(FetchMetadataRejectPending)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_REJECT_MAP_KEY.to_owned(), marker);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, ATTR_REJECT_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<FetchMetadataRejectPending>()
+    {
+        existing.pending = true;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_REJECT_MAP_KEY.to_owned(),
+        Arc::new(FetchMetadataRejectPending { pending: true }),
+    );
 }
 
-/// Consumes a staged synchronous rejection marker from `ctx`, returning whether one was present.
+/// Consumes a staged synchronous rejection marker from `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -816,12 +953,22 @@ pub(crate) fn store_reject_pending(ctx: &mut Context) {
 /// # Returns
 ///
 /// - `bool` - `true` when `try_handle_sync` previously staged a rejection.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(crate) fn take_reject_pending(ctx: &mut Context) -> bool {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.is_empty() {
         return false;
     }
-    attrs.remove(ATTR_REJECT_MAP_KEY).is_some()
+    let Some(slot) = find_attr_mut(attrs, ATTR_REJECT_MAP_KEY) else {
+        return false;
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<FetchMetadataRejectPending>()
+        && existing.pending
+    {
+        existing.pending = false;
+        return true;
+    }
+    false
 }

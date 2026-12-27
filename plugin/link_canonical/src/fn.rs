@@ -338,6 +338,20 @@ pub(crate) fn normalize_path_pattern(raw: &str) -> Result<Box<str>, LinkCanonica
     }
 }
 
+/// Maps a byte length to its 64-bit length-bitmask bit (`1..=63`, bit 0 marks `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_mask_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
 /// Compiles a query-parameter allowlist or denylist into exact-match and prefix-wildcard structures.
 ///
 /// # Arguments
@@ -350,7 +364,10 @@ pub(crate) fn normalize_path_pattern(raw: &str) -> Result<Box<str>, LinkCanonica
 pub(crate) fn compile_param_filter(
     raw_list: &[String],
 ) -> Result<CompiledParamFilter, LinkCanonicalError> {
-    let mut exact: HashSet<Box<str>> = HashSet::new();
+    let mut exact_first_mask: ByteBitset256 = [0u64; 4];
+    let mut exact_len_mask: u64 = 0;
+    let mut exact: HashSetXxHash3_64<Box<str>> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+    let mut prefix_first_mask: ByteBitset256 = [0u64; 4];
     let mut prefixes: Vec<Box<str>> = Vec::new();
     for item in raw_list {
         if item.is_empty() || has_unsafe_link_bytes(item.as_bytes()) {
@@ -361,15 +378,21 @@ pub(crate) fn compile_param_filter(
             if prefix.is_empty() || prefix.contains(CHAR_WILDCARD) {
                 return Err(LinkCanonicalError::InvalidQueryParam(item.clone()));
             }
+            bitset_set(&mut prefix_first_mask, prefix.as_bytes()[0]);
             prefixes.push(prefix.into());
         } else if lowered.contains(CHAR_WILDCARD) {
             return Err(LinkCanonicalError::InvalidQueryParam(item.clone()));
         } else {
+            bitset_set(&mut exact_first_mask, lowered.as_bytes()[0]);
+            exact_len_mask |= len_mask_bit(lowered.len());
             let _: bool = exact.insert(lowered.into());
         }
     }
     Ok(CompiledParamFilter {
+        exact_first_mask,
+        exact_len_mask,
         exact,
+        prefix_first_mask,
         prefixes: prefixes.into_boxed_slice(),
     })
 }
@@ -383,8 +406,15 @@ pub(crate) fn compile_param_filter(
 /// # Returns
 ///
 /// - `&str` - Normalized path slice for rule matching.
-#[inline]
+#[inline(always)]
 pub(crate) fn normalize_request_path(path: &str) -> &str {
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.is_empty() {
+        return ROOT_PATH;
+    }
+    if bytes[bytes.len() - 1] != BYTE_SLASH {
+        return path;
+    }
     let trimmed: &str = path.trim_end_matches(CHAR_SLASH);
     if trimmed.is_empty() {
         ROOT_PATH
@@ -403,14 +433,18 @@ pub(crate) fn normalize_request_path(path: &str) -> &str {
 /// # Returns
 ///
 /// - `bool` - `true` when `path == prefix` or `path` starts with `prefix/`.
-#[inline]
+#[inline(always)]
 pub(crate) fn segment_prefix_matches(path: &str, prefix: &str) -> bool {
     let p_bytes: &[u8] = path.as_bytes();
     let pref_bytes: &[u8] = prefix.as_bytes();
-    if p_bytes.len() < pref_bytes.len() || &p_bytes[..pref_bytes.len()] != pref_bytes {
+    let plen: usize = pref_bytes.len();
+    if p_bytes.len() < plen {
         return false;
     }
-    p_bytes.len() == pref_bytes.len() || p_bytes[pref_bytes.len()] == BYTE_SLASH
+    if p_bytes.len() > plen && p_bytes[plen] != BYTE_SLASH {
+        return false;
+    }
+    &p_bytes[..plen] == pref_bytes
 }
 
 /// Appends `bytes` into `buf`, optionally ASCII-lowercasing and percent-encoding any unsafe link bytes.
@@ -453,29 +487,26 @@ pub(crate) fn push_sanitized_url_bytes(
     }
 }
 
-/// Resolves the canonical URL and pre-built `<url>; rel="canonical"` header from `ctx` and `policy`.
-///
-/// Uses a 256-byte stack buffer for the common fast path when the URL contains no unsafe bytes
-/// and no query parameters, avoiding intermediate heap allocations.
+/// Resolves the canonical URL and `<url>; rel="canonical"` header into `stack` or a fallback `Vec`,
+/// invoking `on_ready(url_slice, header_slice)` with zero heap allocations on the common `<= 512B` path.
 ///
 /// # Arguments
 ///
 /// - `&Context` - Active Hyperlane request context.
 /// - `&CompiledCanonicalPolicy` - Compiled canonical policy for this request.
+/// - `&mut dyn FnMut(&str, &str)` - Callback receiving `(canonical_url, link_header)` slices when valid.
 ///
 /// # Returns
 ///
-/// - `(Option<(String, String)>, bool, bool)` - `(Some((url, link_header)), was_sanitized, rejected_unsafe)`.
-pub(crate) fn build_canonical_url_and_header(
+/// - `(bool, bool, bool)` - `(built_ok, was_sanitized, rejected_unsafe)`.
+pub(crate) fn build_canonical_url_and_header_with(
     ctx: &Context,
     policy: &CompiledCanonicalPolicy,
-) -> (Option<(String, String)>, bool, bool) {
+    on_ready: &mut dyn FnMut(&str, &str),
+) -> (bool, bool, bool) {
     let raw_path: &str = ctx.get_request().get_path().as_str();
-    if has_header_injection_bytes(raw_path.as_bytes()) {
-        return (None, true, true);
-    }
     let origin_stack: Option<&str> = policy.base_origin.as_deref();
-    let derived_scheme: &str = if policy.force_https {
+    let derived_scheme: &str = if origin_stack.is_some() || policy.force_https {
         SCHEME_HTTPS
     } else {
         let forwarded_https: bool = ctx
@@ -500,7 +531,7 @@ pub(crate) fn build_canonical_url_and_header(
         if !is_valid_host_authority(req_host) {
             let unsafe_host: bool =
                 !req_host.is_empty() && has_unsafe_link_bytes(req_host.as_bytes());
-            return (None, unsafe_host, true);
+            return (false, unsafe_host, true);
         }
         if req_host.bytes().any(|b: u8| b.is_ascii_uppercase()) {
             derived_host_lower = req_host.to_ascii_lowercase();
@@ -518,61 +549,225 @@ pub(crate) fn build_canonical_url_and_header(
             TrailingSlashMode::Append => raw_path,
         }
     };
+    let path_unsafe: bool = has_unsafe_link_bytes(effective_path.as_bytes());
+    if path_unsafe && has_header_injection_bytes(raw_path.as_bytes()) {
+        return (false, true, true);
+    }
     let need_append_slash: bool = matches!(policy.trailing_slash_mode, TrailingSlashMode::Append)
         && !effective_path.ends_with(CHAR_SLASH);
     let has_querys: bool = !ctx.get_request().get_querys().is_empty()
         && !matches!(policy.query_mode, CompiledQueryMode::StripAll);
-    if !has_querys && !has_unsafe_link_bytes(effective_path.as_bytes()) {
+    if !path_unsafe {
+        let mut stack: [MaybeUninit<u8>; STACK_CANONICAL_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_CANONICAL_BUF_CAP];
+        let mut stack_ok: bool = true;
+        let mut pos: usize = 1;
+        stack[0].write(BYTE_LT);
         let origin_len: usize = match origin_stack {
             Some(origin) => origin.len(),
             None => derived_scheme.len() + SCHEME_SEPARATOR.len() + host_slice.len(),
         };
         let extra_slash: usize = usize::from(need_append_slash);
-        let url_len: usize = origin_len + effective_path.len() + extra_slash;
-        if url_len > MAX_CANONICAL_URL_LEN {
-            return (None, true, true);
+        let base_url_len: usize = origin_len + effective_path.len() + extra_slash;
+        if base_url_len > MAX_CANONICAL_URL_LEN {
+            return (false, true, true);
         }
-        let header_len: usize = 1 + url_len + LINK_REL_CANONICAL_SUFFIX.len();
-        if header_len <= SMALL_LINK_BUF_CAP {
-            let mut stack: [u8; SMALL_LINK_BUF_CAP] = [0u8; SMALL_LINK_BUF_CAP];
-            stack[0] = BYTE_LT;
-            let mut pos: usize = 1;
-            if let Some(origin) = origin_stack {
-                stack[pos..pos + origin.len()].copy_from_slice(origin.as_bytes());
-                pos += origin.len();
-            } else {
-                stack[pos..pos + derived_scheme.len()].copy_from_slice(derived_scheme.as_bytes());
-                pos += derived_scheme.len();
-                stack[pos..pos + SCHEME_SEPARATOR.len()]
-                    .copy_from_slice(SCHEME_SEPARATOR.as_bytes());
-                pos += SCHEME_SEPARATOR.len();
-                stack[pos..pos + host_slice.len()].copy_from_slice(host_slice.as_bytes());
-                pos += host_slice.len();
-            }
-            if policy.lowercase_path {
-                for &byte in effective_path.as_bytes() {
-                    stack[pos] = byte.to_ascii_lowercase();
+        if pos + base_url_len + LINK_REL_CANONICAL_SUFFIX.len() <= STACK_CANONICAL_BUF_CAP {
+            // SAFETY: Bounds were verified against `STACK_CANONICAL_BUF_CAP`.
+            unsafe {
+                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                if let Some(origin) = origin_stack {
+                    copy_nonoverlapping(origin.as_ptr(), dst.add(pos), origin.len());
+                    pos += origin.len();
+                } else {
+                    copy_nonoverlapping(
+                        derived_scheme.as_ptr(),
+                        dst.add(pos),
+                        derived_scheme.len(),
+                    );
+                    pos += derived_scheme.len();
+                    copy_nonoverlapping(
+                        SCHEME_SEPARATOR.as_ptr(),
+                        dst.add(pos),
+                        SCHEME_SEPARATOR.len(),
+                    );
+                    pos += SCHEME_SEPARATOR.len();
+                    copy_nonoverlapping(host_slice.as_ptr(), dst.add(pos), host_slice.len());
+                    pos += host_slice.len();
+                }
+                if policy.lowercase_path {
+                    for &byte in effective_path.as_bytes() {
+                        dst.add(pos).write(byte.to_ascii_lowercase());
+                        pos += 1;
+                    }
+                } else {
+                    copy_nonoverlapping(
+                        effective_path.as_ptr(),
+                        dst.add(pos),
+                        effective_path.len(),
+                    );
+                    pos += effective_path.len();
+                }
+                if need_append_slash {
+                    dst.add(pos).write(BYTE_SLASH);
                     pos += 1;
                 }
-            } else {
-                stack[pos..pos + effective_path.len()].copy_from_slice(effective_path.as_bytes());
-                pos += effective_path.len();
             }
-            if need_append_slash {
-                stack[pos] = BYTE_SLASH;
-                pos += 1;
+            if has_querys {
+                let querys: &RequestQuerys = ctx.get_request().get_querys();
+                if querys.len() <= STACK_QUERY_PAIRS_CAP {
+                    let mut pairs: [MaybeUninit<(&str, &VecDeque<String>)>; STACK_QUERY_PAIRS_CAP] =
+                        [const { MaybeUninit::uninit() }; STACK_QUERY_PAIRS_CAP];
+                    let mut pair_count: usize = 0;
+                    for (key, vals) in querys.iter() {
+                        let keep: bool = match &policy.query_mode {
+                            CompiledQueryMode::KeepAllowlist(filter) => filter.matches(key),
+                            CompiledQueryMode::StripDenylist(filter) => !filter.matches(key),
+                            CompiledQueryMode::PreserveAll | CompiledQueryMode::StripAll => true,
+                        };
+                        if keep {
+                            pairs[pair_count].write((key.as_str(), vals));
+                            pair_count += 1;
+                        } else if has_header_injection_bytes(key.as_bytes()) {
+                            return (false, true, true);
+                        }
+                    }
+                    // SAFETY: `pairs[..pair_count]` were all initialized in the loop above.
+                    let active_pairs: &mut [(&str, &VecDeque<String>)] = unsafe {
+                        from_raw_parts_mut(
+                            pairs.as_mut_ptr().cast::<(&str, &VecDeque<String>)>(),
+                            pair_count,
+                        )
+                    };
+                    if pair_count > 1 {
+                        active_pairs.sort_unstable_by_key(|a: &(&str, &VecDeque<String>)| a.0);
+                    }
+                    let mut query_extra: usize = 0;
+                    for &(key, vals) in active_pairs.iter() {
+                        if has_unsafe_link_bytes(key.as_bytes()) {
+                            stack_ok = false;
+                            break;
+                        }
+                        if vals.is_empty() {
+                            query_extra += 1 + key.len();
+                        } else {
+                            for val in vals.iter() {
+                                if has_unsafe_link_bytes(val.as_bytes()) {
+                                    stack_ok = false;
+                                    break;
+                                }
+                                query_extra += 2 + key.len() + val.len();
+                            }
+                            if !stack_ok {
+                                break;
+                            }
+                        }
+                    }
+                    if stack_ok
+                        && pos + query_extra + LINK_REL_CANONICAL_SUFFIX.len()
+                            <= STACK_CANONICAL_BUF_CAP
+                    {
+                        let mut first_param: bool = true;
+                        // SAFETY: Pre-verified `pos + query_extra + LINK_REL_CANONICAL_SUFFIX.len() <= STACK_CANONICAL_BUF_CAP`.
+                        unsafe {
+                            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                            for &(key, vals) in active_pairs.iter() {
+                                let kb: &[u8] = key.as_bytes();
+                                if vals.is_empty() {
+                                    dst.add(pos).write(if first_param {
+                                        CHAR_QUERY as u8
+                                    } else {
+                                        CHAR_AMP as u8
+                                    });
+                                    pos += 1;
+                                    first_param = false;
+                                    copy_nonoverlapping(kb.as_ptr(), dst.add(pos), kb.len());
+                                    pos += kb.len();
+                                } else {
+                                    for val in vals.iter() {
+                                        dst.add(pos).write(if first_param {
+                                            CHAR_QUERY as u8
+                                        } else {
+                                            CHAR_AMP as u8
+                                        });
+                                        pos += 1;
+                                        first_param = false;
+                                        copy_nonoverlapping(kb.as_ptr(), dst.add(pos), kb.len());
+                                        pos += kb.len();
+                                        dst.add(pos).write(CHAR_EQ as u8);
+                                        pos += 1;
+                                        let vb: &[u8] = val.as_bytes();
+                                        copy_nonoverlapping(vb.as_ptr(), dst.add(pos), vb.len());
+                                        pos += vb.len();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        stack_ok = false;
+                    }
+                } else {
+                    stack_ok = false;
+                }
             }
-            let url_end: usize = pos;
-            stack[pos..pos + LINK_REL_CANONICAL_SUFFIX.len()]
-                .copy_from_slice(LINK_REL_CANONICAL_SUFFIX.as_bytes());
-            pos += LINK_REL_CANONICAL_SUFFIX.len();
-            // SAFETY: Every byte written into `stack[..pos]` passed ASCII/URL safety validation.
-            let url: String = unsafe { from_utf8_unchecked(&stack[1..url_end]) }.to_owned();
-            // SAFETY: Every byte written into `stack[..pos]` passed ASCII/URL safety validation.
-            let header: String = unsafe { from_utf8_unchecked(&stack[..pos]) }.to_owned();
-            return (Some((url, header)), false, false);
+            if stack_ok {
+                let url_end: usize = pos;
+                // SAFETY: `pos + LINK_REL_CANONICAL_SUFFIX.len() <= STACK_CANONICAL_BUF_CAP` and every byte written is valid ASCII.
+                unsafe {
+                    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                    copy_nonoverlapping(
+                        LINK_REL_CANONICAL_SUFFIX.as_ptr(),
+                        dst.add(pos),
+                        LINK_REL_CANONICAL_SUFFIX.len(),
+                    );
+                    pos += LINK_REL_CANONICAL_SUFFIX.len();
+                    let full_slice: &[u8] = from_raw_parts(dst.cast_const(), pos);
+                    let url_slice: &str = from_utf8_unchecked(&full_slice[1..url_end]);
+                    let hdr_slice: &str = from_utf8_unchecked(full_slice);
+                    on_ready(url_slice, hdr_slice);
+                }
+                return (true, false, false);
+            }
         }
     }
+    build_canonical_slow_cold(
+        ctx,
+        policy,
+        (origin_stack, derived_scheme, host_slice, effective_path),
+        (need_append_slash, has_querys),
+        on_ready,
+    )
+}
+
+/// Cold-path heap builder for canonical URLs exceeding 512 bytes, containing unsafe bytes needing percent-encoding, or carrying >16 query params.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+/// - `&CompiledCanonicalPolicy` - Compiled canonical policy.
+/// - `(Option<&str>, &str, &str, &str)` - `(origin_stack, derived_scheme, host_slice, effective_path)`.
+/// - `(bool, bool)` - `(need_append_slash, has_querys)`.
+/// - `&mut dyn FnMut(&str, &str)` - Callback receiving `(canonical_url, link_header)` slices.
+///
+/// # Returns
+///
+/// - `(bool, bool, bool)` - `(built_ok, was_sanitized, rejected_unsafe)`.
+#[cold]
+#[inline(never)]
+fn build_canonical_slow_cold(
+    ctx: &Context,
+    policy: &CompiledCanonicalPolicy,
+    parts: (Option<&str>, &str, &str, &str),
+    flags: (bool, bool),
+    on_ready: &mut dyn FnMut(&str, &str),
+) -> (bool, bool, bool) {
+    let (origin_stack, derived_scheme, host_slice, effective_path): (
+        Option<&str>,
+        &str,
+        &str,
+        &str,
+    ) = parts;
+    let (need_append_slash, has_querys): (bool, bool) = flags;
     let mut sanitized: bool = false;
     let mut buf: Vec<u8> = Vec::with_capacity(128);
     buf.push(BYTE_LT);
@@ -596,7 +791,7 @@ pub(crate) fn build_canonical_url_and_header(
         let mut pairs: Vec<(&str, &VecDeque<String>)> = Vec::new();
         for (key, vals) in ctx.get_request().get_querys().iter() {
             if has_header_injection_bytes(key.as_bytes()) {
-                return (None, true, true);
+                return (false, true, true);
             }
             let keep: bool = match &policy.query_mode {
                 CompiledQueryMode::KeepAllowlist(filter) => filter.matches(key),
@@ -621,7 +816,7 @@ pub(crate) fn build_canonical_url_and_header(
             } else {
                 for val in vals {
                     if has_header_injection_bytes(val.as_bytes()) {
-                        return (None, true, true);
+                        return (false, true, true);
                     }
                     buf.push(if first_param {
                         CHAR_QUERY as u8
@@ -636,16 +831,19 @@ pub(crate) fn build_canonical_url_and_header(
             }
         }
     }
-    let url_len: usize = buf.len() - 1;
+    let url_end: usize = buf.len();
+    let url_len: usize = url_end - 1;
     if url_len > MAX_CANONICAL_URL_LEN {
-        return (None, true, true);
+        return (false, true, true);
     }
-    // SAFETY: Every byte written into `buf[1..]` is valid ASCII.
-    let url: String = unsafe { from_utf8_unchecked(&buf[1..]) }.to_owned();
     buf.extend_from_slice(LINK_REL_CANONICAL_SUFFIX.as_bytes());
     // SAFETY: Every byte written into `buf` is valid ASCII.
-    let header: String = unsafe { from_utf8_unchecked(&buf) }.to_owned();
-    (Some((url, header)), sanitized, false)
+    unsafe {
+        let url_slice: &str = from_utf8_unchecked(&buf[1..url_end]);
+        let hdr_slice: &str = from_utf8_unchecked(&buf);
+        on_ready(url_slice, hdr_slice);
+    }
+    (true, sanitized, false)
 }
 
 /// Classifies a `Content-Type` header value into `0` (other/non-HTML), `1` (HTML/XHTML), or `2` (PDF/Office document).
@@ -888,7 +1086,7 @@ pub(crate) fn inspect_response_link_headers(
     (has_link, has_canonical, ct_class)
 }
 
-/// Inserts or replaces a response header value without reallocating the header key when already present.
+/// Inserts or replaces a response header value without reallocating keys or `String` capacity when already present.
 ///
 /// # Arguments
 ///
@@ -897,11 +1095,29 @@ pub(crate) fn inspect_response_link_headers(
 /// - `&str` - Header value slice to store.
 #[inline]
 pub(crate) fn set_response_header_in_place(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    if let Some(values) = headers.get_mut(name) {
-        if values.len() == 1 && values[0].as_str() == value {
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        let mut hit: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == name {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(values) = existing {
+        let count: usize = values.len();
+        if let Some(first) = values.front_mut() {
+            if count == 1 && first.as_str() == value {
+                return;
+            }
+            first.clear();
+            first.push_str(value);
+            values.truncate(1);
             return;
         }
-        values.clear();
         values.push_back(value.to_owned());
         return;
     }
@@ -918,7 +1134,19 @@ pub(crate) fn set_response_header_in_place(headers: &mut ResponseHeaders, name: 
 /// - `&str` - Pre-built `<canonical_url>; rel="canonical"` entry to append.
 #[inline]
 pub(crate) fn merge_link_header_in_place(headers: &mut ResponseHeaders, canonical_entry: &str) {
-    if let Some(values) = headers.get_mut(HEADER_LINK)
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        let mut hit: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == HEADER_LINK {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        headers.get_mut(HEADER_LINK)
+    };
+    if let Some(values) = existing
         && let Some(last) = values.back_mut()
     {
         last.reserve(LINK_MERGE_SEPARATOR.len() + canonical_entry.len());
@@ -927,6 +1155,135 @@ pub(crate) fn merge_link_header_in_place(headers: &mut ResponseHeaders, canonica
         return;
     }
     set_response_header_in_place(headers, HEADER_LINK, canonical_entry);
+}
+
+/// Borrows the stashed [`LinkCanonicalSummary`] from `ctx` without cloning.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane context.
+///
+/// # Returns
+///
+/// - `Option<&LinkCanonicalSummary>` - Borrowed summary reference if present.
+#[inline]
+pub(crate) fn get_summary_ref(ctx: &Context) -> Option<&LinkCanonicalSummary> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let found: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        let mut hit: Option<&ArcAnySendSync> = None;
+        for (k, v) in attrs.iter() {
+            if k.as_str() == ATTR_MAP_KEY_SUMMARY {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        attrs.get(ATTR_MAP_KEY_SUMMARY)
+    };
+    found.and_then(|any: &ArcAnySendSync| any.downcast_ref::<LinkCanonicalSummary>())
+}
+
+/// Mutates the existing `Arc<LinkCanonicalSummary>` slot in place via `Arc::get_mut`, or clones on shared `Arc`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `&mut dyn FnMut(&mut LinkCanonicalSummary)` - Mutation closure invoked on the unique [`LinkCanonicalSummary`].
+#[inline]
+pub(crate) fn mutate_summary_slot_in_place(
+    ctx: &mut Context,
+    mutator: &mut dyn FnMut(&mut LinkCanonicalSummary),
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        let mut hit: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == ATTR_MAP_KEY_SUMMARY {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_SUMMARY)
+    };
+    if let Some(slot) = existing {
+        if let Some(prev) = Arc::get_mut(slot)
+            .and_then(|u: &mut (dyn Any + Send + Sync)| u.downcast_mut::<LinkCanonicalSummary>())
+        {
+            mutator(prev);
+            return;
+        }
+        let mut fresh: LinkCanonicalSummary = slot
+            .downcast_ref::<LinkCanonicalSummary>()
+            .cloned()
+            .unwrap_or_default();
+        mutator(&mut fresh);
+        *slot = Arc::new(fresh);
+        return;
+    }
+    let mut fresh: LinkCanonicalSummary = LinkCanonicalSummary::default();
+    mutator(&mut fresh);
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(fresh));
+}
+
+/// Resets `summary` to fresh request evaluation metadata while preserving allocated `String` capacities.
+///
+/// # Arguments
+///
+/// - `&mut LinkCanonicalSummary` - Reusable keep-alive summary slot.
+/// - `Option<&str>` - Resolved canonical URL slice.
+/// - `Option<&str>` - Resolved `<url>; rel="canonical"` header slice.
+/// - `LinkCanonicalSource` - Resolution source.
+/// - `[bool; 4]` - Packed `[matched_rule, audit_only, bypassed, rejected_unsafe_input]` flags.
+#[inline]
+pub(crate) fn assign_summary_fields(
+    summary: &mut LinkCanonicalSummary,
+    url_opt: Option<&str>,
+    hdr_opt: Option<&str>,
+    source: LinkCanonicalSource,
+    flags: [bool; 4],
+) {
+    match url_opt {
+        Some(url) => {
+            if let Some(existing) = summary.get_mut_canonical_url().as_mut() {
+                existing.clear();
+                existing.push_str(url);
+            } else {
+                summary.set_canonical_url(Some(url.to_owned()));
+            }
+        }
+        None => {
+            summary.set_canonical_url(None);
+        }
+    }
+    match hdr_opt {
+        Some(hdr) => {
+            if let Some(existing) = summary.get_mut_link_header_value().as_mut() {
+                existing.clear();
+                existing.push_str(hdr);
+            } else {
+                summary.set_link_header_value(Some(hdr.to_owned()));
+            }
+        }
+        None => {
+            summary.set_link_header_value(None);
+        }
+    }
+    summary.set_source(source);
+    summary.set_matched_rule(flags[0]);
+    summary.set_audit_only(flags[1]);
+    summary.set_bypassed(flags[2]);
+    summary.set_rejected_unsafe_input(flags[3]);
+    summary.set_stamped(false);
+    summary.set_merged_existing_link(false);
+    summary.set_skipped_existing_canonical(false);
+    summary.set_skipped_status(false);
+    summary.set_skipped_content_type(false);
 }
 
 /// Stores an attribute value in `ctx`, reusing the existing keep-alive map key slot when present.
@@ -942,9 +1299,17 @@ pub(crate) fn set_context_attr_reusing_slot(
     map_key: &str,
     value: ArcAnySendSync,
 ) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(map_key) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_HEADER_MAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                *v = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
         *slot = value;
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(map_key.to_owned(), value);
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
 }

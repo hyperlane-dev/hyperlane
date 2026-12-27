@@ -1245,8 +1245,37 @@ impl HttpSignatureEngine {
             config.get_max_nonces().div_ceil(NONCE_SHARD_COUNT).max(1);
         let nonce_shards: Box<[NonceShard; NONCE_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| NonceShard {
-                map: RwLock::new(HashMapXxHash3_64::with_hasher(BuildHasherDefault::default())),
+                map: Mutex::new(HashMapXxHash3_64::with_hasher(BuildHasherDefault::default())),
             }));
+        let mut path_rule_first_mask: [u64; 4] = [0u64; 4];
+        let mut path_rule_has_root: bool = false;
+        for rule in compiled_rules.iter() {
+            if rule.prefix.as_ref() == "/" {
+                path_rule_has_root = true;
+            } else {
+                prefix_mask_insert(&mut path_rule_first_mask, rule.prefix.as_bytes()[1]);
+            }
+        }
+        let mut exempt_first_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_has_root: bool = false;
+        for ex in exempt_vec.iter() {
+            if ex.as_ref() == "/" {
+                exempt_has_root = true;
+            } else {
+                prefix_mask_insert(&mut exempt_first_mask, ex.as_bytes()[1]);
+            }
+        }
+        let mut include_first_mask: [u64; 4] = [0u64; 4];
+        let mut include_has_root: bool = false;
+        for inc in include_vec.iter() {
+            if inc.as_ref() == "/" {
+                include_has_root = true;
+            } else {
+                prefix_mask_insert(&mut include_first_mask, inc.as_bytes()[1]);
+            }
+        }
+        let has_path_policy: bool =
+            !compiled_rules.is_empty() || !exempt_vec.is_empty() || !include_vec.is_empty();
         let telemetry: Box<[HttpSignatureTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| HttpSignatureTelemetryStripe::default()));
         let engine_id: u64 = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
@@ -1267,6 +1296,13 @@ impl HttpSignatureEngine {
                 include_prefixes: include_vec.into_boxed_slice(),
                 exempt_prefixes: exempt_vec.into_boxed_slice(),
                 path_rules: compiled_rules.into_boxed_slice(),
+                has_path_policy,
+                path_rule_first_mask,
+                path_rule_has_root,
+                exempt_first_mask,
+                exempt_has_root,
+                include_first_mask,
+                include_has_root,
                 response_signing,
                 nonce_shards,
                 telemetry,
@@ -1305,6 +1341,78 @@ impl HttpSignatureEngine {
     /// - `usize` - Active key count.
     pub fn key_count(&self) -> usize {
         self.load_key_ring().keys.len()
+    }
+
+    /// Invokes `f` with a borrowed reference to the thread-cached [`CompiledKeyRing`] with zero atomic `Arc` RMWs on cache hit.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Closure receiving `&CompiledKeyRing`.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `f`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn with_key_ring<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(&CompiledKeyRing) -> R,
+    {
+        let Self { inner } = self;
+        let current_gen: u64 = inner.key_ring_generation.load(Ordering::Acquire);
+        let eid: u64 = inner.engine_id;
+        THREAD_KEY_RING_CACHE.with(|cell: &RefCell<ThreadKeyRingCache>| {
+            {
+                let cache: Ref<'_, ThreadKeyRingCache> = cell.borrow();
+                if let Some(ref cached) = cache.ring
+                    && cache.engine_id == eid
+                    && cache.generation == current_gen
+                {
+                    return f(cached.as_ref());
+                }
+            }
+            Self::refresh_and_run_key_ring(inner, cell, eid, current_gen, f)
+        })
+    }
+
+    /// Cold-path key-ring cache refresh invoked only on first access per thread or after key rotation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&HttpSignatureEngineInner` - Engine inner state.
+    /// - `&RefCell<ThreadKeyRingCache>` - Calling thread's cache cell.
+    /// - `u64` - Engine identifier.
+    /// - `u64` - Observed key-ring generation.
+    /// - `F` - Closure receiving `&CompiledKeyRing`.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `f`.
+    #[cold]
+    #[inline(never)]
+    fn refresh_and_run_key_ring<R, F>(
+        inner: &HttpSignatureEngineInner,
+        cell: &RefCell<ThreadKeyRingCache>,
+        eid: u64,
+        current_gen: u64,
+        f: F,
+    ) -> R
+    where
+        F: FnOnce(&CompiledKeyRing) -> R,
+    {
+        let guard: RwLockReadGuard<'_, Arc<CompiledKeyRing>> = inner
+            .key_ring
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fresh: Arc<CompiledKeyRing> = Arc::clone(&guard);
+        drop(guard);
+        {
+            let mut cache: RefMut<'_, ThreadKeyRingCache> = cell.borrow_mut();
+            cache.engine_id = eid;
+            cache.generation = current_gen;
+            cache.ring = Some(Arc::clone(&fresh));
+        }
+        f(fresh.as_ref())
     }
 
     /// Loads the active immutable [`CompiledKeyRing`] using the lock-free thread-local snapshot cache.
@@ -1383,8 +1491,8 @@ impl HttpSignatureEngine {
         let Self { inner } = self;
         let fp: u64 = nonce_fingerprint(key_id, nonce);
         let shard: &NonceShard = &inner.nonce_shards[(fp as usize) & NONCE_SHARD_MASK];
-        let mut guard: RwLockWriteGuard<'_, HashMapXxHash3_64<u64, u64>> =
-            shard.map.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard: MutexGuard<'_, HashMapXxHash3_64<u64, u64>> =
+            shard.map.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(&existing_exp) = guard.get(&fp)
             && existing_exp >= now_secs
         {
@@ -1413,27 +1521,46 @@ impl HttpSignatureEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn resolve_path_policy(&self, path: &str) -> (bool, HttpSignatureMode, &[Box<str>]) {
         let Self { inner } = self;
-        for rule in inner.path_rules.iter() {
-            if prefix_matches_path(rule.prefix.as_ref(), path) {
-                let req_comps: &[Box<str>] = if rule.required_components.is_empty() {
-                    inner.required_components.as_ref()
-                } else {
-                    rule.required_components.as_ref()
-                };
-                return (rule.bypass, rule.mode, req_comps);
+        if !inner.has_path_policy {
+            return (false, inner.mode, inner.required_components.as_ref());
+        }
+        let pb: &[u8] = path.as_bytes();
+        let has_first: bool = pb.len() > 1;
+        if !inner.path_rules.is_empty()
+            && (inner.path_rule_has_root
+                || (has_first && prefix_mask_contains(&inner.path_rule_first_mask, pb[1])))
+        {
+            for rule in inner.path_rules.iter() {
+                if prefix_matches_path(rule.prefix.as_ref(), path) {
+                    let req_comps: &[Box<str>] = if rule.required_components.is_empty() {
+                        inner.required_components.as_ref()
+                    } else {
+                        rule.required_components.as_ref()
+                    };
+                    return (rule.bypass, rule.mode, req_comps);
+                }
             }
         }
-        for exempt in inner.exempt_prefixes.iter() {
-            if prefix_matches_path(exempt.as_ref(), path) {
-                return (true, inner.mode, inner.required_components.as_ref());
+        if !inner.exempt_prefixes.is_empty()
+            && (inner.exempt_has_root
+                || (has_first && prefix_mask_contains(&inner.exempt_first_mask, pb[1])))
+        {
+            for exempt in inner.exempt_prefixes.iter() {
+                if prefix_matches_path(exempt.as_ref(), path) {
+                    return (true, inner.mode, inner.required_components.as_ref());
+                }
             }
         }
         if !inner.include_prefixes.is_empty() {
             let mut matched: bool = false;
-            for inc in inner.include_prefixes.iter() {
-                if prefix_matches_path(inc.as_ref(), path) {
-                    matched = true;
-                    break;
+            if inner.include_has_root
+                || (has_first && prefix_mask_contains(&inner.include_first_mask, pb[1]))
+            {
+                for inc in inner.include_prefixes.iter() {
+                    if prefix_matches_path(inc.as_ref(), path) {
+                        matched = true;
+                        break;
+                    }
                 }
             }
             if !matched {
@@ -1628,8 +1755,8 @@ impl HttpSignatureEngine {
             return Ok(None);
         }
         let headers: &RequestHeaders = request.get_headers();
-        let sig_input_opt: Option<&str> = get_request_header_last(headers, HEADER_SIGNATURE_INPUT);
-        let sig_opt: Option<&str> = get_request_header_last(headers, HEADER_SIGNATURE);
+        let (sig_input_opt, sig_opt): (Option<&str>, Option<&str>) =
+            extract_sig_headers_fast(headers);
         if sig_input_opt.is_none()
             && sig_opt.is_none()
             && mode == HttpSignatureMode::VerifyIfPresent
@@ -1640,60 +1767,61 @@ impl HttpSignatureEngine {
         let outcome: Result<VerifiedHttpSignature, HttpSignatureRejectReason> =
             match (sig_input_opt, sig_opt) {
                 (Some(sig_input_hdr), Some(sig_hdr)) => {
-                    let ring: Arc<CompiledKeyRing> = self.load_key_ring();
-                    let mut members: [&str; 8] = [""; 8];
-                    let member_count: usize =
-                        split_signature_input_members(sig_input_hdr, &mut members);
-                    if member_count == 0 {
-                        Err(HttpSignatureRejectReason::MalformedHeader)
-                    } else {
-                        let mut matched_any: bool = false;
-                        let mut last_err: HttpSignatureRejectReason =
-                            HttpSignatureRejectReason::MalformedHeader;
-                        let mut verified_res: Option<VerifiedHttpSignature> = None;
-                        for &member in &members[..member_count] {
-                            let Some(parsed) = parse_signature_input_member(member) else {
-                                last_err = HttpSignatureRejectReason::MalformedHeader;
-                                continue;
-                            };
-                            if let Some(ref req_lbl) = inner.label
-                                && parsed.label != req_lbl.as_ref()
-                            {
-                                continue;
-                            }
-                            matched_any = true;
-                            match self.verify_parsed_member(
-                                request,
-                                &parsed,
-                                sig_hdr,
-                                required_components,
-                                &ring,
-                                now_secs,
-                            ) {
-                                Ok(v) => {
-                                    verified_res = Some(v);
-                                    break;
-                                }
-                                Err(err) => {
-                                    last_err = err;
-                                }
-                            }
-                        }
-                        if let Some(v) = verified_res {
-                            Ok(v)
-                        } else if !matched_any {
-                            Err(HttpSignatureRejectReason::MissingHeader)
+                    self.with_key_ring(|ring: &CompiledKeyRing| {
+                        let mut members: [&str; 8] = [""; 8];
+                        let member_count: usize =
+                            split_signature_input_members(sig_input_hdr, &mut members);
+                        if member_count == 0 {
+                            Err(HttpSignatureRejectReason::MalformedHeader)
                         } else {
-                            Err(last_err)
+                            let mut matched_any: bool = false;
+                            let mut last_err: HttpSignatureRejectReason =
+                                HttpSignatureRejectReason::MalformedHeader;
+                            let mut verified_res: Option<VerifiedHttpSignature> = None;
+                            for &member in &members[..member_count] {
+                                let Some(parsed) = parse_signature_input_member(member) else {
+                                    last_err = HttpSignatureRejectReason::MalformedHeader;
+                                    continue;
+                                };
+                                if let Some(ref req_lbl) = inner.label
+                                    && parsed.label != req_lbl.as_ref()
+                                {
+                                    continue;
+                                }
+                                matched_any = true;
+                                match self.verify_parsed_member(
+                                    request,
+                                    &parsed,
+                                    sig_hdr,
+                                    required_components,
+                                    ring,
+                                    now_secs,
+                                ) {
+                                    Ok(v) => {
+                                        verified_res = Some(v);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        last_err = err;
+                                    }
+                                }
+                            }
+                            if let Some(v) = verified_res {
+                                Ok(v)
+                            } else if !matched_any {
+                                Err(HttpSignatureRejectReason::MissingHeader)
+                            } else {
+                                Err(last_err)
+                            }
                         }
-                    }
+                    })
                 }
                 _ => Err(HttpSignatureRejectReason::MissingHeader),
             };
         match outcome {
             Ok(verified) => {
                 stripe.verified.fetch_add(1, Ordering::Relaxed);
-                ctx.set_attribute(ATTR_VERIFIED_SIGNATURE_KEY, verified.clone());
+                store_verified_attr_reusing_slot(ctx, &verified);
                 Ok(Some(verified))
             }
             Err(reason) => {
@@ -1995,82 +2123,217 @@ impl HttpSignatureEngine {
     /// - `bool` - `true` when `Signature-Input` and `Signature` headers were attached to the response.
     pub fn sign_response_at(&self, ctx: &mut Context, now_secs: u64) -> bool {
         let Self { inner } = self;
-        let ring: Arc<CompiledKeyRing> = self.load_key_ring();
-        let Some(ref bound) = ring.response_signing else {
-            return false;
-        };
-        let rs: &CompiledResponseSigning = &bound.policy;
-        let signer: &CompiledSigningMaterial = &bound.signer;
-        let mut comp_refs: [&str; MAX_COVERED_COMPONENTS] = [""; MAX_COVERED_COMPONENTS];
-        let mut comp_count: usize = 0;
-        let resp: &Response = ctx.get_response();
-        let mut stack_base: [MaybeUninit<u8>; STACK_SIGNATURE_BASE_CAP] =
-            [const { MaybeUninit::uninit() }; STACK_SIGNATURE_BASE_CAP];
-        let mut stack_len: usize = 0;
-        let mut heap_base: Option<SignatureBaseStorage> = None;
-        for comp in rs.covered_components.iter() {
-            if append_response_component_line(
-                resp,
-                comp.as_ref(),
+        let signed: bool = self.with_key_ring(|ring: &CompiledKeyRing| {
+            let Some(ref bound) = ring.response_signing else {
+                return false;
+            };
+            let rs: &CompiledResponseSigning = &bound.policy;
+            let signer: &CompiledSigningMaterial = &bound.signer;
+            let mut comp_refs: [&str; MAX_COVERED_COMPONENTS] = [""; MAX_COVERED_COMPONENTS];
+            let mut comp_count: usize = 0;
+            let resp: &Response = ctx.get_response();
+            let mut stack_base: [MaybeUninit<u8>; STACK_SIGNATURE_BASE_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_SIGNATURE_BASE_CAP];
+            let mut stack_len: usize = 0;
+            let mut heap_base: Option<SignatureBaseStorage> = None;
+            for comp in rs.covered_components.iter() {
+                if append_response_component_line(
+                    resp,
+                    comp.as_ref(),
+                    &mut stack_base,
+                    &mut stack_len,
+                    &mut heap_base,
+                ) {
+                    comp_refs[comp_count] = comp.as_ref();
+                    comp_count += 1;
+                }
+            }
+            let created: Option<u64> = if rs.include_created {
+                Some(now_secs)
+            } else {
+                None
+            };
+            let expires: Option<u64> = rs
+                .expires_in_secs
+                .map(|ttl: u64| now_secs.saturating_add(ttl));
+            let mut nonce_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+            let nonce_opt: Option<&str> = if rs.include_nonce {
+                let seq: u64 = RESPONSE_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+                Some(format_u64_into(seq, &mut nonce_buf))
+            } else {
+                None
+            };
+            let mut created_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+            let created_str: Option<&str> =
+                created.map(|c: u64| format_u64_into(c, &mut created_buf));
+            let mut expires_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+            let expires_str: Option<&str> =
+                expires.map(|e: u64| format_u64_into(e, &mut expires_buf));
+            let alg_str: &str = signer.algorithm().as_str();
+            let mut total_input_len: usize = rs.label.len() + 3;
+            let mut cidx: usize = 0;
+            while cidx < comp_count {
+                if cidx > 0 {
+                    total_input_len += 1;
+                }
+                total_input_len += comp_refs[cidx].len() + 2;
+                cidx += 1;
+            }
+            if let Some(cs) = created_str {
+                total_input_len += 2 + PARAM_CREATED.len() + cs.len();
+            }
+            if let Some(es) = expires_str {
+                total_input_len += 2 + PARAM_EXPIRES.len() + es.len();
+            }
+            total_input_len +=
+                4 + PARAM_KEYID.len() + rs.key_id.len() + 4 + PARAM_ALG.len() + alg_str.len();
+            if let Some(ns) = nonce_opt {
+                total_input_len += 4 + PARAM_NONCE.len() + ns.len();
+            }
+            if total_input_len <= STACK_SIG_PARAMS_CAP
+                && rs.label.len() + 3 + B64_LEN_64 <= STACK_SIG_HEADER_CAP
+            {
+                let mut input_stack: [MaybeUninit<u8>; STACK_SIG_PARAMS_CAP] =
+                    [const { MaybeUninit::uninit() }; STACK_SIG_PARAMS_CAP];
+                let mut input_pos: usize = 0;
+                write_stack_bytes(&mut input_stack, &mut input_pos, rs.label.as_bytes());
+                write_stack_bytes(&mut input_stack, &mut input_pos, b"=");
+                let params_start: usize = input_pos;
+                write_stack_bytes(&mut input_stack, &mut input_pos, b"(");
+                let mut widx: usize = 0;
+                while widx < comp_count {
+                    if widx > 0 {
+                        write_stack_bytes(&mut input_stack, &mut input_pos, b" ");
+                    }
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b"\"");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, comp_refs[widx].as_bytes());
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b"\"");
+                    widx += 1;
+                }
+                write_stack_bytes(&mut input_stack, &mut input_pos, b")");
+                if let Some(cs) = created_str {
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b";");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, PARAM_CREATED.as_bytes());
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b"=");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, cs.as_bytes());
+                }
+                if let Some(es) = expires_str {
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b";");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, PARAM_EXPIRES.as_bytes());
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b"=");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, es.as_bytes());
+                }
+                write_stack_bytes(&mut input_stack, &mut input_pos, b";");
+                write_stack_bytes(&mut input_stack, &mut input_pos, PARAM_KEYID.as_bytes());
+                write_stack_bytes(&mut input_stack, &mut input_pos, b"=\"");
+                write_stack_bytes(&mut input_stack, &mut input_pos, rs.key_id.as_bytes());
+                write_stack_bytes(&mut input_stack, &mut input_pos, b"\";");
+                write_stack_bytes(&mut input_stack, &mut input_pos, PARAM_ALG.as_bytes());
+                write_stack_bytes(&mut input_stack, &mut input_pos, b"=\"");
+                write_stack_bytes(&mut input_stack, &mut input_pos, alg_str.as_bytes());
+                write_stack_bytes(&mut input_stack, &mut input_pos, b"\"");
+                if let Some(ns) = nonce_opt {
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b";");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, PARAM_NONCE.as_bytes());
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b"=\"");
+                    write_stack_bytes(&mut input_stack, &mut input_pos, ns.as_bytes());
+                    write_stack_bytes(&mut input_stack, &mut input_pos, b"\"");
+                }
+                // SAFETY: `input_stack[..input_pos]` was initialized from valid ASCII/UTF-8 slices.
+                let full_input_slice: &[u8] =
+                    unsafe { slice::from_raw_parts(input_stack.as_ptr().cast::<u8>(), input_pos) };
+                append_base_bytes(
+                    &mut stack_base,
+                    &mut stack_len,
+                    &mut heap_base,
+                    SIG_PARAMS_LINE_PREFIX.as_bytes(),
+                );
+                append_base_bytes(
+                    &mut stack_base,
+                    &mut stack_len,
+                    &mut heap_base,
+                    &full_input_slice[params_start..],
+                );
+                let base_bytes: &[u8] = signature_base_slice(&stack_base, stack_len, &heap_base);
+                let mut raw_buf: [MaybeUninit<u8>; ED25519_SIGNATURE_LEN] =
+                    [const { MaybeUninit::uninit() }; ED25519_SIGNATURE_LEN];
+                let raw_len: usize = signer.sign_into(base_bytes, &mut raw_buf);
+                // SAFETY: `raw_buf[..raw_len]` was initialized by `CompiledSigningMaterial::sign_into`.
+                let raw_slice: &[u8] =
+                    unsafe { slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), raw_len) };
+                let mut b64_buf: [MaybeUninit<u8>; B64_LEN_64] =
+                    [const { MaybeUninit::uninit() }; B64_LEN_64];
+                let b64_str: &str = base64_encode_into(raw_slice, &mut b64_buf);
+                let mut sig_hdr_stack: [MaybeUninit<u8>; STACK_SIG_HEADER_CAP] =
+                    [const { MaybeUninit::uninit() }; STACK_SIG_HEADER_CAP];
+                let mut sig_pos: usize = 0;
+                write_stack_bytes(&mut sig_hdr_stack, &mut sig_pos, rs.label.as_bytes());
+                write_stack_bytes(&mut sig_hdr_stack, &mut sig_pos, b"=:");
+                write_stack_bytes(&mut sig_hdr_stack, &mut sig_pos, b64_str.as_bytes());
+                write_stack_bytes(&mut sig_hdr_stack, &mut sig_pos, b":");
+                // SAFETY: Both stack buffers contain valid ASCII/UTF-8 bytes.
+                let (sig_input_str, sig_hdr_str): (&str, &str) = unsafe {
+                    (
+                        from_utf8_unchecked(full_input_slice),
+                        from_utf8_unchecked(slice::from_raw_parts(
+                            sig_hdr_stack.as_ptr().cast::<u8>(),
+                            sig_pos,
+                        )),
+                    )
+                };
+                let resp_hdrs: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+                set_response_header_reusing_slot(resp_hdrs, HEADER_SIGNATURE_INPUT, sig_input_str);
+                set_response_header_reusing_slot(resp_hdrs, HEADER_SIGNATURE, sig_hdr_str);
+                return true;
+            }
+            let sig_params_value: String = Self::format_signature_params(
+                &comp_refs[..comp_count],
+                rs.key_id.as_ref(),
+                signer.algorithm(),
+                created,
+                expires,
+                nonce_opt,
+            );
+            append_base_bytes(
                 &mut stack_base,
                 &mut stack_len,
                 &mut heap_base,
-            ) {
-                comp_refs[comp_count] = comp.as_ref();
-                comp_count += 1;
-            }
+                SIG_PARAMS_LINE_PREFIX.as_bytes(),
+            );
+            append_base_bytes(
+                &mut stack_base,
+                &mut stack_len,
+                &mut heap_base,
+                sig_params_value.as_bytes(),
+            );
+            let base_bytes: &[u8] = signature_base_slice(&stack_base, stack_len, &heap_base);
+            let mut raw_buf: [MaybeUninit<u8>; ED25519_SIGNATURE_LEN] =
+                [const { MaybeUninit::uninit() }; ED25519_SIGNATURE_LEN];
+            let raw_len: usize = signer.sign_into(base_bytes, &mut raw_buf);
+            // SAFETY: `raw_buf[..raw_len]` was initialized by `CompiledSigningMaterial::sign_into`.
+            let raw_slice: &[u8] =
+                unsafe { slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), raw_len) };
+            let pair: HttpSignatureHeaderPair =
+                Self::format_header_pair_from_raw(rs.label.as_ref(), &sig_params_value, raw_slice);
+            let resp_hdrs: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            set_response_header_reusing_slot(
+                resp_hdrs,
+                HEADER_SIGNATURE_INPUT,
+                pair.get_signature_input().as_str(),
+            );
+            set_response_header_reusing_slot(
+                resp_hdrs,
+                HEADER_SIGNATURE,
+                pair.get_signature().as_str(),
+            );
+            true
+        });
+        if signed {
+            let stripe: &HttpSignatureTelemetryStripe =
+                &inner.telemetry[current_telemetry_stripe()];
+            stripe.responses_signed.fetch_add(1, Ordering::Relaxed);
         }
-        let created: Option<u64> = if rs.include_created {
-            Some(now_secs)
-        } else {
-            None
-        };
-        let expires: Option<u64> = rs
-            .expires_in_secs
-            .map(|ttl: u64| now_secs.saturating_add(ttl));
-        let mut nonce_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
-        let nonce_opt: Option<&str> = if rs.include_nonce {
-            let seq: u64 = RESPONSE_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-            Some(format_u64_into(seq, &mut nonce_buf))
-        } else {
-            None
-        };
-        let sig_params_value: String = Self::format_signature_params(
-            &comp_refs[..comp_count],
-            rs.key_id.as_ref(),
-            signer.algorithm(),
-            created,
-            expires,
-            nonce_opt,
-        );
-        append_base_bytes(
-            &mut stack_base,
-            &mut stack_len,
-            &mut heap_base,
-            SIG_PARAMS_LINE_PREFIX.as_bytes(),
-        );
-        append_base_bytes(
-            &mut stack_base,
-            &mut stack_len,
-            &mut heap_base,
-            sig_params_value.as_bytes(),
-        );
-        let base_bytes: &[u8] = signature_base_slice(&stack_base, stack_len, &heap_base);
-        let mut raw_buf: [MaybeUninit<u8>; ED25519_SIGNATURE_LEN] =
-            [const { MaybeUninit::uninit() }; ED25519_SIGNATURE_LEN];
-        let raw_len: usize = signer.sign_into(base_bytes, &mut raw_buf);
-        // SAFETY: `raw_buf[..raw_len]` was initialized by `CompiledSigningMaterial::sign_into`.
-        let raw_slice: &[u8] =
-            unsafe { slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), raw_len) };
-        let pair: HttpSignatureHeaderPair =
-            Self::format_header_pair_from_raw(rs.label.as_ref(), &sig_params_value, raw_slice);
-        let resp_mut: &mut Response = ctx.get_mut_response();
-        resp_mut
-            .set_header(HEADER_SIGNATURE_INPUT, pair.get_signature_input().as_str())
-            .set_header(HEADER_SIGNATURE, pair.get_signature().as_str());
-        let stripe: &HttpSignatureTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
-        stripe.responses_signed.fetch_add(1, Ordering::Relaxed);
-        true
+        signed
     }
 
     /// Signs the outgoing HTTP response in `ctx` using the monotonic server clock.
@@ -2200,7 +2463,7 @@ impl HttpSignaturesPlugin {
     ///
     /// - `Option<VerifiedHttpSignature>` - Cloned verified signature metadata, or `None`.
     pub fn verified_signature(ctx: &Context) -> Option<VerifiedHttpSignature> {
-        ctx.try_get_attribute::<VerifiedHttpSignature, _>(ATTR_VERIFIED_SIGNATURE_KEY)
+        read_verified_attr_fast(ctx)
     }
 
     /// Returns aggregated telemetry counters from the global engine (zeros when uninitialized).

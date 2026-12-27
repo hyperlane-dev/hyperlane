@@ -156,16 +156,33 @@ pub(crate) struct EarlyHintsTelemetryStripe {
     pub(crate) response_links_injected: AtomicU64,
 }
 
+/// Reusable keep-alive context marker carrying a staged pending HTTP/1.1 `103` wire rule index.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PendingWireRule {
+    /// Pending rule index awaiting async `103` wire flush, or `None` when consumed.
+    pub(crate) rule_idx: Option<usize>,
+}
+
 /// Shared immutable compiled state backing [`EarlyHintsEngine`].
 pub(crate) struct EarlyHintsEngineInner {
     /// Operating mode (`Enabled` or `Monitor`).
     pub(crate) mode: EarlyHintsMode,
     /// Compiled rule table indexed by exact map and prefix trie.
     pub(crate) rules: Vec<CompiledHintRule>,
+    /// Linear small-set exact-path routes (`<= EXACT_LINEAR_THRESHOLD`) avoiding hashing.
+    pub(crate) exact_small: Box<[(Box<str>, usize)]>,
     /// `O(1)` exact-path lookup mapping normalized path -> index in `rules`.
     pub(crate) exact_map: HashMapXxHash3_64<String, usize>,
+    /// 64-bit length mask over exact-path route byte lengths.
+    pub(crate) exact_len_mask: u64,
+    /// 256-bit prefilter mask over byte 1 of non-root exact routes.
+    pub(crate) exact_first_mask: [u64; 4],
+    /// Compiled rule index for exact root `"/"` route, if registered.
+    pub(crate) exact_root_rule: Option<usize>,
     /// Flat arena of segment-bounded prefix trie nodes (index 0 is root).
     pub(crate) prefix_nodes: Vec<PrefixTrieNode>,
+    /// 256-bit prefilter mask over byte 1 of root-level prefix trie child segments.
+    pub(crate) prefix_root_first_mask: [u64; 4],
     /// Whether any prefix rule is registered (avoids trie traversal when false).
     pub(crate) has_prefixes: bool,
     /// Whether `HEAD` requests are permitted.

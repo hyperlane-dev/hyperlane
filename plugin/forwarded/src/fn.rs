@@ -385,19 +385,6 @@ pub(crate) fn normalize_forwarded_proto_cow(raw: &str) -> Option<Cow<'static, st
     Some(Cow::Owned(trimmed.to_ascii_lowercase()))
 }
 
-/// Validates and normalizes an incoming forwarding protocol scheme (`http`, `https`, `ws`, `wss`, or RFC 3986 scheme token).
-///
-/// # Arguments
-///
-/// - `&str` - Raw scheme token from `Forwarded` (`proto=`) or `X-Forwarded-Proto`.
-///
-/// # Returns
-///
-/// - `Option<String>` - Lowercased valid scheme string, or `None` when empty or invalid.
-pub(crate) fn normalize_forwarded_proto(raw: &str) -> Option<String> {
-    normalize_forwarded_proto_cow(raw).map(Cow::into_owned)
-}
-
 /// Validates a forwarded `host` (`reg-name` or bracketed IPv6 literal with optional `:port`).
 ///
 /// Rejects whitespace, control characters, userinfo (`@`), path separators (`/`), and out-of-range ports.
@@ -686,49 +673,128 @@ fn skip_ows(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-/// Formats an [`IpAddr`] into a `String`, using a zero-overhead stack formatter for IPv4.
+/// Records `byte` into a 256-bit prefilter bitset.
 ///
 /// # Arguments
 ///
-/// - `IpAddr` - Canonical IP address.
+/// - `&mut [u64; 4]` - Destination bitset.
+/// - `u8` - Byte value to mark.
+#[inline(always)]
+pub(crate) fn byte_mask_insert(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << u32::from(byte & 63);
+}
+
+/// Reports whether `byte` is set in a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prefilter bitset.
+/// - `u8` - Byte value to test.
 ///
 /// # Returns
 ///
-/// - `String` - Formatted IP string.
+/// - `bool` - `true` when set.
+#[inline(always)]
+pub(crate) fn byte_mask_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[usize::from(byte >> 6)] >> u32::from(byte & 63)) & 1) != 0
+}
+
+/// Maps a path byte length to its 64-bit length bitmask bit (`1..=63`, bit 0 marks `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn path_len_mask_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
+/// Formats an IPv4 address into a 16-byte stack buffer with zero heap allocations.
+///
+/// # Arguments
+///
+/// - `Ipv4Addr` - IPv4 address.
+/// - `&mut [MaybeUninit<u8>; 16]` - Uninitialized 16-byte stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Formatted ASCII IPv4 slice inside `buf`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn format_ip_fast(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets: [u8; 4] = v4.octets();
-            let mut buf: [MaybeUninit<u8>; 16] = [const { MaybeUninit::uninit() }; 16];
-            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
-            let mut pos: usize = 0;
-            // SAFETY: Each octet writes 1..=3 ASCII digits plus at most 3 dots (max 15 bytes <= 16).
-            unsafe {
-                let (d0, l0): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[0])];
-                copy_nonoverlapping(d0.as_ptr(), dst, usize::from(l0));
-                pos += usize::from(l0);
-                dst.add(pos).write(BYTE_DOT);
-                pos += 1;
-                let (d1, l1): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[1])];
-                copy_nonoverlapping(d1.as_ptr(), dst.add(pos), usize::from(l1));
-                pos += usize::from(l1);
-                dst.add(pos).write(BYTE_DOT);
-                pos += 1;
-                let (d2, l2): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[2])];
-                copy_nonoverlapping(d2.as_ptr(), dst.add(pos), usize::from(l2));
-                pos += usize::from(l2);
-                dst.add(pos).write(BYTE_DOT);
-                pos += 1;
-                let (d3, l3): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[3])];
-                copy_nonoverlapping(d3.as_ptr(), dst.add(pos), usize::from(l3));
-                pos += usize::from(l3);
-                from_utf8_unchecked(from_raw_parts(dst.cast_const(), pos)).to_owned()
-            }
-        }
-        IpAddr::V6(v6) => v6.to_string(),
+pub(crate) fn format_ipv4_stack(v4: Ipv4Addr, buf: &mut [MaybeUninit<u8>; 16]) -> &str {
+    let octets: [u8; 4] = v4.octets();
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    let mut pos: usize = 0;
+    // SAFETY: Each octet writes 1..=3 ASCII digits plus 3 dots (max 15 bytes <= 16).
+    unsafe {
+        let (d0, l0): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[0])];
+        copy_nonoverlapping(d0.as_ptr(), dst, usize::from(l0));
+        pos += usize::from(l0);
+        dst.add(pos).write(BYTE_DOT);
+        pos += 1;
+        let (d1, l1): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[1])];
+        copy_nonoverlapping(d1.as_ptr(), dst.add(pos), usize::from(l1));
+        pos += usize::from(l1);
+        dst.add(pos).write(BYTE_DOT);
+        pos += 1;
+        let (d2, l2): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[2])];
+        copy_nonoverlapping(d2.as_ptr(), dst.add(pos), usize::from(l2));
+        pos += usize::from(l2);
+        dst.add(pos).write(BYTE_DOT);
+        pos += 1;
+        let (d3, l3): ([u8; 3], u8) = OCTET_DEC_LUT[usize::from(octets[3])];
+        copy_nonoverlapping(d3.as_ptr(), dst.add(pos), usize::from(l3));
+        pos += usize::from(l3);
+        from_utf8_unchecked(from_raw_parts(dst.cast_const(), pos))
     }
+}
+
+/// Cold-path IPv6 address formatting helper keeping IPv4 hot paths compact in I-cache.
+///
+/// # Arguments
+///
+/// - `Ipv6Addr` - IPv6 address.
+///
+/// # Returns
+///
+/// - `String` - Formatted IPv6 string.
+#[cold]
+#[inline(never)]
+pub(crate) fn format_ipv6_cold(v6: Ipv6Addr) -> String {
+    v6.to_string()
+}
+
+/// Cold-path unescaping of RFC 7239 quoted-string backslash escapes.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full header bytes.
+/// - `usize` - Start offset of quoted interior.
+/// - `usize` - End offset of quoted interior.
+///
+/// # Returns
+///
+/// - `String` - Unescaped string value.
+#[cold]
+#[inline(never)]
+fn unescape_rfc7239_quoted_cold(bytes: &[u8], quote_start: usize, quote_end: usize) -> String {
+    let mut unescaped: String = String::with_capacity(quote_end - quote_start);
+    let mut scan: usize = quote_start;
+    while scan < quote_end {
+        let b: u8 = bytes[scan];
+        if b == BYTE_BACKSLASH {
+            unescaped.push(bytes[scan + 1] as char);
+            scan += 2;
+        } else {
+            unescaped.push(b as char);
+            scan += 1;
+        }
+    }
+    unescaped
 }
 
 /// Streams parsed zero-allocation [`ForwardedElementRef`] values from one RFC 7239 `Forwarded` header line.
@@ -737,11 +803,12 @@ pub(crate) fn format_ip_fast(ip: IpAddr) -> String {
 ///
 /// - `&'a str` - Raw `Forwarded` header value.
 /// - `bool` - When `true`, captures `for_node` and `by_node` slices; when `false`, skips unused node fields.
-/// - `&mut dyn FnMut(ForwardedElementRef<'a>)` - Callback invoked once per valid parsed element in wire order.
+/// - `F` - Inlined callback invoked once per valid parsed element in wire order.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the header line is syntactically valid and yielded at least one element.
+#[inline]
 pub(crate) fn parse_rfc7239_stream<'a>(
     raw: &'a str,
     capture_nodes: bool,
@@ -819,19 +886,7 @@ pub(crate) fn parse_rfc7239_stream<'a>(
                 if !has_escape {
                     Cow::Borrowed(&raw[quote_start..quote_end])
                 } else {
-                    let mut unescaped: String = String::with_capacity(quote_end - quote_start);
-                    let mut scan: usize = quote_start;
-                    while scan < quote_end {
-                        let b: u8 = bytes[scan];
-                        if b == BYTE_BACKSLASH {
-                            unescaped.push(bytes[scan + 1] as char);
-                            scan += 2;
-                        } else {
-                            unescaped.push(b as char);
-                            scan += 1;
-                        }
-                    }
-                    Cow::Owned(unescaped)
+                    Cow::Owned(unescape_rfc7239_quoted_cold(bytes, quote_start, quote_end))
                 }
             } else {
                 let val_start: usize = pos;
@@ -847,19 +902,25 @@ pub(crate) fn parse_rfc7239_stream<'a>(
                 Cow::Borrowed(raw[val_start..pos].trim())
             };
             elem_has_param = true;
-            if key.eq_ignore_ascii_case(PARAM_FOR) {
-                elem.for_ip = parse_forwarded_for_ip(val.as_ref());
-                if capture_nodes {
-                    elem.for_node = Some(val);
+            match key.len() {
+                3 if key.eq_ignore_ascii_case(PARAM_FOR) => {
+                    elem.for_ip = parse_forwarded_for_ip(val.as_ref());
+                    if capture_nodes {
+                        elem.for_node = Some(val);
+                    }
                 }
-            } else if key.eq_ignore_ascii_case(PARAM_PROTO) {
-                elem.proto = normalize_forwarded_proto_cow(val.as_ref());
-            } else if key.eq_ignore_ascii_case(PARAM_HOST) {
-                if is_valid_forwarded_host(val.as_ref()) {
-                    elem.host = Some(val);
+                5 if key.eq_ignore_ascii_case(PARAM_PROTO) => {
+                    elem.proto = normalize_forwarded_proto_cow(val.as_ref());
                 }
-            } else if capture_nodes && key.eq_ignore_ascii_case(PARAM_BY) {
-                elem.by_node = Some(val);
+                4 if key.eq_ignore_ascii_case(PARAM_HOST) => {
+                    if is_valid_forwarded_host(val.as_ref()) {
+                        elem.host = Some(val);
+                    }
+                }
+                2 if capture_nodes && key.eq_ignore_ascii_case(PARAM_BY) => {
+                    elem.by_node = Some(val);
+                }
+                _ => {}
             }
             skip_ows(bytes, &mut pos);
             if pos < len && bytes[pos] == BYTE_SEMI {
@@ -964,16 +1025,68 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// - `bool` - `true` when `path` equals `prefix` or starts with `prefix/` (or `prefix == "/"`).
 #[inline(always)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == PATH_SLASH {
-        return true;
-    }
-    if !path.starts_with(prefix) {
+    let pbytes: &[u8] = path.as_bytes();
+    let pref_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = pref_bytes.len();
+    if pbytes.len() < plen {
         return false;
     }
-    path.len() == prefix.len() || path.as_bytes()[prefix.len()] == BYTE_SLASH
+    if pbytes.len() > plen && pbytes[plen] != BYTE_SLASH {
+        return false;
+    }
+    &pbytes[..plen] == pref_bytes
 }
 
-/// Checks whether any forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`) is present in `headers`.
+/// Extracts all relevant forwarding headers in one linear pass for compact maps, or direct lookups for large maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Normalized lowercase request header map.
+///
+/// # Returns
+///
+/// - `ExtractedForwardHeaders<'a>` - Borrowed header references.
+#[inline]
+pub(crate) fn extract_forward_headers<'a>(
+    headers: &'a RequestHeaders,
+) -> ExtractedForwardHeaders<'a> {
+    let mut out: ExtractedForwardHeaders<'a> = ExtractedForwardHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in headers.iter() {
+            match k.len() {
+                9 => {
+                    if k.as_str() == HEADER_FORWARDED {
+                        out.forwarded = Some(v);
+                    } else if k.as_str() == HEADER_X_REAL_IP {
+                        out.x_real_ip = Some(v);
+                    }
+                }
+                15 if k.as_str() == HEADER_X_FORWARDED_FOR => {
+                    out.xff = Some(v);
+                }
+                16 if k.as_str() == HEADER_X_FORWARDED_HOST => {
+                    out.x_host = Some(v);
+                }
+                17 if k.as_str() == HEADER_X_FORWARDED_PROTO => {
+                    out.x_proto = Some(v);
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    out.forwarded = headers.get(HEADER_FORWARDED);
+    out.xff = headers.get(HEADER_X_FORWARDED_FOR);
+    out.x_proto = headers.get(HEADER_X_FORWARDED_PROTO);
+    out.x_host = headers.get(HEADER_X_FORWARDED_HOST);
+    out.x_real_ip = headers.get(HEADER_X_REAL_IP);
+    out
+}
+
+/// Returns a 6-bit presence mask over [`SPOOFABLE_HEADERS`] in a single pass for compact maps.
 ///
 /// # Arguments
 ///
@@ -981,27 +1094,303 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 ///
 /// # Returns
 ///
-/// - `bool` - `true` if any forwarding header exists with at least one value.
+/// - `u8` - Bitmask where bit `i` marks non-empty presence of `SPOOFABLE_HEADERS[i]`.
 #[inline]
-pub(crate) fn has_any_forwarding_header(headers: &RequestHeaders) -> bool {
-    for name in SPOOFABLE_HEADERS {
-        if let Some(vals) = headers.get(name)
+pub(crate) fn spoofable_header_mask(headers: &RequestHeaders) -> u8 {
+    if headers.is_empty() {
+        return 0;
+    }
+    let mut mask: u8 = 0;
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in headers.iter() {
+            if v.is_empty() {
+                continue;
+            }
+            match k.len() {
+                9 => {
+                    if k.as_str() == HEADER_FORWARDED {
+                        mask |= 1 << 0;
+                    } else if k.as_str() == HEADER_X_REAL_IP {
+                        mask |= 1 << 5;
+                    }
+                }
+                15 if k.as_str() == HEADER_X_FORWARDED_FOR => {
+                    mask |= 1 << 1;
+                }
+                16 => {
+                    if k.as_str() == HEADER_X_FORWARDED_HOST {
+                        mask |= 1 << 3;
+                    } else if k.as_str() == HEADER_X_FORWARDED_PORT {
+                        mask |= 1 << 4;
+                    }
+                }
+                17 if k.as_str() == HEADER_X_FORWARDED_PROTO => {
+                    mask |= 1 << 2;
+                }
+                _ => {}
+            }
+        }
+        return mask;
+    }
+    let mut idx: usize = 0;
+    while idx < SPOOFABLE_HEADERS.len() {
+        if let Some(vals) = headers.get(SPOOFABLE_HEADERS[idx])
             && !vals.is_empty()
         {
-            return true;
+            mask |= 1 << idx;
         }
+        idx += 1;
     }
-    false
+    mask
 }
 
-/// Strips all forwarding headers from `headers` to prevent downstream middleware from trusting spoofed values.
+/// Strips only the forwarding headers marked present in `mask` from `headers`.
 ///
 /// # Arguments
 ///
 /// - `&mut RequestHeaders` - Mutable request header map.
+/// - `u8` - Bitmask returned by [`spoofable_header_mask`].
+#[cold]
+#[inline(never)]
+pub(crate) fn strip_forwarding_headers_masked(headers: &mut RequestHeaders, mut mask: u8) {
+    while mask != 0 {
+        let bit: usize = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let _: Option<VecDeque<String>> = headers.remove(SPOOFABLE_HEADERS[bit]);
+    }
+}
+
+/// Finds an attribute reference in `ctx`, avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active request context.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute handle if present.
 #[inline]
-pub(crate) fn strip_forwarding_headers(headers: &mut RequestHeaders) {
-    for name in SPOOFABLE_HEADERS {
-        let _: Option<VecDeque<String>> = headers.remove(name);
+pub(crate) fn find_attr_ref<'a>(ctx: &'a Context, map_key: &str) -> Option<&'a ArcAnySendSync> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Reads a cloned attribute value from `ctx` using a non-generic map lookup.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<T>` - Cloned attribute value if present and matching type `T`.
+#[inline]
+pub(crate) fn read_attr_cloned<T>(ctx: &Context, map_key: &str) -> Option<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    find_attr_ref(ctx, map_key).and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<T>().cloned())
+}
+
+/// Updates an existing `Arc<String>` attribute slot in place, replacing the `Arc` only if shared or wrong type.
+///
+/// # Arguments
+///
+/// - `&mut ArcAnySendSync` - Existing attribute slot.
+/// - `&str` - New string value to write.
+#[inline]
+pub(crate) fn update_string_slot_in_place(slot: &mut ArcAnySendSync, val: &str) {
+    if let Some(prev) =
+        Arc::get_mut(slot).and_then(|u: &mut (dyn Any + Send + Sync)| u.downcast_mut::<String>())
+    {
+        prev.clear();
+        prev.push_str(val);
+        return;
+    }
+    *slot = Arc::new(val.to_owned());
+}
+
+/// Updates an existing `Arc<ForwardedInfo>` attribute slot in place, reusing internal `String` buffers.
+///
+/// # Arguments
+///
+/// - `&mut ArcAnySendSync` - Existing attribute slot.
+/// - `&ForwardedInfo` - Source attribution metadata.
+#[inline]
+pub(crate) fn update_info_slot_in_place(slot: &mut ArcAnySendSync, info: &ForwardedInfo) {
+    let ForwardedInfo {
+        client_ip: src_client_ip,
+        peer_ip: src_peer_ip,
+        proto: src_proto,
+        host: src_host,
+        source: src_source,
+        hop_count: src_hop_count,
+        trusted_chain_len: src_trusted_chain_len,
+        spoofed: src_spoofed,
+    } = info;
+    if let Some(prev) = Arc::get_mut(slot)
+        .and_then(|u: &mut (dyn Any + Send + Sync)| u.downcast_mut::<ForwardedInfo>())
+    {
+        let ForwardedInfo {
+            client_ip,
+            peer_ip,
+            proto,
+            host,
+            source,
+            hop_count,
+            trusted_chain_len,
+            spoofed,
+        } = prev;
+        *client_ip = *src_client_ip;
+        *peer_ip = *src_peer_ip;
+        match src_proto.as_deref() {
+            Some(p) => {
+                if let Some(existing) = proto.as_mut() {
+                    existing.clear();
+                    existing.push_str(p);
+                } else {
+                    *proto = Some(p.to_owned());
+                }
+            }
+            None => {
+                *proto = None;
+            }
+        }
+        match src_host.as_deref() {
+            Some(h) => {
+                if let Some(existing) = host.as_mut() {
+                    existing.clear();
+                    existing.push_str(h);
+                } else {
+                    *host = Some(h.to_owned());
+                }
+            }
+            None => {
+                *host = None;
+            }
+        }
+        *source = *src_source;
+        *hop_count = *src_hop_count;
+        *trusted_chain_len = *src_trusted_chain_len;
+        *spoofed = *src_spoofed;
+        return;
+    }
+    *slot = Arc::new(info.clone());
+}
+
+/// Stores all resolved forwarding attributes into `ctx` in a single compact-map pass with keep-alive slot reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Mutable request context.
+/// - `&ForwardedInfo` - Resolved proxy-chain attribution metadata.
+#[inline]
+pub(crate) fn store_context_attributes_fast(ctx: &mut Context, info: &ForwardedInfo) {
+    let ForwardedInfo {
+        client_ip,
+        proto,
+        host,
+        ..
+    } = info;
+    let mut ipv4_buf: [MaybeUninit<u8>; 16] = [const { MaybeUninit::uninit() }; 16];
+    let ipv6_owned: Option<String> = match *client_ip {
+        Some(IpAddr::V6(v6)) => Some(format_ipv6_cold(v6)),
+        _ => None,
+    };
+    let ip_str: Option<&str> = match *client_ip {
+        Some(IpAddr::V4(v4)) => Some(format_ipv4_stack(v4, &mut ipv4_buf)),
+        Some(IpAddr::V6(_)) => ipv6_owned.as_deref(),
+        None => None,
+    };
+    let proto_str: Option<&str> = proto.as_deref();
+    let host_str: Option<&str> = host.as_deref();
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let mut ip_pending: Option<&str> = ip_str;
+    let mut proto_pending: Option<&str> = proto_str;
+    let mut host_pending: Option<&str> = host_str;
+    let mut done_info: bool = false;
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            let ks: &str = k.as_str();
+            if let Some(ip_val) = ip_pending
+                && ks == ATTR_MAP_KEY_CLIENT_IP
+            {
+                update_string_slot_in_place(v, ip_val);
+                ip_pending = None;
+            } else if let Some(p_val) = proto_pending
+                && ks == ATTR_MAP_KEY_CLIENT_PROTO
+            {
+                update_string_slot_in_place(v, p_val);
+                proto_pending = None;
+            } else if let Some(h_val) = host_pending
+                && ks == ATTR_MAP_KEY_CLIENT_HOST
+            {
+                update_string_slot_in_place(v, h_val);
+                host_pending = None;
+            } else if !done_info && ks == ATTR_MAP_KEY_FORWARDED_INFO {
+                update_info_slot_in_place(v, info);
+                done_info = true;
+            }
+        }
+    } else {
+        if let Some(ip_val) = ip_pending
+            && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_IP)
+        {
+            update_string_slot_in_place(slot, ip_val);
+            ip_pending = None;
+        }
+        if let Some(p_val) = proto_pending
+            && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_PROTO)
+        {
+            update_string_slot_in_place(slot, p_val);
+            proto_pending = None;
+        }
+        if let Some(h_val) = host_pending
+            && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_HOST)
+        {
+            update_string_slot_in_place(slot, h_val);
+            host_pending = None;
+        }
+        if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_FORWARDED_INFO) {
+            update_info_slot_in_place(slot, info);
+            done_info = true;
+        }
+    }
+    if let Some(ip_val) = ip_pending {
+        attrs.insert(
+            ATTR_MAP_KEY_CLIENT_IP.to_owned(),
+            Arc::new(ip_val.to_owned()),
+        );
+    }
+    if let Some(p_val) = proto_pending {
+        attrs.insert(
+            ATTR_MAP_KEY_CLIENT_PROTO.to_owned(),
+            Arc::new(p_val.to_owned()),
+        );
+    }
+    if let Some(h_val) = host_pending {
+        attrs.insert(
+            ATTR_MAP_KEY_CLIENT_HOST.to_owned(),
+            Arc::new(h_val.to_owned()),
+        );
+    }
+    if !done_info {
+        attrs.insert(
+            ATTR_MAP_KEY_FORWARDED_INFO.to_owned(),
+            Arc::new(info.clone()),
+        );
     }
 }

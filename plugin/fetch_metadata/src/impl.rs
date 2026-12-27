@@ -557,16 +557,24 @@ impl FetchMetadataEngine {
                 config.get_reject_content_type().clone(),
             ));
         }
-        let mut exact_exempt: HashMap<Box<str>, u16> = HashMap::new();
+        let mut exact_exempt: HashMapXxHash3_64<Box<str>, u16> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prefix_map: HashMap<String, u16> = HashMap::new();
+        let mut exempt_methods_union: u16 = 0;
+        let mut exempt_first_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_has_root: bool = false;
+        let mut exact_len_mask: u64 = 0;
         for rule in config.get_exempt_paths() {
             let methods: u16 = rule.get_methods();
             if methods == 0 {
                 return Err(FetchMetadataError::EmptyRuleFilter);
             }
             let normalized: String = normalize_path_pattern(rule.get_pattern())?;
+            exempt_methods_union |= methods;
+            record_exempt_first_byte(&normalized, &mut exempt_first_mask, &mut exempt_has_root);
             match rule.get_match_kind() {
                 FetchMetadataPathMatch::Exact => {
+                    exact_len_mask |= 1u64 << normalized.len().min(63);
                     let entry: &mut u16 =
                         exact_exempt.entry(normalized.into_boxed_str()).or_insert(0);
                     *entry |= methods;
@@ -595,11 +603,13 @@ impl FetchMetadataEngine {
         );
         let mut custom_allow_rules: Vec<CompiledAllowRule> =
             Vec::with_capacity(config.get_custom_allow_rules().len());
+        let mut custom_allow_methods_union: u16 = 0;
         for rule in config.get_custom_allow_rules() {
             let methods: u16 = rule.get_methods();
             if methods == 0 {
                 return Err(FetchMetadataError::EmptyRuleFilter);
             }
+            custom_allow_methods_union |= methods;
             custom_allow_rules.push(CompiledAllowRule {
                 methods,
                 mode: rule.get_mode(),
@@ -607,7 +617,6 @@ impl FetchMetadataEngine {
                 require_user: rule.get_require_user(),
             });
         }
-        let has_exemptions: bool = !exact_exempt.is_empty() || !prefix_entries.is_empty();
         let (exact_small, exact_exempt): ExactExemptPartition =
             if exact_exempt.len() <= EXACT_LINEAR_THRESHOLD {
                 (
@@ -615,7 +624,7 @@ impl FetchMetadataEngine {
                         .into_iter()
                         .collect::<Vec<_>>()
                         .into_boxed_slice(),
-                    HashMap::new(),
+                    HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
                 )
             } else {
                 (Box::new([]), exact_exempt)
@@ -627,6 +636,14 @@ impl FetchMetadataEngine {
             reject_ct_trimmed,
             &reject_body_bytes,
             inject_vary,
+            false,
+        );
+        let prebuilt_reject_wire_head: Box<[u8]> = build_reject_wire_response(
+            reject_status,
+            reject_ct_trimmed,
+            &reject_body_bytes,
+            inject_vary,
+            true,
         );
         let telemetry: Box<[FetchMetadataTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| FetchMetadataTelemetryStripe::default()));
@@ -641,13 +658,18 @@ impl FetchMetadataEngine {
                 inject_vary,
                 exact_small,
                 exact_exempt,
+                exact_len_mask,
                 prefix_exempt: prefix_entries.into_boxed_slice(),
-                has_exemptions,
+                exempt_methods_union,
+                exempt_first_mask,
+                exempt_has_root,
                 custom_allow_rules: custom_allow_rules.into_boxed_slice(),
+                custom_allow_methods_union,
                 reject_status,
                 reject_content_type: reject_ct_trimmed.into(),
                 reject_body: reject_body_bytes,
                 prebuilt_reject_wire,
+                prebuilt_reject_wire_head,
                 telemetry,
             }),
         })
@@ -687,12 +709,14 @@ impl FetchMetadataEngine {
     #[must_use]
     pub fn evaluate(&self, request: &Request) -> (FetchMetadataDecision, FetchMetadataHeaders) {
         let Self { inner } = self;
-        let headers: FetchMetadataHeaders = extract_fetch_metadata_headers(request);
         let method_bit: u16 = method_to_bit(request.get_method());
-        let decision: FetchMetadataDecision = self.classify_request(request, method_bit, headers);
+        let check_preflight: bool = inner.allow_cors_preflight && method_bit == METHOD_BIT_OPTIONS;
+        let (headers, is_preflight): (FetchMetadataHeaders, bool) =
+            extract_fetch_metadata_and_preflight(request, check_preflight);
+        let decision: FetchMetadataDecision =
+            self.classify_request(request, method_bit, headers, is_preflight);
         let stripe: &FetchMetadataTelemetryStripe =
             &inner.telemetry[current_telemetry_stripe_index()];
-        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         match decision {
             FetchMetadataDecision::AllowSameOrigin => {
                 stripe.allowed_same_origin.fetch_add(1, Ordering::Relaxed);
@@ -732,13 +756,14 @@ impl FetchMetadataEngine {
         (decision, headers)
     }
 
-    /// Evaluates pure policy rules for `request`, `method_bit`, and parsed `headers`.
+    /// Evaluates pure policy rules for `request`, `method_bit`, parsed `headers`, and CORS preflight flag.
     ///
     /// # Arguments
     ///
     /// - `&Request` - Incoming HTTP request.
     /// - `u16` - Precomputed `METHOD_BIT_*` flag for the request method.
     /// - `FetchMetadataHeaders` - Parsed Fetch Metadata headers.
+    /// - `bool` - Whether the request carried valid CORS preflight headers.
     ///
     /// # Returns
     ///
@@ -750,12 +775,15 @@ impl FetchMetadataEngine {
         request: &Request,
         method_bit: u16,
         headers: FetchMetadataHeaders,
+        is_preflight: bool,
     ) -> FetchMetadataDecision {
         let Self { inner } = self;
-        if inner.has_exemptions && self.is_path_exempt(request.get_path(), method_bit) {
+        if (inner.exempt_methods_union & method_bit) != 0
+            && self.is_path_exempt(request.get_path(), method_bit)
+        {
             return FetchMetadataDecision::AllowExemptPath;
         }
-        if inner.allow_cors_preflight && is_cors_preflight_request(request) {
+        if is_preflight {
             return FetchMetadataDecision::AllowCorsPreflight;
         }
         let Some(site) = headers.get_site() else {
@@ -806,24 +834,26 @@ impl FetchMetadataEngine {
         {
             return FetchMetadataDecision::AllowNavigation;
         }
-        for rule in &inner.custom_allow_rules {
-            if (rule.methods & method_bit) == 0 {
-                continue;
+        if (inner.custom_allow_methods_union & method_bit) != 0 {
+            for rule in &inner.custom_allow_rules {
+                if (rule.methods & method_bit) == 0 {
+                    continue;
+                }
+                if let Some(req_mode) = rule.mode
+                    && headers.get_mode() != Some(req_mode)
+                {
+                    continue;
+                }
+                if let Some(req_dest) = rule.dest
+                    && headers.get_dest() != Some(req_dest)
+                {
+                    continue;
+                }
+                if rule.require_user && !headers.get_user_activated() {
+                    continue;
+                }
+                return FetchMetadataDecision::AllowCustomRule;
             }
-            if let Some(req_mode) = rule.mode
-                && headers.get_mode() != Some(req_mode)
-            {
-                continue;
-            }
-            if let Some(req_dest) = rule.dest
-                && headers.get_dest() != Some(req_dest)
-            {
-                continue;
-            }
-            if rule.require_user && !headers.get_user_activated() {
-                continue;
-            }
-            return FetchMetadataDecision::AllowCustomRule;
         }
         FetchMetadataDecision::BlockCrossSite
     }
@@ -842,26 +872,42 @@ impl FetchMetadataEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn is_path_exempt(&self, raw_path: &str, method_bit: u16) -> bool {
         let Self { inner } = self;
-        let trimmed: &str = raw_path.trim_end_matches(ROOT_PATH);
-        let normalized: &str = if trimmed.is_empty() {
-            ROOT_PATH
-        } else {
-            trimmed
-        };
-        if !inner.exact_small.is_empty() {
-            for (pattern, allowed_methods) in inner.exact_small.iter() {
-                if pattern.as_ref() == normalized {
-                    if (allowed_methods & method_bit) != 0 {
-                        return true;
-                    }
-                    break;
+        let raw_bytes: &[u8] = raw_path.as_bytes();
+        let normalized: &str =
+            if raw_bytes.len() > 1 && raw_bytes[raw_bytes.len() - 1] == BYTE_SLASH {
+                let trimmed: &str = raw_path.trim_end_matches(ROOT_PATH);
+                if trimmed.is_empty() {
+                    ROOT_PATH
+                } else {
+                    trimmed
                 }
+            } else {
+                raw_path
+            };
+        if !inner.exempt_has_root {
+            let nbytes: &[u8] = normalized.as_bytes();
+            if nbytes.len() < 2
+                || (inner.exempt_first_mask[(nbytes[1] >> 6) as usize] & (1u64 << (nbytes[1] & 63)))
+                    == 0
+            {
+                return false;
             }
-        } else if !inner.exact_exempt.is_empty()
-            && let Some(&allowed_methods) = inner.exact_exempt.get(normalized)
-            && (allowed_methods & method_bit) != 0
-        {
-            return true;
+        }
+        if (inner.exact_len_mask & (1u64 << normalized.len().min(63))) != 0 {
+            if !inner.exact_small.is_empty() {
+                for (pattern, allowed_methods) in inner.exact_small.iter() {
+                    if pattern.as_ref() == normalized {
+                        if (allowed_methods & method_bit) != 0 {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            } else if let Some(&allowed_methods) = inner.exact_exempt.get(normalized)
+                && (allowed_methods & method_bit) != 0
+            {
+                return true;
+            }
         }
         for entry in &inner.prefix_exempt {
             if (entry.methods & method_bit) != 0
@@ -926,17 +972,23 @@ impl FetchMetadataEngine {
         Status::Reject
     }
 
-    /// Sends the rejection response via frozen HTTP/1.1 wire bytes or HTTP/2, HTTP/3, and `HEAD`-safe response framing.
+    /// Sends the rejection response via frozen HTTP/1.1 wire bytes (full or `HEAD`) or HTTP/2 and HTTP/3 fallback framing.
     ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Active connection stream.
     /// - `&mut Context` - Active request context.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
         let Self { inner } = self;
-        if ctx.get_request().get_version().is_http1_1() && !ctx.get_request().get_method().is_head()
-        {
-            let _: Result<(), ResponseError> = stream.try_send(&inner.prebuilt_reject_wire).await;
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = if ctx.get_request().get_method().is_head() {
+                &inner.prebuilt_reject_wire_head
+            } else {
+                &inner.prebuilt_reject_wire
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         let response: &mut Response = ctx.get_mut_response();
@@ -981,7 +1033,6 @@ impl FetchMetadataEngine {
         let Self { inner } = self;
         let mut snap: FetchMetadataMetricsSnapshot = FetchMetadataMetricsSnapshot::default();
         for stripe in inner.telemetry.iter() {
-            snap.total_requests += stripe.total_requests.load(Ordering::Relaxed);
             snap.allowed_same_origin += stripe.allowed_same_origin.load(Ordering::Relaxed);
             snap.allowed_same_site += stripe.allowed_same_site.load(Ordering::Relaxed);
             snap.allowed_direct += stripe.allowed_direct.load(Ordering::Relaxed);
@@ -994,6 +1045,16 @@ impl FetchMetadataEngine {
             snap.blocked_report_only += stripe.blocked_report_only.load(Ordering::Relaxed);
             snap.vary_injected += stripe.vary_injected.load(Ordering::Relaxed);
         }
+        snap.total_requests = snap.allowed_same_origin
+            + snap.allowed_same_site
+            + snap.allowed_direct
+            + snap.allowed_navigation
+            + snap.allowed_preflight
+            + snap.allowed_missing
+            + snap.allowed_exempt
+            + snap.allowed_custom
+            + snap.blocked_enforced
+            + snap.blocked_report_only;
         snap
     }
 }
