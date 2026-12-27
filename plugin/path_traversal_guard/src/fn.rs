@@ -127,45 +127,42 @@ pub(crate) fn prefilter_clean_path_simd(bytes: &[u8]) -> Option<usize> {
             prev_slash = prev_bit != 0;
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        while idx + 8 <= len {
-            let word: u64 = u64::from_le_bytes([
-                bytes[idx],
-                bytes[idx + 1],
-                bytes[idx + 2],
-                bytes[idx + 3],
-                bytes[idx + 4],
-                bytes[idx + 5],
-                bytes[idx + 6],
-                bytes[idx + 7],
-            ]);
-            let lt_sp: u64 = word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
-            let x_del: u64 = word ^ SWAR_DEL;
-            let eq_del: u64 = x_del.wrapping_sub(SWAR_LO_ONES) & !x_del & SWAR_HI_BITS;
-            let x_dot: u64 = word ^ SWAR_DOT;
-            let eq_dot: u64 = x_dot.wrapping_sub(SWAR_LO_ONES) & !x_dot & SWAR_HI_BITS;
-            let x_pct: u64 = word ^ SWAR_PERCENT;
-            let eq_pct: u64 = x_pct.wrapping_sub(SWAR_LO_ONES) & !x_pct & SWAR_HI_BITS;
-            let x_bs: u64 = word ^ SWAR_BACKSLASH;
-            let eq_bs: u64 = x_bs.wrapping_sub(SWAR_LO_ONES) & !x_bs & SWAR_HI_BITS;
-            let x_semi: u64 = word ^ SWAR_SEMICOLON;
-            let eq_semi: u64 = x_semi.wrapping_sub(SWAR_LO_ONES) & !x_semi & SWAR_HI_BITS;
-            if (((lt_sp | eq_del) | (eq_dot | eq_pct)) | (eq_bs | eq_semi)) != 0 {
+    while idx + 8 <= len {
+        let word: u64 = u64::from_le_bytes([
+            bytes[idx],
+            bytes[idx + 1],
+            bytes[idx + 2],
+            bytes[idx + 3],
+            bytes[idx + 4],
+            bytes[idx + 5],
+            bytes[idx + 6],
+            bytes[idx + 7],
+        ]);
+        let lt_sp: u64 = word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
+        let x_del: u64 = word ^ SWAR_DEL;
+        let eq_del: u64 = x_del.wrapping_sub(SWAR_LO_ONES) & !x_del & SWAR_HI_BITS;
+        let x_dot: u64 = word ^ SWAR_DOT;
+        let eq_dot: u64 = x_dot.wrapping_sub(SWAR_LO_ONES) & !x_dot & SWAR_HI_BITS;
+        let x_pct: u64 = word ^ SWAR_PERCENT;
+        let eq_pct: u64 = x_pct.wrapping_sub(SWAR_LO_ONES) & !x_pct & SWAR_HI_BITS;
+        let x_bs: u64 = word ^ SWAR_BACKSLASH;
+        let eq_bs: u64 = x_bs.wrapping_sub(SWAR_LO_ONES) & !x_bs & SWAR_HI_BITS;
+        let x_semi: u64 = word ^ SWAR_SEMICOLON;
+        let eq_semi: u64 = x_semi.wrapping_sub(SWAR_LO_ONES) & !x_semi & SWAR_HI_BITS;
+        if (((lt_sp | eq_del) | (eq_dot | eq_pct)) | (eq_bs | eq_semi)) != 0 {
+            return None;
+        }
+        let x_sl: u64 = word ^ SWAR_SLASH;
+        let eq_sl: u64 = x_sl.wrapping_sub(SWAR_LO_ONES) & !x_sl & SWAR_HI_BITS;
+        if eq_sl != 0 {
+            let shifted: u64 = (eq_sl << 8) | if prev_slash { 0x80 } else { 0 };
+            if (eq_sl & shifted) != 0 {
                 return None;
             }
-            let x_sl: u64 = word ^ SWAR_SLASH;
-            let eq_sl: u64 = x_sl.wrapping_sub(SWAR_LO_ONES) & !x_sl & SWAR_HI_BITS;
-            if eq_sl != 0 {
-                let shifted: u64 = (eq_sl << 8) | if prev_slash { 0x80 } else { 0 };
-                if (eq_sl & shifted) != 0 {
-                    return None;
-                }
-                slash_count += eq_sl.count_ones() as usize;
-            }
-            prev_slash = bytes[idx + 7] == BYTE_SLASH;
-            idx += 8;
+            slash_count += eq_sl.count_ones() as usize;
         }
+        prev_slash = bytes[idx + 7] == BYTE_SLASH;
+        idx += 8;
     }
     while idx < len {
         let b: u8 = bytes[idx];
@@ -345,6 +342,8 @@ fn finalize_segment(
 /// # Returns
 ///
 /// - `(Option<PathTraversalThreat>, usize)` - Detected threat (if any) and observed segment depth.
+#[cold]
+#[inline(never)]
 pub(crate) fn inspect_path_slow(
     bytes: &[u8],
     policy: &CompiledPolicy,
@@ -565,7 +564,8 @@ pub(crate) fn normalize_rule_path(raw: &str) -> PathTraversalGuardResult<Box<str
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn normalize_lookup_path(path: &str) -> &str {
-    if path.len() <= 1 {
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() <= 1 || bytes[bytes.len() - 1] != BYTE_SLASH {
         return path;
     }
     let trimmed: &str = path.trim_end_matches('/');
@@ -739,6 +739,66 @@ pub(crate) fn record_threat_metric(
     }
 }
 
+/// Finds an immutable attribute reference in `attrs` without SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Request context attributes map.
+/// - `&str` - Preformatted internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Attribute reference when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Inserts or updates a shared [`ArcAnySendSync`] attribute slot while skipping atomic refcount churn on keep-alive pointer hits.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `&ArcAnySendSync` - Shared attribute payload handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_shared(ctx: &mut Context, map_key: &str, value: &ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
+}
+
 /// Inserts or updates a [`Context`] attribute slot while reusing the existing key on keep-alive connections.
 ///
 /// # Arguments
@@ -754,7 +814,17 @@ pub(crate) fn set_context_attr_reusing_slot(
     value: ArcAnySendSync,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
@@ -810,13 +880,28 @@ pub(crate) fn write_response_header(
     value: &str,
     skip_if_present: bool,
 ) -> bool {
-    if let Some(existing) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = name.len();
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == target_len && k.as_str() == name
+            })
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = existing_opt {
         if skip_if_present && !existing.is_empty() {
             return false;
         }
         if let Some(slot) = existing.front_mut() {
-            slot.clear();
-            slot.push_str(value);
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
             existing.truncate(1);
         } else {
             existing.push_back(value.to_owned());

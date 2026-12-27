@@ -82,8 +82,22 @@ pub const METHOD_BIT_ANY: u16 = METHOD_BIT_GET
     | METHOD_BIT_CONNECT
     | METHOD_BIT_OTHER;
 
-/// Internal [`Context`] attribute key noting that `try_handle_sync` staged a guard rejection.
-pub(crate) const REFERRER_REJECT_MARKER_ATTR: &str = "hyperlane_referrer_policy_reject_marker";
+/// Preformatted `Context` attributes map key for [`REFERRER_POLICY_ATTR`].
+pub(crate) const ATTR_REFERRER_POLICY_MAP_KEY: &str =
+    "External(\"hyperlane_referrer_policy_context\")";
+
+/// Preformatted `Context` attributes map key for [`ReferrerGuardRejectMarker`].
+pub(crate) const ATTR_REFERRER_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_referrer_policy_reject_marker\")";
+
+/// Maximum hash-map capacity scanned linearly without computing SipHash.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
+
+/// Maximum entry count stored in linear small-tables instead of hash tables.
+pub(crate) const SMALL_TABLE_LIMIT: usize = 8;
+
+/// Maximum path length represented in the 64-bit exact-path length bitmask.
+pub(crate) const MAX_LEN_BITMASK: usize = 63;
 
 /// Lowercase `http` URL scheme literal.
 pub(crate) const SCHEME_HTTP: &str = "http";

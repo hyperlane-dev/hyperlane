@@ -481,6 +481,21 @@ pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
 /// - `bool` - `true` when the media type is `text/html` or `application/xhtml+xml`.
 #[inline(always)]
 pub(crate) fn is_html_content_type(content_type: &str) -> bool {
+    let bytes: &[u8] = content_type.as_bytes();
+    if bytes.len() >= 9 {
+        let word: u64 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        if (word | SWAR_ASCII_LOWER_MASK) == SWAR_TEXT_HTML_8B
+            && (bytes[8] | 0x20) == b'l'
+            && (bytes.len() == 9
+                || bytes[9] == BYTE_SEMI
+                || bytes[9] == BYTE_SPACE
+                || bytes[9] == b'\t')
+        {
+            return true;
+        }
+    }
     let media_type: &str = match content_type.find(BYTE_SEMI as char) {
         Some(idx) => content_type[..idx].trim(),
         None => content_type.trim(),
@@ -587,6 +602,7 @@ pub(crate) fn parse_incoming_link_header(raw: &str) -> (Vec<ParsedIncomingLink>,
 /// # Returns
 ///
 /// - `Vec<&str>` - Trimmed non-empty RFC 8288 link entries.
+#[cfg(test)]
 pub(crate) fn split_link_header_entries(raw: &str) -> Vec<&str> {
     let mut entries: Vec<&str> = Vec::new();
     let bytes: &[u8] = raw.as_bytes();
@@ -639,8 +655,9 @@ pub(crate) fn find_request_header_front<'a>(
         return None;
     }
     if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let target_len: usize = lower_name.len();
         for (key, vals) in headers.iter() {
-            if key.as_str() == lower_name {
+            if key.len() == target_len && key.as_str() == lower_name {
                 return vals.front().map(String::as_str);
             }
         }
@@ -676,14 +693,19 @@ pub(crate) fn inspect_response_link_and_ct<'a>(
         let mut ct_alt: Option<&'a str> = None;
         for (key, vals) in headers.iter() {
             let ks: &str = key.as_str();
-            if ks == HEADER_LINK {
-                link_primary = vals.front().map(String::as_str);
-            } else if ks == HEADER_LINK_LOWER {
-                link_alt = vals.front().map(String::as_str);
-            } else if ks == CONTENT_TYPE {
-                ct_primary = vals.front().map(String::as_str);
-            } else if ks == HEADER_CONTENT_TYPE_TITLE {
-                ct_alt = vals.front().map(String::as_str);
+            let klen: usize = ks.len();
+            if klen == HEADER_LINK.len() {
+                if ks == HEADER_LINK {
+                    link_primary = vals.front().map(String::as_str);
+                } else if ks == HEADER_LINK_LOWER {
+                    link_alt = vals.front().map(String::as_str);
+                }
+            } else if klen == CONTENT_TYPE.len() {
+                if ks == CONTENT_TYPE {
+                    ct_primary = vals.front().map(String::as_str);
+                } else if ks == HEADER_CONTENT_TYPE_TITLE {
+                    ct_alt = vals.front().map(String::as_str);
+                }
             }
         }
         return (link_primary.or(link_alt), ct_primary.or(ct_alt));
@@ -804,52 +826,317 @@ pub(crate) fn put_incoming_links_slot(ctx: &mut Context, parsed: Vec<ParsedIncom
         attrs.insert(ATTR_INCOMING_LINKS_MAP_KEY.to_owned(), Arc::new(parsed));
 }
 
-/// Joins `fragments` with `", "` into a 512-byte stack buffer when it fits, or a `String` otherwise, invoking `emit` with the resulting `&str`.
+/// Pushes `cand` into the inline stack buffer or heap vector when not yet present and below `max_links`.
 ///
 /// # Arguments
 ///
-/// - `&[&str]` - Ordered deduplicated RFC 8288 link fragments.
-/// - `F` - Callback receiving the merged header `&str`.
-#[inline]
-pub(crate) fn join_links_with_stack_buf<F>(fragments: &[&str], emit: F)
-where
-    F: FnOnce(&str),
-{
-    let sep_bytes: &[u8] = LINK_SEPARATOR.as_bytes();
-    let mut total_len: usize = 0;
-    for (idx, frag) in fragments.iter().enumerate() {
-        if idx > 0 {
-            total_len += sep_bytes.len();
+/// - `&'a str` - Candidate RFC 8288 link fragment.
+/// - `usize` - Maximum number of emitted link entries.
+/// - `bool` - Whether `inline_buf` is used instead of `heap_merged`.
+/// - `&mut [&'a str; MERGE_INLINE_CAP]` - Inline stack slice buffer.
+/// - `&mut usize` - Current count of entries in `inline_buf`.
+/// - `&mut Vec<&'a str>` - Overflow vector used when `max_links > MERGE_INLINE_CAP`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `cand` was newly appended.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn push_unique_link<'a>(
+    cand: &'a str,
+    max_links: usize,
+    use_inline: bool,
+    inline_buf: &mut [&'a str; MERGE_INLINE_CAP],
+    inline_len: &mut usize,
+    heap_merged: &mut Vec<&'a str>,
+) -> bool {
+    if use_inline {
+        if *inline_len >= max_links || inline_buf[..*inline_len].contains(&cand) {
+            return false;
         }
-        total_len += frag.len();
+        inline_buf[*inline_len] = cand;
+        *inline_len += 1;
+        return true;
     }
-    if total_len <= MERGE_STACK_BUF_CAP {
-        let mut stack: [MaybeUninit<u8>; MERGE_STACK_BUF_CAP] =
-            [const { MaybeUninit::uninit() }; MERGE_STACK_BUF_CAP];
-        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-        let mut off: usize = 0;
-        // SAFETY: `total_len <= MERGE_STACK_BUF_CAP`; every copied slice is valid UTF-8.
-        let joined: &str = unsafe {
-            for (idx, frag) in fragments.iter().enumerate() {
-                if idx > 0 {
-                    ptr::copy_nonoverlapping(sep_bytes.as_ptr(), base.add(off), sep_bytes.len());
-                    off += sep_bytes.len();
-                }
-                let fb: &[u8] = frag.as_bytes();
-                ptr::copy_nonoverlapping(fb.as_ptr(), base.add(off), fb.len());
-                off += fb.len();
+    if heap_merged.len() >= max_links || heap_merged.contains(&cand) {
+        return false;
+    }
+    heap_merged.push(cand);
+    true
+}
+
+/// Appends `formatted` into `ctx`'s dynamic link slot in place, reusing unique `Arc<Vec<String>>` storage.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `String` - Validated RFC 8288 formatted link entry.
+///
+/// # Returns
+///
+/// - `bool` - `true` when newly inserted, or `false` when already queued.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn append_dynamic_link_in_place(ctx: &mut Context, formatted: String) -> bool {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_DYNAMIC_LINKS_MAP_KEY
+            })
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_DYNAMIC_LINKS_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Vec<String>>()
+        {
+            if existing
+                .iter()
+                .any(|item: &String| item.as_str() == formatted.as_str())
+            {
+                return false;
             }
-            from_utf8_unchecked(slice::from_raw_parts(base, off))
+            existing.push(formatted);
+            return true;
+        }
+        let mut cloned: Vec<String> = slot
+            .downcast_ref::<Vec<String>>()
+            .cloned()
+            .unwrap_or_default();
+        if cloned
+            .iter()
+            .any(|item: &String| item.as_str() == formatted.as_str())
+        {
+            return false;
+        }
+        cloned.push(formatted);
+        *slot = Arc::new(cloned);
+        return true;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_DYNAMIC_LINKS_MAP_KEY.to_owned(),
+        Arc::new(vec![formatted]),
+    );
+    true
+}
+
+/// Cold-outlined helper merging existing, static, and dynamic `Link` fragments with zero intermediate `String`/`Vec` clones.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request/response context.
+/// - `Option<&CompiledLinkSet>` - Eligible precompiled static link set, if any.
+/// - `bool` - Whether an existing response `Link` header must be merged.
+/// - `usize` - Maximum number of emitted link entries.
+/// - `&LinkPreloadTelemetryStripe` - Calling thread's telemetry stripe.
+#[cold]
+#[inline(never)]
+pub(crate) fn merge_and_emit_links_cold(
+    ctx: &mut Context,
+    static_allowed: Option<&CompiledLinkSet>,
+    has_existing_merge: bool,
+    max_links: usize,
+    stripe: &LinkPreloadTelemetryStripe,
+) {
+    let mut stack_out: [MaybeUninit<u8>; MERGE_STACK_BUF_CAP] =
+        [const { MaybeUninit::uninit() }; MERGE_STACK_BUF_CAP];
+    let mut stack_len: usize = 0;
+    let mut heap_out: Option<String> = None;
+    let (added_static, added_dynamic): (u64, u64) = {
+        let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
+        let (existing_link_ref, _): ResponseLinkCtPair<'_> =
+            inspect_response_link_and_ct(resp_headers);
+        let dynamic_links_ref: Option<&Vec<String>> =
+            find_attr_ref(ctx.get_attributes(), ATTR_DYNAMIC_LINKS_MAP_KEY)
+                .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Vec<String>>())
+                .filter(|v: &&Vec<String>| !v.is_empty());
+        let mut inline_buf: [&str; MERGE_INLINE_CAP] = [""; MERGE_INLINE_CAP];
+        let mut inline_len: usize = 0;
+        let mut heap_merged: Vec<&str> = Vec::new();
+        let use_inline: bool = max_links <= MERGE_INLINE_CAP;
+        let existing_to_merge: Option<&str> = if has_existing_merge {
+            existing_link_ref
+        } else {
+            None
         };
-        emit(joined);
+        if let Some(existing_str) = existing_to_merge {
+            let bytes: &[u8] = existing_str.as_bytes();
+            let len: usize = bytes.len();
+            let mut start: usize = 0;
+            let mut in_angles: bool = false;
+            let mut in_quotes: bool = false;
+            let mut idx: usize = 0;
+            while idx < len {
+                let b: u8 = bytes[idx];
+                if b == BYTE_LT && !in_quotes {
+                    in_angles = true;
+                } else if b == BYTE_GT && !in_quotes {
+                    in_angles = false;
+                } else if b == BYTE_QUOTE && !in_angles {
+                    in_quotes = !in_quotes;
+                } else if b == BYTE_COMMA && !in_angles && !in_quotes {
+                    let seg: &str = existing_str[start..idx].trim();
+                    if !seg.is_empty() {
+                        let _: bool = push_unique_link(
+                            seg,
+                            max_links,
+                            use_inline,
+                            &mut inline_buf,
+                            &mut inline_len,
+                            &mut heap_merged,
+                        );
+                    }
+                    start = idx + 1;
+                }
+                idx += 1;
+            }
+            let tail: &str = existing_str[start..].trim();
+            if !tail.is_empty() {
+                let _: bool = push_unique_link(
+                    tail,
+                    max_links,
+                    use_inline,
+                    &mut inline_buf,
+                    &mut inline_len,
+                    &mut heap_merged,
+                );
+            }
+        }
+        let mut added_s: u64 = 0;
+        if let Some(set) = static_allowed {
+            for item in set.entries.iter() {
+                if push_unique_link(
+                    item.as_ref(),
+                    max_links,
+                    use_inline,
+                    &mut inline_buf,
+                    &mut inline_len,
+                    &mut heap_merged,
+                ) {
+                    added_s += 1;
+                }
+            }
+        }
+        let mut added_d: u64 = 0;
+        if let Some(dyn_list) = dynamic_links_ref {
+            for item in dyn_list.iter() {
+                if push_unique_link(
+                    item.as_str(),
+                    max_links,
+                    use_inline,
+                    &mut inline_buf,
+                    &mut inline_len,
+                    &mut heap_merged,
+                ) {
+                    added_d += 1;
+                }
+            }
+        }
+        if added_s > 0 || added_d > 0 {
+            let merged_slice: &[&str] = if use_inline {
+                &inline_buf[..inline_len]
+            } else {
+                heap_merged.as_slice()
+            };
+            let sep_bytes: &[u8] = LINK_SEPARATOR.as_bytes();
+            let mut total_len: usize = 0;
+            for (idx, frag) in merged_slice.iter().enumerate() {
+                if idx > 0 {
+                    total_len += sep_bytes.len();
+                }
+                total_len += frag.len();
+            }
+            if total_len <= MERGE_STACK_BUF_CAP {
+                let base: *mut u8 = stack_out.as_mut_ptr().cast::<u8>();
+                // SAFETY: `total_len <= MERGE_STACK_BUF_CAP`; every copied slice is valid UTF-8.
+                unsafe {
+                    for (idx, frag) in merged_slice.iter().enumerate() {
+                        if idx > 0 {
+                            ptr::copy_nonoverlapping(
+                                sep_bytes.as_ptr(),
+                                base.add(stack_len),
+                                sep_bytes.len(),
+                            );
+                            stack_len += sep_bytes.len();
+                        }
+                        let fb: &[u8] = frag.as_bytes();
+                        ptr::copy_nonoverlapping(fb.as_ptr(), base.add(stack_len), fb.len());
+                        stack_len += fb.len();
+                    }
+                }
+            } else {
+                let mut buf: String = String::with_capacity(total_len);
+                for (idx, frag) in merged_slice.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push_str(LINK_SEPARATOR);
+                    }
+                    buf.push_str(frag);
+                }
+                heap_out = Some(buf);
+            }
+        }
+        (added_s, added_d)
+    };
+    if added_static == 0 && added_dynamic == 0 {
         return;
     }
-    let mut heap: String = String::with_capacity(total_len);
-    for (idx, frag) in fragments.iter().enumerate() {
-        if idx > 0 {
-            heap.push_str(LINK_SEPARATOR);
-        }
-        heap.push_str(frag);
+    if let Some(ref heap_str) = heap_out {
+        set_link_header_in_place(ctx.get_mut_response(), heap_str.as_str());
+    } else {
+        // SAFETY: `stack_out[..stack_len]` was initialized with valid UTF-8 slices above.
+        let joined: &str = unsafe {
+            from_utf8_unchecked(slice::from_raw_parts(
+                stack_out.as_ptr().cast::<u8>(),
+                stack_len,
+            ))
+        };
+        set_link_header_in_place(ctx.get_mut_response(), joined);
     }
-    emit(heap.as_str());
+    stripe.responses_enriched.fetch_add(1, Ordering::Relaxed);
+    if added_static > 0 {
+        stripe
+            .static_links_emitted
+            .fetch_add(added_static, Ordering::Relaxed);
+    }
+    if added_dynamic > 0 {
+        stripe
+            .dynamic_links_emitted
+            .fetch_add(added_dynamic, Ordering::Relaxed);
+    }
+    if has_existing_merge {
+        stripe.merged_existing.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Cold-outlined helper parsing and storing an incoming RFC 8288 `Link` header on `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&LinkPreloadTelemetryStripe` - Calling thread's telemetry stripe.
+#[cold]
+#[inline(never)]
+pub(crate) fn parse_and_store_incoming_link_cold(
+    ctx: &mut Context,
+    stripe: &LinkPreloadTelemetryStripe,
+) {
+    let Some(raw_header) =
+        find_request_header_front(ctx.get_request().get_headers(), HEADER_LINK_LOWER)
+    else {
+        return;
+    };
+    let (parsed, rejected): (Vec<ParsedIncomingLink>, u64) = parse_incoming_link_header(raw_header);
+    if rejected > 0 {
+        stripe
+            .sanitized_rejected
+            .fetch_add(rejected, Ordering::Relaxed);
+    }
+    if !parsed.is_empty() {
+        put_incoming_links_slot(ctx, parsed);
+    }
 }

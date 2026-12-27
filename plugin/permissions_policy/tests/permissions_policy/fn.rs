@@ -910,21 +910,49 @@ fn test_permissions_policy_large_maps_coverage() {
         ctx.get_mut_response()
             .set_header(format!("x-resp-{i}"), "v");
     }
-    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
-    set_req_header(&mut ctx, HEADER_SEC_FETCH_SITE, "same-origin");
     assert_eq!(
         request_header_back(ctx.get_request().get_headers(), HEADER_SEC_FETCH_SITE),
-        Some("same-origin")
+        None
     );
-    assert!(!response_has_header(
-        ctx.get_response().get_headers(),
-        HEADER_PERMISSIONS_POLICY
+    assert_eq!(
+        extract_cross_site_nav_headers(ctx.get_request().get_headers()),
+        (None, None)
+    );
+    set_req_header(&mut ctx, HEADER_SEC_FETCH_SITE, "cross-site");
+    set_req_header(&mut ctx, HEADER_SEC_FETCH_MODE, "navigate");
+    set_req_header(&mut ctx, HEADER_SEC_FETCH_DEST, "document");
+    set_req_header(&mut ctx, ORIGIN, "https://app.example.com");
+    assert_eq!(
+        request_header_back(ctx.get_request().get_headers(), HEADER_SEC_FETCH_SITE),
+        Some("cross-site")
+    );
+    assert_eq!(
+        extract_cross_site_nav_headers(ctx.get_request().get_headers()),
+        (Some("navigate"), Some("document"))
+    );
+    assert!(upsert_response_header_in_place(
+        ctx.get_mut_response().get_mut_headers(),
+        HEADER_PERMISSIONS_POLICY,
+        "camera=()",
+        true
     ));
-    ctx.get_mut_response()
-        .set_header(HEADER_PERMISSIONS_POLICY, "camera=()");
-    assert!(response_has_header(
-        ctx.get_response().get_headers(),
-        HEADER_PERMISSIONS_POLICY
+    assert!(!upsert_response_header_in_place(
+        ctx.get_mut_response().get_mut_headers(),
+        HEADER_PERMISSIONS_POLICY,
+        "camera=(self)",
+        true
+    ));
+    assert!(upsert_response_header_in_place(
+        ctx.get_mut_response().get_mut_headers(),
+        HEADER_PERMISSIONS_POLICY,
+        "camera=(self)",
+        false
+    ));
+    assert!(upsert_response_header_in_place(
+        ctx.get_mut_response().get_mut_headers(),
+        HEADER_PERMISSIONS_POLICY,
+        "camera=(self)",
+        false
     ));
     assert!(read_decision(&ctx).is_none());
     store_decision(&mut ctx, PermissionsPolicyDecision::Applied);
@@ -940,4 +968,51 @@ fn test_permissions_policy_large_maps_coverage() {
     let mut small_other: Context = make_ctx(Method::Get, "/app", HttpVersion::Http1_1);
     small_other.set_attribute("other", 1u8);
     assert!(read_decision(&small_other).is_none());
+    store_decision(&mut small_other, PermissionsPolicyDecision::Applied);
+    store_decision(&mut small_other, PermissionsPolicyDecision::Applied);
+    set_req_header(&mut small_other, "host", "app.example.com");
+    set_req_header(&mut small_other, "x-fourteen-hdr", "v");
+    set_req_header(&mut small_other, HEADER_SEC_FETCH_MODE, "navigate");
+    assert_eq!(
+        extract_cross_site_nav_headers(small_other.get_request().get_headers()),
+        (Some("navigate"), None)
+    );
+    let mut resp_empty_dq: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        resp_empty_dq.insert(HEADER_PERMISSIONS_POLICY.to_owned(), VecDeque::new());
+    assert!(upsert_response_header_in_place(
+        &mut resp_empty_dq,
+        HEADER_PERMISSIONS_POLICY,
+        "camera=()",
+        true
+    ));
+    let root_eng: PermissionsPolicyEngine = PermissionsPolicyEngine::try_new(
+        PermissionsPolicyConfig::default()
+            .with_excluded_paths([
+                "/alpha", "/bravo", "/charlie", "/delta", "/echo", "/foxtrot", "/golf", "/hotel",
+                "/india",
+            ])
+            .with_excluded_prefixes(["/", "/short", "/longer-prefix"])
+            .with_path_override("/", PermissionsPolicyBundle::default())
+            .with_path_override("/zz", PermissionsPolicyBundle::default())
+            .with_path_override("/longer-override", PermissionsPolicyBundle::default()),
+    )
+    .unwrap();
+    let mut ctx_len_miss: Context = make_ctx(Method::Get, "/omega", HttpVersion::Http1_1);
+    root_eng.handle_response_sync(&mut ctx_len_miss);
+    assert!(root_eng.permissions_policy_for_path("/omega").is_some());
+    let small_ex_eng: PermissionsPolicyEngine = PermissionsPolicyEngine::try_new(
+        PermissionsPolicyConfig::default().with_excluded_paths(["/alpha"]),
+    )
+    .unwrap();
+    let mut ctx_small_miss: Context = make_ctx(Method::Get, "/omega", HttpVersion::Http1_1);
+    small_ex_eng.handle_response_sync(&mut ctx_small_miss);
+    let large_ex_only: PermissionsPolicyEngine =
+        PermissionsPolicyEngine::try_new(PermissionsPolicyConfig::default().with_excluded_paths([
+            "/alpha", "/bravo", "/charlie", "/delta", "/echo", "/foxtrot", "/golf", "/hotel",
+            "/india",
+        ]))
+        .unwrap();
+    let mut ctx_large_miss: Context = make_ctx(Method::Get, "/omega", HttpVersion::Http1_1);
+    large_ex_only.handle_response_sync(&mut ctx_large_miss);
 }

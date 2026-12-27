@@ -367,6 +367,33 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_priority_header(raw: &str) -> Option<HttpPriority> {
     let bytes: &[u8] = raw.as_bytes();
+    let blen: usize = bytes.len();
+    if blen == 3 && bytes[0] == b'u' && bytes[1] == b'=' && bytes[2] >= b'0' && bytes[2] <= b'7' {
+        return Some(HttpPriority {
+            urgency: bytes[2] - b'0',
+            incremental: false,
+        });
+    }
+    if blen == 6
+        && bytes[0] == b'u'
+        && bytes[1] == b'='
+        && bytes[2] >= b'0'
+        && bytes[2] <= b'7'
+        && bytes[3] == b','
+        && bytes[4] == b' '
+        && bytes[5] == b'i'
+    {
+        return Some(HttpPriority {
+            urgency: bytes[2] - b'0',
+            incremental: true,
+        });
+    }
+    if blen == 1 && bytes[0] == b'i' {
+        return Some(HttpPriority {
+            urgency: PRIORITY_DEFAULT_URGENCY,
+            incremental: true,
+        });
+    }
     if !is_valid_ascii_field_simd(bytes) {
         return None;
     }
@@ -529,57 +556,95 @@ pub(crate) fn extract_path_extension(path: &str) -> Option<&str> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn classify_builtin_extension(ext: &str) -> Option<HttpPriority> {
-    if ext.eq_ignore_ascii_case(EXT_HTML) || ext.eq_ignore_ascii_case(EXT_HTM) {
-        return Some(HttpPriority {
-            urgency: 0,
-            incremental: true,
-        });
+    match ext.len() {
+        2 => {
+            if ext.eq_ignore_ascii_case(EXT_JS) {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else {
+                None
+            }
+        }
+        3 => {
+            if ext.eq_ignore_ascii_case(EXT_CSS) {
+                Some(HttpPriority {
+                    urgency: 1,
+                    incremental: false,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_MJS) {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_PNG)
+                || ext.eq_ignore_ascii_case(EXT_JPG)
+                || ext.eq_ignore_ascii_case(EXT_SVG)
+            {
+                Some(HttpPriority {
+                    urgency: 4,
+                    incremental: true,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_HTM) {
+                Some(HttpPriority {
+                    urgency: 0,
+                    incremental: true,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_MP4) || ext.eq_ignore_ascii_case(EXT_ZIP) {
+                Some(HttpPriority {
+                    urgency: 6,
+                    incremental: true,
+                })
+            } else {
+                None
+            }
+        }
+        4 => {
+            if ext.eq_ignore_ascii_case(EXT_JSON) {
+                Some(HttpPriority {
+                    urgency: 3,
+                    incremental: false,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_HTML) {
+                Some(HttpPriority {
+                    urgency: 0,
+                    incremental: true,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_WOFF) || ext.eq_ignore_ascii_case(EXT_WASM) {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_JPEG)
+                || ext.eq_ignore_ascii_case(EXT_WEBP)
+                || ext.eq_ignore_ascii_case(EXT_AVIF)
+            {
+                Some(HttpPriority {
+                    urgency: 4,
+                    incremental: true,
+                })
+            } else if ext.eq_ignore_ascii_case(EXT_WEBM) {
+                Some(HttpPriority {
+                    urgency: 6,
+                    incremental: true,
+                })
+            } else {
+                None
+            }
+        }
+        5 => {
+            if ext.eq_ignore_ascii_case(EXT_WOFF2) {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    if ext.eq_ignore_ascii_case(EXT_CSS) {
-        return Some(HttpPriority {
-            urgency: 1,
-            incremental: false,
-        });
-    }
-    if ext.eq_ignore_ascii_case(EXT_JS)
-        || ext.eq_ignore_ascii_case(EXT_MJS)
-        || ext.eq_ignore_ascii_case(EXT_WOFF2)
-        || ext.eq_ignore_ascii_case(EXT_WOFF)
-        || ext.eq_ignore_ascii_case(EXT_WASM)
-    {
-        return Some(HttpPriority {
-            urgency: 2,
-            incremental: false,
-        });
-    }
-    if ext.eq_ignore_ascii_case(EXT_JSON) {
-        return Some(HttpPriority {
-            urgency: 3,
-            incremental: false,
-        });
-    }
-    if ext.eq_ignore_ascii_case(EXT_PNG)
-        || ext.eq_ignore_ascii_case(EXT_JPG)
-        || ext.eq_ignore_ascii_case(EXT_JPEG)
-        || ext.eq_ignore_ascii_case(EXT_WEBP)
-        || ext.eq_ignore_ascii_case(EXT_AVIF)
-        || ext.eq_ignore_ascii_case(EXT_SVG)
-    {
-        return Some(HttpPriority {
-            urgency: 4,
-            incremental: true,
-        });
-    }
-    if ext.eq_ignore_ascii_case(EXT_MP4)
-        || ext.eq_ignore_ascii_case(EXT_WEBM)
-        || ext.eq_ignore_ascii_case(EXT_ZIP)
-    {
-        return Some(HttpPriority {
-            urgency: 6,
-            incremental: true,
-        });
-    }
-    None
 }
 
 /// Maps a response `Content-Type` media prefix (case-insensitive) to its built-in RFC 9218 priority.
@@ -595,68 +660,120 @@ pub(crate) fn classify_builtin_extension(ext: &str) -> Option<HttpPriority> {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn classify_builtin_content_type(media: &str) -> Option<HttpPriority> {
     let bytes: &[u8] = media.as_bytes();
-    if bytes.len() >= MIME_TEXT_HTML.len()
-        && bytes[..MIME_TEXT_HTML.len()].eq_ignore_ascii_case(MIME_TEXT_HTML.as_bytes())
-    {
-        return Some(HttpPriority {
-            urgency: 0,
-            incremental: true,
-        });
+    if bytes.len() < 5 {
+        return None;
     }
-    if bytes.len() >= MIME_TEXT_CSS.len()
-        && bytes[..MIME_TEXT_CSS.len()].eq_ignore_ascii_case(MIME_TEXT_CSS.as_bytes())
-    {
-        return Some(HttpPriority {
-            urgency: 1,
-            incremental: false,
-        });
+    match bytes[0] | 0x20 {
+        b't' => {
+            if bytes.len() >= MIME_TEXT_HTML.len()
+                && bytes[..MIME_TEXT_HTML.len()].eq_ignore_ascii_case(MIME_TEXT_HTML.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 0,
+                    incremental: true,
+                })
+            } else if bytes.len() >= MIME_TEXT_CSS.len()
+                && bytes[..MIME_TEXT_CSS.len()].eq_ignore_ascii_case(MIME_TEXT_CSS.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 1,
+                    incremental: false,
+                })
+            } else if bytes.len() >= MIME_TEXT_JAVASCRIPT.len()
+                && bytes[..MIME_TEXT_JAVASCRIPT.len()]
+                    .eq_ignore_ascii_case(MIME_TEXT_JAVASCRIPT.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else if bytes.len() >= MIME_TEXT_PLAIN.len()
+                && bytes[..MIME_TEXT_PLAIN.len()].eq_ignore_ascii_case(MIME_TEXT_PLAIN.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 3,
+                    incremental: false,
+                })
+            } else {
+                None
+            }
+        }
+        b'a' => {
+            if bytes.len() >= MIME_APP_JSON.len()
+                && bytes[..MIME_APP_JSON.len()].eq_ignore_ascii_case(MIME_APP_JSON.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 3,
+                    incremental: false,
+                })
+            } else if bytes.len() >= MIME_APP_JAVASCRIPT.len()
+                && bytes[..MIME_APP_JAVASCRIPT.len()]
+                    .eq_ignore_ascii_case(MIME_APP_JAVASCRIPT.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else if bytes.len() >= MIME_APP_XML.len()
+                && bytes[..MIME_APP_XML.len()].eq_ignore_ascii_case(MIME_APP_XML.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 3,
+                    incremental: false,
+                })
+            } else if (bytes.len() >= MIME_AUDIO_PREFIX.len()
+                && bytes[..MIME_AUDIO_PREFIX.len()]
+                    .eq_ignore_ascii_case(MIME_AUDIO_PREFIX.as_bytes()))
+                || (bytes.len() >= MIME_OCTET_STREAM.len()
+                    && bytes[..MIME_OCTET_STREAM.len()]
+                        .eq_ignore_ascii_case(MIME_OCTET_STREAM.as_bytes()))
+            {
+                Some(HttpPriority {
+                    urgency: 6,
+                    incremental: true,
+                })
+            } else {
+                None
+            }
+        }
+        b'i' => {
+            if bytes.len() >= MIME_IMAGE_PREFIX.len()
+                && bytes[..MIME_IMAGE_PREFIX.len()]
+                    .eq_ignore_ascii_case(MIME_IMAGE_PREFIX.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 4,
+                    incremental: true,
+                })
+            } else {
+                None
+            }
+        }
+        b'f' => {
+            if bytes[..MIME_FONT_PREFIX.len()].eq_ignore_ascii_case(MIME_FONT_PREFIX.as_bytes()) {
+                Some(HttpPriority {
+                    urgency: 2,
+                    incremental: false,
+                })
+            } else {
+                None
+            }
+        }
+        b'v' => {
+            if bytes.len() >= MIME_VIDEO_PREFIX.len()
+                && bytes[..MIME_VIDEO_PREFIX.len()]
+                    .eq_ignore_ascii_case(MIME_VIDEO_PREFIX.as_bytes())
+            {
+                Some(HttpPriority {
+                    urgency: 6,
+                    incremental: true,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    if (bytes.len() >= MIME_APP_JAVASCRIPT.len()
-        && bytes[..MIME_APP_JAVASCRIPT.len()].eq_ignore_ascii_case(MIME_APP_JAVASCRIPT.as_bytes()))
-        || (bytes.len() >= MIME_TEXT_JAVASCRIPT.len()
-            && bytes[..MIME_TEXT_JAVASCRIPT.len()]
-                .eq_ignore_ascii_case(MIME_TEXT_JAVASCRIPT.as_bytes()))
-        || (bytes.len() >= MIME_FONT_PREFIX.len()
-            && bytes[..MIME_FONT_PREFIX.len()].eq_ignore_ascii_case(MIME_FONT_PREFIX.as_bytes()))
-    {
-        return Some(HttpPriority {
-            urgency: 2,
-            incremental: false,
-        });
-    }
-    if (bytes.len() >= MIME_APP_JSON.len()
-        && bytes[..MIME_APP_JSON.len()].eq_ignore_ascii_case(MIME_APP_JSON.as_bytes()))
-        || (bytes.len() >= MIME_APP_XML.len()
-            && bytes[..MIME_APP_XML.len()].eq_ignore_ascii_case(MIME_APP_XML.as_bytes()))
-        || (bytes.len() >= MIME_TEXT_PLAIN.len()
-            && bytes[..MIME_TEXT_PLAIN.len()].eq_ignore_ascii_case(MIME_TEXT_PLAIN.as_bytes()))
-    {
-        return Some(HttpPriority {
-            urgency: 3,
-            incremental: false,
-        });
-    }
-    if bytes.len() >= MIME_IMAGE_PREFIX.len()
-        && bytes[..MIME_IMAGE_PREFIX.len()].eq_ignore_ascii_case(MIME_IMAGE_PREFIX.as_bytes())
-    {
-        return Some(HttpPriority {
-            urgency: 4,
-            incremental: true,
-        });
-    }
-    if (bytes.len() >= MIME_VIDEO_PREFIX.len()
-        && bytes[..MIME_VIDEO_PREFIX.len()].eq_ignore_ascii_case(MIME_VIDEO_PREFIX.as_bytes()))
-        || (bytes.len() >= MIME_AUDIO_PREFIX.len()
-            && bytes[..MIME_AUDIO_PREFIX.len()].eq_ignore_ascii_case(MIME_AUDIO_PREFIX.as_bytes()))
-        || (bytes.len() >= MIME_OCTET_STREAM.len()
-            && bytes[..MIME_OCTET_STREAM.len()].eq_ignore_ascii_case(MIME_OCTET_STREAM.as_bytes()))
-    {
-        return Some(HttpPriority {
-            urgency: 6,
-            incremental: true,
-        });
-    }
-    None
 }
 
 /// Borrows the last value of a lowercased request header, avoiding hashing on small maps.
@@ -678,9 +795,10 @@ pub(crate) fn find_request_header_back<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.len() <= 2 {
+    let target_len: usize = lower_name.len();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (key, vals) in headers.iter() {
-            if key.eq_ignore_ascii_case(lower_name) {
+            if key.len() == target_len && key.eq_ignore_ascii_case(lower_name) {
                 return vals.back().map(String::as_str);
             }
         }
@@ -690,7 +808,7 @@ pub(crate) fn find_request_header_back<'a>(
         return vals.back().map(String::as_str);
     }
     for (key, vals) in headers.iter() {
-        if key.eq_ignore_ascii_case(lower_name) {
+        if key.len() == target_len && key.eq_ignore_ascii_case(lower_name) {
             return vals.back().map(String::as_str);
         }
     }
@@ -712,12 +830,22 @@ pub(crate) fn extract_response_content_type<'a>(headers: &'a ResponseHeaders) ->
     if headers.is_empty() {
         return None;
     }
-    let vals: &'a VecDeque<String> = if let Some(found) = headers.get(CONTENT_TYPE) {
+    let ct_len: usize = CONTENT_TYPE.len();
+    let vals: &'a VecDeque<String> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter()
+            .find(|(k, _): &(&String, &VecDeque<String>)| {
+                k.len() == ct_len && k.eq_ignore_ascii_case(CONTENT_TYPE)
+            })
+            .map(|(_, v): (&String, &VecDeque<String>)| v)?
+    } else if let Some(found) = headers.get(CONTENT_TYPE) {
         found
     } else {
         headers
             .iter()
-            .find(|(k, _): &(&String, &VecDeque<String>)| k.eq_ignore_ascii_case(CONTENT_TYPE))
+            .find(|(k, _): &(&String, &VecDeque<String>)| {
+                k.len() == ct_len && k.eq_ignore_ascii_case(CONTENT_TYPE)
+            })
             .map(|(_, v): (&String, &VecDeque<String>)| v)?
     };
     let raw: &'a str = vals.back()?.trim_ascii();
@@ -744,12 +872,18 @@ pub(crate) fn has_response_header_ci(headers: &ResponseHeaders, lower_name: &str
     if headers.is_empty() {
         return false;
     }
+    let target_len: usize = lower_name.len();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        return headers
+            .keys()
+            .any(|k: &String| k.len() == target_len && k.eq_ignore_ascii_case(lower_name));
+    }
     if headers.contains_key(lower_name) {
         return true;
     }
     headers
         .keys()
-        .any(|k: &String| k.eq_ignore_ascii_case(lower_name))
+        .any(|k: &String| k.len() == target_len && k.eq_ignore_ascii_case(lower_name))
 }
 
 /// Sets a single-value response header in place, reusing any existing `VecDeque<String>` slot.
@@ -763,7 +897,20 @@ pub(crate) fn has_response_header_ci(headers: &ResponseHeaders, lower_name: &str
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if let Some(values) = headers.get_mut(name) {
+    let existing: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = name.len();
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == target_len && k.as_str() == name
+            })
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(values) = existing {
         if values.len() == 1 {
             let first: &mut String = &mut values[0];
             if first.as_str() != value {
@@ -828,7 +975,19 @@ pub(crate) fn vary_contains_token_simd(existing: &str, token: &str) -> bool {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn merge_vary_priority(response: &mut Response) -> bool {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if let Some(values) = headers.get_mut(VARY)
+    let existing_vary: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == VARY.len() && k.as_str() == VARY
+            })
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(VARY)
+    };
+    if let Some(values) = existing_vary
         && let Some(first) = values.front_mut()
     {
         if first.is_empty() {
@@ -894,7 +1053,7 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         return attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
@@ -922,7 +1081,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         return attrs
             .iter()
             .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == map_key)

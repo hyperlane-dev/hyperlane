@@ -1252,4 +1252,89 @@ async fn test_wave15_full_branch_coverage_edges() {
     hdr_ctx.get_mut_response().set_header("x-pre", "1");
     engine.send_rejection(&mut s_hdr, &mut hdr_ctx).await;
     assert_eq!(hdr_ctx.get_response().get_status_code(), 400);
+    let mut small_resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    small_resp_hdrs.insert("x-length".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(find_response_header_back(&small_resp_hdrs, LOCATION), None);
+    let long_64: String = "a".repeat(64);
+    let mut cfg_64: OpenRedirectGuardConfig = OpenRedirectGuardConfig::default();
+    for i in 0..9usize {
+        cfg_64 = cfg_64.with_query_param(format!("p{i}"));
+    }
+    cfg_64 = cfg_64.with_query_param(long_64);
+    let eng_64: OpenRedirectGuardEngine = OpenRedirectGuardEngine::compile(cfg_64).unwrap();
+    let long_65: String = format!("A{}", "a".repeat(199));
+    let mut ctx_65: Context = Context::default();
+    ctx_65
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/login".to_owned());
+    let mut dq_65: VecDeque<String> = VecDeque::new();
+    dq_65.push_back("https://evil.example".to_owned());
+    let _: Option<VecDeque<String>> = ctx_65
+        .get_mut_request()
+        .get_mut_querys()
+        .insert(long_65, dq_65);
+    assert_eq!(
+        eng_64.process_request_sync(&mut ctx_65),
+        Some(Status::Continue)
+    );
+    let bypass_eng: OpenRedirectGuardEngine = OpenRedirectGuardEngine::compile(
+        OpenRedirectGuardConfig::default().with_excluded_path("/login"),
+    )
+    .unwrap();
+    let mut ctx_byp: Context = Context::default();
+    ctx_byp
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/login".to_owned());
+    assert_eq!(
+        bypass_eng.process_request_sync(&mut ctx_byp),
+        Some(Status::Continue)
+    );
+    ctx_byp
+        .get_mut_response()
+        .set_status_code(302)
+        .set_header(LOCATION, "https://evil.example");
+    assert!(!bypass_eng.process_response_sync(&mut ctx_byp));
+    let mut ctx_multi_q: Context = Context::default();
+    ctx_multi_q
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/login".to_owned());
+    let mut dq_none: VecDeque<String> = VecDeque::new();
+    dq_none.push_back("/ok".to_owned());
+    let _: Option<VecDeque<String>> = ctx_multi_q
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("none".to_owned(), dq_none);
+    let mut dq_two: VecDeque<String> = VecDeque::new();
+    dq_two.push_back("/a".to_owned());
+    dq_two.push_back("/b".to_owned());
+    let _: Option<VecDeque<String>> = ctx_multi_q
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("next".to_owned(), dq_two);
+    let def_eng: OpenRedirectGuardEngine =
+        OpenRedirectGuardEngine::compile(OpenRedirectGuardConfig::default()).unwrap();
+    assert_eq!(
+        def_eng.process_request_sync(&mut ctx_multi_q),
+        Some(Status::Continue)
+    );
+    let small_q_eng: OpenRedirectGuardEngine = OpenRedirectGuardEngine::compile(
+        OpenRedirectGuardConfig::default().with_query_params(["next"]),
+    )
+    .unwrap();
+    let mut ctx_small_q_miss: Context = Context::default();
+    ctx_small_q_miss
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/login".to_owned());
+    let _: Option<VecDeque<String>> = ctx_small_q_miss
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("none".to_owned(), VecDeque::from(["/ok".to_owned()]));
+    assert_eq!(
+        small_q_eng.process_request_sync(&mut ctx_small_q_miss),
+        Some(Status::Continue)
+    );
 }

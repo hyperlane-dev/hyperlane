@@ -59,6 +59,12 @@ pub const METHOD_MASK_ALL: u16 = METHOD_BIT_GET
 /// Number of cache-line-aligned atomic telemetry stripes (`32`).
 pub(crate) const TELEMETRY_STRIPES: usize = 32;
 
+/// Small-map linear scan capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum exact-path rule count stored in a flat linear slice before switching to `HashMapXxHash3_64`.
+pub(crate) const EXACT_SMALL_THRESHOLD: usize = 8;
+
 /// Bitmask mapping a monotonic thread counter into `0..TELEMETRY_STRIPES`.
 pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPES - 1;
 
@@ -137,39 +143,30 @@ pub(crate) const HEX_NIBBLE_LUT: [u8; 256] = {
 };
 
 /// SWAR broadcast of `0x01` per lane for 8-byte parallel scanning.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast of `0x80` per lane for 8-byte parallel scanning.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR broadcast of `0x20` per lane for `< 0x20` control-byte detection.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
 
 /// SWAR broadcast of `0x7F` per lane for DEL detection.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 /// SWAR broadcast of `b'.'` (`0x2E`) per lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_DOT: u64 = 0x2E2E_2E2E_2E2E_2E2E;
 
 /// SWAR broadcast of `b'%'` (`0x25`) per lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_PERCENT: u64 = 0x2525_2525_2525_2525;
 
 /// SWAR broadcast of `b'\\'` (`0x5C`) per lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
 /// SWAR broadcast of `b';'` (`0x3B`) per lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SEMICOLON: u64 = 0x3B3B_3B3B_3B3B_3B3B;
 
 /// SWAR broadcast of `b'/'` (`0x2F`) per lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SLASH: u64 = 0x2F2F_2F2F_2F2F_2F2F;
 
 /// Error display prefix for invalid rule path patterns.

@@ -790,6 +790,10 @@ impl LinkPreloadEngine {
         let (exclude_prefix_mask, exclude_prefix_min_len, exclude_prefix_has_root): SecondBytePrefixFilter =
             build_second_byte_prefix_filter(exclude_prefixes.iter().map(Box::as_ref));
         let has_exclusions: bool = !exclude_paths.is_empty() || !exclude_prefixes.is_empty();
+        let mut exclude_path_len_mask: u64 = 0;
+        for p in &exclude_paths {
+            exclude_path_len_mask |= 1u64 << (p.len().min(63) as u32);
+        }
         let (exact_small, exact_rules): ExactLinkPartition =
             if exact_rules.len() <= EXACT_LINEAR_THRESHOLD {
                 (
@@ -802,12 +806,21 @@ impl LinkPreloadEngine {
             } else {
                 (Box::new([]), exact_rules)
             };
+        let mut exact_small_len_mask: u64 = 0;
+        for (pattern, _) in exact_small.iter() {
+            exact_small_len_mask |= 1u64 << (pattern.len().min(63) as u32);
+        }
+        let has_path_dispatch: bool = has_exclusions
+            || !exact_small.is_empty()
+            || !exact_rules.is_empty()
+            || !prefix_rules.is_empty();
         let telemetry: Box<[LinkPreloadTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| LinkPreloadTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(LinkPreloadEngineInner {
                 global_set,
                 exact_small,
+                exact_small_len_mask,
                 exact_rules,
                 prefix_rules: prefix_rules.into_boxed_slice(),
                 prefix_rule_mask,
@@ -819,11 +832,13 @@ impl LinkPreloadEngine {
                 parse_incoming_links: config.get_parse_incoming_links(),
                 max_links_per_response: max_links,
                 exclude_paths: exclude_paths.into_boxed_slice(),
+                exclude_path_len_mask,
                 exclude_prefixes: exclude_prefixes.into_boxed_slice(),
                 exclude_prefix_mask,
                 exclude_prefix_min_len,
                 exclude_prefix_has_root,
                 has_exclusions,
+                has_path_dispatch,
                 telemetry,
             }),
         })
@@ -852,9 +867,13 @@ impl LinkPreloadEngine {
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     fn normalize_lookup<'a>(path: &'a str) -> &'a str {
+        let bytes: &'a [u8] = path.as_bytes();
+        if bytes.len() <= 1 || bytes[bytes.len() - 1] != BYTE_SLASH {
+            return path;
+        }
         let normalized: &'a str = path.trim_end_matches(BYTE_SLASH as char);
         if normalized.is_empty() {
-            &path[..1.min(path.len())]
+            &path[..1]
         } else {
             normalized
         }
@@ -872,12 +891,11 @@ impl LinkPreloadEngine {
     #[inline(always)]
     fn is_excluded_normalized(&self, lookup: &str) -> bool {
         let Self { inner } = self;
-        if !inner.has_exclusions {
-            return false;
-        }
-        for p in inner.exclude_paths.iter() {
-            if p.as_ref() == lookup {
-                return true;
+        if (inner.exclude_path_len_mask & (1u64 << (lookup.len().min(63) as u32))) != 0 {
+            for p in inner.exclude_paths.iter() {
+                if p.as_ref() == lookup {
+                    return true;
+                }
             }
         }
         if !inner.exclude_prefixes.is_empty()
@@ -911,9 +929,11 @@ impl LinkPreloadEngine {
     fn resolve_static_links_normalized(&self, lookup: &str) -> Option<&CompiledLinkSet> {
         let Self { inner } = self;
         if !inner.exact_small.is_empty() {
-            for (pattern, set) in inner.exact_small.iter() {
-                if pattern.as_ref() == lookup {
-                    return Some(set);
+            if (inner.exact_small_len_mask & (1u64 << (lookup.len().min(63) as u32))) != 0 {
+                for (pattern, set) in inner.exact_small.iter() {
+                    if pattern.as_ref() == lookup {
+                        return Some(set);
+                    }
                 }
             }
         } else if !inner.exact_rules.is_empty()
@@ -955,25 +975,16 @@ impl LinkPreloadEngine {
         if !inner.parse_incoming_links {
             return Status::Continue;
         }
-        let lookup: &str = Self::normalize_lookup(ctx.get_request().get_path().as_str());
-        if self.is_excluded_normalized(lookup) {
+        if find_request_header_front(ctx.get_request().get_headers(), HEADER_LINK_LOWER).is_none() {
             return Status::Continue;
         }
-        let Some(raw_header) =
-            find_request_header_front(ctx.get_request().get_headers(), HEADER_LINK_LOWER)
-        else {
-            return Status::Continue;
-        };
-        let (parsed, rejected): (Vec<ParsedIncomingLink>, u64) =
-            parse_incoming_link_header(raw_header);
-        if rejected > 0 {
-            stripe
-                .sanitized_rejected
-                .fetch_add(rejected, Ordering::Relaxed);
+        if inner.has_exclusions {
+            let lookup: &str = Self::normalize_lookup(ctx.get_request().get_path().as_str());
+            if self.is_excluded_normalized(lookup) {
+                return Status::Continue;
+            }
         }
-        if !parsed.is_empty() {
-            put_incoming_links_slot(ctx, parsed);
-        }
+        parse_and_store_incoming_link_cold(ctx, stripe);
         Status::Continue
     }
 
@@ -990,8 +1001,12 @@ impl LinkPreloadEngine {
     pub fn process_response_sync(&self, ctx: &mut Context) -> Status {
         let Self { inner } = self;
         let stripe: &LinkPreloadTelemetryStripe = self.stripe();
-        let lookup: &str = Self::normalize_lookup(ctx.get_request().get_path().as_str());
-        if self.is_excluded_normalized(lookup) {
+        let lookup: &str = if inner.has_path_dispatch {
+            Self::normalize_lookup(ctx.get_request().get_path().as_str())
+        } else {
+            ""
+        };
+        if inner.has_exclusions && self.is_excluded_normalized(lookup) {
             return Status::Continue;
         }
         if inner.only_on_success {
@@ -1007,11 +1022,15 @@ impl LinkPreloadEngine {
         if inner.skip_if_present && existing_link_ref.is_some() {
             return Status::Continue;
         }
-        let dynamic_links_ref: Option<&Vec<String>> =
+        let has_dynamic_links: bool =
             find_attr_ref(ctx.get_attributes(), ATTR_DYNAMIC_LINKS_MAP_KEY)
                 .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Vec<String>>())
-                .filter(|v: &&Vec<String>| !v.is_empty());
-        let static_set: Option<&CompiledLinkSet> = self.resolve_static_links_normalized(lookup);
+                .is_some_and(|v: &Vec<String>| !v.is_empty());
+        let static_set: Option<&CompiledLinkSet> = if inner.has_path_dispatch {
+            self.resolve_static_links_normalized(lookup)
+        } else {
+            inner.global_set.as_ref()
+        };
         let static_allowed: Option<&CompiledLinkSet> = match static_set {
             Some(set) => {
                 if set.only_on_html {
@@ -1027,13 +1046,13 @@ impl LinkPreloadEngine {
             }
             None => None,
         };
-        if static_allowed.is_none() && dynamic_links_ref.is_none() {
+        if static_allowed.is_none() && !has_dynamic_links {
             return Status::Continue;
         }
         let has_existing_merge: bool = inner.append_to_existing && existing_link_ref.is_some();
         if let Some(set) = static_allowed
             && !has_existing_merge
-            && dynamic_links_ref.is_none()
+            && !has_dynamic_links
         {
             set_link_header_in_place(ctx.get_mut_response(), set.frozen_header.as_ref());
             stripe.responses_enriched.fetch_add(1, Ordering::Relaxed);
@@ -1044,77 +1063,18 @@ impl LinkPreloadEngine {
         }
         if let Some(set) = static_allowed
             && has_existing_merge
-            && dynamic_links_ref.is_none()
+            && !has_dynamic_links
             && existing_link_ref == Some(set.frozen_header.as_ref())
         {
             return Status::Continue;
         }
-        let existing_owned: Option<String> = if has_existing_merge {
-            existing_link_ref.map(str::to_owned)
-        } else {
-            None
-        };
-        let dynamic_links: Vec<String> = dynamic_links_ref.cloned().unwrap_or_default();
-        let max_links: usize = inner.max_links_per_response;
-        let existing_str: &str = existing_owned.as_deref().unwrap_or_default();
-        let existing_parts: Vec<&str> = if has_existing_merge {
-            split_link_header_entries(existing_str)
-        } else {
-            Vec::new()
-        };
-        let mut merged: Vec<&str> = Vec::with_capacity(max_links);
-        for item in &existing_parts {
-            if merged.len() >= max_links {
-                break;
-            }
-            if !merged.contains(item) {
-                merged.push(*item);
-            }
-        }
-        let mut added_static: u64 = 0;
-        if let Some(set) = static_allowed {
-            for item in set.entries.iter() {
-                if merged.len() >= max_links {
-                    break;
-                }
-                let s: &str = item.as_ref();
-                if !merged.contains(&s) {
-                    merged.push(s);
-                    added_static += 1;
-                }
-            }
-        }
-        let mut added_dynamic: u64 = 0;
-        for item in &dynamic_links {
-            if merged.len() >= max_links {
-                break;
-            }
-            let s: &str = item.as_str();
-            if !merged.contains(&s) {
-                merged.push(s);
-                added_dynamic += 1;
-            }
-        }
-        if added_static == 0 && added_dynamic == 0 {
-            return Status::Continue;
-        }
-        join_links_with_stack_buf(&merged, |header_val: &str| {
-            set_link_header_in_place(ctx.get_mut_response(), header_val);
-        });
-        stripe.responses_enriched.fetch_add(1, Ordering::Relaxed);
-        if added_static > 0 {
-            stripe
-                .static_links_emitted
-                .fetch_add(added_static, Ordering::Relaxed);
-        }
-        if added_dynamic > 0 {
-            stripe
-                .dynamic_links_emitted
-                .fetch_add(added_dynamic, Ordering::Relaxed);
-        }
-        if has_existing_merge {
-            stripe.merged_existing.fetch_add(1, Ordering::Relaxed);
-        }
+        merge_and_emit_links_cold(
+            ctx,
+            static_allowed,
+            has_existing_merge,
+            inner.max_links_per_response,
+            stripe,
+        );
         Status::Continue
     }
 
@@ -1207,18 +1167,7 @@ impl LinkPreloadPlugin {
                 return Err(err);
             }
         };
-        let mut queued: Vec<String> = ctx
-            .try_get_attribute(ATTR_DYNAMIC_LINKS)
-            .unwrap_or_default();
-        if queued
-            .iter()
-            .any(|existing: &String| existing == &formatted)
-        {
-            return Ok(false);
-        }
-        queued.push(formatted);
-        let _: &mut Context = ctx.set_attribute(ATTR_DYNAMIC_LINKS, queued);
-        Ok(true)
+        Ok(append_dynamic_link_in_place(ctx, formatted))
     }
 
     /// Attaches standard RFC 8288 pagination links (`first`, `prev`, `next`, `last`) to the current [`Context`].

@@ -361,21 +361,215 @@ pub(crate) fn validate_port_bytes(port: &[u8]) -> bool {
     val >= 1 && val <= u32::from(u16::MAX)
 }
 
-/// Parses and normalizes an `http://` or `https://` URL or origin into lowercase `scheme://host[:port]`.
+/// Sets a byte bit in a 256-bit prefilter mask.
 ///
-/// Strips default ports (`:80` for `http`, `:443` for `https`), rejects userinfo (`@`), backslashes,
-/// control characters, and non-HTTP(S) schemes, and formats into a stack buffer when length fits
-/// within [`ORIGIN_STACK_CAP`].
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to mark.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_byte_mask_bit(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit mask.
+/// - `u8` - Byte value to test.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn test_byte_mask_bit(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
+}
+
+/// Normalizes a runtime lookup path by stripping trailing slashes in `O(1)` when none exist.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+///
+/// # Returns
+///
+/// - `&str` - Normalized path without trailing slash (or `"/"` for root).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn normalize_lookup_path(path: &str) -> &str {
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.is_empty() {
+        return ROOT_PATH;
+    }
+    if bytes.len() == 1 || bytes[bytes.len() - 1] != b'/' {
+        return path;
+    }
+    let trimmed: &str = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        ROOT_PATH
+    } else {
+        trimmed
+    }
+}
+
+/// Finds the first value of a lowercased request header without allocating or cloning.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+/// - `&str` - Lowercase ASCII target header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - First value for the matching header, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_front<'a>(
+    headers: &'a RequestHeaders,
+    target_lower: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    headers
+        .get(target_lower)
+        .and_then(|values: &VecDeque<String>| values.front())
+        .map(String::as_str)
+}
+
+/// Looks up a typed [`Context`] attribute reference using a preformatted map key without `format!`.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+///
+/// # Returns
+///
+/// - `Option<&'a T>` - Borrowed attribute reference, if present with matching type.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a, T>(ctx: &'a Context, map_key: &str) -> Option<&'a T>
+where
+    T: Send + Sync + 'static,
+{
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, val) in attrs {
+            if key.as_str() == map_key {
+                return val.downcast_ref::<T>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(map_key)
+        .and_then(|val: &ArcAnySendSync| val.downcast_ref::<T>())
+}
+
+/// Looks up a mutable [`Context`] attribute slot using a preformatted map key without `format!`.
+///
+/// # Arguments
+///
+/// - `&'a mut Context` - Active request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable slot reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    ctx: &'a mut Context,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, val) in attrs.iter_mut() {
+            if key.as_str() == map_key {
+                return Some(val);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Removes a [`Context`] attribute directly using its preformatted map key without `format!`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn remove_attr_by_map_key(ctx: &mut Context, map_key: &str) {
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().remove(map_key);
+}
+
+/// Formats an oversized normalized origin (`> ORIGIN_STACK_CAP`) on the heap on the cold path.
+///
+/// # Arguments
+///
+/// - `&str` - Lowercase URL scheme (`http` or `https`).
+/// - `&[u8]` - Validated authority host bytes.
+/// - `Option<&[u8]>` - Optional non-default port bytes.
+/// - `usize` - Exact output capacity in bytes.
+///
+/// # Returns
+///
+/// - `String` - Normalized lowercase origin string.
+#[cold]
+#[inline(never)]
+pub(crate) fn format_long_origin_cold(
+    scheme: &str,
+    host: &[u8],
+    kept_port: Option<&[u8]>,
+    total_len: usize,
+) -> String {
+    let mut out: String = String::with_capacity(total_len);
+    out.push_str(scheme);
+    out.push_str(SCHEME_SEP);
+    for &byte in host {
+        out.push(byte.to_ascii_lowercase() as char);
+    }
+    if let Some(port) = kept_port {
+        out.push(':');
+        // SAFETY: `port` was validated as ASCII digits by `validate_port_bytes`.
+        out.push_str(unsafe { from_utf8_unchecked(port) });
+    }
+    out
+}
+
+/// Parses and normalizes an `http://` or `https://` URL or origin into `stack_buf` with zero heap
+/// allocations when length fits within [`ORIGIN_STACK_CAP`].
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw `Referer` header value or configured allowed origin string.
 /// - `bool` - When `true`, rejects any trailing path/query/fragment beyond the origin itself.
+/// - `&'a mut [MaybeUninit<u8>; ORIGIN_STACK_CAP]` - Caller-provided uninitialized stack buffer.
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Normalized lowercase ASCII origin string, or `None` if invalid.
-pub(crate) fn extract_normalized_origin(raw: &str, require_bare_origin: bool) -> Option<String> {
+/// - `Option<Cow<'a, str>>` - Normalized lowercase ASCII origin borrowed from `stack_buf` or heap-allocated if oversized.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_normalized_origin_into<'a>(
+    raw: &str,
+    require_bare_origin: bool,
+    stack_buf: &'a mut [MaybeUninit<u8>; ORIGIN_STACK_CAP],
+) -> Option<Cow<'a, str>> {
     let trimmed: &str = raw.trim();
     let bytes: &[u8] = trimmed.as_bytes();
     let (scheme, after_scheme): (&'static str, &[u8]) = if bytes.len() >= 8
@@ -408,38 +602,53 @@ pub(crate) fn extract_normalized_origin(raw: &str, require_bare_origin: bool) ->
         + host.len()
         + kept_port.map_or(0, |port: &[u8]| 1 + port.len());
     if total_len <= ORIGIN_STACK_CAP {
-        let mut stack_buf: [u8; ORIGIN_STACK_CAP] = [0u8; ORIGIN_STACK_CAP];
         let mut pos: usize = 0;
-        stack_buf[pos..pos + scheme.len()].copy_from_slice(scheme.as_bytes());
-        pos += scheme.len();
-        stack_buf[pos..pos + SCHEME_SEP.len()].copy_from_slice(SCHEME_SEP.as_bytes());
-        pos += SCHEME_SEP.len();
-        for &byte in host {
-            stack_buf[pos] = byte.to_ascii_lowercase();
-            pos += 1;
+        let ptr: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total_len <= ORIGIN_STACK_CAP`, so every write stays strictly within `stack_buf`.
+        unsafe {
+            ptr.copy_from_nonoverlapping(scheme.as_ptr(), scheme.len());
+            pos += scheme.len();
+            ptr.add(pos)
+                .copy_from_nonoverlapping(SCHEME_SEP.as_ptr(), SCHEME_SEP.len());
+            pos += SCHEME_SEP.len();
+            for &byte in host {
+                ptr.add(pos).write(byte.to_ascii_lowercase());
+                pos += 1;
+            }
+            if let Some(port) = kept_port {
+                ptr.add(pos).write(b':');
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(port.as_ptr(), port.len());
+                pos += port.len();
+            }
+            let written: &'a [u8] = from_raw_parts(ptr.cast_const(), pos);
+            return Some(Cow::Borrowed(from_utf8_unchecked(written)));
         }
-        if let Some(port) = kept_port {
-            stack_buf[pos] = b':';
-            pos += 1;
-            stack_buf[pos..pos + port.len()].copy_from_slice(port);
-            pos += port.len();
-        }
-        // SAFETY: `scheme`, `SCHEME_SEP`, ASCII-validated `host`, and ASCII digits `port` are valid UTF-8.
-        let origin_str: &str = unsafe { from_utf8_unchecked(&stack_buf[..pos]) };
-        return Some(origin_str.to_owned());
     }
-    let mut out: String = String::with_capacity(total_len);
-    out.push_str(scheme);
-    out.push_str(SCHEME_SEP);
-    for &byte in host {
-        out.push(byte.to_ascii_lowercase() as char);
-    }
-    if let Some(port) = kept_port {
-        out.push(':');
-        // SAFETY: `port` was validated as ASCII digits by `validate_port_bytes`.
-        out.push_str(unsafe { from_utf8_unchecked(port) });
-    }
-    Some(out)
+    Some(Cow::Owned(format_long_origin_cold(
+        scheme, host, kept_port, total_len,
+    )))
+}
+
+/// Parses and normalizes an `http://` or `https://` URL or origin into lowercase `scheme://host[:port]`.
+///
+/// Strips default ports (`:80` for `http`, `:443` for `https`), rejects userinfo (`@`), backslashes,
+/// control characters, and non-HTTP(S) schemes, and formats into a stack buffer when length fits
+/// within [`ORIGIN_STACK_CAP`].
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Referer` header value or configured allowed origin string.
+/// - `bool` - When `true`, rejects any trailing path/query/fragment beyond the origin itself.
+///
+/// # Returns
+///
+/// - `Option<String>` - Normalized lowercase ASCII origin string, or `None` if invalid.
+pub(crate) fn extract_normalized_origin(raw: &str, require_bare_origin: bool) -> Option<String> {
+    let mut stack_buf: [MaybeUninit<u8>; ORIGIN_STACK_CAP] =
+        [MaybeUninit::uninit(); ORIGIN_STACK_CAP];
+    extract_normalized_origin_into(raw, require_bare_origin, &mut stack_buf).map(Cow::into_owned)
 }
 
 /// Reports whether a normalized origin (`scheme://host[:port]`) matches a request `Host` header value.
@@ -578,6 +787,33 @@ pub(crate) fn build_prebuilt_reject_wire(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn write_referrer_policy_header(response: &mut Response, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let target_len: usize = REFERRER_POLICY_HEADER_NAME.len();
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut diff_case_key: Option<String> = None;
+        for (key, values) in headers.iter_mut() {
+            if key.len() == target_len && key.eq_ignore_ascii_case(REFERRER_POLICY_HEADER_NAME) {
+                if key.as_str() == REFERRER_POLICY_HEADER_NAME {
+                    if values.len() == 1 {
+                        if values[0].as_str() != value {
+                            values[0].clear();
+                            values[0].push_str(value);
+                        }
+                    } else {
+                        values.clear();
+                        values.push_back(value.to_owned());
+                    }
+                    return;
+                }
+                diff_case_key = Some(key.clone());
+                break;
+            }
+        }
+        if let Some(key) = diff_case_key {
+            let _: Option<VecDeque<String>> = headers.remove(&key);
+        }
+        response.set_header(REFERRER_POLICY_HEADER_NAME, value);
+        return;
+    }
     if let Some(values) = headers.get_mut(REFERRER_POLICY_HEADER_NAME) {
         if values.len() == 1 {
             if values[0].as_str() != value {
@@ -591,7 +827,6 @@ pub(crate) fn write_referrer_policy_header(response: &mut Response, value: &str)
         return;
     }
     let mut existing_key: Option<String> = None;
-    let target_len: usize = REFERRER_POLICY_HEADER_NAME.len();
     for key in headers.keys() {
         if key.len() == target_len && key.eq_ignore_ascii_case(REFERRER_POLICY_HEADER_NAME) {
             existing_key = Some(key.clone());
@@ -604,26 +839,51 @@ pub(crate) fn write_referrer_policy_header(response: &mut Response, value: &str)
     response.set_header(REFERRER_POLICY_HEADER_NAME, value);
 }
 
-/// Updates or inserts the reusable [`ReferrerPolicyContext`] slot inside `ctx` without extra allocations.
+/// Updates or inserts the reusable [`ReferrerPolicyContext`] slot inside `ctx` in-place without
+/// `format!`, `Arc::new`, or `String` allocation on keep-alive connections.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `Option<String>` - Extracted inbound `Referer` origin.
+/// - `Option<&str>` - Extracted inbound `Referer` origin slice.
 /// - `ReferrerGuardDecision` - Guard evaluation decision for this request.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn store_request_context(
+pub(crate) fn store_request_context_str(
     ctx: &mut Context,
-    inbound_origin: Option<String>,
+    inbound_origin: Option<&str>,
     decision: ReferrerGuardDecision,
 ) {
+    if let Some(slot) = find_attr_slot_mut(ctx, ATTR_REFERRER_POLICY_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<ReferrerPolicyContext>()
+    {
+        match (existing.inbound_referer_origin.as_mut(), inbound_origin) {
+            (Some(buf), Some(next_origin)) => {
+                if buf.as_str() != next_origin {
+                    buf.clear();
+                    buf.push_str(next_origin);
+                }
+            }
+            (None, Some(next_origin)) => {
+                existing.inbound_referer_origin = Some(next_origin.to_owned());
+            }
+            (_, None) => {
+                existing.inbound_referer_origin = None;
+            }
+        }
+        existing.override_header = None;
+        existing.guard_decision = decision;
+        return;
+    }
     let next: ReferrerPolicyContext = ReferrerPolicyContext {
-        inbound_referer_origin: inbound_origin,
+        inbound_referer_origin: inbound_origin.map(str::to_owned),
         override_header: None,
         guard_decision: decision,
     };
-    ctx.set_attribute(REFERRER_POLICY_ATTR, next);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_REFERRER_POLICY_MAP_KEY.to_owned(), Arc::new(next));
 }
 
 /// Populates `ctx.response` with the guard rejection payload for HTTP/2, HTTP/3, or `HEAD` fallback.

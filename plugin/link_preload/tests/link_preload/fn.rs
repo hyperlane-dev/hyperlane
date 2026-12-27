@@ -1122,4 +1122,245 @@ fn link_preload_w15_simd_prefilter_and_large_map_edges() {
         exact_excl_only_eng.process_response_sync(&mut ctx_not_excl),
         Status::Continue
     );
+    assert!(is_html_content_type("text/html "));
+    assert!(is_html_content_type("text/html\t"));
+    assert!(is_html_content_type(" text/html"));
+    assert!(is_html_content_type("application/xhtml+xml"));
+    assert!(!is_html_content_type("text/htmX"));
+    assert!(!is_html_content_type("text/htmlx"));
+    assert!(!is_html_content_type("text/htmlx; charset=utf-8"));
+    assert!(!is_html_content_type("text/plain"));
+    assert!(!is_html_content_type("txt"));
+    assert_eq!(split_link_header_entries("</a.css>; rel=preload").len(), 1);
+    assert_eq!(
+        split_link_header_entries("</a.css>; rel=preload, ").len(),
+        1
+    );
+    let empty_req_lp: RequestHeaders = RequestHeaders::default();
+    assert!(find_request_header_front(&empty_req_lp, HEADER_LINK_LOWER).is_none());
+    let mut same_len_req_lp: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> = same_len_req_lp.insert(
+        "host".to_owned(),
+        VecDeque::from(["example.com".to_owned()]),
+    );
+    assert!(find_request_header_front(&same_len_req_lp, HEADER_LINK_LOWER).is_none());
+    let mut small_resp_lp: Response = Response::default();
+    small_resp_lp.set_header("x-ab", "v");
+    small_resp_lp.set_header("x-twelve-len", "v");
+    small_resp_lp.set_header(HEADER_LINK_LOWER, "</lo.css>; rel=preload");
+    small_resp_lp.set_header(HEADER_CONTENT_TYPE_TITLE, "text/html");
+    let (l_sm, ct_sm): ResponseLinkCtPair<'_> =
+        inspect_response_link_and_ct(small_resp_lp.get_headers());
+    assert_eq!(l_sm, Some("</lo.css>; rel=preload"));
+    assert_eq!(ct_sm, Some("text/html"));
+    let mut ctx_lp_empty_attrs: Context = Context::default();
+    assert!(
+        find_attr_ref(
+            ctx_lp_empty_attrs.get_attributes(),
+            ATTR_DYNAMIC_LINKS_MAP_KEY
+        )
+        .is_none()
+    );
+    ctx_lp_empty_attrs.set_attribute("unrelated", 1u8);
+    assert!(
+        find_attr_ref(
+            ctx_lp_empty_attrs.get_attributes(),
+            ATTR_DYNAMIC_LINKS_MAP_KEY
+        )
+        .is_none()
+    );
+    assert!(append_dynamic_link_in_place(
+        &mut ctx_lp_empty_attrs,
+        "</d1.css>; rel=preload".to_owned()
+    ));
+    assert!(!append_dynamic_link_in_place(
+        &mut ctx_lp_empty_attrs,
+        "</d1.css>; rel=preload".to_owned()
+    ));
+    let shared_dyn: ArcAnySendSync = Arc::clone(
+        ctx_lp_empty_attrs
+            .get_attributes()
+            .get(ATTR_DYNAMIC_LINKS_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(!append_dynamic_link_in_place(
+        &mut ctx_lp_empty_attrs,
+        "</d1.css>; rel=preload".to_owned()
+    ));
+    drop(shared_dyn);
+    let shared_dyn2: ArcAnySendSync = Arc::clone(
+        ctx_lp_empty_attrs
+            .get_attributes()
+            .get(ATTR_DYNAMIC_LINKS_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(append_dynamic_link_in_place(
+        &mut ctx_lp_empty_attrs,
+        "</d2.css>; rel=preload".to_owned()
+    ));
+    drop(shared_dyn2);
+    ctx_lp_empty_attrs
+        .get_mut_attributes()
+        .insert(ATTR_DYNAMIC_LINKS_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert!(append_dynamic_link_in_place(
+        &mut ctx_lp_empty_attrs,
+        "</d3.css>; rel=preload".to_owned()
+    ));
+    let mut ctx_lp_big: Context = make_ctx("/home", 200, Some("text/html"));
+    for i in 0..20usize {
+        ctx_lp_big.set_attribute(format!("k-{i}"), i);
+    }
+    assert!(append_dynamic_link_in_place(
+        &mut ctx_lp_big,
+        "</big.css>; rel=preload".to_owned()
+    ));
+    assert!(append_dynamic_link_in_place(
+        &mut ctx_lp_big,
+        "</big2.css>; rel=preload".to_owned()
+    ));
+    let mut ctx_lp_root: Context = make_ctx("///", 200, Some("text/html"));
+    let root_lp_eng: LinkPreloadEngine = LinkPreloadEngine::compile(
+        LinkPreloadConfig::default()
+            .with_exclude_prefix("/")
+            .with_exclude_prefix("/aa")
+            .with_exclude_prefix("/longer-ex")
+            .with_path_rule(LinkPathRule::prefix(
+                "/",
+                vec![LinkEntry::preload("/r.css", LinkAs::Style)],
+            ))
+            .with_path_rule(LinkPathRule::prefix(
+                "/bb",
+                vec![LinkEntry::preload("/b.css", LinkAs::Style)],
+            ))
+            .with_path_rule(LinkPathRule::prefix(
+                "/longer-pr",
+                vec![LinkEntry::preload("/l.css", LinkAs::Style)],
+            ))
+            .with_parse_incoming_links(true),
+    )
+    .unwrap();
+    let _: Option<VecDeque<String>> = ctx_lp_root.get_mut_request().get_mut_headers().insert(
+        HEADER_LINK_LOWER.to_owned(),
+        VecDeque::from(["</in.css>; rel=preload".to_owned()]),
+    );
+    assert_eq!(
+        root_lp_eng.process_request_sync(&mut ctx_lp_root),
+        Status::Continue
+    );
+    let no_ex_lp_eng: LinkPreloadEngine = LinkPreloadEngine::compile(
+        LinkPreloadConfig::default()
+            .with_path_rule(LinkPathRule::exact(
+                "/exact",
+                vec![LinkEntry::preload("/e.css", LinkAs::Style)],
+            ))
+            .with_parse_incoming_links(true),
+    )
+    .unwrap();
+    let mut ctx_no_ex_lp: Context = make_ctx("/other", 200, Some("text/html"));
+    assert_eq!(
+        no_ex_lp_eng.process_response_sync(&mut ctx_no_ex_lp),
+        Status::Continue
+    );
+    let mut ctx_ex_samelen: Context = make_ctx("/skip-xx", 200, Some("text/html"));
+    assert_eq!(
+        exact_excl_only_eng.process_response_sync(&mut ctx_ex_samelen),
+        Status::Continue
+    );
+    let mut ctx_in_nonex: Context = make_ctx("/app/ok", 200, Some("text/html"));
+    let _: Option<VecDeque<String>> = ctx_in_nonex.get_mut_request().get_mut_headers().insert(
+        HEADER_LINK_LOWER.to_owned(),
+        VecDeque::from(["</ok.css>; rel=preload".to_owned()]),
+    );
+    let ex_parse_eng: LinkPreloadEngine = LinkPreloadEngine::compile(
+        LinkPreloadConfig::default()
+            .with_exclude_path("/skip")
+            .with_parse_incoming_links(true),
+    )
+    .unwrap();
+    assert_eq!(
+        ex_parse_eng.process_request_sync(&mut ctx_in_nonex),
+        Status::Continue
+    );
+    let mut ctx_no_link_cold: Context = make_ctx("/cold", 200, Some("text/html"));
+    parse_and_store_incoming_link_cold(
+        &mut ctx_no_link_cold,
+        &LinkPreloadTelemetryStripe::default(),
+    );
+    let mut heap_merge_cfg: LinkPreloadConfig = LinkPreloadConfig::default()
+        .with_max_links_per_response(21)
+        .with_append_to_existing(true);
+    for i in 0..18usize {
+        heap_merge_cfg = heap_merge_cfg.with_global_link(LinkEntry::preload(
+            format!("/very-long-static-asset-path-number-{i:02}.css"),
+            LinkAs::Style,
+        ));
+    }
+    let heap_merge_eng: LinkPreloadEngine = LinkPreloadEngine::compile(heap_merge_cfg).unwrap();
+    let mut ctx_heap_m: Context = make_ctx("/page", 200, Some("text/html"));
+    ctx_heap_m.get_mut_response().set_header(
+        HEADER_LINK,
+        "</ex,a\"1>; title=\"a<b,c>d\"; rel=preload, , </exist2>; rel=preload, ",
+    );
+    assert!(
+        LinkPreloadPlugin::add_link(
+            &mut ctx_heap_m,
+            LinkEntry::preload("/very-long-static-asset-path-number-00.css", LinkAs::Style)
+        )
+        .is_ok()
+    );
+    assert!(
+        LinkPreloadPlugin::add_link(
+            &mut ctx_heap_m,
+            LinkEntry::preload("/dyn-1.css", LinkAs::Style)
+        )
+        .is_ok()
+    );
+    assert!(
+        LinkPreloadPlugin::add_link(
+            &mut ctx_heap_m,
+            LinkEntry::preload("/dyn-2.css", LinkAs::Style)
+        )
+        .is_ok()
+    );
+    assert!(
+        LinkPreloadPlugin::add_link(
+            &mut ctx_heap_m,
+            LinkEntry::preload("/dyn-3.css", LinkAs::Style)
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        heap_merge_eng.process_response_sync(&mut ctx_heap_m),
+        Status::Continue
+    );
+    let dyn_only_eng: LinkPreloadEngine =
+        LinkPreloadEngine::compile(LinkPreloadConfig::default()).unwrap();
+    let mut ctx_dyn_only: Context = make_ctx("/page", 200, Some("text/html"));
+    assert!(
+        LinkPreloadPlugin::add_link(
+            &mut ctx_dyn_only,
+            LinkEntry::preload("/only-dyn.css", LinkAs::Style)
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dyn_only_eng.process_response_sync(&mut ctx_dyn_only),
+        Status::Continue
+    );
+    let mut ctx_small_cap_dup: Context = make_ctx("/page", 200, Some("text/html"));
+    ctx_small_cap_dup
+        .get_mut_response()
+        .set_header(HEADER_LINK, "</a.css>; rel=preload; as=style");
+    let small_cap_eng: LinkPreloadEngine = LinkPreloadEngine::compile(
+        LinkPreloadConfig::default()
+            .with_max_links_per_response(1)
+            .with_append_to_existing(true)
+            .with_global_link(LinkEntry::preload("/a.css", LinkAs::Style))
+            .with_global_link(LinkEntry::preload("/b.css", LinkAs::Style)),
+    )
+    .unwrap();
+    assert_eq!(
+        small_cap_eng.process_response_sync(&mut ctx_small_cap_dup),
+        Status::Continue
+    );
 }

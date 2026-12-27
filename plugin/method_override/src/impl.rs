@@ -748,10 +748,29 @@ impl MethodOverrideEngine {
                     .then_with(|| a.prefix.cmp(&b.prefix))
             },
         );
+        let (path_rule_mask, path_rule_min_len, path_rule_has_root): SecondBytePrefixFilter =
+            build_second_byte_prefix_filter(
+                compiled_rules
+                    .iter()
+                    .map(|r: &CompiledMethodOverrideRule| r.prefix.as_ref()),
+            );
+        let mut header_len_mask: u64 = 0;
+        let mut header_first_mask: [u64; 4] = [0u64; 4];
+        for h in &header_names_lower {
+            header_len_mask |= 1u64 << (h.len().min(63) as u32);
+            let b0: u8 = h.as_bytes()[0];
+            header_first_mask[usize::from(b0) >> 6] |= 1u64 << (usize::from(b0) & 63);
+            let b0_upper: u8 = b0.to_ascii_uppercase();
+            header_first_mask[usize::from(b0_upper) >> 6] |= 1u64 << (usize::from(b0_upper) & 63);
+        }
         let mut normalized_excl_paths: Vec<Box<str>> =
             Vec::with_capacity(config.get_excluded_paths().len());
         for raw in config.get_excluded_paths() {
             normalized_excl_paths.push(normalize_path_pattern(raw.as_str())?);
+        }
+        let mut excluded_len_mask: u64 = 0;
+        for p in &normalized_excl_paths {
+            excluded_len_mask |= 1u64 << (p.len().min(63) as u32);
         }
         let (excluded_small, excluded_set): CompiledExclusions =
             if normalized_excl_paths.len() <= EXACT_LINEAR_THRESHOLD {
@@ -769,24 +788,37 @@ impl MethodOverrideEngine {
         for raw in config.get_excluded_prefixes() {
             excluded_prefixes.push(normalize_path_pattern(raw.as_str())?);
         }
+        let (excluded_prefix_mask, excluded_prefix_min_len, excluded_prefix_has_root): SecondBytePrefixFilter =
+            build_second_byte_prefix_filter(excluded_prefixes.iter().map(Box::as_ref));
         let has_exclusions: bool =
             !excluded_small.is_empty() || excluded_set.is_some() || !excluded_prefixes.is_empty();
+        let has_path_dispatch: bool = has_exclusions || !compiled_rules.is_empty();
         let telemetry: Box<[MethodOverrideTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| MethodOverrideTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(MethodOverrideEngineInner {
                 default_rule,
                 path_rules: compiled_rules.into_boxed_slice(),
+                path_rule_mask,
+                path_rule_min_len,
+                path_rule_has_root,
                 header_names_lower: header_names_lower.into_boxed_slice(),
+                header_len_mask,
+                header_first_mask,
                 vary_tokens: vary_tokens.into_boxed_slice(),
                 frozen_vary_header: frozen_vary_str.into_boxed_str(),
                 query_param_name: Box::from(query_trimmed),
                 emit_vary,
                 emit_original_method_header: config.get_emit_original_method_header(),
                 excluded_small,
+                excluded_len_mask,
                 excluded_set,
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
+                excluded_prefix_mask,
+                excluded_prefix_min_len,
+                excluded_prefix_has_root,
                 has_exclusions,
+                has_path_dispatch,
                 telemetry,
             }),
         })
@@ -819,20 +851,31 @@ impl MethodOverrideEngine {
         if !inner.has_exclusions {
             return false;
         }
-        if !inner.excluded_small.is_empty() {
-            for p in inner.excluded_small.iter() {
-                if p.as_ref() == lookup {
+        if (inner.excluded_len_mask & (1u64 << (lookup.len().min(63) as u32))) != 0 {
+            if let Some(ref set) = inner.excluded_set {
+                if set.contains(lookup) {
                     return true;
                 }
+            } else {
+                for p in inner.excluded_small.iter() {
+                    if p.as_ref() == lookup {
+                        return true;
+                    }
+                }
             }
-        } else if let Some(ref set) = inner.excluded_set
-            && set.contains(lookup)
-        {
-            return true;
         }
-        for prefix in inner.excluded_prefixes.iter() {
-            if matches_segment_prefix(lookup, prefix.as_ref()) {
-                return true;
+        if !inner.excluded_prefixes.is_empty()
+            && matches_second_byte_prefix_filter(
+                &inner.excluded_prefix_mask,
+                inner.excluded_prefix_min_len,
+                inner.excluded_prefix_has_root,
+                lookup,
+            )
+        {
+            for prefix in inner.excluded_prefixes.iter() {
+                if matches_segment_prefix(lookup, prefix.as_ref()) {
+                    return true;
+                }
             }
         }
         false
@@ -851,9 +894,18 @@ impl MethodOverrideEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn resolve_rule(&self, lookup: &str) -> &CompiledMethodOverrideRule {
         let Self { inner } = self;
-        for rule in inner.path_rules.iter() {
-            if matches_segment_prefix(lookup, rule.prefix.as_ref()) {
-                return rule;
+        if !inner.path_rules.is_empty()
+            && matches_second_byte_prefix_filter(
+                &inner.path_rule_mask,
+                inner.path_rule_min_len,
+                inner.path_rule_has_root,
+                lookup,
+            )
+        {
+            for rule in inner.path_rules.iter() {
+                if matches_segment_prefix(lookup, rule.prefix.as_ref()) {
+                    return rule;
+                }
             }
         }
         &inner.default_rule
@@ -874,29 +926,26 @@ impl MethodOverrideEngine {
         let Self { inner } = self;
         let stripe: &MethodOverrideTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        let req_path: &str = ctx.get_request().get_path().as_str();
-        let trimmed: &str = req_path.trim_end_matches(BYTE_SLASH as char);
-        let lookup: &str = if trimmed.is_empty() {
-            ROOT_PATH
+        let rule: &CompiledMethodOverrideRule = if inner.has_path_dispatch {
+            let lookup: &str = normalize_runtime_path(ctx.get_request().get_path().as_str());
+            if self.is_excluded(lookup) {
+                stripe.skipped_requests.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            self.resolve_rule(lookup)
         } else {
-            trimmed
+            &inner.default_rule
         };
-        if self.is_excluded(lookup) {
-            stripe.skipped_requests.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        let rule: &CompiledMethodOverrideRule = self.resolve_rule(lookup);
         if !rule.enabled {
             stripe.skipped_requests.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let original_method: Method = ctx.get_request().get_method().clone();
-        let src_bit: u16 = method_to_bit(&original_method);
-        let source_allowed: bool = (rule.allowed_source_bits & src_bit) != 0;
         let extracted: Option<(Option<(Method, u16)>, MethodOverrideSource)> =
             extract_override_candidate(
                 ctx.get_request(),
                 &inner.header_names_lower,
+                inner.header_len_mask,
+                &inner.header_first_mask,
                 rule.allow_query_param,
                 inner.query_param_name.as_ref(),
             )
@@ -907,6 +956,9 @@ impl MethodOverrideEngine {
             stripe.skipped_requests.fetch_add(1, Ordering::Relaxed);
             return None;
         };
+        let original_method: Method = ctx.get_request().get_method().clone();
+        let src_bit: u16 = method_to_bit(&original_method);
+        let source_allowed: bool = (rule.allowed_source_bits & src_bit) != 0;
         if source_allowed
             && let Some((target_method, target_bit)) = parsed_target
             && (rule.allowed_target_bits & target_bit) != 0
@@ -1005,13 +1057,7 @@ impl MethodOverrideEngine {
         pending: MethodOverrideRejectPending,
     ) {
         let Self { inner } = self;
-        let req_path: &str = ctx.get_request().get_path().as_str();
-        let trimmed: &str = req_path.trim_end_matches(BYTE_SLASH as char);
-        let lookup: &str = if trimmed.is_empty() {
-            ROOT_PATH
-        } else {
-            trimmed
-        };
+        let lookup: &str = normalize_runtime_path(ctx.get_request().get_path().as_str());
         let rule: &CompiledMethodOverrideRule = self.resolve_rule(lookup);
         if ctx.get_request().get_version().is_http1_1() && !ctx.get_request().get_method().is_head()
         {
@@ -1088,17 +1134,15 @@ impl MethodOverrideEngine {
     #[cfg_attr(debug_assertions, inline)]
     pub fn apply_response(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
-        let req_path: &str = ctx.get_request().get_path().as_str();
-        let trimmed: &str = req_path.trim_end_matches(BYTE_SLASH as char);
-        let lookup: &str = if trimmed.is_empty() {
-            ROOT_PATH
+        let rule: &CompiledMethodOverrideRule = if inner.has_path_dispatch {
+            let lookup: &str = normalize_runtime_path(ctx.get_request().get_path().as_str());
+            if self.is_excluded(lookup) {
+                return false;
+            }
+            self.resolve_rule(lookup)
         } else {
-            trimmed
+            &inner.default_rule
         };
-        if self.is_excluded(lookup) {
-            return false;
-        }
-        let rule: &CompiledMethodOverrideRule = self.resolve_rule(lookup);
         if !rule.enabled {
             return false;
         }

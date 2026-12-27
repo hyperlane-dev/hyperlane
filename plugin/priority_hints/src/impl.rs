@@ -495,7 +495,24 @@ impl PriorityHintsEngineInner {
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn match_path_rule(&self, path: &str) -> Option<&CompiledPathRule> {
-        let Self { path_rules, .. } = self;
+        let Self {
+            path_rules,
+            path_rule_mask,
+            path_rule_min_len,
+            path_rule_has_root,
+            ..
+        } = self;
+        if path_rules.is_empty() {
+            return None;
+        }
+        let pb: &[u8] = path.as_bytes();
+        if !*path_rule_has_root
+            && (pb.len() < *path_rule_min_len
+                || (path_rule_mask[usize::from(pb[1]) >> 6] & (1u64 << (usize::from(pb[1]) & 63)))
+                    == 0)
+        {
+            return None;
+        }
         path_rules.iter().find(|rule: &&CompiledPathRule| {
             matches_segment_prefix(path, rule.path_prefix.as_str())
         })
@@ -671,6 +688,25 @@ impl PriorityHintsEngine {
             });
         }
         compiled_paths.sort_by_key(|r: &CompiledPathRule| Reverse(r.path_prefix.len()));
+        let mut path_rule_mask: [u64; 4] = [0u64; 4];
+        let mut path_rule_min_len: usize = usize::MAX;
+        let mut path_rule_has_root: bool = false;
+        let mut has_bypass_rule: bool = false;
+        for rule in &compiled_paths {
+            if rule.bypass {
+                has_bypass_rule = true;
+            }
+            let pb: &[u8] = rule.path_prefix.as_bytes();
+            if pb.len() <= 1 {
+                path_rule_has_root = true;
+            } else {
+                let b: usize = usize::from(pb[1]);
+                path_rule_mask[b >> 6] |= 1u64 << (b & 63);
+                if pb.len() < path_rule_min_len {
+                    path_rule_min_len = pb.len();
+                }
+            }
+        }
         let mut compiled_ct: Vec<(String, HttpPriority)> =
             Vec::with_capacity(content_type_rules.len());
         for (raw_ct, prio) in content_type_rules {
@@ -717,6 +753,10 @@ impl PriorityHintsEngine {
                 auto_classify_content_type,
                 auto_classify_extension,
                 path_rules: compiled_paths.into_boxed_slice(),
+                path_rule_mask,
+                path_rule_min_len,
+                path_rule_has_root,
+                has_bypass_rule,
                 content_type_rules: compiled_ct.into_boxed_slice(),
                 extension_rules: compiled_ext.into_boxed_slice(),
                 telemetry,
@@ -805,12 +845,13 @@ impl PriorityHintsEngine {
     #[inline]
     pub fn apply_response(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
-        let path: &str = ctx.get_request().get_path();
-        let matched_rule: Option<&CompiledPathRule> = inner.match_path_rule(path);
-        if let Some(rule) = matched_rule
-            && rule.bypass
-        {
-            return false;
+        if inner.has_bypass_rule {
+            let path: &str = ctx.get_request().get_path();
+            if let Some(rule) = inner.match_path_rule(path)
+                && rule.bypass
+            {
+                return false;
+            }
         }
         let stripe: &PriorityTelemetryStripe = inner.stripe();
         let mut decision: PriorityDecision =

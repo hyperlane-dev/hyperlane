@@ -183,6 +183,8 @@ pub(crate) struct OpenRedirectGuardEngineInner {
     pub(crate) query_params_set: Option<HashSetXxHash3_64<String>>,
     /// 256-bit first-byte prefilter mask over configured query parameter names (case-folded).
     pub(crate) query_param_first_mask: [u64; 4],
+    /// 64-bit length bitmask prefiltering configured query parameter names in O(1).
+    pub(crate) query_param_len_mask: u64,
     /// Fast flag skipping query scan when no redirect query params are configured.
     pub(crate) has_query_params: bool,
     /// Lowercased request header names inspected for redirect targets (includes `referer` when enabled).

@@ -156,10 +156,18 @@ pub(crate) struct CompiledExclusions {
     pub(crate) methods_mask: u16,
     /// Linearly scanned exact paths when count `<= 8`.
     pub(crate) paths_small: Box<[String]>,
+    /// 64-bit length bitmask prefiltering exact excluded paths in O(1).
+    pub(crate) paths_len_mask: u64,
     /// `XxHash3_64` hash set of exact paths when count `> 8`.
     pub(crate) paths_set: Option<HashSetXxHash3_64<String>>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) prefixes: Box<[String]>,
+    /// 256-bit second-byte prefilter mask over `prefixes`.
+    pub(crate) prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `prefixes`.
+    pub(crate) prefix_min_len: usize,
+    /// Whether `prefixes` contains root `"/"`.
+    pub(crate) prefix_has_root: bool,
 }
 
 /// Compiled Fetch Metadata guard state.
@@ -198,6 +206,12 @@ pub(crate) struct PermissionsPolicyEngineInner {
     pub(crate) default_policy: CompiledPolicyBundle,
     /// Compiled path overrides sorted longest-prefix first.
     pub(crate) path_overrides: Box<[CompiledPathOverride]>,
+    /// 256-bit second-byte prefilter mask over `path_overrides`.
+    pub(crate) override_prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `path_overrides`.
+    pub(crate) override_prefix_min_len: usize,
+    /// Whether `path_overrides` contains root `"/"`.
+    pub(crate) override_prefix_has_root: bool,
     /// Compiled Fetch Metadata request guard.
     pub(crate) fetch_metadata: CompiledFetchMetadata,
     /// Preserves already-present response headers when `true`.

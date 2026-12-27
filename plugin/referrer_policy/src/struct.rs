@@ -175,6 +175,14 @@ pub(crate) struct ReferrerPolicyTelemetryStripe {
     pub(crate) fast_path_hits: AtomicU64,
 }
 
+/// Precompiled exact-path directive action (`None` skips header emission).
+pub(crate) struct CompiledExactPolicyRule {
+    /// Normalized exact path without trailing slash (except `"/"`).
+    pub(crate) path: Box<str>,
+    /// Frozen compiled `Referrer-Policy` header value, or `None` to skip emission.
+    pub(crate) header: Option<Arc<str>>,
+}
+
 /// Precompiled directive action for a path rule (`None` skips header emission).
 #[derive(Clone)]
 pub(crate) struct CompiledPolicyPrefixRule {
@@ -196,10 +204,20 @@ pub(crate) struct CompiledGuardPrefixRule {
 pub(crate) struct ReferrerPolicyEngineInner {
     /// Frozen default compiled `Referrer-Policy` header value.
     pub(crate) default_header: Arc<str>,
-    /// `O(1)` exact-path policy override table (`None` skips header emission).
+    /// Linear exact-path policy override table used when rule count `<= SMALL_TABLE_LIMIT`.
+    pub(crate) exact_policy_small: Box<[CompiledExactPolicyRule]>,
+    /// `O(1)` exact-path policy override table (`None` skips header emission) for large tables.
     pub(crate) exact_policy_rules: HashMap<Box<str>, Option<Arc<str>>>,
+    /// 64-bit length bitmask of compiled exact-path policy rules (`len <= 63`).
+    pub(crate) exact_policy_len_mask: u64,
+    /// Whether any exact-path policy rule exceeds `MAX_LEN_BITMASK` bytes.
+    pub(crate) exact_policy_has_long: bool,
     /// Segment-bounded prefix policy overrides ordered longest-prefix first.
     pub(crate) prefix_policy_rules: Box<[CompiledPolicyPrefixRule]>,
+    /// 256-bit second-byte prefilter mask across non-root prefix policy rules.
+    pub(crate) prefix_policy_second_mask: [u64; 4],
+    /// Whether a `"/"` catch-all prefix policy rule is present.
+    pub(crate) prefix_policy_has_root: bool,
     /// Fast flag skipping path lookup when no policy overrides exist.
     pub(crate) has_policy_rules: bool,
     /// Whether existing response `Referrer-Policy` headers are preserved.
@@ -208,16 +226,28 @@ pub(crate) struct ReferrerPolicyEngineInner {
     pub(crate) only_on_html_or_redirect: bool,
     /// Inbound `Referer` guard enforcement mode.
     pub(crate) guard_mode: ReferrerGuardMode,
-    /// Pre-normalized allowed inbound `Referer` origins (`scheme://host[:port]`).
+    /// Linear allowed inbound `Referer` origins table used when count `<= SMALL_TABLE_LIMIT`.
+    pub(crate) allowed_origins_small: Box<[Box<str>]>,
+    /// Pre-normalized allowed inbound `Referer` origins (`scheme://host[:port]`) for large sets.
     pub(crate) allowed_origins: HashSet<Box<str>>,
     /// Whether requests missing `Referer` are permitted when the guard is active.
     pub(crate) allow_missing_referer: bool,
     /// Whether same-host `Referer` origins are automatically allowed.
     pub(crate) allow_same_host: bool,
-    /// `O(1)` exact-path guard scope table (`path -> method_bitmask`).
+    /// Linear exact-path guard scope table used when rule count `<= SMALL_TABLE_LIMIT`.
+    pub(crate) exact_guard_small: Box<[(Box<str>, u16)]>,
+    /// `O(1)` exact-path guard scope table (`path -> method_bitmask`) for large tables.
     pub(crate) exact_guard_paths: HashMap<Box<str>, u16>,
+    /// 64-bit length bitmask of compiled exact-path guard rules (`len <= 63`).
+    pub(crate) exact_guard_len_mask: u64,
+    /// Whether any exact-path guard rule exceeds `MAX_LEN_BITMASK` bytes.
+    pub(crate) exact_guard_has_long: bool,
     /// Segment-bounded prefix guard scope rules ordered longest-prefix first.
     pub(crate) prefix_guard_paths: Box<[CompiledGuardPrefixRule]>,
+    /// 256-bit second-byte prefilter mask across non-root prefix guard rules.
+    pub(crate) prefix_guard_second_mask: [u64; 4],
+    /// Whether a `"/"` catch-all prefix guard rule is present.
+    pub(crate) prefix_guard_has_root: bool,
     /// Whether guard evaluation is scoped to `guard_paths` (false guards all paths).
     pub(crate) has_guard_path_scope: bool,
     /// Rejection HTTP status code (`400..=599`).

@@ -917,59 +917,51 @@ impl MimeSniffGuardEngine {
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            store_summary_reusing_slot(
+            store_summary_fields_reusing_slot(
                 ctx,
-                MimeSniffGuardSummary {
-                    outcome: MimeSniffGuardOutcome::Bypassed,
-                    detected_kind: DetectedMimeKind::Unknown,
-                    rule_name: String::new(),
-                    polyglot_detected: false,
-                    nosniff_stamped: false,
-                },
+                MimeSniffGuardOutcome::Bypassed,
+                DetectedMimeKind::Unknown,
+                "",
+                false,
+                false,
             );
             return Ok(Status::Continue);
         }
         let norm_path: &str = normalize_runtime_path(ctx.get_request().get_path().as_str());
         if self.is_path_excluded(norm_path) {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            store_summary_reusing_slot(
+            store_summary_fields_reusing_slot(
                 ctx,
-                MimeSniffGuardSummary {
-                    outcome: MimeSniffGuardOutcome::Bypassed,
-                    detected_kind: DetectedMimeKind::Unknown,
-                    rule_name: String::new(),
-                    polyglot_detected: false,
-                    nosniff_stamped: false,
-                },
+                MimeSniffGuardOutcome::Bypassed,
+                DetectedMimeKind::Unknown,
+                "",
+                false,
+                false,
             );
             return Ok(Status::Continue);
         }
         let (_, policy): ResolvedPolicy<'_> = self.resolve_policy(norm_path);
         if policy.bypass {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            store_summary_reusing_slot(
+            store_summary_fields_reusing_slot(
                 ctx,
-                MimeSniffGuardSummary {
-                    outcome: MimeSniffGuardOutcome::Bypassed,
-                    detected_kind: DetectedMimeKind::Unknown,
-                    rule_name: policy.name.as_ref().to_owned(),
-                    polyglot_detected: false,
-                    nosniff_stamped: false,
-                },
+                MimeSniffGuardOutcome::Bypassed,
+                DetectedMimeKind::Unknown,
+                policy.name.as_ref(),
+                false,
+                false,
             );
             return Ok(Status::Continue);
         }
         let body: &[u8] = ctx.get_request().get_body();
         if body.is_empty() || (!policy.block_polyglot_uploads && !policy.block_executable_uploads) {
-            store_summary_reusing_slot(
+            store_summary_fields_reusing_slot(
                 ctx,
-                MimeSniffGuardSummary {
-                    outcome: MimeSniffGuardOutcome::Allowed,
-                    detected_kind: DetectedMimeKind::Unknown,
-                    rule_name: policy.name.as_ref().to_owned(),
-                    polyglot_detected: false,
-                    nosniff_stamped: false,
-                },
+                MimeSniffGuardOutcome::Allowed,
+                DetectedMimeKind::Unknown,
+                policy.name.as_ref(),
+                false,
+                false,
             );
             return Ok(Status::Continue);
         }
@@ -981,29 +973,25 @@ impl MimeSniffGuardEngine {
         ) = self.inspect_payload(body, declared_ct, policy);
         let Some(kind) = violation else {
             stripe.uploads_allowed.fetch_add(1, Ordering::Relaxed);
-            store_summary_reusing_slot(
+            store_summary_fields_reusing_slot(
                 ctx,
-                MimeSniffGuardSummary {
-                    outcome: MimeSniffGuardOutcome::Allowed,
-                    detected_kind,
-                    rule_name: policy.name.as_ref().to_owned(),
-                    polyglot_detected: false,
-                    nosniff_stamped: false,
-                },
+                MimeSniffGuardOutcome::Allowed,
+                detected_kind,
+                policy.name.as_ref(),
+                false,
+                false,
             );
             return Ok(Status::Continue);
         };
         if policy.monitor_only {
             stripe.monitored.fetch_add(1, Ordering::Relaxed);
-            store_summary_reusing_slot(
+            store_summary_fields_reusing_slot(
                 ctx,
-                MimeSniffGuardSummary {
-                    outcome: MimeSniffGuardOutcome::Monitored,
-                    detected_kind,
-                    rule_name: policy.name.as_ref().to_owned(),
-                    polyglot_detected,
-                    nosniff_stamped: false,
-                },
+                MimeSniffGuardOutcome::Monitored,
+                detected_kind,
+                policy.name.as_ref(),
+                polyglot_detected,
+                false,
             );
             return Ok(Status::Continue);
         }
@@ -1021,15 +1009,13 @@ impl MimeSniffGuardEngine {
                 MimeSniffGuardOutcome::RejectedMimeMismatch
             }
         };
-        store_summary_reusing_slot(
+        store_summary_fields_reusing_slot(
             ctx,
-            MimeSniffGuardSummary {
-                outcome,
-                detected_kind,
-                rule_name: policy.name.as_ref().to_owned(),
-                polyglot_detected,
-                nosniff_stamped: policy.emit_nosniff,
-            },
+            outcome,
+            detected_kind,
+            policy.name.as_ref(),
+            polyglot_detected,
+            policy.emit_nosniff,
         );
         Err(self.prepare_415_rejection(ctx, kind, policy))
     }
@@ -1106,58 +1092,21 @@ impl MimeSniffGuardEngine {
                 stripe.nosniff_stamped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let prior_summary: Option<MimeSniffGuardSummary> = MimeSniffGuardPlugin::get_summary(ctx);
-        let final_outcome: MimeSniffGuardOutcome = if response_mismatch {
-            if policy.monitor_only {
-                MimeSniffGuardOutcome::Monitored
-            } else {
-                MimeSniffGuardOutcome::ResponseMimeMismatch
-            }
-        } else if let Some(ref prior) = prior_summary {
-            if prior.get_outcome().is_rejected()
-                || prior.get_outcome() == MimeSniffGuardOutcome::Monitored
-            {
-                prior.get_outcome()
-            } else if nosniff_written {
-                MimeSniffGuardOutcome::NosniffStamped
-            } else {
-                prior.get_outcome()
-            }
-        } else if nosniff_written {
-            MimeSniffGuardOutcome::NosniffStamped
-        } else if policy.monitor_only {
-            MimeSniffGuardOutcome::Monitored
-        } else {
-            MimeSniffGuardOutcome::Allowed
-        };
-        let final_detected: DetectedMimeKind = if resp_detected != DetectedMimeKind::Unknown {
-            resp_detected
-        } else {
-            prior_summary.as_ref().map_or(
-                DetectedMimeKind::Unknown,
-                MimeSniffGuardSummary::get_detected_kind,
-            )
-        };
-        let final_polyglot: bool = resp_polyglot
-            || prior_summary
-                .as_ref()
-                .is_some_and(MimeSniffGuardSummary::get_polyglot_detected);
+        let final_outcome: MimeSniffGuardOutcome = finalize_response_summary_in_place(
+            ctx,
+            response_mismatch,
+            resp_detected,
+            resp_polyglot,
+            nosniff_written,
+            policy.monitor_only,
+            policy.name.as_ref(),
+        );
         if inner.emit_diagnostic_headers {
             let action: &str = action_label_for_outcome(final_outcome);
             let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
             let _: bool =
                 write_response_header(headers, HEADER_X_MIME_SNIFF_ACTION, action, true, false);
         }
-        store_summary_reusing_slot(
-            ctx,
-            MimeSniffGuardSummary {
-                outcome: final_outcome,
-                detected_kind: final_detected,
-                rule_name: policy.name.as_ref().to_owned(),
-                polyglot_detected: final_polyglot,
-                nosniff_stamped: nosniff_written,
-            },
-        );
         nosniff_written
     }
 

@@ -177,8 +177,18 @@ pub(crate) struct MethodOverrideEngineInner {
     pub(crate) default_rule: CompiledMethodOverrideRule,
     /// Longest-prefix-first segment-bounded path override rules.
     pub(crate) path_rules: Box<[CompiledMethodOverrideRule]>,
+    /// 256-bit second-byte prefilter mask over `path_rules`.
+    pub(crate) path_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root `path_rules`.
+    pub(crate) path_rule_min_len: usize,
+    /// Whether `path_rules` contains a root `"/"` rule.
+    pub(crate) path_rule_has_root: bool,
     /// Ordered lowercased override request header names.
     pub(crate) header_names_lower: Box<[Box<str>]>,
+    /// 64-bit length bitmask prefiltering `header_names_lower` in O(1).
+    pub(crate) header_len_mask: u64,
+    /// 256-bit case-folded first-byte prefilter mask over `header_names_lower`.
+    pub(crate) header_first_mask: [u64; 4],
     /// Ordered canonical header names used for `Vary` header merging.
     pub(crate) vary_tokens: Box<[Box<str>]>,
     /// Pre-baked comma-space joined `Vary` header value for zero-allocation fast inserts.
@@ -191,12 +201,22 @@ pub(crate) struct MethodOverrideEngineInner {
     pub(crate) emit_original_method_header: bool,
     /// Linear small-set exact excluded paths (`<= EXACT_LINEAR_THRESHOLD`) avoiding hashing.
     pub(crate) excluded_small: Box<[Box<str>]>,
+    /// 64-bit length bitmask prefiltering `excluded_small` in O(1).
+    pub(crate) excluded_len_mask: u64,
     /// `XxHash3_64` hash set of exact excluded paths (`> EXACT_LINEAR_THRESHOLD`).
     pub(crate) excluded_set: Option<HashSetXxHash3_64<String>>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[Box<str>]>,
+    /// 256-bit second-byte prefilter mask over `excluded_prefixes`.
+    pub(crate) excluded_prefix_mask: [u64; 4],
+    /// Minimum normalized length across non-root `excluded_prefixes`.
+    pub(crate) excluded_prefix_min_len: usize,
+    /// Whether `excluded_prefixes` contains a root `"/"` exclusion.
+    pub(crate) excluded_prefix_has_root: bool,
     /// Fast flag skipping exclusion checks when no exclusions exist.
     pub(crate) has_exclusions: bool,
+    /// Fast flag skipping path normalization when neither exclusions nor path rules exist.
+    pub(crate) has_path_dispatch: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[MethodOverrideTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }

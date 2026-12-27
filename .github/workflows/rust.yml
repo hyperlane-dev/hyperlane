@@ -537,6 +537,7 @@ jobs:
             "hyperlane-plugin-header-size-guard"
             "hyperlane-plugin-header-transform"
             "hyperlane-plugin-health"
+            "hyperlane-plugin-hedged-request"
             "hyperlane-plugin-hsts"
             "hyperlane-plugin-http-digest"
             "hyperlane-plugin-http-signatures"

@@ -24,95 +24,129 @@ pub(crate) fn current_telemetry_stripe() -> usize {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn scan_target_flags_simd(bytes: &[u8]) -> u8 {
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     let mut flags: u8 = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-        let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
-        let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
-        let vcolon: uint8x16_t = vdupq_n_u8(BYTE_COLON);
-        let vat: uint8x16_t = vdupq_n_u8(BYTE_AT);
-        let mut acc_ctl: uint8x16_t = vdupq_n_u8(0);
-        let mut acc_pct: uint8x16_t = vdupq_n_u8(0);
-        let mut acc_bs: uint8x16_t = vdupq_n_u8(0);
-        let mut acc_colon: uint8x16_t = vdupq_n_u8(0);
-        let mut acc_at: uint8x16_t = vdupq_n_u8(0);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let ctl: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
-            acc_ctl = vorrq_u8(acc_ctl, ctl);
-            acc_pct = vorrq_u8(acc_pct, vceqq_u8(chunk, vpct));
-            acc_bs = vorrq_u8(acc_bs, vceqq_u8(chunk, vbs));
-            acc_colon = vorrq_u8(acc_colon, vceqq_u8(chunk, vcolon));
-            acc_at = vorrq_u8(acc_at, vceqq_u8(chunk, vat));
-            idx += 16;
-        }
-        if vmaxvq_u8(acc_ctl) != 0 {
-            flags |= FLAG_CTL_OR_SPACE;
-        }
-        if vmaxvq_u8(acc_pct) != 0 {
-            flags |= FLAG_PERCENT;
-        }
-        if vmaxvq_u8(acc_bs) != 0 {
-            flags |= FLAG_BACKSLASH;
-        }
-        if vmaxvq_u8(acc_colon) != 0 {
-            flags |= FLAG_COLON;
-        }
-        if vmaxvq_u8(acc_at) != 0 {
-            flags |= FLAG_AT;
+    if len >= 16 {
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let ptr: *const u8 = bytes.as_ptr();
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+            let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            let vcolon: uint8x16_t = vdupq_n_u8(BYTE_COLON);
+            let vat: uint8x16_t = vdupq_n_u8(BYTE_AT);
+            let mut acc_ctl: uint8x16_t = vdupq_n_u8(0);
+            let mut acc_pct: uint8x16_t = vdupq_n_u8(0);
+            let mut acc_bs: uint8x16_t = vdupq_n_u8(0);
+            let mut acc_colon: uint8x16_t = vdupq_n_u8(0);
+            let mut acc_at: uint8x16_t = vdupq_n_u8(0);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let ctl: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                acc_ctl = vorrq_u8(acc_ctl, ctl);
+                acc_pct = vorrq_u8(acc_pct, vceqq_u8(chunk, vpct));
+                acc_bs = vorrq_u8(acc_bs, vceqq_u8(chunk, vbs));
+                acc_colon = vorrq_u8(acc_colon, vceqq_u8(chunk, vcolon));
+                acc_at = vorrq_u8(acc_at, vceqq_u8(chunk, vat));
+                if idx + 16 >= len {
+                    break;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+            let any: uint8x16_t = vorrq_u8(
+                vorrq_u8(acc_ctl, acc_pct),
+                vorrq_u8(acc_bs, vorrq_u8(acc_colon, acc_at)),
+            );
+            if vmaxvq_u8(any) != 0 {
+                if vmaxvq_u8(acc_ctl) != 0 {
+                    flags |= FLAG_CTL_OR_SPACE;
+                }
+                if vmaxvq_u8(acc_pct) != 0 {
+                    flags |= FLAG_PERCENT;
+                }
+                if vmaxvq_u8(acc_bs) != 0 {
+                    flags |= FLAG_BACKSLASH;
+                }
+                if vmaxvq_u8(acc_colon) != 0 {
+                    flags |= FLAG_COLON;
+                }
+                if vmaxvq_u8(acc_at) != 0 {
+                    flags |= FLAG_AT;
+                }
+            }
+            return flags;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vzero: __m128i = _mm_set1_epi8(0);
-        let vafter_space: __m128i = _mm_set1_epi8(BYTE_AFTER_SPACE_I8);
-        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-        let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
-        let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
-        let vcolon: __m128i = _mm_set1_epi8(BYTE_COLON as i8);
-        let vat: __m128i = _mm_set1_epi8(BYTE_AT as i8);
-        let mut acc_ctl: __m128i = vzero;
-        let mut acc_pct: __m128i = vzero;
-        let mut acc_bs: __m128i = vzero;
-        let mut acc_colon: __m128i = vzero;
-        let mut acc_at: __m128i = vzero;
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let is_low_or_sp: __m128i = _mm_andnot_si128(
-                _mm_cmplt_epi8(chunk, vzero),
-                _mm_cmplt_epi8(chunk, vafter_space),
+    if len >= 16 {
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let ptr: *const u8 = bytes.as_ptr();
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vafter_space: __m128i = _mm_set1_epi8(BYTE_AFTER_SPACE_I8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+            let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let vcolon: __m128i = _mm_set1_epi8(BYTE_COLON as i8);
+            let vat: __m128i = _mm_set1_epi8(BYTE_AT as i8);
+            let mut acc_ctl: __m128i = vzero;
+            let mut acc_pct: __m128i = vzero;
+            let mut acc_bs: __m128i = vzero;
+            let mut acc_colon: __m128i = vzero;
+            let mut acc_at: __m128i = vzero;
+            let mut idx: usize = 0;
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low_or_sp: __m128i = _mm_andnot_si128(
+                    _mm_cmplt_epi8(chunk, vzero),
+                    _mm_cmplt_epi8(chunk, vafter_space),
+                );
+                acc_ctl = _mm_or_si128(
+                    acc_ctl,
+                    _mm_or_si128(is_low_or_sp, _mm_cmpeq_epi8(chunk, vdel)),
+                );
+                acc_pct = _mm_or_si128(acc_pct, _mm_cmpeq_epi8(chunk, vpct));
+                acc_bs = _mm_or_si128(acc_bs, _mm_cmpeq_epi8(chunk, vbs));
+                acc_colon = _mm_or_si128(acc_colon, _mm_cmpeq_epi8(chunk, vcolon));
+                acc_at = _mm_or_si128(acc_at, _mm_cmpeq_epi8(chunk, vat));
+                if idx + 16 >= len {
+                    break;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+            let any: __m128i = _mm_or_si128(
+                _mm_or_si128(acc_ctl, acc_pct),
+                _mm_or_si128(acc_bs, _mm_or_si128(acc_colon, acc_at)),
             );
-            acc_ctl = _mm_or_si128(
-                acc_ctl,
-                _mm_or_si128(is_low_or_sp, _mm_cmpeq_epi8(chunk, vdel)),
-            );
-            acc_pct = _mm_or_si128(acc_pct, _mm_cmpeq_epi8(chunk, vpct));
-            acc_bs = _mm_or_si128(acc_bs, _mm_cmpeq_epi8(chunk, vbs));
-            acc_colon = _mm_or_si128(acc_colon, _mm_cmpeq_epi8(chunk, vcolon));
-            acc_at = _mm_or_si128(acc_at, _mm_cmpeq_epi8(chunk, vat));
-            idx += 16;
-        }
-        if _mm_movemask_epi8(acc_ctl) != 0 {
-            flags |= FLAG_CTL_OR_SPACE;
-        }
-        if _mm_movemask_epi8(acc_pct) != 0 {
-            flags |= FLAG_PERCENT;
-        }
-        if _mm_movemask_epi8(acc_bs) != 0 {
-            flags |= FLAG_BACKSLASH;
-        }
-        if _mm_movemask_epi8(acc_colon) != 0 {
-            flags |= FLAG_COLON;
-        }
-        if _mm_movemask_epi8(acc_at) != 0 {
-            flags |= FLAG_AT;
+            if _mm_movemask_epi8(any) != 0 {
+                if _mm_movemask_epi8(acc_ctl) != 0 {
+                    flags |= FLAG_CTL_OR_SPACE;
+                }
+                if _mm_movemask_epi8(acc_pct) != 0 {
+                    flags |= FLAG_PERCENT;
+                }
+                if _mm_movemask_epi8(acc_bs) != 0 {
+                    flags |= FLAG_BACKSLASH;
+                }
+                if _mm_movemask_epi8(acc_colon) != 0 {
+                    flags |= FLAG_COLON;
+                }
+                if _mm_movemask_epi8(acc_at) != 0 {
+                    flags |= FLAG_AT;
+                }
+            }
+            return flags;
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
         if b <= BYTE_SPACE || b == BYTE_DEL {
@@ -720,8 +754,9 @@ pub(crate) fn find_request_header_back<'a>(
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_key.len();
         for (k, vals) in headers.iter() {
-            if k.as_str() == lower_key {
+            if k.len() == target_len && k.as_str() == lower_key {
                 return vals.back().map(String::as_str);
             }
         }
@@ -752,8 +787,9 @@ pub(crate) fn find_response_header_back<'a>(
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_key.len();
         for (k, vals) in headers.iter() {
-            if k.as_str() == lower_key {
+            if k.len() == target_len && k.as_str() == lower_key {
                 return vals.back().map(String::as_str);
             }
         }
@@ -833,14 +869,21 @@ pub(crate) fn find_attr_ref<'a>(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_guard_summary(ctx: &mut Context, summary: OpenRedirectGuardSummary) {
-    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_OPEN_REDIRECT_SUMMARY_MAP_KEY)
-        && let Some(any_mut) = Arc::get_mut(slot)
-        && let Some(existing) = any_mut.downcast_mut::<OpenRedirectGuardSummary>()
-    {
-        *existing = summary;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, ATTR_OPEN_REDIRECT_SUMMARY_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<OpenRedirectGuardSummary>()
+        {
+            *existing = summary;
+            return;
+        }
+        *slot = Arc::new(summary);
         return;
     }
-    ctx.set_attribute(ATTR_OPEN_REDIRECT_GUARD_SUMMARY, summary);
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_OPEN_REDIRECT_SUMMARY_MAP_KEY.to_owned(),
+        Arc::new(summary),
+    );
 }
 
 /// Reads the evaluated [`OpenRedirectGuardSummary`] from `ctx` with zero allocation.

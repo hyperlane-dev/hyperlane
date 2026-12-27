@@ -500,18 +500,45 @@ impl PathTraversalGuardEngineInner {
         let Self {
             has_exact,
             has_prefixes,
+            exact_small,
             exact_map,
+            exact_len_mask,
+            exact_first_mask,
             prefix_rules,
+            prefix_first_mask,
+            prefix_min_len,
+            prefix_has_root,
             ..
         } = self;
         if !*has_exact && !*has_prefixes {
             return (0, false);
         }
         let norm: &str = normalize_lookup_path(raw_path);
-        if *has_exact && let Some(&idx) = exact_map.get(norm) {
-            return (idx, true);
+        let nb: &[u8] = norm.as_bytes();
+        if *has_exact
+            && (*exact_len_mask & (1u64 << (nb.len().min(63) as u32))) != 0
+            && (nb.len() < 2
+                || (exact_first_mask[usize::from(nb[1]) >> 6]
+                    & (1u64 << (usize::from(nb[1]) & 63)))
+                    != 0)
+        {
+            if !exact_small.is_empty() {
+                for (pattern, idx) in exact_small.iter() {
+                    if pattern.as_ref() == norm {
+                        return (*idx, true);
+                    }
+                }
+            } else if let Some(&idx) = exact_map.get(norm) {
+                return (idx, true);
+            }
         }
-        if *has_prefixes {
+        if *has_prefixes
+            && (*prefix_has_root
+                || (nb.len() >= *prefix_min_len
+                    && (prefix_first_mask[usize::from(nb[1]) >> 6]
+                        & (1u64 << (usize::from(nb[1]) & 63)))
+                        != 0))
+        {
             for rule in prefix_rules.iter() {
                 if matches_segment_prefix(norm, rule.prefix.as_ref()) {
                     return (rule.policy_idx, true);
@@ -548,32 +575,35 @@ impl PathTraversalGuardEngineInner {
         let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
         if !policy.enabled || (policy.enforced_methods & method_bit) == 0 {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            set_context_attr_reusing_slot(
-                ctx,
-                ATTR_MAP_KEY_DECISION,
-                Arc::clone(&policy.bypass_slot_attr),
-            );
+            set_context_attr_shared(ctx, ATTR_MAP_KEY_DECISION, &policy.bypass_slot_attr);
             return Ok(Status::Continue);
         }
         let (threat_opt, segment_depth): (Option<PathTraversalThreat>, usize) =
             evaluate_path(ctx.get_request().get_path().as_str(), policy);
         let Some(threat) = threat_opt else {
             stripe.allowed.fetch_add(1, Ordering::Relaxed);
-            let slot_attr: ArcAnySendSync = if segment_depth < policy.allow_depth_slots.len() {
-                Arc::clone(&policy.allow_depth_slots[segment_depth])
+            if segment_depth < policy.allow_depth_slots.len() {
+                set_context_attr_shared(
+                    ctx,
+                    ATTR_MAP_KEY_DECISION,
+                    &policy.allow_depth_slots[segment_depth],
+                );
             } else {
-                Arc::new(PathTraversalContextSlot {
-                    policy_idx,
-                    decision: PathTraversalDecision {
-                        outcome: PathTraversalOutcome::Allowed,
-                        threat: None,
-                        segment_depth,
-                        reject_status: None,
-                        matched_override,
-                    },
-                })
-            };
-            set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, slot_attr);
+                set_context_attr_reusing_slot(
+                    ctx,
+                    ATTR_MAP_KEY_DECISION,
+                    Arc::new(PathTraversalContextSlot {
+                        policy_idx,
+                        decision: PathTraversalDecision {
+                            outcome: PathTraversalOutcome::Allowed,
+                            threat: None,
+                            segment_depth,
+                            reject_status: None,
+                            matched_override,
+                        },
+                    }),
+                );
+            }
             return Ok(Status::Continue);
         };
         record_threat_metric(stripe, threat);
@@ -658,13 +688,15 @@ impl PathTraversalGuardEngineInner {
     pub(crate) fn apply_response_internal(&self, ctx: &mut Context) -> usize {
         let Self {
             policies,
+            any_emit_guard_header,
             skip_if_present,
             telemetry,
             ..
         } = self;
-        let Some(slot) = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
+        if !*any_emit_guard_header {
+            return 0;
+        }
+        let Some(slot) = find_attr_ref(ctx.get_attributes(), ATTR_MAP_KEY_DECISION)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<PathTraversalContextSlot>())
             .copied()
         else {
@@ -733,15 +765,58 @@ impl PathTraversalGuardEngine {
         });
         let has_exact: bool = !exact_map.is_empty();
         let has_prefixes: bool = !prefix_rules.is_empty();
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_first_mask: [u64; 4] = [0u64; 4];
+        for key in exact_map.keys() {
+            let kb: &[u8] = key.as_bytes();
+            exact_len_mask |= 1u64 << (kb.len().min(63) as u32);
+            if kb.len() >= 2 {
+                let b: usize = usize::from(kb[1]);
+                exact_first_mask[b >> 6] |= 1u64 << (b & 63);
+            }
+        }
+        let exact_small: Box<[(Box<str>, usize)]> = if exact_map.len() <= EXACT_SMALL_THRESHOLD {
+            exact_map
+                .drain()
+                .collect::<Vec<(Box<str>, usize)>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
+        let mut prefix_has_root: bool = false;
+        for rule in &prefix_rules {
+            let pb: &[u8] = rule.prefix.as_bytes();
+            if pb.len() <= 1 {
+                prefix_has_root = true;
+            } else {
+                let b: usize = usize::from(pb[1]);
+                prefix_first_mask[b >> 6] |= 1u64 << (b & 63);
+                if pb.len() < prefix_min_len {
+                    prefix_min_len = pb.len();
+                }
+            }
+        }
+        let any_emit_guard_header: bool = policies
+            .iter()
+            .any(|p: &CompiledPolicy| p.emit_guard_header);
         let telemetry: Box<[PathTraversalTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| PathTraversalTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(PathTraversalGuardEngineInner {
                 policies: policies.into_boxed_slice(),
+                exact_small,
                 exact_map,
+                exact_len_mask,
+                exact_first_mask,
                 prefix_rules: prefix_rules.into_boxed_slice(),
+                prefix_first_mask,
+                prefix_min_len,
+                prefix_has_root,
                 has_exact,
                 has_prefixes,
+                any_emit_guard_header,
                 skip_if_present: config.get_skip_if_present(),
                 telemetry,
             }),
@@ -969,8 +1044,7 @@ impl PathTraversalGuardPlugin {
     /// - `Option<PathTraversalDecision>` - Recorded decision metadata, if present.
     #[inline]
     pub fn get_decision(ctx: &Context) -> Option<PathTraversalDecision> {
-        ctx.get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
+        find_attr_ref(ctx.get_attributes(), ATTR_MAP_KEY_DECISION)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<PathTraversalContextSlot>())
             .map(|slot: &PathTraversalContextSlot| slot.decision)
     }

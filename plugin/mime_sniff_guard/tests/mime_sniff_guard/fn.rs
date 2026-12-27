@@ -1248,15 +1248,13 @@ fn full_branch_coverage_for_simd_magic_headers_rules_and_slots() {
     slot_ctx
         .get_mut_attributes()
         .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(1u8));
-    store_summary_reusing_slot(
+    store_summary_fields_reusing_slot(
         &mut slot_ctx,
-        MimeSniffGuardSummary {
-            outcome: MimeSniffGuardOutcome::Allowed,
-            detected_kind: DetectedMimeKind::PlainText,
-            rule_name: String::new(),
-            polyglot_detected: false,
-            nosniff_stamped: false,
-        },
+        MimeSniffGuardOutcome::Allowed,
+        DetectedMimeKind::PlainText,
+        "",
+        false,
+        false,
     );
     let wire_a: Arc<[u8]> = Arc::from(b"HTTP/1.1 415\r\n\r\n".as_slice());
     store_pending_415_reusing_slot(&mut slot_ctx, Arc::clone(&wire_a));
@@ -1428,4 +1426,314 @@ fn full_branch_coverage_for_simd_magic_headers_rules_and_slots() {
     let mut ctx_mon_resp_only: Context =
         make_ctx(Method::Get, HttpVersion::Http1_1, "/up", None, &[]);
     assert!(!mon_eng.apply_response(&mut ctx_mon_resp_only));
+    let root_meta: PrefixFilterMeta =
+        build_prefix_filter_meta([b"/".as_slice(), b"/short".as_slice(), b"/longer".as_slice()]);
+    assert!(root_meta.2);
+    let _eng_root_pfx: MimeSniffGuardEngine = MimeSniffGuardEngine::compile(
+        MimeSniffGuardConfig::default()
+            .with_excluded_prefix("/")
+            .with_excluded_prefix("/aa")
+            .with_excluded_prefix("/longer-ex")
+            .with_path_rule(MimeSniffPathRule::prefix("root", "/"))
+            .with_path_rule(MimeSniffPathRule::prefix("short", "/bb"))
+            .with_path_rule(MimeSniffPathRule::prefix("long", "/longer-rule")),
+    )
+    .unwrap();
+    assert_eq!(expected_kind_for_declared_mime("application/xxx"), None);
+    assert_eq!(expected_kind_for_declared_mime("application/xxxx"), None);
+    assert_eq!(expected_kind_for_declared_mime("application/xxxxxx"), None);
+    assert_eq!(
+        expected_kind_for_declared_mime("application/xxxxxxxxxxxxxxxx"),
+        None
+    );
+    assert!(!is_declared_passive_media("text"));
+    assert!(!is_declared_passive_media("application/xxxx"));
+    assert!(!is_declared_passive_media("application/xxx"));
+    assert!(!is_declared_passive_media("invalid/type"));
+    assert!(!is_declared_passive_media("message/rfc822"));
+    let mut big_wr: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        big_wr.insert(format!("x-bh-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    big_wr.insert(
+        HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(),
+        VecDeque::from(["nosniff".to_owned()]),
+    );
+    assert!(!write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        false,
+        true
+    ));
+    assert!(!write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        true,
+        false
+    ));
+    big_wr.insert(
+        HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(),
+        VecDeque::from(["other".to_owned()]),
+    );
+    assert!(write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        false,
+        false
+    ));
+    big_wr.insert(
+        HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(),
+        VecDeque::from(["a".to_owned(), "b".to_owned()]),
+    );
+    assert!(write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        true,
+        true
+    ));
+    big_wr.remove(HEADER_X_CONTENT_TYPE_OPTIONS);
+    big_wr.insert(HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(), VecDeque::new());
+    assert!(write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        true,
+        false
+    ));
+    big_wr.remove(HEADER_X_CONTENT_TYPE_OPTIONS);
+    big_wr.insert(
+        "X-Twenty-Two-Char-Name".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    big_wr.insert("X-Content-Type-Options".to_owned(), VecDeque::new());
+    assert!(write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        true,
+        false
+    ));
+    big_wr.remove(HEADER_X_CONTENT_TYPE_OPTIONS);
+    big_wr.insert(
+        "X-Content-Type-Options".to_owned(),
+        VecDeque::from(["custom".to_owned()]),
+    );
+    assert!(!write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        false,
+        true
+    ));
+    assert!(write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        false,
+        false
+    ));
+    big_wr.remove(HEADER_X_CONTENT_TYPE_OPTIONS);
+    big_wr.insert(
+        "X-Content-Type-Options".to_owned(),
+        VecDeque::from(["custom".to_owned()]),
+    );
+    assert!(write_response_header(
+        &mut big_wr,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        true,
+        false
+    ));
+    let mut small_wr_nonmatch: ResponseHeaders = ResponseHeaders::default();
+    small_wr_nonmatch.insert(
+        "X-Twenty-Two-Char-Name".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    assert!(write_response_header(
+        &mut small_wr_nonmatch,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        false,
+        true
+    ));
+    let mut small_wr_empty_ci: ResponseHeaders = ResponseHeaders::default();
+    small_wr_empty_ci.insert("X-Content-Type-Options".to_owned(), VecDeque::new());
+    assert!(write_response_header(
+        &mut small_wr_empty_ci,
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        VALUE_NOSNIFF,
+        false,
+        true
+    ));
+    let mut ctx_fin: Context = Context::default();
+    assert!(MimeSniffGuardPlugin::get_summary(&ctx_fin).is_none());
+    ctx_fin.set_attribute("unrelated", 1u8);
+    store_summary_fields_reusing_slot(
+        &mut ctx_fin,
+        MimeSniffGuardOutcome::Allowed,
+        DetectedMimeKind::PlainText,
+        "r1",
+        false,
+        false,
+    );
+    store_summary_fields_reusing_slot(
+        &mut ctx_fin,
+        MimeSniffGuardOutcome::Allowed,
+        DetectedMimeKind::PlainText,
+        "r2",
+        false,
+        false,
+    );
+    let mut ctx_fin_wrong: Context = Context::default();
+    ctx_fin_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_wrong,
+            true,
+            DetectedMimeKind::HtmlScript,
+            false,
+            false,
+            true,
+            "w1"
+        ),
+        MimeSniffGuardOutcome::Monitored
+    );
+    ctx_fin_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_wrong,
+            true,
+            DetectedMimeKind::HtmlScript,
+            false,
+            false,
+            false,
+            "w2"
+        ),
+        MimeSniffGuardOutcome::ResponseMimeMismatch
+    );
+    ctx_fin_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_wrong,
+            false,
+            DetectedMimeKind::PlainText,
+            false,
+            true,
+            false,
+            "w3"
+        ),
+        MimeSniffGuardOutcome::NosniffStamped
+    );
+    ctx_fin_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_wrong,
+            false,
+            DetectedMimeKind::PlainText,
+            false,
+            false,
+            true,
+            "w4"
+        ),
+        MimeSniffGuardOutcome::Monitored
+    );
+    ctx_fin_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_wrong,
+            false,
+            DetectedMimeKind::PlainText,
+            false,
+            false,
+            false,
+            "w5"
+        ),
+        MimeSniffGuardOutcome::Allowed
+    );
+    let shared_fin: ArcAnySendSync = Arc::clone(
+        ctx_fin_wrong
+            .get_attributes()
+            .get(ATTR_SUMMARY_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_wrong,
+            false,
+            DetectedMimeKind::PlainText,
+            false,
+            false,
+            false,
+            "w6"
+        ),
+        MimeSniffGuardOutcome::Allowed
+    );
+    drop(shared_fin);
+    let mut ctx_fin_big: Context = Context::default();
+    for i in 0..20usize {
+        ctx_fin_big.set_attribute(format!("k-{i}"), i);
+    }
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_big,
+            false,
+            DetectedMimeKind::PlainText,
+            false,
+            true,
+            false,
+            "b1"
+        ),
+        MimeSniffGuardOutcome::NosniffStamped
+    );
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_big,
+            false,
+            DetectedMimeKind::PlainText,
+            false,
+            true,
+            false,
+            "b2"
+        ),
+        MimeSniffGuardOutcome::NosniffStamped
+    );
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fin_big,
+            true,
+            DetectedMimeKind::HtmlScript,
+            false,
+            false,
+            false,
+            "b3"
+        ),
+        MimeSniffGuardOutcome::ResponseMimeMismatch
+    );
+    let mut ctx_fresh_mon_mis: Context = Context::default();
+    assert_eq!(
+        finalize_response_summary_in_place(
+            &mut ctx_fresh_mon_mis,
+            true,
+            DetectedMimeKind::HtmlScript,
+            false,
+            false,
+            true,
+            "m1"
+        ),
+        MimeSniffGuardOutcome::Monitored
+    );
 }

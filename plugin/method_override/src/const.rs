@@ -125,17 +125,32 @@ pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPE_COUNT - 1;
 /// Maximum exact excluded path count stored in a flat linear slice before switching to `HashSetXxHash3_64`.
 pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
 
-/// Small-map linear scan threshold avoiding SipHash probing on compact header, query, and attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+/// Small-map linear scan capacity threshold avoiding SipHash probing on compact header, query, and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
-/// Maximum request header count scanned linearly in a single pass.
-pub(crate) const REQUEST_HEADER_SCAN_LIMIT: usize = 12;
+/// Maximum request header map capacity scanned linearly in a single pass.
+pub(crate) const REQUEST_HEADER_SCAN_LIMIT: usize = 16;
+
+/// SWAR 4-byte ASCII lowercase bitmask setting bit 5 in all 4 lanes.
+pub(crate) const SWAR_LOWER_4B: u32 = 0x2020_2020;
+
+/// Lowercase 4-byte little-endian integer encoding `"post"`.
+pub(crate) const METHOD_U32_POST: u32 = u32::from_le_bytes(*b"post");
+
+/// Lowercase 4-byte little-endian integer encoding `"head"`.
+pub(crate) const METHOD_U32_HEAD: u32 = u32::from_le_bytes(*b"head");
+
+/// Lowercase 4-byte little-endian integer encoding `"patc"`.
+pub(crate) const METHOD_U32_PATC: u32 = u32::from_le_bytes(*b"patc");
+
+/// Lowercase 4-byte little-endian integer encoding `"dele"`.
+pub(crate) const METHOD_U32_DELE: u32 = u32::from_le_bytes(*b"dele");
+
+/// Lowercase 4-byte little-endian integer encoding `"opti"`.
+pub(crate) const METHOD_U32_OPTI: u32 = u32::from_le_bytes(*b"opti");
 
 /// Stack buffer capacity in bytes for zero-allocation `Vary` header merging.
 pub(crate) const VARY_MERGE_STACK_CAP: usize = 256;
-
-/// Maximum permitted byte length of an incoming override method token.
-pub(crate) const MAX_METHOD_TOKEN_LEN: usize = 16;
 
 /// Maximum permitted byte length of a configured header name or query parameter name.
 pub(crate) const MAX_CONFIG_NAME_LEN: usize = 128;

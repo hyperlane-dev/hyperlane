@@ -831,4 +831,243 @@ async fn hooks_global_lifecycle_and_frozen_wire_rejections_full_coverage() {
     assert!(snap.get_total_requests() >= 5);
     assert!(snap.get_guard_blocked_enforced() >= 3);
     assert_eq!(installed.metrics(), snap);
+    assert_eq!(normalize_lookup_path(""), "/");
+    assert_eq!(normalize_lookup_path("/"), "/");
+    assert_eq!(normalize_lookup_path("/abc/"), "/abc");
+    assert_eq!(normalize_lookup_path("///"), "/");
+    let mut ctx_rp_small: Context = make_ctx(Method::Get, "/a", "app.example.com", None);
+    ctx_rp_small.set_attribute("unrelated", 1u8);
+    assert!(
+        find_attr_ref::<ReferrerPolicyContext>(&ctx_rp_small, ATTR_REFERRER_POLICY_MAP_KEY)
+            .is_none()
+    );
+    assert!(find_attr_slot_mut(&mut ctx_rp_small, ATTR_REFERRER_POLICY_MAP_KEY).is_none());
+    store_request_context_str(
+        &mut ctx_rp_small,
+        Some("https://a.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    store_request_context_str(
+        &mut ctx_rp_small,
+        Some("https://a.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    store_request_context_str(
+        &mut ctx_rp_small,
+        Some("https://b.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    store_request_context_str(
+        &mut ctx_rp_small,
+        None,
+        ReferrerGuardDecision::AllowedMissing,
+    );
+    store_request_context_str(
+        &mut ctx_rp_small,
+        Some("https://c.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    let shared_rp: ArcAnySendSync = Arc::clone(
+        ctx_rp_small
+            .get_attributes()
+            .get(ATTR_REFERRER_POLICY_MAP_KEY)
+            .unwrap(),
+    );
+    store_request_context_str(
+        &mut ctx_rp_small,
+        Some("https://d.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    assert!(
+        ReferrerPolicyPlugin::override_referrer_policy(
+            &mut ctx_rp_small,
+            &[ReferrerPolicyDirective::Origin]
+        )
+        .is_ok()
+    );
+    let shared_rp2: ArcAnySendSync = Arc::clone(
+        ctx_rp_small
+            .get_attributes()
+            .get(ATTR_REFERRER_POLICY_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(
+        ReferrerPolicyPlugin::override_referrer_policy(
+            &mut ctx_rp_small,
+            &[ReferrerPolicyDirective::SameOrigin]
+        )
+        .is_ok()
+    );
+    drop(shared_rp);
+    drop(shared_rp2);
+    ctx_rp_small
+        .get_mut_attributes()
+        .insert(ATTR_REFERRER_POLICY_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(
+        ReferrerPolicyPlugin::override_referrer_policy(
+            &mut ctx_rp_small,
+            &[ReferrerPolicyDirective::NoReferrer]
+        )
+        .is_ok()
+    );
+    let mut ctx_rp_big: Context = make_ctx(Method::Get, "/a", "app.example.com", None);
+    for i in 0..20usize {
+        ctx_rp_big.set_attribute(format!("a-{i}"), i);
+        ctx_rp_big
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "v");
+    }
+    assert!(
+        find_attr_ref::<ReferrerPolicyContext>(&ctx_rp_big, ATTR_REFERRER_POLICY_MAP_KEY).is_none()
+    );
+    assert!(find_attr_slot_mut(&mut ctx_rp_big, ATTR_REFERRER_POLICY_MAP_KEY).is_none());
+    store_request_context_str(
+        &mut ctx_rp_big,
+        Some("https://big.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    assert!(
+        find_attr_ref::<ReferrerPolicyContext>(&ctx_rp_big, ATTR_REFERRER_POLICY_MAP_KEY).is_some()
+    );
+    assert!(
+        find_attr_ref::<ReferrerGuardRejectMarker>(&ctx_rp_big, ATTR_REFERRER_REJECT_MAP_KEY)
+            .is_none()
+    );
+    assert!(find_attr_slot_mut(&mut ctx_rp_big, ATTR_REFERRER_POLICY_MAP_KEY).is_some());
+    ctx_rp_small
+        .get_mut_attributes()
+        .insert(ATTR_REFERRER_POLICY_MAP_KEY.to_owned(), Arc::new(9u8));
+    store_request_context_str(
+        &mut ctx_rp_small,
+        Some("https://e.example.com"),
+        ReferrerGuardDecision::AllowedOrigin,
+    );
+    ctx_rp_big
+        .get_mut_response()
+        .set_header("X-Fifteen-Len!!", "v");
+    write_referrer_policy_header(ctx_rp_big.get_mut_response(), "no-referrer");
+    write_referrer_policy_header(ctx_rp_big.get_mut_response(), "no-referrer");
+    write_referrer_policy_header(ctx_rp_big.get_mut_response(), "same-origin");
+    ctx_rp_big.get_mut_response().get_mut_headers().insert(
+        REFERRER_POLICY_HEADER_NAME.to_owned(),
+        VecDeque::from(["a".to_owned(), "b".to_owned()]),
+    );
+    write_referrer_policy_header(ctx_rp_big.get_mut_response(), "origin");
+    let _: Option<VecDeque<String>> = ctx_rp_big
+        .get_mut_response()
+        .get_mut_headers()
+        .remove(REFERRER_POLICY_HEADER_NAME);
+    ctx_rp_big
+        .get_mut_response()
+        .set_header("referrer-policy", "unsafe-url");
+    write_referrer_policy_header(ctx_rp_big.get_mut_response(), "no-referrer");
+    let mut cfg_big_rp: ReferrerPolicyConfig = ReferrerPolicyConfig::default();
+    cfg_big_rp.set_guard_mode(ReferrerGuardMode::Enforce);
+    let long_rp_path: String = format!("/{}", "p".repeat(70));
+    cfg_big_rp.add_path_rule(ReferrerPolicyPathRule::exact(
+        long_rp_path.clone(),
+        vec![ReferrerPolicyDirective::Origin],
+    ));
+    cfg_big_rp.add_path_rule(ReferrerPolicyPathRule::prefix(
+        "/",
+        vec![ReferrerPolicyDirective::SameOrigin],
+    ));
+    cfg_big_rp.add_guard_path(ReferrerGuardPathRule::exact(
+        long_rp_path.clone(),
+        METHOD_BIT_GET,
+    ));
+    cfg_big_rp.add_guard_path(ReferrerGuardPathRule::prefix("/", METHOD_BIT_GET));
+    for i in 0..9usize {
+        cfg_big_rp.add_path_rule(ReferrerPolicyPathRule::exact(
+            format!("/ex-{i}"),
+            vec![ReferrerPolicyDirective::NoReferrer],
+        ));
+        cfg_big_rp.add_guard_path(ReferrerGuardPathRule::exact(
+            format!("/gx-{i}"),
+            METHOD_BIT_GET,
+        ));
+        cfg_big_rp.add_allowed_origin(format!("https://o{i}.example.com"));
+    }
+    let eng_big_rp: ReferrerPolicyEngine = ReferrerPolicyEngine::compile(cfg_big_rp).unwrap();
+    assert_eq!(
+        eng_big_rp.resolve_policy_for_path(&long_rp_path),
+        Some("origin")
+    );
+    assert_eq!(
+        eng_big_rp.resolve_policy_for_path("/ex-0"),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        eng_big_rp.resolve_policy_for_path("/ex-z"),
+        Some("same-origin")
+    );
+    assert!(eng_big_rp.is_guard_scoped(&long_rp_path, &Method::Get));
+    assert!(eng_big_rp.is_guard_scoped("/gx-0", &Method::Get));
+    assert!(eng_big_rp.is_guard_scoped("/gx-z", &Method::Get));
+    let mut ctx_big_orig: Context = make_ctx(
+        Method::Get,
+        "/gx-0",
+        "other.example.com",
+        Some("https://o0.example.com/p"),
+    );
+    assert!(eng_big_rp.evaluate_request(&mut ctx_big_orig));
+    let mut ctx_big_orig_miss: Context = make_ctx(
+        Method::Get,
+        "/gx-0",
+        "other.example.com",
+        Some("https://nope.example.com/p"),
+    );
+    assert!(!eng_big_rp.evaluate_request(&mut ctx_big_orig_miss));
+    let mut cfg_small_rp: ReferrerPolicyConfig = ReferrerPolicyConfig::default();
+    cfg_small_rp
+        .set_guard_mode(ReferrerGuardMode::Enforce)
+        .add_path_rule(ReferrerPolicyPathRule::exact(
+            "/hello",
+            vec![ReferrerPolicyDirective::Origin],
+        ))
+        .add_path_rule(ReferrerPolicyPathRule::prefix(
+            "/api",
+            vec![ReferrerPolicyDirective::SameOrigin],
+        ))
+        .add_guard_path(ReferrerGuardPathRule::exact("/hello", METHOD_BIT_GET))
+        .add_guard_path(ReferrerGuardPathRule::exact("/hi", METHOD_BIT_GET))
+        .add_guard_path(ReferrerGuardPathRule::prefix("/api", METHOD_BIT_GET))
+        .add_allowed_origin("https://allow.example.com");
+    let eng_small_rp: ReferrerPolicyEngine = ReferrerPolicyEngine::compile(cfg_small_rp).unwrap();
+    assert_eq!(
+        eng_small_rp.resolve_policy_for_path("/hxxxx"),
+        Some(DIRECTIVE_STRICT_ORIGIN_WHEN_CROSS_ORIGIN)
+    );
+    assert_eq!(
+        eng_small_rp.resolve_policy_for_path("/apix"),
+        Some(DIRECTIVE_STRICT_ORIGIN_WHEN_CROSS_ORIGIN)
+    );
+    assert!(!eng_small_rp.is_guard_scoped("/hxxxx", &Method::Get));
+    assert!(eng_small_rp.is_guard_scoped("/hi", &Method::Get));
+    assert!(!eng_small_rp.is_guard_scoped("/apix", &Method::Get));
+    let mut cfg_exact_guard_only: ReferrerPolicyConfig = ReferrerPolicyConfig::default();
+    cfg_exact_guard_only
+        .set_guard_mode(ReferrerGuardMode::Enforce)
+        .add_guard_path(ReferrerGuardPathRule::exact("/only", METHOD_BIT_GET));
+    let eng_exact_guard_only: ReferrerPolicyEngine =
+        ReferrerPolicyEngine::compile(cfg_exact_guard_only).unwrap();
+    assert!(!eng_exact_guard_only.is_guard_scoped("/other", &Method::Get));
+    let mut ctx_small_orig_miss: Context = make_ctx(
+        Method::Get,
+        "/hello",
+        "other.example.com",
+        Some("https://xxxxx.example.com/p"),
+    );
+    assert!(!eng_small_rp.evaluate_request(&mut ctx_small_orig_miss));
+    let eng_dis_ws: ReferrerPolicyEngine =
+        ReferrerPolicyEngine::compile(ReferrerPolicyConfig::default()).unwrap();
+    let mut ctx_ws_ref: Context = make_ctx(Method::Get, "/p", "app.example.com", Some("   "));
+    store_request_context_str(
+        &mut ctx_ws_ref,
+        Some("https://old.example.com"),
+        ReferrerGuardDecision::GuardDisabled,
+    );
+    assert!(eng_dis_ws.evaluate_request(&mut ctx_ws_ref));
+    let mut ctx_ws_ref_clean: Context = make_ctx(Method::Get, "/p", "app.example.com", Some("   "));
+    assert!(eng_dis_ws.evaluate_request(&mut ctx_ws_ref_clean));
 }

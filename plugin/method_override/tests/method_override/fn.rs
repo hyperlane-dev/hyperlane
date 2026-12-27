@@ -891,7 +891,21 @@ fn test_method_override_exhaustive_branch_edges() {
         Box::from("x-http-method-override"),
         Box::from("x-method-override"),
     ];
-    assert!(extract_override_candidate(&req_empty_dq, &names, true, "_method").is_none());
+    let names_len_mask: u64 = (1u64 << 22) | (1u64 << 17);
+    let mut names_first_mask: [u64; 4] = [0u64; 4];
+    names_first_mask[usize::from(b'x') >> 6] |= 1u64 << (usize::from(b'x') & 63);
+    names_first_mask[usize::from(b'X') >> 6] |= 1u64 << (usize::from(b'X') & 63);
+    assert!(
+        extract_override_candidate(
+            &req_empty_dq,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        )
+        .is_none()
+    );
 
     let mut req_rank: Request = Request::default();
     let mut dq2: VecDeque<String> = VecDeque::new();
@@ -905,7 +919,14 @@ fn test_method_override_exhaustive_branch_edges() {
         .get_mut_headers()
         .insert("x-http-method-override".to_owned(), dq1);
     assert_eq!(
-        extract_override_candidate(&req_rank, &names, false, "_method"),
+        extract_override_candidate(
+            &req_rank,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            false,
+            "_method"
+        ),
         Some(("PATCH", MethodOverrideSource::Header))
     );
     let names3: [Box<str>; 3] = [
@@ -913,6 +934,7 @@ fn test_method_override_exhaustive_branch_edges() {
         Box::from("x-http-method"),
         Box::from("x-method-override"),
     ];
+    let names3_len_mask: u64 = names_len_mask | (1u64 << 13);
     let mut req_rank2: Request = Request::default();
     let _: Option<VecDeque<String>> = req_rank2
         .get_mut_headers()
@@ -921,7 +943,14 @@ fn test_method_override_exhaustive_branch_edges() {
         .get_mut_headers()
         .insert("x-method-override".to_owned(), dq2.clone());
     assert_eq!(
-        extract_override_candidate(&req_rank2, &names3, false, "_method"),
+        extract_override_candidate(
+            &req_rank2,
+            &names3,
+            names3_len_mask,
+            &names_first_mask,
+            false,
+            "_method"
+        ),
         Some(("DELETE", MethodOverrideSource::Header))
     );
 
@@ -934,19 +963,43 @@ fn test_method_override_exhaustive_branch_edges() {
             .get_mut_querys()
             .insert(format!("q_{i}"), dq2.clone());
     }
-    assert!(extract_override_candidate(&req_big, &names, true, "_method").is_none());
+    assert!(
+        extract_override_candidate(
+            &req_big,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        )
+        .is_none()
+    );
     let _: Option<VecDeque<String>> = req_big
         .get_mut_querys()
         .insert("_method".to_owned(), dq2.clone());
     assert_eq!(
-        extract_override_candidate(&req_big, &names, true, "_method"),
+        extract_override_candidate(
+            &req_big,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        ),
         Some(("DELETE", MethodOverrideSource::QueryParam))
     );
     let _: Option<VecDeque<String>> = req_big
         .get_mut_headers()
         .insert("x-method-override".to_owned(), dq2);
     assert_eq!(
-        extract_override_candidate(&req_big, &names, true, "_method"),
+        extract_override_candidate(
+            &req_big,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        ),
         Some(("DELETE", MethodOverrideSource::Header))
     );
 
@@ -1040,8 +1093,20 @@ fn test_method_override_exhaustive_branch_edges() {
     let _: Option<VecDeque<String>> = req_no_hdr_src
         .get_mut_querys()
         .insert("other_q".to_owned(), dq_x.clone());
-    assert!(extract_override_candidate(&req_no_hdr_src, &[], false, "_method").is_none());
-    assert!(extract_override_candidate(&req_no_hdr_src, &names, true, "_method").is_none());
+    assert!(
+        extract_override_candidate(&req_no_hdr_src, &[], 0, &[0u64; 4], false, "_method").is_none()
+    );
+    assert!(
+        extract_override_candidate(
+            &req_no_hdr_src,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        )
+        .is_none()
+    );
 
     let mut req_big_empty: Request = Request::default();
     for i in 0..18usize {
@@ -1052,7 +1117,17 @@ fn test_method_override_exhaustive_branch_edges() {
     let _: Option<VecDeque<String>> = req_big_empty
         .get_mut_headers()
         .insert("x-http-method-override".to_owned(), VecDeque::new());
-    assert!(extract_override_candidate(&req_big_empty, &names, false, "_method").is_none());
+    assert!(
+        extract_override_candidate(
+            &req_big_empty,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            false,
+            "_method"
+        )
+        .is_none()
+    );
 
     let mut resp_empty_dq: Response = Response::default();
     let _: Option<VecDeque<String>> = resp_empty_dq
@@ -1090,4 +1165,211 @@ fn test_method_override_exhaustive_branch_edges() {
     .unwrap();
     let mut ctx_nv2: Context = make_ctx(Method::Get, "/items", &[], &[]);
     assert!(!no_vary_eng2.apply_response(&mut ctx_nv2));
+    assert!(parse_canonical_override_method("pax").is_none());
+    assert!(parse_canonical_override_method("pux").is_none());
+    assert!(parse_canonical_override_method("gax").is_none());
+    assert!(parse_canonical_override_method("gex").is_none());
+    assert!(parse_canonical_override_method("patcx").is_none());
+    assert!(parse_canonical_override_method("deletx").is_none());
+    assert!(parse_canonical_override_method("deleax").is_none());
+    assert!(parse_canonical_override_method("optixxx").is_none());
+    assert!(parse_canonical_override_method("optioxx").is_none());
+    assert!(parse_canonical_override_method("optionx").is_none());
+    assert_eq!(normalize_runtime_path("/"), "/");
+    assert_eq!(normalize_runtime_path("/abc/"), "/abc");
+    assert_eq!(normalize_runtime_path("///"), "/");
+    let root_filter: SecondBytePrefixFilter =
+        build_second_byte_prefix_filter(["/", "/short", "/longer-prefix"]);
+    assert!(matches_second_byte_prefix_filter(
+        &root_filter.0,
+        root_filter.1,
+        root_filter.2,
+        "/any"
+    ));
+    let mut req_empty_key: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_empty_key
+        .get_mut_headers()
+        .insert(String::new(), dq_x.clone());
+    let _: Option<VecDeque<String>> = req_empty_key
+        .get_mut_headers()
+        .insert("x-short".to_owned(), dq_x.clone());
+    let _: Option<VecDeque<String>> = req_empty_key
+        .get_mut_headers()
+        .insert("y-http-method-override".to_owned(), dq_x.clone());
+    let _: Option<VecDeque<String>> = req_empty_key
+        .get_mut_querys()
+        .insert("a".to_owned(), dq_x.clone());
+    let _: Option<VecDeque<String>> = req_empty_key
+        .get_mut_querys()
+        .insert("_other!".to_owned(), dq_x.clone());
+    let _: Option<VecDeque<String>> = req_empty_key
+        .get_mut_querys()
+        .insert("_method".to_owned(), VecDeque::new());
+    assert!(
+        extract_override_candidate(
+            &req_empty_key,
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        )
+        .is_none()
+    );
+    let mut ctx_other_attr: Context = Context::default();
+    ctx_other_attr.set_attribute("unrelated", 1u8);
+    assert!(find_state_ref(ctx_other_attr.get_attributes()).is_none());
+    assert!(take_reject_pending(&mut ctx_other_attr).is_none());
+    store_state_in_place(
+        &mut ctx_other_attr,
+        MethodOverrideState {
+            original_method: Method::Get,
+            effective_method: Method::Get,
+            overridden: false,
+            source: None,
+            outcome: MethodOverrideOutcome::NotOverridden,
+        },
+    );
+    stage_reject_pending(&mut ctx_other_attr, pend);
+    let mut ctx_two_attrs: Context = Context::default();
+    ctx_two_attrs.set_attribute("unrelated-a", 1u8);
+    store_state_in_place(
+        &mut ctx_two_attrs,
+        MethodOverrideState {
+            original_method: Method::Get,
+            effective_method: Method::Get,
+            overridden: false,
+            source: None,
+            outcome: MethodOverrideOutcome::NotOverridden,
+        },
+    );
+    stage_reject_pending(&mut ctx_two_attrs, pend);
+    assert!(find_state_ref(ctx_two_attrs.get_attributes()).is_some());
+    assert!(take_reject_pending(&mut ctx_two_attrs).is_some());
+    let mut resp_other_hdr: Response = Response::default();
+    resp_other_hdr.set_header("x-other", "1");
+    resp_other_hdr.set_header("x-ab", "2");
+    assert!(merge_vary_headers(
+        &mut resp_other_hdr,
+        &[Box::from("X-HTTP-Method-Override")],
+        "X-HTTP-Method-Override"
+    ));
+    let mut resp_other_same_len: Response = Response::default();
+    resp_other_same_len.set_header("x-different-len!", "1");
+    set_response_header_in_place(&mut resp_other_same_len, HEADER_X_ORIGINAL_METHOD, "POST");
+    let cfg_ex_edges: MethodOverrideConfig = MethodOverrideConfig::default()
+        .with_excluded_path("/skip")
+        .with_excluded_prefix("/")
+        .with_excluded_prefix("/admin")
+        .with_excluded_prefix("/longer-ex")
+        .with_path_rule(MethodOverridePathRule::new("/"))
+        .with_path_rule(MethodOverridePathRule::new("/aa"))
+        .with_path_rule(MethodOverridePathRule::new("/longer-rule"));
+    let _eng_root_all: MethodOverrideEngine = MethodOverrideEngine::compile(cfg_ex_edges).unwrap();
+    let cfg_ex_only: MethodOverrideConfig = MethodOverrideConfig::default()
+        .with_excluded_path("/skip")
+        .with_excluded_prefix("/admin");
+    let eng_ex_small: MethodOverrideEngine = MethodOverrideEngine::compile(cfg_ex_only).unwrap();
+    let mut ctx_ex_small_miss: Context = make_ctx(
+        Method::Post,
+        "/abcd",
+        &[("x-http-method-override", "PATCH")],
+        &[],
+    );
+    assert_eq!(
+        eng_ex_small.process_request_sync(&mut ctx_ex_small_miss),
+        Some(Status::Continue)
+    );
+    let mut ctx_ex_pfx_miss: Context = make_ctx(
+        Method::Post,
+        "/administer",
+        &[("x-http-method-override", "PATCH")],
+        &[],
+    );
+    assert_eq!(
+        eng_ex_small.process_request_sync(&mut ctx_ex_pfx_miss),
+        Some(Status::Continue)
+    );
+    let mut ctx_big_ex_same_len: Context = make_ctx(
+        Method::Post,
+        "/skip-x",
+        &[("x-http-method-override", "PATCH")],
+        &[],
+    );
+    assert_eq!(
+        eng_excl.process_request_sync(&mut ctx_big_ex_same_len),
+        Some(Status::Continue)
+    );
+    let mut big_ctx_mo: Context = Context::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = big_ctx_mo
+            .get_mut_request()
+            .get_mut_querys()
+            .insert(format!("q-{i}"), dq_x.clone());
+        big_ctx_mo.set_attribute(format!("a-{i}"), i);
+        big_ctx_mo
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "v");
+    }
+    let _: Option<VecDeque<String>> = big_ctx_mo
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("_method".to_owned(), dq_x.clone());
+    assert_eq!(
+        extract_override_candidate(
+            big_ctx_mo.get_request(),
+            &names,
+            names_len_mask,
+            &names_first_mask,
+            true,
+            "_method"
+        ),
+        Some(("PUT", MethodOverrideSource::QueryParam))
+    );
+    assert!(find_state_ref(big_ctx_mo.get_attributes()).is_none());
+    store_state_in_place(
+        &mut big_ctx_mo,
+        MethodOverrideState {
+            original_method: Method::Post,
+            effective_method: Method::Put,
+            overridden: true,
+            source: Some(MethodOverrideSource::QueryParam),
+            outcome: MethodOverrideOutcome::Applied,
+        },
+    );
+    assert!(find_state_ref(big_ctx_mo.get_attributes()).is_some());
+    store_state_in_place(
+        &mut big_ctx_mo,
+        MethodOverrideState {
+            original_method: Method::Post,
+            effective_method: Method::Patch,
+            overridden: true,
+            source: Some(MethodOverrideSource::Header),
+            outcome: MethodOverrideOutcome::Applied,
+        },
+    );
+    assert!(take_reject_pending(&mut big_ctx_mo).is_none());
+    stage_reject_pending(&mut big_ctx_mo, pend);
+    stage_reject_pending(&mut big_ctx_mo, pend);
+    assert_eq!(take_reject_pending(&mut big_ctx_mo), Some(pend));
+    assert!(merge_vary_headers(
+        big_ctx_mo.get_mut_response(),
+        &[Box::from("X-HTTP-Method-Override")],
+        "X-HTTP-Method-Override"
+    ));
+    assert!(!merge_vary_headers(
+        big_ctx_mo.get_mut_response(),
+        &[Box::from("X-HTTP-Method-Override")],
+        "X-HTTP-Method-Override"
+    ));
+    set_response_header_in_place(
+        big_ctx_mo.get_mut_response(),
+        HEADER_X_ORIGINAL_METHOD,
+        "POST",
+    );
+    set_response_header_in_place(
+        big_ctx_mo.get_mut_response(),
+        HEADER_X_ORIGINAL_METHOD,
+        "POST",
+    );
 }
