@@ -73,6 +73,45 @@ pub(crate) const HEADER_NAME_LOWER_TABLE: [u8; 256] = {
 /// Maximum response header name length lowercased on the stack without heap allocation.
 pub(crate) const STACK_RESP_HEADER_KEY_LIMIT: usize = 64;
 
+/// ASCII case-folding bit (`0x20`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const PARSER_CASE_BIT: u8 = 0x20;
+
+/// NEON high-nibble bit selector table mapping `0..8` to `1 << h` and `8..16` to `0`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEADER_TCHAR_NIBBLE_HI: [u8; 16] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON low-nibble bitmask table derived at compile time from [`HEADER_NAME_TOKEN_TABLE`].
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEADER_TCHAR_NIBBLE_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if HEADER_NAME_TOKEN_TABLE[b] {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
 /// The error for a malformed outgoing header.
 pub(crate) const INVALID_REQUEST_HEADER: &str = "Invalid HTTP request header";
 

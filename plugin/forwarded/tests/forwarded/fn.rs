@@ -719,5 +719,19 @@ fn test_global_plugin_and_server_hook_end_to_end() {
         );
         let xff_info: ForwardedInfo = spill_eng.resolve(Some(v4(10, 0, 0, 1)), &xff_hdrs);
         assert_eq!(xff_info.get_client_ip(), Some(v4(198, 51, 100, 10)));
+        assert_eq!(find_forwarded_delim(b""), None);
+        assert_eq!(find_forwarded_delim(b"ab,cd"), Some(2));
+        assert_eq!(find_forwarded_delim(b"ab\rcd"), Some(2));
+        assert_eq!(find_forwarded_delim(b"ab\ncd"), Some(2));
+        assert!(!has_invalid_header_ctl(b"ok\tval"));
+        assert!(has_invalid_header_ctl(b"bad\x01"));
+        assert!(has_invalid_header_ctl(b"bad\x7f"));
+        assert!(!has_invalid_header_ctl(b"0123456789abcdef\tgood-value"));
+        assert!(has_invalid_header_ctl(b"0123456789\x01bcdef0123456789"));
+        assert!(has_invalid_header_ctl(b"0123456789abcdef0123456789\x7f"));
+        assert!(is_valid_forwarded_host("api.example.com:8080"));
+        assert!(is_valid_forwarded_host("sub.domain.example.com"));
+        assert!(!is_valid_forwarded_host("sub!valid.example.com"));
+        assert!(!is_valid_forwarded_host("bad host.example.com"));
     });
 }

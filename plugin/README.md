@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**96 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**97 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (96)
+## Official Plugins (97)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                      |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-path-traversal-guard`](./path_traversal_guard/README.md)     | `plugin/path_traversal_guard`   | `-141` / `-25`          | Zero-alloc OWASP path traversal & URL smuggling guard, 16B SIMD prefilter, encoded/backslash/overlong UTF-8/NUL/semicolon/depth checks, frozen `400`/`403` & 32-stripe telemetry  |
 | [`hyperlane-plugin-header-size-guard`](./header_size_guard/README.md)           | `plugin/header_size_guard`      | `-140` / `-26`          | Zero-alloc RFC 9110/OWASP header count/name/value/total/cookie & URI/query DoS guard, SIMD CTL smuggling defense, path rules, frozen `431`/`414`/`400` wire & 32-stripe telemetry |
 | [`hyperlane-plugin-vary-normalize`](./vary_normalize/README.md)                 | `plugin/vary_normalize`         | `-139` / `-27`          | Zero-alloc CDN cache-key & `Vary` normalizer (`Accept-Encoding`/`Accept-Language`/`Save-Data`/UA device class), 16B SIMD scan, frozen static `Vary` fast paths & 32-stripe stats  |
 | [`hyperlane-plugin-trailing-slash`](./trailing_slash/README.md)                 | `plugin/trailing_slash`         | `-138` / `-28`          | Zero-alloc SEO trailing-slash normalizer (`Strip`/`Append`), open-redirect/SIMD guard, stack H1.1 `301`/`302`/`307`/`308` wire, query preservation, canonical `Link` & telemetry  |

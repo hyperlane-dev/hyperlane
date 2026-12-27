@@ -244,6 +244,10 @@ pub(crate) struct CompiledPolicy {
     pub(crate) wire_415_head: Arc<[u8]>,
     /// Pre-allocated `Context` attribute slot for bypassed requests (zero per-request allocation).
     pub(crate) bypassed_slot_attr: ArcAnySendSync,
+    /// Pre-allocated `Context` attribute slot for missing-header `415` rejections (zero per-request allocation).
+    pub(crate) missing_slot_attr: ArcAnySendSync,
+    /// Pre-allocated `Context` attribute slot for malformed-header `415` rejections (zero per-request allocation).
+    pub(crate) malformed_slot_attr: ArcAnySendSync,
     /// Pre-allocated `Context` attribute slots for exact `allowed_types[i]` matches with no extra charset allocation.
     pub(crate) allowed_slot_attrs: Box<[ArcAnySendSync]>,
     /// Pre-allocated `Context` attribute slots for exact `allowed_types[i]` matches satisfying `required_charset`.

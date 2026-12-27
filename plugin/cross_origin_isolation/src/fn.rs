@@ -22,12 +22,45 @@ pub(crate) fn current_stripe_idx() -> usize {
 /// - `CrossOriginIsolationResult<Box<str>>` - Normalized path or [`CrossOriginIsolationError::InvalidPath`].
 pub(crate) fn normalize_rule_path(raw: &str) -> CrossOriginIsolationResult<Box<str>> {
     let bytes: &[u8] = raw.as_bytes();
-    if bytes.is_empty()
-        || bytes[0] != BYTE_SLASH
-        || bytes
+    let len: usize = bytes.len();
+    if len == 0 || bytes[0] != BYTE_SLASH {
+        return Err(CrossOriginIsolationError::InvalidPath(raw.to_owned()));
+    }
+    #[cfg(target_arch = "aarch64")]
+    let invalid: bool = if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut found: bool = false;
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(i));
+                let bad: uint8x16_t = vorrq_u8(vcleq_u8(c, vspace), vceqq_u8(c, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    found = true;
+                    break;
+                }
+                i += 16;
+            }
+            if !found {
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let bad: uint8x16_t = vorrq_u8(vcleq_u8(tail, vspace), vceqq_u8(tail, vdel));
+                found = vmaxvq_u8(bad) != 0;
+            }
+        }
+        found
+    } else {
+        bytes
             .iter()
             .any(|b: &u8| *b <= BYTE_SPACE || *b == BYTE_DEL)
-    {
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let invalid: bool = bytes
+        .iter()
+        .any(|b: &u8| *b <= BYTE_SPACE || *b == BYTE_DEL);
+    if invalid {
         return Err(CrossOriginIsolationError::InvalidPath(raw.to_owned()));
     }
     let trimmed: &str = raw.trim_end_matches('/');
@@ -99,100 +132,79 @@ pub(crate) fn is_valid_report_to_endpoint(endpoint: &str) -> bool {
     if len == 0 || len > MAX_REPORT_TO_ENDPOINT_LEN {
         return false;
     }
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_a: uint8x16_t = unsafe { vdupq_n_u8(b'a') };
-        let v_z: uint8x16_t = unsafe { vdupq_n_u8(b'z') };
-        let v_cap_a: uint8x16_t = unsafe { vdupq_n_u8(b'A') };
-        let v_cap_z: uint8x16_t = unsafe { vdupq_n_u8(b'Z') };
-        let v_0: uint8x16_t = unsafe { vdupq_n_u8(b'0') };
-        let v_9: uint8x16_t = unsafe { vdupq_n_u8(b'9') };
-        let v_dash: uint8x16_t = unsafe { vdupq_n_u8(b'-') };
-        let v_under: uint8x16_t = unsafe { vdupq_n_u8(b'_') };
-        let v_dot: uint8x16_t = unsafe { vdupq_n_u8(b'.') };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let is_lower: uint8x16_t =
-                unsafe { vandq_u8(vcgeq_u8(chunk, v_a), vcleq_u8(chunk, v_z)) };
-            let is_upper: uint8x16_t =
-                unsafe { vandq_u8(vcgeq_u8(chunk, v_cap_a), vcleq_u8(chunk, v_cap_z)) };
-            let is_digit: uint8x16_t =
-                unsafe { vandq_u8(vcgeq_u8(chunk, v_0), vcleq_u8(chunk, v_9)) };
-            let is_punct: uint8x16_t = unsafe {
-                vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_under)),
-                    vceqq_u8(chunk, v_dot),
-                )
-            };
-            let fast_ok: uint8x16_t =
-                unsafe { vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct)) };
-            if unsafe { vminvq_u8(fast_ok) } == 0 {
-                let mut k: usize = 0;
-                while k < 16 {
-                    if TCHAR_LUT[bytes[i + k] as usize] == 0 {
-                        return false;
-                    }
-                    k += 1;
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_hi: uint8x16_t = vld1q_u8(TCHAR_NIBBLE_HI.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(TCHAR_NIBBLE_LO.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
+                    return false;
                 }
+                i += 16;
             }
-            i += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(tail));
+            let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(tail, v_0f));
+            return vminvq_u8(vtstq_u8(hi, lo)) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_a_m1: __m128i = unsafe { _mm_set1_epi8((b'a' - 1) as i8) };
-        let v_z_p1: __m128i = unsafe { _mm_set1_epi8((b'z' + 1) as i8) };
-        let v_ca_m1: __m128i = unsafe { _mm_set1_epi8((b'A' - 1) as i8) };
-        let v_cz_p1: __m128i = unsafe { _mm_set1_epi8((b'Z' + 1) as i8) };
-        let v_0_m1: __m128i = unsafe { _mm_set1_epi8((b'0' - 1) as i8) };
-        let v_9_p1: __m128i = unsafe { _mm_set1_epi8((b'9' + 1) as i8) };
-        let v_dash: __m128i = unsafe { _mm_set1_epi8(b'-' as i8) };
-        let v_under: __m128i = unsafe { _mm_set1_epi8(b'_' as i8) };
-        let v_dot: __m128i = unsafe { _mm_set1_epi8(b'.' as i8) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let is_lower: __m128i = unsafe {
-                _mm_and_si128(_mm_cmpgt_epi8(chunk, v_a_m1), _mm_cmplt_epi8(chunk, v_z_p1))
-            };
-            let is_upper: __m128i = unsafe {
-                _mm_and_si128(
-                    _mm_cmpgt_epi8(chunk, v_ca_m1),
-                    _mm_cmplt_epi8(chunk, v_cz_p1),
-                )
-            };
-            let is_digit: __m128i = unsafe {
-                _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1))
-            };
-            let is_punct: __m128i = unsafe {
-                _mm_or_si128(
+        // SAFETY: SSE2 is mandatory on `x86_64` and every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let v_case: __m128i = _mm_set1_epi8(BYTE_CASE_BIT as i8);
+            let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let v_dash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let v_under: __m128i = _mm_set1_epi8(b'_' as i8);
+            let v_dot: __m128i = _mm_set1_epi8(b'.' as i8);
+            let mut i: usize = 0;
+            loop {
+                let offset: usize = if i + 16 < len { i } else { len - 16 };
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                let folded: __m128i = _mm_or_si128(chunk, v_case);
+                let is_alpha: __m128i = _mm_and_si128(
+                    _mm_cmpgt_epi8(folded, v_a_m1),
+                    _mm_cmplt_epi8(folded, v_z_p1),
+                );
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1));
+                let is_punct: __m128i = _mm_or_si128(
                     _mm_or_si128(
                         _mm_cmpeq_epi8(chunk, v_dash),
                         _mm_cmpeq_epi8(chunk, v_under),
                     ),
                     _mm_cmpeq_epi8(chunk, v_dot),
-                )
-            };
-            let fast_ok: __m128i = unsafe {
-                _mm_or_si128(
-                    _mm_or_si128(is_lower, is_upper),
-                    _mm_or_si128(is_digit, is_punct),
-                )
-            };
-            if unsafe { _mm_movemask_epi8(fast_ok) } != 0xFFFF {
-                let mut k: usize = 0;
-                while k < 16 {
-                    if TCHAR_LUT[bytes[i + k] as usize] == 0 {
-                        return false;
+                );
+                let fast_ok: __m128i = _mm_or_si128(is_alpha, _mm_or_si128(is_digit, is_punct));
+                if _mm_movemask_epi8(fast_ok) != 0xFFFF {
+                    let mut k: usize = 0;
+                    while k < 16 {
+                        if TCHAR_LUT[bytes[offset + k] as usize] == 0 {
+                            return false;
+                        }
+                        k += 1;
                     }
-                    k += 1;
                 }
+                if i + 16 >= len {
+                    return true;
+                }
+                i += 16;
             }
-            i += 16;
         }
     }
+    let mut i: usize = 0;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         while i + 8 <= len {
@@ -333,15 +345,24 @@ pub(crate) fn is_html_content_type(content_type: &str) -> bool {
         start += 1;
     }
     let rest: &[u8] = &bytes[start..];
-    if rest.len() >= MIME_TEXT_HTML.len()
-        && rest[..MIME_TEXT_HTML.len()].eq_ignore_ascii_case(MIME_TEXT_HTML)
-    {
-        let next: Option<u8> = rest.get(MIME_TEXT_HTML.len()).copied();
-        return matches!(next, None | Some(BYTE_SEMICOLON | BYTE_SPACE | BYTE_TAB));
+    if rest.len() >= MIME_TEXT_HTML.len() {
+        // SAFETY: `rest.len() >= 9 > 8`, so reading 8 bytes at `rest.as_ptr()` is in bounds.
+        let head: u64 = unsafe { read_unaligned(rest.as_ptr().cast::<u64>()) };
+        let mismatch: u64 = ((head | CASE_FOLD_U64) ^ PACKED_TEXT_HTM)
+            | u64::from(rest[4] ^ BYTE_SLASH)
+            | u64::from((rest[8] | BYTE_CASE_BIT) ^ BYTE_LOWER_L);
+        if mismatch == 0 {
+            return rest.len() == MIME_TEXT_HTML.len()
+                || rest[MIME_TEXT_HTML.len()] == BYTE_SEMICOLON
+                || rest[MIME_TEXT_HTML.len()] == BYTE_SPACE
+                || rest[MIME_TEXT_HTML.len()] == BYTE_TAB;
+        }
     }
     if rest.len() >= MIME_XHTML.len() && rest[..MIME_XHTML.len()].eq_ignore_ascii_case(MIME_XHTML) {
-        let next: Option<u8> = rest.get(MIME_XHTML.len()).copied();
-        return matches!(next, None | Some(BYTE_SEMICOLON | BYTE_SPACE | BYTE_TAB));
+        return rest.len() == MIME_XHTML.len()
+            || rest[MIME_XHTML.len()] == BYTE_SEMICOLON
+            || rest[MIME_XHTML.len()] == BYTE_SPACE
+            || rest[MIME_XHTML.len()] == BYTE_TAB;
     }
     false
 }

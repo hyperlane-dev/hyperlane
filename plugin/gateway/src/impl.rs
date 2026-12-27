@@ -1161,14 +1161,25 @@ impl GatewayPlugin {
             path
         };
         let extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
-        let mut url: String = String::with_capacity(base_url.len() + forward_path.len() + extra);
-        url.push_str(base_url);
-        url.push_str(forward_path);
-        if !query.is_empty() {
-            url.push('?');
-            url.push_str(query);
+        let total: usize = base_url.len() + forward_path.len() + extra;
+        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        // SAFETY: `buf` has exact capacity `total` and every written slice and `?` byte is valid UTF-8.
+        unsafe {
+            let dst: *mut u8 = buf.as_mut_ptr();
+            let mut pos: usize = 0;
+            copy_nonoverlapping(base_url.as_ptr(), dst, base_url.len());
+            pos += base_url.len();
+            copy_nonoverlapping(forward_path.as_ptr(), dst.add(pos), forward_path.len());
+            pos += forward_path.len();
+            if !query.is_empty() {
+                dst.add(pos).write(ASCII_QUESTION);
+                pos += 1;
+                copy_nonoverlapping(query.as_ptr(), dst.add(pos), query.len());
+                pos += query.len();
+            }
+            buf.set_len(pos);
+            String::from_utf8_unchecked(buf)
         }
-        url
     }
 
     /// Reports whether `name` is an RFC 9110 hop-by-hop header that proxies must not forward.
@@ -1186,17 +1197,32 @@ impl GatewayPlugin {
     /// - `bool` - `true` when the header must be stripped before forwarding.
     #[inline(always)]
     pub fn is_hop_by_hop_header(name: &str, extra_connection_headers: &HashSet<String>) -> bool {
-        let name_len: usize = name.len();
+        let name_bytes: &[u8] = name.as_bytes();
+        let name_len: usize = name_bytes.len();
         let is_standard: bool = name_len < 20
             && ((HOP_BY_HOP_LEN_MASK >> name_len) & 1) != 0
             && match name_len {
-                2 => name.eq_ignore_ascii_case(TE),
-                7 => {
-                    name.eq_ignore_ascii_case(UPGRADE) || name.eq_ignore_ascii_case(HEADER_TRAILER)
-                }
-                10 => {
-                    name.eq_ignore_ascii_case(CONNECTION) || name.eq_ignore_ascii_case(KEEP_ALIVE)
-                }
+                2 => unsafe {
+                    (read_unaligned(name_bytes.as_ptr().cast::<u16>()) | CASE_FOLD_U16)
+                        == PACKED_TE_U16
+                },
+                7 => unsafe {
+                    let p: *const u8 = name_bytes.as_ptr();
+                    let h: u32 = read_unaligned(p.cast::<u32>()) | CASE_FOLD_U32;
+                    let t: u32 = read_unaligned(p.add(3).cast::<u32>()) | CASE_FOLD_U32;
+                    ((h ^ PACKED_UPGRADE_HEAD) | (t ^ PACKED_UPGRADE_TAIL)) == 0
+                        || ((h ^ PACKED_TRAILER_HEAD) | (t ^ PACKED_TRAILER_TAIL)) == 0
+                },
+                10 => unsafe {
+                    let p: *const u8 = name_bytes.as_ptr();
+                    let h: u64 = read_unaligned(p.cast::<u64>()) | CASE_FOLD_U64;
+                    let t: u16 = read_unaligned(p.add(8).cast::<u16>()) | CASE_FOLD_U16;
+                    ((h ^ PACKED_CONN_HEAD) | u64::from(t ^ PACKED_CONN_TAIL)) == 0
+                        || ((h ^ PACKED_KEEP_HEAD)
+                            | u64::from(name_bytes[4] ^ ASCII_DASH)
+                            | u64::from(t ^ PACKED_KEEP_TAIL))
+                            == 0
+                },
                 16 => name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION),
                 17 => name.eq_ignore_ascii_case(TRANSFER_ENCODING),
                 18 => name.eq_ignore_ascii_case(PROXY_AUTHENTICATE),
@@ -1208,7 +1234,6 @@ impl GatewayPlugin {
         if extra_connection_headers.is_empty() {
             return false;
         }
-        let name_bytes: &[u8] = name.as_bytes();
         if !name_bytes.iter().any(u8::is_ascii_uppercase) {
             return extra_connection_headers.contains(name);
         }

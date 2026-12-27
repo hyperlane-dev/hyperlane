@@ -903,4 +903,19 @@ fn test_gateway_connection_fast_path_and_header_length_collisions() {
             .prepare_upstream_request(compiled, &mut ctx, None)
             .is_some()
     );
+    assert_eq!(
+        first_path_segment("/very-long-segment-without-slash"),
+        "very-long-segment-without-slash"
+    );
+    assert_eq!(
+        first_path_segment("/0123456789abcdef/tail"),
+        "0123456789abcdef"
+    );
+    assert_eq!(
+        first_path_segment("/0123456789abcde/f0123456789"),
+        "0123456789abcde"
+    );
+    let mut long_tokens: HashSet<String> = HashSet::new();
+    collect_custom_connection_tokens("x-very-long-custom-header-name-only", &mut long_tokens);
+    assert!(long_tokens.contains("x-very-long-custom-header-name-only"));
 }

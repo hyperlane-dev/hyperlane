@@ -49,6 +49,102 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+            let eq: uint8x16_t = vceqq_u8(tail, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            return None;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+            if mask != 0 {
+                return Some(tail_start + (mask.trailing_zeros() as usize));
+            }
+            return None;
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _: usize = len;
+        let mut idx: usize = 0;
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ spread;
+            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if has_match != 0 {
+                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+        for (offset, &byte) in tail.iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
+        }
+        return None;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    bytes.iter().position(|b: &u8| *b == needle)
+}
+
 /// Extracts the first non-empty path segment after a leading `/` without allocating.
 ///
 /// # Arguments
@@ -58,7 +154,8 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 /// # Returns
 ///
 /// - `&str` - Leading segment slice, or `""` for root `"/"`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn first_path_segment(path: &str) -> &str {
     let bytes: &[u8] = path.as_bytes();
     let start: usize = usize::from(!bytes.is_empty() && bytes[0] == ASCII_SLASH);
@@ -66,7 +163,7 @@ pub(crate) fn first_path_segment(path: &str) -> &str {
     if rest.is_empty() {
         return "";
     }
-    let end: usize = match rest.iter().position(|b: &u8| *b == ASCII_SLASH) {
+    let end: usize = match find_byte_simd(rest, ASCII_SLASH) {
         Some(pos) => pos,
         None => rest.len(),
     };
@@ -125,10 +222,20 @@ pub(crate) fn build_upstream_url_from_request(
     };
     let querys: &RequestQuerys = req.get_querys();
     if querys.is_empty() {
-        let mut url: String = String::with_capacity(base_url.len() + forward_path.len());
-        url.push_str(base_url);
-        url.push_str(forward_path);
-        return url;
+        let total: usize = base_url.len() + forward_path.len();
+        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        // SAFETY: `buf` has exact capacity `total` and both inputs are valid UTF-8.
+        unsafe {
+            let dst: *mut u8 = buf.as_mut_ptr();
+            copy_nonoverlapping(base_url.as_ptr(), dst, base_url.len());
+            copy_nonoverlapping(
+                forward_path.as_ptr(),
+                dst.add(base_url.len()),
+                forward_path.len(),
+            );
+            buf.set_len(total);
+            return String::from_utf8_unchecked(buf);
+        }
     }
     let mut query_len: usize = 0;
     for (k, vals) in querys {
@@ -136,22 +243,39 @@ pub(crate) fn build_upstream_url_from_request(
             query_len += 1 + k.len() + if v.is_empty() { 0 } else { 1 + v.len() };
         }
     }
-    let mut url: String = String::with_capacity(base_url.len() + forward_path.len() + query_len);
-    url.push_str(base_url);
-    url.push_str(forward_path);
-    let mut first: bool = true;
-    for (k, vals) in querys {
-        for v in vals {
-            url.push(if first { '?' } else { '&' });
-            first = false;
-            url.push_str(k);
-            if !v.is_empty() {
-                url.push('=');
-                url.push_str(v);
+    let total: usize = base_url.len() + forward_path.len() + query_len;
+    let mut buf: Vec<u8> = Vec::with_capacity(total);
+    // SAFETY: `buf` has exact capacity `total` and every copied slice and ASCII delimiter is valid UTF-8.
+    unsafe {
+        let dst: *mut u8 = buf.as_mut_ptr();
+        let mut pos: usize = 0;
+        copy_nonoverlapping(base_url.as_ptr(), dst, base_url.len());
+        pos += base_url.len();
+        copy_nonoverlapping(forward_path.as_ptr(), dst.add(pos), forward_path.len());
+        pos += forward_path.len();
+        let mut first: bool = true;
+        for (k, vals) in querys {
+            for v in vals {
+                dst.add(pos).write(if first {
+                    ASCII_QUESTION
+                } else {
+                    ASCII_AMPERSAND
+                });
+                pos += 1;
+                first = false;
+                copy_nonoverlapping(k.as_ptr(), dst.add(pos), k.len());
+                pos += k.len();
+                if !v.is_empty() {
+                    dst.add(pos).write(ASCII_EQUALS);
+                    pos += 1;
+                    copy_nonoverlapping(v.as_ptr(), dst.add(pos), v.len());
+                    pos += v.len();
+                }
             }
         }
+        buf.set_len(pos);
+        String::from_utf8_unchecked(buf)
     }
-    url
 }
 
 /// Inserts non-trivial lowercased `Connection` header tokens into `tokens` lazily.
@@ -169,15 +293,27 @@ pub(crate) fn collect_custom_connection_tokens(val: &str, tokens: &mut HashSet<S
     {
         return;
     }
-    for part in whole.split(',') {
+    let mut rest: &str = whole;
+    loop {
+        let (part, next_rest): (&str, &str) = match find_byte_simd(rest.as_bytes(), ASCII_COMMA) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, ""),
+        };
         let trimmed: &str = part.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case(KEEP_ALIVE)
-            || trimmed.eq_ignore_ascii_case(HEADER_VALUE_CLOSE)
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case(KEEP_ALIVE)
+            && !trimmed.eq_ignore_ascii_case(HEADER_VALUE_CLOSE)
         {
-            continue;
+            if trimmed.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                tokens.insert(trimmed.to_ascii_lowercase());
+            } else {
+                tokens.insert(trimmed.to_owned());
+            }
         }
-        tokens.insert(trimmed.to_ascii_lowercase());
+        if next_rest.is_empty() {
+            break;
+        }
+        rest = next_rest;
     }
 }
 

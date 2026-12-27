@@ -275,4 +275,22 @@ fn test_response_from_bytes_parsing_edge_cases_and_helpers() {
         b"HTTP/1.1 200 OK\r\nSET-COOKIE: u1=1\r\nSET-COOKIE: u2=2\r\n\r\n",
     );
     assert_eq!(upper_cookies.set_cookies(), vec!["u1=1", "u2=2"]);
+    let exact_64: String = format!("X-{}", "A".repeat(62));
+    let exact_64_empty: String = format!("X-{}", "B".repeat(62));
+    let exact_65: String = format!("X-{}", "C".repeat(63));
+    let mut simd_wire: Vec<u8> = Vec::new();
+    simd_wire.extend_from_slice(
+        format!(
+            "HTTP/1.1 200 OK\r\n{exact_64}: val64\r\n{exact_64_empty}:\r\n{exact_65}: val65\r\n:0123456789abcdef\r\nX-Fifteen-Chars:\r\nX-Long-Header-Key-NoVal:\r\nX-Long Bad Header: spaced\r\nX-Long+Header!Name: tchar\r\n Set-Cookie: s1=1\r\n Set-Cookie: s2=2\r\n"
+        )
+        .as_bytes(),
+    );
+    simd_wire.extend_from_slice(b"\xff-Bad: val\r\n\r\n");
+    let simd_resp: HttpResponse = HttpResponse::from_bytes(&simd_wire);
+    assert_eq!(simd_resp.get_header(&exact_64), Some("val64"));
+    assert!(simd_resp.get_header(&exact_64_empty).is_none());
+    assert_eq!(simd_resp.get_header(&exact_65), Some("val65"));
+    assert_eq!(simd_resp.get_header("x-long bad header"), Some("spaced"));
+    assert_eq!(simd_resp.get_header("x-long+header!name"), Some("tchar"));
+    assert_eq!(simd_resp.set_cookies(), vec!["s1=1", "s2=2"]);
 }

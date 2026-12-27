@@ -1328,4 +1328,8 @@ fn lowercase_fast_headers_and_pool_key_reuse() {
     assert!(!req_long.has_header(""));
     assert!(req_long.has_header("Host"));
     assert!(req_long.has_header("hoSt"));
+    assert!(is_valid_http_host("api.example.com:8080"));
+    assert!(is_valid_http_host("sub.domain.example.com:443"));
+    assert!(is_valid_http_host("sub+ok.example.com"));
+    assert!(!is_valid_http_host("bad host.example.com"));
 }

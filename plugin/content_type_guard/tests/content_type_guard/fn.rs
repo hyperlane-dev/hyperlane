@@ -958,4 +958,22 @@ async fn test_plugin_lifecycle_and_server_hooks_end_to_end() {
             .get_rejected_415_total()
             >= 3
     );
+
+    let custom_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default().with_default_policy(
+            ContentTypeGuardPolicy::default()
+                .with_allowed_types(["application/vnd.long-type+json"])
+                .with_required_charset("utf-8"),
+        ),
+    )
+    .unwrap();
+    let mut ctx_param: Context = make_ctx(
+        Method::Post,
+        "/p",
+        Some("application/vnd.long-type+json; charfoo=bar; charset=utf-8"),
+    );
+    assert_eq!(
+        custom_eng.evaluate_request(&mut ctx_param),
+        Ok(Status::Continue)
+    );
 }

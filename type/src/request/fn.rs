@@ -157,8 +157,30 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
             return false;
         }
     } else {
+        let len: usize = bytes.len();
+        let mut idx: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_hi: uint8x16_t = vld1q_u8(HOST_REGNAME_NIBBLE_HI.as_ptr());
+                let v_lo: uint8x16_t = vld1q_u8(HOST_REGNAME_NIBBLE_LO.as_ptr());
+                let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hi: uint8x16_t = vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk));
+                    let lo: uint8x16_t = vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f));
+                    if vminvq_u8(vtstq_u8(hi, lo)) == 0 {
+                        break;
+                    }
+                    idx += 16;
+                }
+            }
+        }
         let mut colon_pos: Option<usize> = None;
-        for (idx, &byte) in bytes.iter().enumerate() {
+        while idx < len {
+            let byte: u8 = bytes[idx];
             if byte == COLON_U8 {
                 if idx == 0 {
                     return false;
@@ -169,8 +191,9 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
             if !HTTP_HOST_REG_NAME_TABLE[byte as usize] {
                 return false;
             }
+            idx += 1;
         }
-        colon_pos.map(|idx: usize| &bytes[idx + 1..])
+        colon_pos.map(|c: usize| &bytes[c + 1..])
     };
     if let Some(port) = port_part {
         if port.is_empty() {
@@ -204,52 +227,74 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vneedle: uint8x16_t = vdupq_n_u8(needle);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    idx += 16;
+                }
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let eq: uint8x16_t = vceqq_u8(tail, vneedle);
                 if vmaxvq_u8(eq) != 0 {
                     let nibbles: u64 = vget_lane_u64(
                         vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
                         0,
                     );
-                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
                 }
-                idx += 16;
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
+        for (offset, &byte) in bytes.iter().enumerate() {
             if byte == needle {
-                return Some(idx + offset);
+                return Some(offset);
             }
         }
         None
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-                if mask != 0 {
-                    return Some(idx + (mask.trailing_zeros() as usize));
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(idx + (mask.trailing_zeros() as usize));
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
+        for (offset, &byte) in bytes.iter().enumerate() {
             if byte == needle {
-                return Some(idx + offset);
+                return Some(offset);
             }
         }
         None

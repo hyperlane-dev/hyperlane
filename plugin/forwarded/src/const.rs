@@ -176,6 +176,73 @@ pub(crate) const BYTE_BACKSLASH: u8 = b'\\';
 /// ASCII slash byte (`/`) separating URI path segments.
 pub(crate) const BYTE_SLASH: u8 = b'/';
 
+/// ASCII case-folding bit (`0x20`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BYTE_CASE_BIT: u8 = 0x20;
+
+/// NEON high-nibble bit selector table mapping `0..8` to `1 << h` and `8..16` to `0`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HOST_REGNAME_NIBBLE_HI: [u8; 16] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON low-nibble bitmask table derived at compile time from [`HOST_REGNAME_LUT`].
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HOST_REGNAME_NIBBLE_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if HOST_REGNAME_LUT[b] != 0 {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// 256-entry IPv4 decimal octet formatting table storing `(digits, len)` for branchless stack formatting.
+pub(crate) const OCTET_DEC_LUT: [([u8; 3], u8); 256] = {
+    let mut table: [([u8; 3], u8); 256] = [([0u8; 3], 0u8); 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let v: u8 = i as u8;
+        if v >= 100 {
+            table[i] = (
+                [
+                    BYTE_DIGIT_ZERO + (v / 100),
+                    BYTE_DIGIT_ZERO + ((v / 10) % 10),
+                    BYTE_DIGIT_ZERO + (v % 10),
+                ],
+                3,
+            );
+        } else if v >= 10 {
+            table[i] = (
+                [BYTE_DIGIT_ZERO + (v / 10), BYTE_DIGIT_ZERO + (v % 10), 0],
+                2,
+            );
+        } else {
+            table[i] = ([BYTE_DIGIT_ZERO + v, 0, 0], 1);
+        }
+        i += 1;
+    }
+    table
+};
+
 /// SWAR low-bit lane constant for 8-byte byte-equality checks on non-SIMD targets.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
