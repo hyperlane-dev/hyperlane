@@ -376,6 +376,40 @@ impl VaryNormalizeEngine {
                 .then_with(|| a.prefix.cmp(&b.prefix))
         });
         let has_path_rules: bool = !exact_path_rules.is_empty() || !prefix_vec.is_empty();
+        let mut exact_path_mask: [u64; 4] = [0u64; 4];
+        let mut exact_path_has_root: bool = false;
+        let mut exact_path_min_len: usize = usize::MAX;
+        let mut exact_path_max_len: usize = 0;
+        for key in exact_path_rules.keys() {
+            let kb: &[u8] = key.as_bytes();
+            if kb.len() == 1 {
+                exact_path_has_root = true;
+            } else {
+                if kb.len() < exact_path_min_len {
+                    exact_path_min_len = kb.len();
+                }
+                if kb.len() > exact_path_max_len {
+                    exact_path_max_len = kb.len();
+                }
+                let b: u8 = kb[1];
+                exact_path_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        }
+        let mut prefix_path_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_path_has_root: bool = false;
+        let mut prefix_path_min_len: usize = usize::MAX;
+        for rule in &prefix_vec {
+            let pb: &[u8] = rule.prefix.as_bytes();
+            if pb.len() == 1 {
+                prefix_path_has_root = true;
+            } else {
+                if pb.len() < prefix_path_min_len {
+                    prefix_path_min_len = pb.len();
+                }
+                let b: u8 = pb[1];
+                prefix_path_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        }
         let accept_encoding_mode: AcceptEncodingMode = config.get_accept_encoding_mode();
         let accept_language_mode: AcceptLanguageMode = config.get_accept_language_mode();
         let save_data_mode: SaveDataMode = config.get_save_data_mode();
@@ -405,7 +439,14 @@ impl VaryNormalizeEngine {
                 strip_vary_tokens,
                 append_vary_tokens: append_vec.into_boxed_slice(),
                 exact_path_rules,
+                exact_path_mask,
+                exact_path_has_root,
+                exact_path_min_len,
+                exact_path_max_len,
                 prefix_path_rules: prefix_vec.into_boxed_slice(),
+                prefix_path_mask,
+                prefix_path_has_root,
+                prefix_path_min_len,
                 has_path_rules,
                 telemetry,
             }),
@@ -422,6 +463,7 @@ impl VaryNormalizeEngine {
     ///
     /// - `VaryNormalizePathAction` - Resolved path action (`Normalize` by default).
     #[must_use]
+    #[inline]
     pub fn resolve_action_for_path(&self, path: &str) -> VaryNormalizePathAction {
         let Self { inner } = self;
         if inner.has_path_rules {
@@ -431,12 +473,29 @@ impl VaryNormalizeEngine {
             } else {
                 trimmed
             };
-            if let Some(&action) = inner.exact_path_rules.get(normalized) {
+            let nb: &[u8] = normalized.as_bytes();
+            let nlen: usize = nb.len();
+            if !inner.exact_path_rules.is_empty()
+                && ((nlen == 1 && inner.exact_path_has_root)
+                    || (nlen >= inner.exact_path_min_len
+                        && nlen <= inner.exact_path_max_len
+                        && (inner.exact_path_mask[(nb[1] >> 6) as usize] & (1u64 << (nb[1] & 63)))
+                            != 0))
+                && let Some(&action) = inner.exact_path_rules.get(normalized)
+            {
                 return action;
             }
-            for rule in inner.prefix_path_rules.iter() {
-                if matches_segment_prefix(normalized, &rule.prefix) {
-                    return rule.action;
+            if !inner.prefix_path_rules.is_empty()
+                && (inner.prefix_path_has_root
+                    || (nlen >= inner.prefix_path_min_len
+                        && (inner.prefix_path_mask[(nb[1] >> 6) as usize]
+                            & (1u64 << (nb[1] & 63)))
+                            != 0))
+            {
+                for rule in inner.prefix_path_rules.iter() {
+                    if matches_segment_prefix(normalized, &rule.prefix) {
+                        return rule.action;
+                    }
                 }
             }
         }
@@ -500,49 +559,46 @@ impl VaryNormalizeEngine {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let mut normalized_encoding: Option<String> = None;
+        let mut normalized_encoding: Option<VaryEmittedValue> = None;
         let mut normalized_language: Option<String> = None;
         let mut save_data_on: bool = false;
         let mut device_class: Option<DeviceClass> = None;
         if inner.accept_encoding_mode != AcceptEncodingMode::Disabled {
-            let raw_ae: Option<String> = ctx
-                .get_request()
-                .try_get_header(ACCEPT_ENCODING_HEADER)
-                .and_then(|vals: VecDeque<String>| {
-                    if vals.len() == 1 {
-                        vals.front().cloned()
-                    } else if vals.is_empty() {
-                        None
-                    } else {
-                        let mut joined: String = String::new();
-                        for (idx, val) in vals.iter().enumerate() {
-                            if idx > 0 {
-                                joined.push_str(TOKEN_SEP);
+            let ae_norm: Option<VaryEmittedValue> =
+                find_request_header_ref(ctx.get_request().get_headers(), ACCEPT_ENCODING_HEADER)
+                    .and_then(|vals: &VecDeque<String>| {
+                        if vals.len() == 1 {
+                            Some(normalize_accept_encoding_value(inner, vals[0].as_str()))
+                        } else if vals.is_empty() {
+                            None
+                        } else {
+                            let mut joined: String = String::new();
+                            for (idx, val) in vals.iter().enumerate() {
+                                if idx > 0 {
+                                    joined.push_str(TOKEN_SEP);
+                                }
+                                joined.push_str(val.as_str());
                             }
-                            joined.push_str(val.as_str());
+                            Some(normalize_accept_encoding_value(inner, joined.as_str()))
                         }
-                        Some(joined)
-                    }
-                });
-            if let Some(raw) = raw_ae {
-                let norm: VaryEmittedValue = normalize_accept_encoding_value(inner, raw.as_str());
-                let norm_str: &str = norm.as_str();
+                    });
+            if let Some(norm) = ae_norm {
                 set_request_header_in_place(
                     ctx.get_mut_request().get_mut_headers(),
                     ACCEPT_ENCODING_HEADER,
-                    norm_str,
+                    norm.as_str(),
                 );
-                normalized_encoding = Some(norm_str.to_owned());
+                normalized_encoding = Some(norm);
                 stripe.encoding_normalized.fetch_add(1, Ordering::Relaxed);
             }
         }
         if inner.accept_language_mode != AcceptLanguageMode::Disabled {
-            let raw_al: Option<String> = ctx
-                .get_request()
-                .try_get_header(ACCEPT_LANGUAGE_HEADER)
-                .and_then(|vals: VecDeque<String>| vals.front().cloned());
-            if let Some(raw) = raw_al {
-                match normalize_accept_language_value(inner, raw.as_str()) {
+            let al_eval: Option<Option<String>> =
+                find_request_header_ref(ctx.get_request().get_headers(), ACCEPT_LANGUAGE_HEADER)
+                    .and_then(|vals: &VecDeque<String>| vals.front())
+                    .map(|raw: &String| normalize_accept_language_value(inner, raw.as_str()));
+            if let Some(norm_opt) = al_eval {
+                match norm_opt {
                     Some(norm_lang) => {
                         set_request_header_in_place(
                             ctx.get_mut_request().get_mut_headers(),
@@ -563,13 +619,14 @@ impl VaryNormalizeEngine {
             }
         }
         if inner.save_data_mode != SaveDataMode::Disabled {
-            let raw_sd: Option<String> = ctx
-                .get_request()
-                .try_get_header(SAVE_DATA_HEADER)
-                .and_then(|vals: VecDeque<String>| vals.front().cloned());
-            if let Some(raw) = raw_sd {
-                let keep_on: bool = inner.save_data_mode == SaveDataMode::NormalizeOrStrip
-                    && raw.trim().eq_ignore_ascii_case(SAVE_DATA_ON);
+            let sd_decision: Option<bool> =
+                find_request_header_ref(ctx.get_request().get_headers(), SAVE_DATA_HEADER)
+                    .and_then(|vals: &VecDeque<String>| vals.front())
+                    .map(|raw: &String| {
+                        inner.save_data_mode == SaveDataMode::NormalizeOrStrip
+                            && raw.trim().eq_ignore_ascii_case(SAVE_DATA_ON)
+                    });
+            if let Some(keep_on) = sd_decision {
                 if keep_on {
                     set_request_header_in_place(
                         ctx.get_mut_request().get_mut_headers(),
@@ -588,14 +645,12 @@ impl VaryNormalizeEngine {
             }
         }
         if inner.device_class_enabled {
-            let raw_ua: Option<String> = ctx
-                .get_request()
-                .try_get_header(USER_AGENT_HEADER)
-                .and_then(|vals: VecDeque<String>| vals.front().cloned());
-            let class: DeviceClass = match raw_ua.as_deref() {
-                Some(ua) => classify_user_agent(ua),
-                None => DeviceClass::Desktop,
-            };
+            let class: DeviceClass =
+                find_request_header_ref(ctx.get_request().get_headers(), USER_AGENT_HEADER)
+                    .and_then(|vals: &VecDeque<String>| vals.front())
+                    .map_or(DeviceClass::Desktop, |ua: &String| {
+                        classify_user_agent(ua.as_str())
+                    });
             match class {
                 DeviceClass::Bot => {
                     stripe.device_bot.fetch_add(1, Ordering::Relaxed);
@@ -624,14 +679,13 @@ impl VaryNormalizeEngine {
             || normalized_language.is_some()
             || save_data_on
         {
-            let mut state: VaryNormalizeContext = ctx
-                .try_get_attribute::<VaryNormalizeContext, _>(VARY_NORMALIZE_ATTR)
-                .unwrap_or_default();
-            state.set_device_class(device_class);
-            state.set_normalized_encoding(normalized_encoding);
-            state.set_normalized_language(normalized_language);
-            state.set_save_data_on(save_data_on);
-            ctx.set_attribute(VARY_NORMALIZE_ATTR, state);
+            update_vary_context_in_place(
+                ctx,
+                device_class,
+                normalized_encoding.as_ref().map(VaryEmittedValue::as_str),
+                normalized_language.as_deref(),
+                save_data_on,
+            );
         }
         true
     }
@@ -661,20 +715,18 @@ impl VaryNormalizeEngine {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let (suppressed, extras): (bool, Vec<String>) = ctx
-            .try_get_attribute_ref::<VaryNormalizeContext, _>(VARY_NORMALIZE_ATTR)
-            .map_or((false, Vec::new()), |state: &VaryNormalizeContext| {
-                (
-                    state.get_suppress_response(),
-                    state.get_extra_vary_tokens().clone(),
-                )
-            });
-        if suppressed {
+        let state_ref: Option<&VaryNormalizeContext> =
+            find_attr_ref(ctx.get_attributes(), VARY_NORMALIZE_ATTR_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<VaryNormalizeContext>());
+        if state_ref.is_some_and(VaryNormalizeContext::get_suppress_response) {
             stripe.responses_bypassed.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let extras: &[String] = state_ref.map_or(&[], |state: &VaryNormalizeContext| {
+            state.get_extra_vary_tokens().as_slice()
+        });
         let (emitted, wildcard_collapsed, stripped, appended, static_fast): VaryNormalizeOutcome =
-            normalize_response_vary_headers(inner, ctx.get_response().get_headers(), &extras);
+            normalize_response_vary_headers(inner, ctx.get_response().get_headers(), extras);
         if stripped > 0 {
             stripe
                 .vary_tokens_stripped

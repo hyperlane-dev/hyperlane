@@ -774,7 +774,7 @@ impl SurrogateControlEngine {
     /// # Returns
     ///
     /// - `bool` - `true` when any response header was injected or stripped.
-    #[inline(always)]
+    #[inline]
     pub fn apply_response(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
         let stripe: &SurrogateTelemetryStripe = &inner.telemetry[current_stripe_index()];
@@ -798,7 +798,9 @@ impl SurrogateControlEngine {
                     merge_dynamic_keys(&rule.static_keys, dyn_keys, inner.emit_cache_tag)
                 });
         let response: &mut Response = ctx.get_mut_response();
-        if response.get_headers().is_empty() {
+        if response.get_headers().is_empty()
+            || !has_any_managed_surrogate_header(response.get_headers())
+        {
             let mut batch: [(&str, &str); 5] = [("", ""); 5];
             let mut batch_len: usize = 0;
             if let Some(sc_val) = rule.surrogate_control.as_deref() {
@@ -846,7 +848,10 @@ impl SurrogateControlEngine {
                     .fetch_add(1, Ordering::Relaxed);
             }
             if batch_len > 0 {
-                let _: &mut Response = response.set_headers_batch(&batch[..batch_len]);
+                insert_headers_batch_unchecked_absent(
+                    response.get_mut_headers(),
+                    &batch[..batch_len],
+                );
                 return true;
             }
             return false;

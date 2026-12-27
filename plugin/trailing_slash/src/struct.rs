@@ -202,8 +202,10 @@ pub(crate) struct CompiledPolicy {
     pub(crate) has_response_headers: bool,
     /// Optional validated `Cache-Control` header value for redirect responses.
     pub(crate) cache_control: Option<Box<str>>,
-    /// Pre-allocated `Context` attribute slot for root `"/"` canonical passes (zero per-request allocation).
-    pub(crate) root_pass_slot_attr: ArcAnySendSync,
+    /// Pre-allocated `Context` attribute slot for canonical pass-through requests (zero per-request allocation).
+    pub(crate) pass_slot_attr: ArcAnySendSync,
+    /// Pre-allocated `Context` attribute slot for file-extension skip requests (zero per-request allocation).
+    pub(crate) skipped_ext_slot_attr: ArcAnySendSync,
     /// Pre-allocated `Context` attribute slot for `SkippedDisabled` outcomes.
     pub(crate) disabled_slot_attr: ArcAnySendSync,
     /// Pre-allocated `Context` attribute slot for `SkippedMethod` outcomes.
@@ -226,12 +228,28 @@ pub(crate) struct TrailingSlashEngineInner {
     pub(crate) policies: Box<[CompiledPolicy]>,
     /// `O(1)` exact-path lookup mapping normalized path -> policy index.
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, usize>,
+    /// 256-bit first-segment byte prefilter mask for `exact_map`.
+    pub(crate) exact_first_mask: [u64; 4],
+    /// Whether root `"/"` is registered in `exact_map`.
+    pub(crate) exact_has_root: bool,
+    /// Minimum normalized length across non-root exact rules.
+    pub(crate) exact_min_len: usize,
+    /// Maximum normalized length across non-root exact rules.
+    pub(crate) exact_max_len: usize,
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
+    /// 256-bit first-segment byte prefilter mask for `prefix_rules`.
+    pub(crate) prefix_first_mask: [u64; 4],
+    /// Whether root `"/"` is registered in `prefix_rules`.
+    pub(crate) prefix_has_root: bool,
+    /// Minimum normalized length across non-root prefix rules.
+    pub(crate) prefix_min_len: usize,
     /// Fast flag skipping exact-map lookup when no exact rules exist.
     pub(crate) has_exact: bool,
     /// Fast flag skipping prefix scan when no prefix rules exist.
     pub(crate) has_prefixes: bool,
+    /// Fast flag skipping response header attribute lookup when no policy emits `Link` or `X-Canonical-Path`.
+    pub(crate) has_any_response_headers: bool,
     /// Optional validated canonical origin prefix (no trailing slash).
     pub(crate) canonical_origin: Option<Box<str>>,
     /// Whether existing `Link` or `X-Canonical-Path` response headers skip overwriting.

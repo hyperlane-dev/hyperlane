@@ -118,6 +118,12 @@ pub(crate) const WIRE_LINK_OPEN_PREFIX: &str = "link: <";
 /// HTTP/1.1 `x-canonical-path: ` wire header prefix.
 pub(crate) const WIRE_CANONICAL_PATH_PREFIX: &str = "x-canonical-path: ";
 
+/// Capacity threshold below which attribute/header maps scan linearly without SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack scratch capacity in bytes for zero-allocation canonical `Link` header formatting.
+pub(crate) const LINK_HEADER_STACK_CAP: usize = 512;
+
 /// HTTP/1.1 zero-body keep-alive redirect wire tail.
 pub(crate) const WIRE_REDIRECT_TAIL: &str = "content-length: 0\r\nconnection: keep-alive\r\n\r\n";
 

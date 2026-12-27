@@ -741,27 +741,23 @@ pub(crate) fn normalize_accept_language_value(
     inner.fallback_language.as_deref().map(str::to_owned)
 }
 
-/// Reports whether `haystack` contains `needle` as a contiguous byte slice.
+/// Checks whether `slice` starts with lowercase ASCII pattern `pat` case-insensitively.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Lowercased byte slice to search.
-/// - `&[u8]` - Lowercase pattern slice.
+/// - `&[u8]` - Candidate byte slice.
+/// - `&[u8]` - Lowercase ASCII pattern (length `>= 1`).
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `needle` occurs inside `haystack`.
+/// - `bool` - `true` when `slice` begins with `pat` ASCII case-insensitively.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window: &[u8]| window == needle)
+fn starts_with_ascii_ci(slice: &[u8], pat: &[u8]) -> bool {
+    slice.len() >= pat.len() && slice[..pat.len()].eq_ignore_ascii_case(pat)
 }
 
-/// Classifies an inbound `User-Agent` string into a bounded [`DeviceClass`] without heap allocation
-/// for typical user agents (`<= 256` bytes).
+/// Classifies an inbound `User-Agent` string into a bounded [`DeviceClass`] in a single zero-allocation pass.
 ///
 /// # Arguments
 ///
@@ -772,64 +768,318 @@ pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// - `DeviceClass` - Classified coarse device bucket (`Bot`, `Tablet`, `Mobile`, or `Desktop`).
 pub(crate) fn classify_user_agent(ua: &str) -> DeviceClass {
     let bytes: &[u8] = ua.as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len < 3 {
         return DeviceClass::Desktop;
     }
-    let mut stack: [u8; UA_STACK_CAP] = [0u8; UA_STACK_CAP];
-    let mut heap_lower: Vec<u8> = Vec::new();
-    let lower: &[u8] = if !has_ascii_upper_simd(bytes) {
-        bytes
-    } else if bytes.len() <= UA_STACK_CAP {
-        for (idx, &b) in bytes.iter().enumerate() {
-            stack[idx] = b.to_ascii_lowercase();
+    let mut saw_tablet: bool = false;
+    let mut saw_mobile: bool = false;
+    let mut saw_android: bool = false;
+    let mut idx: usize = 0;
+    while idx < len {
+        let rest: &[u8] = &bytes[idx..];
+        match bytes[idx] | 0x20 {
+            b'b' => {
+                if starts_with_ascii_ci(rest, UA_PAT_BOT)
+                    || starts_with_ascii_ci(rest, UA_PAT_BINGPREVIEW)
+                {
+                    return DeviceClass::Bot;
+                }
+                if starts_with_ascii_ci(rest, UA_PAT_BLACKBERRY) {
+                    saw_mobile = true;
+                }
+            }
+            b'c' if starts_with_ascii_ci(rest, UA_PAT_CRAWLER)
+                || starts_with_ascii_ci(rest, UA_PAT_CURL) =>
+            {
+                return DeviceClass::Bot;
+            }
+            b's' => {
+                if starts_with_ascii_ci(rest, UA_PAT_SPIDER)
+                    || starts_with_ascii_ci(rest, UA_PAT_SLURP)
+                {
+                    return DeviceClass::Bot;
+                }
+                if starts_with_ascii_ci(rest, UA_PAT_SILK) {
+                    saw_tablet = true;
+                }
+            }
+            b'w' => {
+                if starts_with_ascii_ci(rest, UA_PAT_WGET) {
+                    return DeviceClass::Bot;
+                }
+                if starts_with_ascii_ci(rest, UA_PAT_WINDOWS_PHONE) {
+                    saw_mobile = true;
+                }
+            }
+            b'p' => {
+                if starts_with_ascii_ci(rest, UA_PAT_PYTHON_REQUESTS) {
+                    return DeviceClass::Bot;
+                }
+                if starts_with_ascii_ci(rest, UA_PAT_PLAYBOOK) {
+                    saw_tablet = true;
+                }
+            }
+            b'h' if starts_with_ascii_ci(rest, UA_PAT_HEADLESSCHROME) => {
+                return DeviceClass::Bot;
+            }
+            b'l' if starts_with_ascii_ci(rest, UA_PAT_LIGHTHOUSE) => {
+                return DeviceClass::Bot;
+            }
+            b'i' => {
+                if starts_with_ascii_ci(rest, UA_PAT_IPAD) {
+                    saw_tablet = true;
+                } else if starts_with_ascii_ci(rest, UA_PAT_IPHONE)
+                    || starts_with_ascii_ci(rest, UA_PAT_IPOD)
+                    || starts_with_ascii_ci(rest, UA_PAT_IEMOBILE)
+                {
+                    saw_mobile = true;
+                }
+            }
+            b't' if starts_with_ascii_ci(rest, UA_PAT_TABLET) => {
+                saw_tablet = true;
+            }
+            b'k' if starts_with_ascii_ci(rest, UA_PAT_KINDLE) => {
+                saw_tablet = true;
+            }
+            b'm' if starts_with_ascii_ci(rest, UA_PAT_MOBILE) => {
+                saw_mobile = true;
+            }
+            b'o' if starts_with_ascii_ci(rest, UA_PAT_OPERA_MINI) => {
+                saw_mobile = true;
+            }
+            b'a' if starts_with_ascii_ci(rest, UA_PAT_ANDROID) => {
+                saw_android = true;
+            }
+            _ => {}
         }
-        &stack[..bytes.len()]
-    } else {
-        heap_lower.reserve(bytes.len());
-        for &b in bytes {
-            heap_lower.push(b.to_ascii_lowercase());
-        }
-        heap_lower.as_slice()
-    };
-    for &pat in BOT_PATTERNS {
-        if contains_bytes(lower, pat) {
-            return DeviceClass::Bot;
-        }
+        idx += 1;
     }
-    for &pat in TABLET_PATTERNS {
-        if contains_bytes(lower, pat) {
-            return DeviceClass::Tablet;
-        }
-    }
-    let has_mobile: bool = MOBILE_PATTERNS
-        .iter()
-        .any(|pat: &&[u8]| contains_bytes(lower, pat));
-    if contains_bytes(lower, ANDROID_PATTERN) {
-        if has_mobile {
-            return DeviceClass::Mobile;
-        }
+    if saw_tablet {
         return DeviceClass::Tablet;
     }
-    if has_mobile {
+    if saw_android {
+        return if saw_mobile {
+            DeviceClass::Mobile
+        } else {
+            DeviceClass::Tablet
+        };
+    }
+    if saw_mobile {
         return DeviceClass::Mobile;
     }
     DeviceClass::Desktop
 }
 
-/// Replaces a single-value request header in place, skipping mutation when already equal.
+/// Borrows the header value queue for lowercase `key` from `headers` without cloning or SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request headers map.
+/// - `&str` - Lowercase HTTP header key.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Borrowed header values queue, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_ref<'a>(
+    headers: &'a RequestHeaders,
+    key: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in headers.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    headers.get(key)
+}
+
+/// Borrows an immutable attribute slot from `attrs`, bypassing SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attributes map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = map_key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in attrs.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Borrows a mutable attribute slot from `attrs`, bypassing SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable context attributes map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = map_key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Updates [`VaryNormalizeContext`] in place inside `ctx`, reusing any unique keep-alive `Arc` and `String` capacities.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `Option<DeviceClass>` - Classified device bucket.
+/// - `Option<&str>` - Normalized `Accept-Encoding` value.
+/// - `Option<&str>` - Normalized `Accept-Language` value.
+/// - `bool` - Whether `Save-Data: on` was observed.
+#[inline]
+pub(crate) fn update_vary_context_in_place(
+    ctx: &mut Context,
+    device_class: Option<DeviceClass>,
+    normalized_encoding: Option<&str>,
+    normalized_language: Option<&str>,
+    save_data_on: bool,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, VARY_NORMALIZE_ATTR_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<VaryNormalizeContext>()
+        {
+            existing.set_device_class(device_class);
+            existing.set_save_data_on(save_data_on);
+            match normalized_encoding {
+                Some(enc) => match existing.get_mut_normalized_encoding() {
+                    Some(buf) => {
+                        if buf.as_str() != enc {
+                            buf.clear();
+                            buf.push_str(enc);
+                        }
+                    }
+                    None => {
+                        existing.set_normalized_encoding(Some(enc.to_owned()));
+                    }
+                },
+                None => {
+                    existing.set_normalized_encoding(None);
+                }
+            }
+            match normalized_language {
+                Some(lang) => match existing.get_mut_normalized_language() {
+                    Some(buf) => {
+                        if buf.as_str() != lang {
+                            buf.clear();
+                            buf.push_str(lang);
+                        }
+                    }
+                    None => {
+                        existing.set_normalized_language(Some(lang.to_owned()));
+                    }
+                },
+                None => {
+                    existing.set_normalized_language(None);
+                }
+            }
+            return;
+        }
+        let mut cloned: VaryNormalizeContext = slot
+            .downcast_ref::<VaryNormalizeContext>()
+            .cloned()
+            .unwrap_or_default();
+        cloned.set_device_class(device_class);
+        cloned.set_normalized_encoding(normalized_encoding.map(str::to_owned));
+        cloned.set_normalized_language(normalized_language.map(str::to_owned));
+        cloned.set_save_data_on(save_data_on);
+        *slot = Arc::new(cloned);
+        return;
+    }
+    let mut state: VaryNormalizeContext = VaryNormalizeContext::default();
+    state.set_device_class(device_class);
+    state.set_normalized_encoding(normalized_encoding.map(str::to_owned));
+    state.set_normalized_language(normalized_language.map(str::to_owned));
+    state.set_save_data_on(save_data_on);
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(VARY_NORMALIZE_ATTR_MAP_KEY.to_owned(), Arc::new(state));
+}
+
+/// Replaces a single-value request header in place, reusing string buffer capacity and bypassing SipHash on compact maps.
 ///
 /// # Arguments
 ///
 /// - `&mut RequestHeaders` - Request header map to update.
 /// - `&str` - Lowercase header key.
 /// - `&str` - Canonical replacement header value.
+#[inline]
 pub(crate) fn set_request_header_in_place(headers: &mut RequestHeaders, key: &str, value: &str) {
-    if let Some(existing) = headers.get_mut(key) {
-        if existing.len() == 1 && existing[0].as_str() == value {
-            return;
+    let slot_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                found = Some(v);
+                break;
+            }
         }
-        existing.clear();
-        existing.push_back(value.to_owned());
+        found
+    } else {
+        headers.get_mut(key)
+    };
+    if let Some(existing) = slot_opt {
+        if let Some(first) = existing.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            existing.truncate(1);
+        } else {
+            existing.push_back(value.to_owned());
+        }
         return;
     }
     let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
@@ -1178,32 +1428,53 @@ pub(crate) fn normalize_response_vary_headers(
     )
 }
 
-/// Removes all case-insensitive `Vary` entries from `response` and optionally writes the canonical value.
+/// Removes all case-insensitive `Vary` entries from `response` and optionally writes the canonical value in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Response` - Outbound response to mutate.
 /// - `Option<&str>` - Canonical `Vary` value to set, or `None` to leave removed.
+#[inline]
 pub(crate) fn replace_response_vary(response: &mut Response, value: Option<&str>) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    let mut non_canonical_keys: Vec<String> = Vec::new();
-    for key in headers.keys() {
-        if key.len() == VARY_HEADER_NAME.len()
-            && key.eq_ignore_ascii_case(VARY_HEADER_NAME)
-            && key.as_str() != VARY_HEADER_NAME
-        {
-            non_canonical_keys.push(key.clone());
+    let vlen: usize = VARY_HEADER_NAME.len();
+    let mut has_non_canonical: bool = false;
+    let mut canonical_updated: bool = false;
+    if let Some(val) = value {
+        for (key, vals) in headers.iter_mut() {
+            if key.len() != vlen {
+                continue;
+            }
+            if key.as_str() == VARY_HEADER_NAME {
+                if let Some(first) = vals.front_mut() {
+                    if first.as_str() != val {
+                        first.clear();
+                        first.push_str(val);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(val.to_owned());
+                }
+                canonical_updated = true;
+            } else if key.eq_ignore_ascii_case(VARY_HEADER_NAME) {
+                has_non_canonical = true;
+            }
         }
-    }
-    for key in non_canonical_keys {
-        let _: Option<VecDeque<String>> = headers.remove(&key);
-    }
-    match value {
-        Some(val) => {
-            response.set_header(VARY_HEADER_NAME, val);
+        if has_non_canonical {
+            headers.retain(|k: &String, _: &mut VecDeque<String>| {
+                !(k.len() == vlen
+                    && k.as_str() != VARY_HEADER_NAME
+                    && k.eq_ignore_ascii_case(VARY_HEADER_NAME))
+            });
         }
-        None => {
-            let _: Option<VecDeque<String>> = response.get_mut_headers().remove(VARY_HEADER_NAME);
+        if !canonical_updated {
+            let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+            deque.push_back(val.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(VARY_HEADER_NAME.to_owned(), deque);
         }
+    } else {
+        headers.retain(|k: &String, _: &mut VecDeque<String>| {
+            !(k.len() == vlen && k.eq_ignore_ascii_case(VARY_HEADER_NAME))
+        });
     }
 }

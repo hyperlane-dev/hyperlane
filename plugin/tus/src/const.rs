@@ -76,6 +76,12 @@ pub(crate) const ATTR_TUS_PENDING_MAP_KEY: &str = "External(\"hyperlane.tus.pend
 /// Stack buffer capacity in bytes for direct single-buffer HTTP/1.1 TUS wire framing.
 pub(crate) const TUS_WIRE_STACK_CAP: usize = 512;
 
+/// Maximum number of response headers carried on a stack-allocated [`crate::TusPendingResponse`].
+pub(crate) const TUS_PENDING_MAX_HEADERS: usize = 6;
+
+/// Capacity threshold below which attribute maps scan linearly without SipHash.
+pub(crate) const SMALL_ATTR_MAP_CAP: usize = 16;
+
 /// ASCII space byte used between HTTP/1.1 status code and reason phrase.
 pub(crate) const WIRE_BYTE_SPACE: u8 = b' ';
 

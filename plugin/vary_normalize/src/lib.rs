@@ -50,8 +50,8 @@ use std::{
 
 use {
     hyperlane::{
-        Context, RequestHeaders, Response, ResponseHeaders, ServerHook, Status, Stream,
-        request_middleware, response_middleware,
+        ArcAnySendSync, Context, RequestHeaders, Response, ResponseHeaders, ServerHook, Status,
+        Stream, request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

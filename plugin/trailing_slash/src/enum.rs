@@ -83,12 +83,12 @@ pub enum TrailingSlashError {
 
 /// Internal classification result produced by zero-allocation path canonicalization.
 pub(crate) enum PathEvalKind<'a> {
-    /// Path already matches canonical form with borrowed canonical slice.
-    Canonical(&'a str),
+    /// Path already matches canonical form.
+    Canonical,
     /// Path requires redirect to canonical path (`Cow::Borrowed` for strip, `Cow::Owned` for append).
     Redirect(super::Cow<'a, str>),
     /// Path was skipped due to a file extension in the final segment.
-    SkippedExtension(&'a str),
+    SkippedExtension,
     /// Path contained unsafe control characters, backslashes, or blocked leading `//`.
     Unsafe,
 }

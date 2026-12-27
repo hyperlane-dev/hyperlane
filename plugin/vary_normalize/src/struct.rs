@@ -231,8 +231,22 @@ pub(crate) struct VaryNormalizeEngineInner {
     pub(crate) append_vary_tokens: Box<[Box<str>]>,
     /// `O(1)` exact-path action override table.
     pub(crate) exact_path_rules: HashMap<Box<str>, VaryNormalizePathAction>,
+    /// 256-bit first-segment byte prefilter mask for `exact_path_rules`.
+    pub(crate) exact_path_mask: [u64; 4],
+    /// Whether root `"/"` is registered in `exact_path_rules`.
+    pub(crate) exact_path_has_root: bool,
+    /// Minimum normalized length across non-root exact path rules.
+    pub(crate) exact_path_min_len: usize,
+    /// Maximum normalized length across non-root exact path rules.
+    pub(crate) exact_path_max_len: usize,
     /// Segment-bounded prefix overrides ordered longest-prefix first.
     pub(crate) prefix_path_rules: Box<[CompiledVaryPrefixRule]>,
+    /// 256-bit first-segment byte prefilter mask for `prefix_path_rules`.
+    pub(crate) prefix_path_mask: [u64; 4],
+    /// Whether root `"/"` is registered in `prefix_path_rules`.
+    pub(crate) prefix_path_has_root: bool,
+    /// Minimum normalized length across non-root prefix path rules.
+    pub(crate) prefix_path_min_len: usize,
     /// Fast flag skipping path rule lookup when no rules are configured.
     pub(crate) has_path_rules: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

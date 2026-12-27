@@ -257,7 +257,8 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// Scans `bytes[start..]` using 16-byte NEON/SSE2 for the first `"`, `\`, or control byte `< 0x20`.
+/// Scans `bytes[start..]` using 16-byte NEON/SSE2 for the first `"`, `\`, or control byte `< 0x20`,
+/// simultaneously tracking whether all bytes before the stop position are pure ASCII (`< 0x80`).
 ///
 /// # Arguments
 ///
@@ -266,33 +267,38 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 ///
 /// # Returns
 ///
-/// - `usize` - Byte offset of the first special JSON string byte, or `bytes.len()` when absent.
+/// - `(usize, bool)` - `(stop_offset, all_ascii_guaranteed)` where `all_ascii_guaranteed == true` proves `bytes[start..stop_offset]` is valid ASCII UTF-8.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn scan_json_string_plain_simd(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn scan_json_string_plain_simd(bytes: &[u8], start: usize) -> (usize, bool) {
     let len: usize = bytes.len();
     let mut idx: usize = start;
+    let mut high_acc: u8 = 0;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let ptr: *const u8 = bytes.as_ptr();
         let vquote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
         let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
         let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+        let mut vhi: uint8x16_t = vdupq_n_u8(0);
         while idx + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
             let hit: uint8x16_t = vorrq_u8(
                 vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs)),
                 vcltq_u8(chunk, vspace),
             );
+            vhi = vorrq_u8(vhi, chunk);
             if vmaxvq_u8(hit) != 0 {
                 let nibbles: u64 = vget_lane_u64(
                     vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
                     0,
                 );
-                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                let is_ascii: bool = (vmaxvq_u8(vhi) & 0x80) == 0;
+                return (idx + ((nibbles.trailing_zeros() as usize) >> 2), is_ascii);
             }
             idx += 16;
         }
+        high_acc |= vmaxvq_u8(vhi);
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -301,6 +307,7 @@ pub(crate) fn scan_json_string_plain_simd(bytes: &[u8], start: usize) -> usize {
         let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
         let vzero: __m128i = _mm_set1_epi8(0);
         let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+        let mut vhi: __m128i = _mm_set1_epi8(0);
         while idx + 16 <= len {
             let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
             let is_ctl: __m128i =
@@ -309,21 +316,27 @@ pub(crate) fn scan_json_string_plain_simd(bytes: &[u8], start: usize) -> usize {
                 _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vbs)),
                 is_ctl,
             );
+            vhi = _mm_or_si128(vhi, chunk);
             let mask: i32 = _mm_movemask_epi8(hit);
             if mask != 0 {
-                return idx + (mask.trailing_zeros() as usize);
+                let is_ascii: bool = _mm_movemask_epi8(vhi) == 0;
+                return (idx + (mask.trailing_zeros() as usize), is_ascii);
             }
             idx += 16;
+        }
+        if _mm_movemask_epi8(vhi) != 0 {
+            high_acc |= 0x80;
         }
     }
     while idx < len {
         let b: u8 = bytes[idx];
         if b == BYTE_QUOTE || b == BYTE_BACKSLASH || b < BYTE_SPACE {
-            return idx;
+            return (idx, (high_acc & 0x80) == 0);
         }
+        high_acc |= b;
         idx += 1;
     }
-    len
+    (len, (high_acc & 0x80) == 0)
 }
 
 /// Borrows the first value of lowercased request header `lower_key`, avoiding SipHash on small header maps.
@@ -891,6 +904,8 @@ pub(crate) fn write_problem_json_into(
 /// # Returns
 ///
 /// - `Vec<u8>` - UTF-8 JSON bytes ready for the HTTP response body.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_problem_json(type_uri: &str, failure: &ValidationFailure) -> Vec<u8> {
     let cap: usize = 96 + type_uri.len() + failure.get_field().len() + failure.get_message().len();
     let mut out: Vec<u8> = Vec::with_capacity(cap);
@@ -905,6 +920,8 @@ pub(crate) fn build_problem_json(type_uri: &str, failure: &ValidationFailure) ->
 /// - `&mut Stream` - Active client stream.
 /// - `&str` - Configured RFC 9457 `type` URI.
 /// - `&ValidationFailure` - Validation failure details.
+#[cold]
+#[inline(never)]
 pub(crate) async fn send_problem_h11_wire(
     stream: &mut Stream,
     type_uri: &str,

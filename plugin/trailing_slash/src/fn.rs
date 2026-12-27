@@ -451,7 +451,7 @@ pub(crate) fn evaluate_path_canonical<'a>(
         return PathEvalKind::Unsafe;
     }
     if bytes.len() == 1 {
-        return PathEvalKind::Canonical(ROOT_PATH);
+        return PathEvalKind::Canonical;
     }
     let mut collapsed_leading: bool = false;
     let effective: &'a str = if bytes[1] == BYTE_SLASH {
@@ -475,7 +475,7 @@ pub(crate) fn evaluate_path_canonical<'a>(
         if collapsed_leading {
             return PathEvalKind::Redirect(Cow::Borrowed(effective));
         }
-        return PathEvalKind::SkippedExtension(effective);
+        return PathEvalKind::SkippedExtension;
     }
     match mode {
         TrailingSlashMode::Strip => {
@@ -484,7 +484,7 @@ pub(crate) fn evaluate_path_canonical<'a>(
             } else if collapsed_leading {
                 PathEvalKind::Redirect(Cow::Borrowed(effective))
             } else {
-                PathEvalKind::Canonical(effective)
+                PathEvalKind::Canonical
             }
         }
         TrailingSlashMode::Append => {
@@ -499,7 +499,7 @@ pub(crate) fn evaluate_path_canonical<'a>(
                 if collapsed_leading {
                     return PathEvalKind::Redirect(Cow::Borrowed(effective));
                 }
-                PathEvalKind::Canonical(effective)
+                PathEvalKind::Canonical
             } else {
                 let mut owned: String = String::with_capacity(effective.len() + 1);
                 owned.push_str(effective);
@@ -507,7 +507,7 @@ pub(crate) fn evaluate_path_canonical<'a>(
                 PathEvalKind::Redirect(Cow::Owned(owned))
             }
         }
-        TrailingSlashMode::Disabled => PathEvalKind::Canonical(effective),
+        TrailingSlashMode::Disabled => PathEvalKind::Canonical,
     }
 }
 
@@ -524,6 +524,8 @@ pub(crate) fn evaluate_path_canonical<'a>(
 /// # Returns
 ///
 /// - `Option<String>` - Safe `Location` header value, or `None` if unsafe query bytes were detected.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_redirect_location(
     canonical_path: &str,
     querys: &RequestQuerys,
@@ -610,6 +612,51 @@ unsafe fn push_wire_slice(base: *mut u8, pos: &mut usize, src: &[u8]) {
     *pos += src.len();
 }
 
+/// Writes an RFC 8288 canonical `Link` header (`<[origin]canonical_path>; rel="canonical"`)
+/// directly onto `headers` using a 512-byte stack buffer fast path with zero heap allocation on keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target response header map.
+/// - `Option<&str>` - Optional validated canonical origin prefix.
+/// - `&str` - Canonical normalized path.
+/// - `bool` - When `true`, skips overwriting an existing `Link` header.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the `Link` header was written.
+#[inline]
+pub(crate) fn write_canonical_link_header(
+    headers: &mut ResponseHeaders,
+    origin: Option<&str>,
+    canonical_path: &str,
+    skip_if_present: bool,
+) -> bool {
+    let origin_bytes: &[u8] = origin.map_or(&[], str::as_bytes);
+    let path_bytes: &[u8] = canonical_path.as_bytes();
+    let total: usize = 1 + origin_bytes.len() + path_bytes.len() + CANONICAL_LINK_SUFFIX.len();
+    if total <= LINK_HEADER_STACK_CAP {
+        let mut stack: [MaybeUninit<u8>; LINK_HEADER_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; LINK_HEADER_STACK_CAP];
+        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        let mut pos: usize = 0;
+        // SAFETY: `total <= LINK_HEADER_STACK_CAP` guarantees all writes stay within `stack` and all inputs are valid UTF-8.
+        unsafe {
+            base.write(BYTE_LT);
+            pos += 1;
+            if !origin_bytes.is_empty() {
+                push_wire_slice(base, &mut pos, origin_bytes);
+            }
+            push_wire_slice(base, &mut pos, path_bytes);
+            push_wire_slice(base, &mut pos, CANONICAL_LINK_SUFFIX.as_bytes());
+            let slice: &str = from_utf8_unchecked(from_raw_parts(base.cast_const(), pos));
+            return write_response_header(headers, HEADER_LINK, slice, skip_if_present);
+        }
+    }
+    let link_val: String = format_canonical_link(origin, canonical_path);
+    write_response_header(headers, HEADER_LINK, &link_val, skip_if_present)
+}
+
 /// Serializes an HTTP/1.1 `301`/`302`/`307`/`308` redirect wire frame using a 1024-byte stack buffer fast path.
 ///
 /// # Arguments
@@ -622,6 +669,8 @@ unsafe fn push_wire_slice(base: *mut u8, pos: &mut usize, src: &[u8]) {
 /// # Returns
 ///
 /// - `Arc<[u8]>` - Complete HTTP/1.1 redirect wire response ready for one stream write.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_redirect_wire_h1(
     policy: &CompiledPolicy,
     canonical_origin: Option<&str>,
@@ -727,13 +776,31 @@ pub(crate) fn write_response_header(
     value: &str,
     skip_if_present: bool,
 ) -> bool {
-    if let Some(existing) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nb: &[u8] = name.as_bytes();
+        let nlen: usize = nb.len();
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.len() == nlen && k.as_bytes() == nb {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = existing_opt {
         if skip_if_present && !existing.is_empty() {
             return false;
         }
         if let Some(slot) = existing.front_mut() {
-            slot.clear();
-            slot.push_str(value);
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
             existing.truncate(1);
         } else {
             existing.push_back(value.to_owned());
@@ -746,7 +813,39 @@ pub(crate) fn write_response_header(
     true
 }
 
-/// Stores an [`ArcAnySendSync`] attribute inside `ctx`, reusing the existing keep-alive key slot when present.
+/// Borrows an immutable attribute slot from `attrs`, bypassing SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Request context attributes map.
+/// - `&str` - Preformatted `Context` attributes map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = map_key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in attrs.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Stores an [`ArcAnySendSync`] attribute inside `ctx`, reusing the existing keep-alive key slot and skipping identical `Arc` writes.
 ///
 /// # Arguments
 ///
@@ -761,8 +860,26 @@ pub(crate) fn set_context_attr_reusing_slot(
     value: ArcAnySendSync,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
-        *slot = value;
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = map_key.as_bytes();
+        let klen: usize = kb.len();
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = slot_opt {
+        if !Arc::ptr_eq(slot, &value) {
+            *slot = value;
+        }
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
     }
@@ -849,11 +966,17 @@ pub(crate) fn compile_policy(
     };
     let emit_canonical_link: bool = policy.get_emit_canonical_link();
     let emit_canonical_header: bool = policy.get_emit_canonical_header();
-    let root_pass_slot_attr: ArcAnySendSync = make_context_slot(
+    let pass_slot_attr: ArcAnySendSync = make_context_slot(
         policy_idx,
         matched_override,
         TrailingSlashOutcome::PassedCanonical,
-        Some(Box::from(ROOT_PATH)),
+        None,
+    );
+    let skipped_ext_slot_attr: ArcAnySendSync = make_context_slot(
+        policy_idx,
+        matched_override,
+        TrailingSlashOutcome::SkippedFileExtension,
+        None,
     );
     let disabled_slot_attr: ArcAnySendSync = make_context_slot(
         policy_idx,
@@ -884,7 +1007,8 @@ pub(crate) fn compile_policy(
         emit_canonical_header,
         has_response_headers: emit_canonical_link || emit_canonical_header,
         cache_control,
-        root_pass_slot_attr,
+        pass_slot_attr,
+        skipped_ext_slot_attr,
         disabled_slot_attr,
         skipped_method_slot_attr,
         unsafe_slot_attr,

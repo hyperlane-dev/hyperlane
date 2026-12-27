@@ -500,6 +500,8 @@ pub(crate) fn join_surrogate_key_headers(
 /// # Returns
 ///
 /// - `(Option<String>, Option<String>)` - Merged `(surrogate_key, cache_tag)` values.
+#[cold]
+#[inline(never)]
 pub(crate) fn merge_dynamic_keys(
     static_keys: &[String],
     dynamic_keys: &[String],
@@ -770,6 +772,61 @@ pub(crate) fn put_capabilities_slot(ctx: &mut Context, capabilities: SurrogateCa
     );
 }
 
+/// Inserts a pre-validated `(name, value)` header batch directly into `headers` after confirming no key collision.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target outgoing response headers map.
+/// - `&[(&str, &str)]` - Pre-validated `(lowercase_name, value)` pairs known to be absent from `headers`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn insert_headers_batch_unchecked_absent(
+    headers: &mut ResponseHeaders,
+    pairs: &[(&str, &str)],
+) {
+    headers.reserve(pairs.len());
+    for &(name, val) in pairs {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(val.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+    }
+}
+
+/// Helper determining whether any header key in `headers` could collide with one of the five
+/// managed surrogate/cache headers (`surrogate-control`, `surrogate-key`, `cache-tag`,
+/// `cdn-cache-control`, `cache-control`) by length and ASCII case-insensitive match.
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing response headers map.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one managed header key is already present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_any_managed_surrogate_header(headers: &ResponseHeaders) -> bool {
+    for name in headers.keys() {
+        let len: usize = name.len();
+        if len == 9 && name.eq_ignore_ascii_case(CACHE_TAG_HEADER) {
+            return true;
+        }
+        if len == 13
+            && (name.eq_ignore_ascii_case(SURROGATE_KEY_HEADER)
+                || name.eq_ignore_ascii_case(CACHE_CONTROL_HEADER))
+        {
+            return true;
+        }
+        if len == 17
+            && (name.eq_ignore_ascii_case(SURROGATE_CONTROL_HEADER)
+                || name.eq_ignore_ascii_case(CDN_CACHE_CONTROL_HEADER))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks whether `headers` already contains a header matching `target` (ASCII case-insensitive).
 ///
 /// # Arguments
@@ -872,7 +929,8 @@ fn is_strippable_surrogate_header(name: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when at least one surrogate header was stripped.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn strip_surrogate_response_headers(response: &mut Response) -> bool {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
     if headers.is_empty() {

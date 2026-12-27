@@ -201,6 +201,55 @@ pub(crate) fn normalize_endpoint_prefix(raw: &str) -> Result<String, TusError> {
     Ok(trimmed.to_owned())
 }
 
+/// Constructs an empty stack-allocated header array for [`TusPendingResponse`].
+///
+/// # Returns
+///
+/// - `[(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS]` - Zeroed static header slots.
+#[inline(always)]
+pub(crate) fn empty_pending_headers() -> [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS]
+{
+    [
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+    ]
+}
+
+/// Borrows a mutable attribute entry from `attrs`, bypassing SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attributes map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[inline(always)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_ATTR_MAP_CAP {
+        let kb: &[u8] = map_key.as_bytes();
+        let klen: usize = kb.len();
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
 /// Checks whether `path` targets the configured TUS endpoint (`endpoint_prefix` or `endpoint_prefix/<id>`).
 ///
 /// Performs a zero-allocation `O(1)` segment-bounded prefix check.
@@ -215,6 +264,11 @@ pub(crate) fn normalize_endpoint_prefix(raw: &str) -> Result<String, TusError> {
 /// - `Option<Option<&'a str>>` - `None` if non-TUS route; `Some(None)` for collection endpoint; `Some(Some(id))` for single-segment item URL.
 #[inline(always)]
 pub(crate) fn match_tus_route<'a>(path: &'a str, prefix: &str) -> Option<Option<&'a str>> {
+    let pb: &[u8] = path.as_bytes();
+    let pre: &[u8] = prefix.as_bytes();
+    if pb.len() < pre.len() || (pre.len() >= 2 && pb[1] != pre[1]) {
+        return None;
+    }
     let rest: &'a str = path.strip_prefix(prefix)?;
     if rest.is_empty() || rest == "/" {
         return Some(None);
@@ -834,7 +888,7 @@ pub(crate) fn format_tus_h11_wire_stack<'a>(
         + WIRE_CRLF.len()
         + WIRE_CRLF.len()
         + body_bytes.len();
-    for (name, value) in &pending.headers {
+    for (name, value) in &pending.headers[..pending.headers_len] {
         needed += name.len() + 1 + value.len() + WIRE_CRLF.len();
     }
     if needed > TUS_WIRE_STACK_CAP {
@@ -849,7 +903,7 @@ pub(crate) fn format_tus_h11_wire_stack<'a>(
         off += 1;
         write_tus_wire_ptr(dst, &mut off, reason.as_bytes());
         write_tus_wire_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
-        for (name, value) in &pending.headers {
+        for (name, value) in &pending.headers[..pending.headers_len] {
             write_tus_wire_ptr(dst, &mut off, name.as_bytes());
             dst.add(off).write(WIRE_BYTE_COLON);
             off += 1;
@@ -877,7 +931,7 @@ pub(crate) fn format_tus_h11_wire_stack<'a>(
 /// - `TusDecisionRecord` - Evaluated TUS decision metadata.
 #[inline(always)]
 pub(crate) fn store_tus_decision(ctx: &mut Context, record: TusDecisionRecord) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_TUS_DECISION_MAP_KEY)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_TUS_DECISION_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<TusDecisionRecord>()
     {
@@ -895,7 +949,7 @@ pub(crate) fn store_tus_decision(ctx: &mut Context, record: TusDecisionRecord) {
 /// - `TusPendingResponse` - Queued TUS response.
 #[inline(always)]
 pub(crate) fn store_tus_pending(ctx: &mut Context, pending: TusPendingResponse) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_TUS_PENDING_MAP_KEY)
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_TUS_PENDING_MAP_KEY)
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<TusPendingSlot>()
     {
@@ -921,10 +975,8 @@ pub(crate) fn store_tus_pending(ctx: &mut Context, pending: TusPendingResponse) 
 /// - `Option<TusPendingResponse>` - Owned pending TUS response when present, or `None`.
 #[inline(always)]
 pub(crate) fn take_tus_pending(ctx: &mut Context) -> Option<TusPendingResponse> {
-    if ctx.get_attributes().is_empty() {
-        return None;
-    }
-    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_TUS_PENDING_MAP_KEY)?;
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), ATTR_TUS_PENDING_MAP_KEY)?;
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<TusPendingSlot>()
     {

@@ -184,29 +184,31 @@ impl TusEngineInner {
             prebuilt_503_wire,
             ..
         } = self;
+        let mut headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+            empty_pending_headers();
         match reason {
             TusRejectReason::UnsupportedVersion => {
                 stripe.rejected_version.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_VERSION, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::PreconditionFailed.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_VERSION, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_VERSION.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_412_wire)),
                 }
             }
             TusRejectReason::UnsupportedMediaType => {
                 stripe.rejected_bad_request.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::UnsupportedMediaType.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_MEDIA_TYPE.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_415_wire)),
                 }
@@ -214,92 +216,95 @@ impl TusEngineInner {
             TusRejectReason::OffsetConflict => {
                 stripe.rejected_offset.fetch_add(1, Ordering::Relaxed);
                 let current: usize = conflict_offset.unwrap_or(0);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
+                headers[2] = (
+                    HEADER_UPLOAD_OFFSET,
+                    Cow::Owned(format_usize_string(current)),
+                );
                 TusPendingResponse {
                     status_code: HttpStatus::Conflict.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                        (HEADER_UPLOAD_OFFSET, format_usize_string(current)),
-                    ],
+                    headers,
+                    headers_len: 3,
                     body: BODY_ERR_OFFSET_CONFLICT.as_bytes(),
                     frozen_wire: None,
                 }
             }
             TusRejectReason::ChecksumMismatch => {
                 stripe.rejected_checksum.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: TUS_STATUS_CHECKSUM_MISMATCH,
                     reason_phrase: Some(REASON_CHECKSUM_MISMATCH),
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_CHECKSUM_MISMATCH.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_460_wire)),
                 }
             }
             TusRejectReason::PayloadTooLarge => {
                 stripe.rejected_limit.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::PayloadTooLarge.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_TOO_LARGE.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_413_wire)),
                 }
             }
             TusRejectReason::NotFound => {
                 stripe.not_found.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::NotFound.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_NOT_FOUND.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_404_wire)),
                 }
             }
             TusRejectReason::BadRequest => {
                 stripe.rejected_bad_request.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::BadRequest.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_BAD_REQUEST.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_400_wire)),
                 }
             }
             TusRejectReason::MethodNotAllowed => {
                 stripe.rejected_bad_request.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::MethodNotAllowed.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_METHOD_NOT_ALLOWED.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_405_wire)),
                 }
             }
             TusRejectReason::CapacityExceeded => {
                 stripe.rejected_limit.fetch_add(1, Ordering::Relaxed);
+                headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+                headers[1] = (CONTENT_TYPE, Cow::Owned(error_content_type.clone()));
                 TusPendingResponse {
                     status_code: HttpStatus::ServiceUnavailable.code(),
                     reason_phrase: None,
-                    headers: vec![
-                        (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-                        (CONTENT_TYPE, error_content_type.clone()),
-                    ],
+                    headers,
+                    headers_len: 2,
                     body: BODY_ERR_CAPACITY_FULL.as_bytes(),
                     frozen_wire: Some(Arc::clone(prebuilt_503_wire)),
                 }
@@ -325,17 +330,19 @@ impl TusEngineInner {
             prebuilt_options_wire,
             ..
         } = self;
-        let mut headers: Vec<(&'static str, String)> = vec![
-            (HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()),
-            (HEADER_TUS_VERSION, TUS_PROTOCOL_VERSION.to_owned()),
-            (HEADER_TUS_MAX_SIZE, max_size_header.clone()),
-            (HEADER_TUS_EXTENSION, extensions_header.clone()),
-        ];
+        let mut headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+            empty_pending_headers();
+        headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+        headers[1] = (HEADER_TUS_VERSION, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+        headers[2] = (HEADER_TUS_MAX_SIZE, Cow::Owned(max_size_header.clone()));
+        headers[3] = (HEADER_TUS_EXTENSION, Cow::Owned(extensions_header.clone()));
+        let mut headers_len: usize = 4;
         if *enable_checksum {
-            headers.push((
+            headers[headers_len] = (
                 HEADER_TUS_CHECKSUM_ALGORITHM,
-                SUPPORTED_CHECKSUM_ALGORITHMS.to_owned(),
-            ));
+                Cow::Borrowed(SUPPORTED_CHECKSUM_ALGORITHMS),
+            );
+            headers_len += 1;
         }
         let record: TusDecisionRecord = TusDecisionRecord {
             decision: TusDecision::OptionsServed,
@@ -349,6 +356,7 @@ impl TusEngineInner {
             status_code: HttpStatus::NoContent.code(),
             reason_phrase: None,
             headers,
+            headers_len,
             body: &[],
             frozen_wire: Some(Arc::clone(prebuilt_options_wire)),
         };
@@ -500,12 +508,19 @@ impl TusEngineInner {
         location.push_str(endpoint_prefix);
         location.push('/');
         location.push_str(&upload_id);
-        let mut resp_headers: Vec<(&'static str, String)> = Vec::with_capacity(4);
-        resp_headers.push((HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()));
-        resp_headers.push((LOCATION, location));
-        resp_headers.push((HEADER_UPLOAD_OFFSET, format_usize_string(initial_len)));
+        let mut resp_headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+            empty_pending_headers();
+        resp_headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+        resp_headers[1] = (LOCATION, Cow::Owned(location));
+        resp_headers[2] = (
+            HEADER_UPLOAD_OFFSET,
+            Cow::Owned(format_usize_string(initial_len)),
+        );
+        let mut headers_len: usize = 3;
         if let Some(exp) = expires_at_secs {
-            resp_headers.push((HEADER_UPLOAD_EXPIRES, format_imf_fixdate(exp)));
+            resp_headers[headers_len] =
+                (HEADER_UPLOAD_EXPIRES, Cow::Owned(format_imf_fixdate(exp)));
+            headers_len += 1;
         }
         self.notify_observer(
             decision,
@@ -526,6 +541,7 @@ impl TusEngineInner {
             status_code: HttpStatus::Created.code(),
             reason_phrase: None,
             headers: resp_headers,
+            headers_len,
             body: &[],
             frozen_wire: None,
         };
@@ -559,29 +575,39 @@ impl TusEngineInner {
         }
         let Self { shards, .. } = self;
         let shard_idx: usize = upload_shard_index(upload_id);
-        let now_secs: u64 = current_unix_secs();
         let read_guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, TusUploadSession>> = shards
             [shard_idx]
             .sessions
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let (offset, length, metadata, expires_at_secs, expired): (
+        let (offset, length, metadata, expires_at_secs, expired, now_secs): (
             usize,
             Option<usize>,
-            String,
+            Option<String>,
             Option<u64>,
             bool,
+            u64,
         ) = match read_guard.get(upload_id) {
             Some(session) => {
-                let is_expired: bool = session
-                    .expires_at_secs
-                    .is_some_and(|exp: u64| exp <= now_secs);
+                let (is_expired, now): (bool, u64) = match session.expires_at_secs {
+                    Some(exp) => {
+                        let now: u64 = current_unix_secs();
+                        (exp <= now, now)
+                    }
+                    None => (false, 0),
+                };
+                let meta_opt: Option<String> = if session.metadata.is_empty() {
+                    None
+                } else {
+                    Some(session.metadata.clone())
+                };
                 (
                     session.data.len(),
                     session.length,
-                    session.metadata.clone(),
+                    meta_opt,
                     session.expires_at_secs,
                     is_expired,
+                    now,
                 )
             }
             None => {
@@ -602,19 +628,27 @@ impl TusEngineInner {
             return self.reject_with(request, upload_id, TusRejectReason::NotFound, None);
         }
         self.stripe().head_served.fetch_add(1, Ordering::Relaxed);
-        let mut resp_headers: Vec<(&'static str, String)> = Vec::with_capacity(6);
-        resp_headers.push((HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()));
-        resp_headers.push((HEADER_UPLOAD_OFFSET, format_usize_string(offset)));
-        resp_headers.push((CACHE_CONTROL, CACHE_CONTROL_NO_STORE.to_owned()));
-        match length {
-            Some(total) => resp_headers.push((HEADER_UPLOAD_LENGTH, format_usize_string(total))),
-            None => resp_headers.push((HEADER_UPLOAD_DEFER_LENGTH, DEFER_LENGTH_ONE.to_owned())),
-        }
-        if !metadata.is_empty() {
-            resp_headers.push((HEADER_UPLOAD_METADATA, metadata));
+        let mut resp_headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+            empty_pending_headers();
+        resp_headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+        resp_headers[1] = (
+            HEADER_UPLOAD_OFFSET,
+            Cow::Owned(format_usize_string(offset)),
+        );
+        resp_headers[2] = (CACHE_CONTROL, Cow::Borrowed(CACHE_CONTROL_NO_STORE));
+        resp_headers[3] = match length {
+            Some(total) => (HEADER_UPLOAD_LENGTH, Cow::Owned(format_usize_string(total))),
+            None => (HEADER_UPLOAD_DEFER_LENGTH, Cow::Borrowed(DEFER_LENGTH_ONE)),
+        };
+        let mut headers_len: usize = 4;
+        if let Some(meta) = metadata {
+            resp_headers[headers_len] = (HEADER_UPLOAD_METADATA, Cow::Owned(meta));
+            headers_len += 1;
         }
         if let Some(exp) = expires_at_secs {
-            resp_headers.push((HEADER_UPLOAD_EXPIRES, format_imf_fixdate(exp)));
+            resp_headers[headers_len] =
+                (HEADER_UPLOAD_EXPIRES, Cow::Owned(format_imf_fixdate(exp)));
+            headers_len += 1;
         }
         self.notify_observer(
             TusDecision::HeadServed,
@@ -635,6 +669,7 @@ impl TusEngineInner {
             status_code: HttpStatus::Ok.code(),
             reason_phrase: None,
             headers: resp_headers,
+            headers_len,
             body: &[],
             frozen_wire: None,
         };
@@ -730,7 +765,6 @@ impl TusEngineInner {
             }
         }
         let shard_idx: usize = upload_shard_index(upload_id);
-        let now_secs: u64 = current_unix_secs();
         let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, TusUploadSession>> = shards
             [shard_idx]
             .sessions
@@ -740,9 +774,8 @@ impl TusEngineInner {
             drop(map);
             return self.reject_with(request, upload_id, TusRejectReason::NotFound, None);
         };
-        if session
-            .expires_at_secs
-            .is_some_and(|exp: u64| exp <= now_secs)
+        if let Some(exp) = session.expires_at_secs
+            && exp <= current_unix_secs()
         {
             let _: Option<TusUploadSession> = map.remove(upload_id);
             active_uploads.fetch_sub(1, Ordering::Relaxed);
@@ -791,11 +824,18 @@ impl TusEngineInner {
         } else {
             TusDecision::ChunkAppended
         };
-        let mut resp_headers: Vec<(&'static str, String)> = Vec::with_capacity(3);
-        resp_headers.push((HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned()));
-        resp_headers.push((HEADER_UPLOAD_OFFSET, format_usize_string(new_offset)));
+        let mut resp_headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+            empty_pending_headers();
+        resp_headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
+        resp_headers[1] = (
+            HEADER_UPLOAD_OFFSET,
+            Cow::Owned(format_usize_string(new_offset)),
+        );
+        let mut headers_len: usize = 2;
         if let Some(exp) = expires_at_secs {
-            resp_headers.push((HEADER_UPLOAD_EXPIRES, format_imf_fixdate(exp)));
+            resp_headers[headers_len] =
+                (HEADER_UPLOAD_EXPIRES, Cow::Owned(format_imf_fixdate(exp)));
+            headers_len += 1;
         }
         self.notify_observer(
             decision,
@@ -816,6 +856,7 @@ impl TusEngineInner {
             status_code: HttpStatus::NoContent.code(),
             reason_phrase: None,
             headers: resp_headers,
+            headers_len,
             body: &[],
             frozen_wire: None,
         };
@@ -886,10 +927,14 @@ impl TusEngineInner {
             total_length,
             chunk_bytes: 0,
         };
+        let mut resp_headers: [(&'static str, Cow<'static, str>); TUS_PENDING_MAX_HEADERS] =
+            empty_pending_headers();
+        resp_headers[0] = (HEADER_TUS_RESUMABLE, Cow::Borrowed(TUS_PROTOCOL_VERSION));
         let resp: TusPendingResponse = TusPendingResponse {
             status_code: HttpStatus::NoContent.code(),
             reason_phrase: None,
-            headers: vec![(HEADER_TUS_RESUMABLE, TUS_PROTOCOL_VERSION.to_owned())],
+            headers: resp_headers,
+            headers_len: 1,
             body: &[],
             frozen_wire: None,
         };
@@ -1360,8 +1405,8 @@ impl TusEngine {
         if let Some(phrase) = pending.reason_phrase {
             resp.set_reason_phrase(phrase);
         }
-        for (name, value) in pending.headers {
-            resp.set_header(name, value);
+        for (name, value) in &pending.headers[..pending.headers_len] {
+            resp.set_header(name, value.as_ref());
         }
         if !is_head && !pending.body.is_empty() {
             resp.set_body(pending.body);

@@ -445,7 +445,14 @@ impl TrailingSlashEngineInner {
     pub(crate) fn resolve_policy_idx(&self, path: &str) -> (usize, bool) {
         let Self {
             exact_map,
+            exact_first_mask,
+            exact_has_root,
+            exact_min_len,
+            exact_max_len,
             prefix_rules,
+            prefix_first_mask,
+            prefix_has_root,
+            prefix_min_len,
             has_exact,
             has_prefixes,
             ..
@@ -454,10 +461,22 @@ impl TrailingSlashEngineInner {
             return (0, false);
         }
         let lookup: &str = normalize_lookup_path(path);
-        if *has_exact && let Some(&idx) = exact_map.get(lookup) {
+        let lb: &[u8] = lookup.as_bytes();
+        let llen: usize = lb.len();
+        if *has_exact
+            && ((llen == 1 && *exact_has_root)
+                || (llen >= *exact_min_len
+                    && llen <= *exact_max_len
+                    && (exact_first_mask[(lb[1] >> 6) as usize] & (1u64 << (lb[1] & 63))) != 0))
+            && let Some(&idx) = exact_map.get(lookup)
+        {
             return (idx, true);
         }
-        if *has_prefixes {
+        if *has_prefixes
+            && (*prefix_has_root
+                || (llen >= *prefix_min_len
+                    && (prefix_first_mask[(lb[1] >> 6) as usize] & (1u64 << (lb[1] & 63))) != 0))
+        {
             for rule in prefix_rules.iter() {
                 if matches_segment_prefix(lookup, &rule.prefix) {
                     return (rule.policy_idx, true);
@@ -472,17 +491,29 @@ impl TrailingSlashEngineInner {
     /// # Arguments
     ///
     /// - `&TrailingSlashContextSlot` - Stored compact decision slot.
+    /// - `&str` - Active request path used when `slot.canonical_path` is elided for canonical/extension passes.
     ///
     /// # Returns
     ///
     /// - `TrailingSlashDecision` - Public decision metadata.
-    pub(crate) fn materialize_decision(slot: &TrailingSlashContextSlot) -> TrailingSlashDecision {
+    pub(crate) fn materialize_decision(
+        slot: &TrailingSlashContextSlot,
+        request_path: &str,
+    ) -> TrailingSlashDecision {
+        let canonical_path: String = match slot.canonical_path.as_deref() {
+            Some(canon) => canon.to_owned(),
+            None if matches!(
+                slot.outcome,
+                TrailingSlashOutcome::PassedCanonical | TrailingSlashOutcome::SkippedFileExtension
+            ) =>
+            {
+                request_path.to_owned()
+            }
+            None => String::new(),
+        };
         TrailingSlashDecision {
             outcome: slot.outcome,
-            canonical_path: slot
-                .canonical_path
-                .as_deref()
-                .map_or_else(String::new, str::to_owned),
+            canonical_path,
             redirect_location: slot.redirect_location.as_deref().map(str::to_owned),
             redirect_status: slot.redirect_status,
             matched_override: slot.matched_override,
@@ -498,6 +529,8 @@ impl TrailingSlashEngineInner {
     /// - `&str` - Validated redirect `Location` target.
     /// - `&str` - Canonical path string.
     /// - `HttpVersion` - Active request HTTP protocol version.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn write_structured_redirect(
         &self,
         resp: &mut Response,
@@ -538,6 +571,8 @@ impl TrailingSlashEngineInner {
     /// - `&mut Response` - Target response object.
     /// - `HttpVersion` - Active request HTTP protocol version.
     /// - `bool` - `true` for `HEAD` (omit body, emit `Content-Length`).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn write_structured_400(resp: &mut Response, version: HttpVersion, is_head: bool) {
         let code: usize = HttpStatus::BadRequest.code();
         resp.reset()
@@ -581,8 +616,6 @@ impl TrailingSlashEngineInner {
         let req: &Request = ctx.get_request();
         let path: &str = req.get_path();
         let method: &Method = req.get_method();
-        let is_head: bool = method.is_head();
-        let is_http11: bool = req.get_version().is_http1_1();
         let (policy_idx, matched_override): (usize, bool) = self.resolve_policy_idx(path);
         let policy: &CompiledPolicy = &policies[policy_idx];
         if policy.mode == TrailingSlashMode::Disabled {
@@ -609,37 +642,27 @@ impl TrailingSlashEngineInner {
             policy.skip_file_extensions,
             policy.block_open_redirect,
         ) {
-            PathEvalKind::Canonical(canon) => {
+            PathEvalKind::Canonical => {
                 stripe.passed_canonical.fetch_add(1, Ordering::Relaxed);
-                let attr_val: ArcAnySendSync = if canon == ROOT_PATH {
-                    Arc::clone(&policy.root_pass_slot_attr)
-                } else {
-                    Arc::new(TrailingSlashContextSlot {
-                        policy_idx,
-                        matched_override,
-                        outcome: TrailingSlashOutcome::PassedCanonical,
-                        redirect_status: None,
-                        canonical_path: Some(Box::from(canon)),
-                        redirect_location: None,
-                    })
-                };
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, attr_val);
+                set_context_attr_reusing_slot(
+                    ctx,
+                    ATTR_MAP_KEY_DECISION,
+                    Arc::clone(&policy.pass_slot_attr),
+                );
                 Ok(Status::Continue)
             }
-            PathEvalKind::SkippedExtension(canon) => {
+            PathEvalKind::SkippedExtension => {
                 stripe.skipped_extension.fetch_add(1, Ordering::Relaxed);
-                let slot: ArcAnySendSync = Arc::new(TrailingSlashContextSlot {
-                    policy_idx,
-                    matched_override,
-                    outcome: TrailingSlashOutcome::SkippedFileExtension,
-                    redirect_status: None,
-                    canonical_path: Some(Box::from(canon)),
-                    redirect_location: None,
-                });
-                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, slot);
+                set_context_attr_reusing_slot(
+                    ctx,
+                    ATTR_MAP_KEY_DECISION,
+                    Arc::clone(&policy.skipped_ext_slot_attr),
+                );
                 Ok(Status::Continue)
             }
             PathEvalKind::Unsafe => {
+                let is_head: bool = method.is_head();
+                let is_http11: bool = req.get_version().is_http1_1();
                 stripe.rejected_unsafe.fetch_add(1, Ordering::Relaxed);
                 set_context_attr_reusing_slot(
                     ctx,
@@ -658,6 +681,8 @@ impl TrailingSlashEngineInner {
                 Ok(Status::Reject)
             }
             PathEvalKind::Redirect(canon_cow) => {
+                let is_head: bool = method.is_head();
+                let is_http11: bool = req.get_version().is_http1_1();
                 let Some(location) = build_redirect_location(
                     canon_cow.as_ref(),
                     req.get_querys(),
@@ -747,19 +772,16 @@ impl TrailingSlashEngineInner {
             policies,
             canonical_origin,
             skip_if_present,
+            has_any_response_headers,
             ..
         } = self;
-        let Some((policy_idx, outcome, canon_path)) = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TrailingSlashContextSlot>())
-            .map(|slot: &TrailingSlashContextSlot| {
-                (
-                    slot.policy_idx,
-                    slot.outcome,
-                    slot.canonical_path.as_deref().map(str::to_owned),
-                )
-            })
+        if !*has_any_response_headers {
+            return 0;
+        }
+        let Some((policy_idx, outcome)) =
+            find_attr_ref(ctx.get_attributes(), ATTR_MAP_KEY_DECISION)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TrailingSlashContextSlot>())
+                .map(|slot: &TrailingSlashContextSlot| (slot.policy_idx, slot.outcome))
         else {
             return 0;
         };
@@ -770,25 +792,43 @@ impl TrailingSlashEngineInner {
         if !policy.has_response_headers {
             return 0;
         }
-        let canonical_path: String = canon_path.unwrap_or_default();
         let stripe: &TrailingSlashTelemetryStripe = self.stripe();
+        let req_path_len: usize = ctx.get_request().get_path().len();
+        let mut path_stack: [MaybeUninit<u8>; LINK_HEADER_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; LINK_HEADER_STACK_CAP];
+        let path_owned: String;
+        let canonical_path: &str = if req_path_len <= LINK_HEADER_STACK_CAP {
+            let src: &[u8] = ctx.get_request().get_path().as_bytes();
+            let dst: *mut u8 = path_stack.as_mut_ptr().cast::<u8>();
+            // SAFETY: `req_path_len <= LINK_HEADER_STACK_CAP` and `src` is valid UTF-8.
+            unsafe {
+                copy_nonoverlapping(src.as_ptr(), dst, req_path_len);
+                from_utf8_unchecked(from_raw_parts(dst.cast_const(), req_path_len))
+            }
+        } else {
+            path_owned = ctx.get_request().get_path().clone();
+            path_owned.as_str()
+        };
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let mut written: usize = 0;
-        if policy.emit_canonical_link {
-            let link_val: String =
-                format_canonical_link(canonical_origin.as_deref(), &canonical_path);
-            if write_response_header(headers, HEADER_LINK, &link_val, *skip_if_present) {
-                stripe
-                    .canonical_link_injected
-                    .fetch_add(1, Ordering::Relaxed);
-                written += 1;
-            }
+        if policy.emit_canonical_link
+            && write_canonical_link_header(
+                headers,
+                canonical_origin.as_deref(),
+                canonical_path,
+                *skip_if_present,
+            )
+        {
+            stripe
+                .canonical_link_injected
+                .fetch_add(1, Ordering::Relaxed);
+            written += 1;
         }
         if policy.emit_canonical_header
             && write_response_header(
                 headers,
                 HEADER_X_CANONICAL_PATH,
-                &canonical_path,
+                canonical_path,
                 *skip_if_present,
             )
         {
@@ -854,15 +894,60 @@ impl TrailingSlashEngine {
         });
         let has_exact: bool = !exact_map.is_empty();
         let has_prefixes: bool = !prefix_rules.is_empty();
+        let mut exact_first_mask: [u64; 4] = [0u64; 4];
+        let mut exact_has_root: bool = false;
+        let mut exact_min_len: usize = usize::MAX;
+        let mut exact_max_len: usize = 0;
+        for key in exact_map.keys() {
+            let kb: &[u8] = key.as_bytes();
+            if kb.len() == 1 {
+                exact_has_root = true;
+            } else {
+                if kb.len() < exact_min_len {
+                    exact_min_len = kb.len();
+                }
+                if kb.len() > exact_max_len {
+                    exact_max_len = kb.len();
+                }
+                let b: u8 = kb[1];
+                exact_first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        }
+        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_has_root: bool = false;
+        let mut prefix_min_len: usize = usize::MAX;
+        for rule in &prefix_rules {
+            let pb: &[u8] = rule.prefix.as_bytes();
+            if pb.len() == 1 {
+                prefix_has_root = true;
+            } else {
+                if pb.len() < prefix_min_len {
+                    prefix_min_len = pb.len();
+                }
+                let b: u8 = pb[1];
+                prefix_first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        }
+        let has_any_response_headers: bool = policies
+            .iter()
+            .any(|p: &CompiledPolicy| p.has_response_headers);
         let telemetry: Box<[TrailingSlashTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| TrailingSlashTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(TrailingSlashEngineInner {
                 policies: policies.into_boxed_slice(),
                 exact_map,
+                exact_first_mask,
+                exact_has_root,
+                exact_min_len,
+                exact_max_len,
                 prefix_rules: prefix_rules.into_boxed_slice(),
+                prefix_first_mask,
+                prefix_has_root,
+                prefix_min_len,
                 has_exact,
                 has_prefixes,
+                has_any_response_headers,
                 canonical_origin,
                 skip_if_present: config.get_skip_if_present(),
                 wire_400_full: build_400_wire(false),
@@ -1030,10 +1115,12 @@ impl TrailingSlashPlugin {
     /// - `Option<TrailingSlashDecision>` - Materialized decision metadata, if present.
     #[inline]
     pub fn get_decision(ctx: &Context) -> Option<TrailingSlashDecision> {
-        ctx.get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
+        let req_path: &str = ctx.get_request().get_path();
+        find_attr_ref(ctx.get_attributes(), ATTR_MAP_KEY_DECISION)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TrailingSlashContextSlot>())
-            .map(TrailingSlashEngineInner::materialize_decision)
+            .map(|slot: &TrailingSlashContextSlot| {
+                TrailingSlashEngineInner::materialize_decision(slot, req_path)
+            })
     }
 
     /// Aggregates global telemetry metrics, or returns zeroed defaults when uninitialized.

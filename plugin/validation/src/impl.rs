@@ -758,6 +758,9 @@ impl<'a> JsonScanner<'a> {
     #[inline(always)]
     pub(crate) fn skip_ws(&mut self) {
         let Self { bytes, pos, .. } = self;
+        if *pos < bytes.len() && bytes[*pos] > b' ' {
+            return;
+        }
         while *pos < bytes.len() {
             let b: u8 = bytes[*pos];
             if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
@@ -820,7 +823,7 @@ impl<'a> JsonScanner<'a> {
         }
         *pos += 1;
         let start: usize = *pos;
-        let stop: usize = scan_json_string_plain_simd(bytes, start);
+        let (stop, is_ascii): (usize, bool) = scan_json_string_plain_simd(bytes, start);
         if stop >= bytes.len() {
             *pos = bytes.len();
             return Err(Self::syntax_err(MSG_INVALID_JSON));
@@ -829,7 +832,12 @@ impl<'a> JsonScanner<'a> {
         if b == BYTE_QUOTE {
             let raw: &'a [u8] = &bytes[start..stop];
             *pos = stop + 1;
-            let s: &'a str = from_utf8(raw).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
+            let s: &'a str = if is_ascii {
+                // SAFETY: `scan_json_string_plain_simd` proved every byte in `raw` is `< 0x80` (valid UTF-8).
+                unsafe { from_utf8_unchecked(raw) }
+            } else {
+                from_utf8(raw).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?
+            };
             return Ok((s, false));
         }
         if b < BYTE_SPACE {
@@ -932,9 +940,14 @@ impl<'a> JsonScanner<'a> {
     fn read_unescaped_segment(&mut self, scratch: &mut String) -> Result<(), ValidationFailure> {
         let Self { bytes, pos, .. } = self;
         let seg_start: usize = *pos;
-        *pos = scan_json_string_plain_simd(bytes, seg_start);
-        let seg: &str =
-            from_utf8(&bytes[seg_start..*pos]).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
+        let (stop, is_ascii): (usize, bool) = scan_json_string_plain_simd(bytes, seg_start);
+        *pos = stop;
+        let seg: &str = if is_ascii {
+            // SAFETY: `scan_json_string_plain_simd` proved every byte in `bytes[seg_start..stop]` is `< 0x80`.
+            unsafe { from_utf8_unchecked(&bytes[seg_start..stop]) }
+        } else {
+            from_utf8(&bytes[seg_start..stop]).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?
+        };
         scratch.push_str(seg);
         Ok(())
     }
@@ -990,8 +1003,8 @@ impl<'a> JsonScanner<'a> {
                 *pos += 1;
             }
         }
-        let text: &'a str =
-            from_utf8(&bytes[start..*pos]).map_err(|_| Self::syntax_err(MSG_INVALID_JSON))?;
+        // SAFETY: Every byte in `bytes[start..*pos]` was verified to be an ASCII digit, sign, dot, or `e`/`E`.
+        let text: &'a str = unsafe { from_utf8_unchecked(&bytes[start..*pos]) };
         Ok((text, is_integer))
     }
 
@@ -1731,40 +1744,46 @@ impl CompiledRouteSchema {
             ..
         } = self;
         let bad_req: usize = HttpStatus::BadRequest.code();
-        let req_headers: &RequestHeaders = request.get_headers();
-        for compiled in headers {
-            let value_opt: Option<&str> = find_req_header_front(req_headers, &compiled.lookup_key);
-            match value_opt {
-                Some(val) => {
-                    validate_param_value(&compiled.rule, ValidationErrorKind::Header, val)?;
+        if !headers.is_empty() {
+            let req_headers: &RequestHeaders = request.get_headers();
+            for compiled in headers {
+                let value_opt: Option<&str> =
+                    find_req_header_front(req_headers, &compiled.lookup_key);
+                match value_opt {
+                    Some(val) => {
+                        validate_param_value(&compiled.rule, ValidationErrorKind::Header, val)?;
+                    }
+                    None if compiled.rule.get_required() => {
+                        return Err(make_failure(
+                            ValidationErrorKind::Header,
+                            compiled.rule.get_name(),
+                            MSG_HEADER_REQUIRED,
+                            bad_req,
+                        ));
+                    }
+                    None => {}
                 }
-                None if compiled.rule.get_required() => {
-                    return Err(make_failure(
-                        ValidationErrorKind::Header,
-                        compiled.rule.get_name(),
-                        MSG_HEADER_REQUIRED,
-                        bad_req,
-                    ));
-                }
-                None => {}
             }
         }
-        let req_querys: &RequestQuerys = request.get_querys();
-        for compiled in query_params {
-            let value_opt: Option<&str> = find_req_query_front(req_querys, &compiled.lookup_key);
-            match value_opt {
-                Some(val) => {
-                    validate_param_value(&compiled.rule, ValidationErrorKind::Query, val)?;
+        if !query_params.is_empty() {
+            let req_querys: &RequestQuerys = request.get_querys();
+            for compiled in query_params {
+                let value_opt: Option<&str> =
+                    find_req_query_front(req_querys, &compiled.lookup_key);
+                match value_opt {
+                    Some(val) => {
+                        validate_param_value(&compiled.rule, ValidationErrorKind::Query, val)?;
+                    }
+                    None if compiled.rule.get_required() => {
+                        return Err(make_failure(
+                            ValidationErrorKind::Query,
+                            compiled.rule.get_name(),
+                            MSG_QUERY_REQUIRED,
+                            bad_req,
+                        ));
+                    }
+                    None => {}
                 }
-                None if compiled.rule.get_required() => {
-                    return Err(make_failure(
-                        ValidationErrorKind::Query,
-                        compiled.rule.get_name(),
-                        MSG_QUERY_REQUIRED,
-                        bad_req,
-                    ));
-                }
-                None => {}
             }
         }
         if let Some(body_schema) = json_body {

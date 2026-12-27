@@ -1279,4 +1279,28 @@ async fn test_global_lifecycle_and_hooks_end_to_end() {
     let mut b400: Vec<u8> = Vec::new();
     let _: usize = client_h1_400.read_to_end(&mut b400).await.unwrap();
     assert!(String::from_utf8_lossy(&b400).starts_with("HTTP/1.1 400 Bad Request"));
+    let empty_q: RequestQuerys = RequestQuerys::default();
+    assert_eq!(
+        inspect_request_querys(&empty_q, &sort_eng.inner),
+        (false, false)
+    );
+    let mut ctx_attr_sm: Context = make_ctx(Method::Get, "/ok", HttpVersion::Http1_1);
+    let sm_val: ArcAnySendSync = Arc::new(UrlNormalizeOutcome::AlreadyCanonical);
+    set_context_attr_reuse(&mut ctx_attr_sm, "sm_key", Arc::clone(&sm_val));
+    set_context_attr_reuse(&mut ctx_attr_sm, "sm_key", Arc::clone(&sm_val));
+    set_context_attr_reuse(
+        &mut ctx_attr_sm,
+        "sm_key",
+        Arc::new(UrlNormalizeOutcome::Bypassed),
+    );
+    let mut ctx_attr_lg: Context = make_ctx(Method::Get, "/ok", HttpVersion::Http1_1);
+    ctx_attr_lg.get_mut_attributes().reserve(32);
+    let shared_val: ArcAnySendSync = Arc::new(UrlNormalizeOutcome::AlreadyCanonical);
+    set_context_attr_reuse(&mut ctx_attr_lg, "custom_key", Arc::clone(&shared_val));
+    set_context_attr_reuse(&mut ctx_attr_lg, "custom_key", Arc::clone(&shared_val));
+    set_context_attr_reuse(
+        &mut ctx_attr_lg,
+        "custom_key",
+        Arc::new(UrlNormalizeOutcome::Bypassed),
+    );
 }

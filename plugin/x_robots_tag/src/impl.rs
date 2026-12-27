@@ -1070,76 +1070,84 @@ impl XRobotsTagEngine {
         let Self { inner } = self;
         let stripe: &XRobotsTelemetryStripe = inner.stripe();
         stripe.responses_checked.fetch_add(1, Ordering::Relaxed);
-        let mut summary: XRobotsTagSummary = match load_summary(ctx) {
-            Some(existing) => existing,
-            None => {
-                let path: &str = ctx.get_request().get_path().as_str();
-                let headers: &RequestHeaders = ctx.get_request().get_headers();
-                match inner.resolve_request_rule(path, headers) {
-                    Some((source, rule_index, _)) => XRobotsTagSummary {
-                        outcome: XRobotsOutcome::Pending,
-                        source,
-                        rule_index,
-                        headers_written: 0,
-                    },
-                    None => XRobotsTagSummary {
-                        outcome: XRobotsOutcome::Bypassed,
-                        source: XRobotsRuleSource::Bypassed,
-                        rule_index: None,
-                        headers_written: 0,
-                    },
+        let emit_diag: bool = inner.emit_diagnostic_header;
+        let (summary, _): (XRobotsTagSummary, &str) = update_summary_in_place(
+            ctx,
+            |existing: Option<XRobotsTagSummary>, req: &Request, resp: &mut Response| {
+                let mut summary: XRobotsTagSummary = match existing {
+                    Some(prev) => prev,
+                    None => {
+                        let path: &str = req.get_path().as_str();
+                        let headers: &RequestHeaders = req.get_headers();
+                        match inner.resolve_request_rule(path, headers) {
+                            Some((source, rule_index, _)) => XRobotsTagSummary {
+                                outcome: XRobotsOutcome::Pending,
+                                source,
+                                rule_index,
+                                headers_written: 0,
+                            },
+                            None => XRobotsTagSummary {
+                                outcome: XRobotsOutcome::Bypassed,
+                                source: XRobotsRuleSource::Bypassed,
+                                rule_index: None,
+                                headers_written: 0,
+                            },
+                        }
+                    }
+                };
+                let Some(rule) = inner.rule_for_summary(summary) else {
+                    stripe.bypassed.fetch_add(1, Ordering::Relaxed);
+                    summary.outcome = XRobotsOutcome::Bypassed;
+                    if emit_diag {
+                        write_response_header_reuse(
+                            resp.get_mut_headers(),
+                            HEADER_X_ROBOTS_RULE,
+                            RULE_LABEL_BYPASSED,
+                        );
+                    }
+                    return (summary, RULE_LABEL_BYPASSED);
+                };
+                let status_code: usize = resp.get_status_code();
+                if !status_matches_filter(status_code, rule.status_filter) {
+                    stripe.bypassed.fetch_add(1, Ordering::Relaxed);
+                    summary.outcome = XRobotsOutcome::StatusFiltered;
+                    if emit_diag {
+                        write_response_header_reuse(
+                            resp.get_mut_headers(),
+                            HEADER_X_ROBOTS_RULE,
+                            RULE_LABEL_STATUS_FILTERED,
+                        );
+                    }
+                    return (summary, RULE_LABEL_STATUS_FILTERED);
                 }
-            }
-        };
-        let Some(rule) = inner.rule_for_summary(summary) else {
-            stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            summary.outcome = XRobotsOutcome::Bypassed;
-            self.finish_response(ctx, summary, RULE_LABEL_BYPASSED);
-            return summary;
-        };
-        let status_code: usize = ctx.get_response().get_status_code();
-        if !status_matches_filter(status_code, rule.status_filter) {
-            stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            summary.outcome = XRobotsOutcome::StatusFiltered;
-            self.finish_response(ctx, summary, RULE_LABEL_STATUS_FILTERED);
-            return summary;
-        }
-        if !rule.overwrite_existing && has_response_robots_header(ctx.get_response().get_headers())
-        {
-            stripe.preserved_existing.fetch_add(1, Ordering::Relaxed);
-            summary.outcome = XRobotsOutcome::PreservedExisting;
-            self.finish_response(ctx, summary, RULE_LABEL_PRESERVED);
-            return summary;
-        }
-        stamp_frozen_robots_headers(ctx.get_mut_response(), rule.frozen_headers.as_ref());
-        summary.outcome = XRobotsOutcome::Applied;
-        summary.headers_written = rule.frozen_headers.len() as u16;
-        stripe.headers_applied.fetch_add(1, Ordering::Relaxed);
-        self.finish_response(ctx, summary, rule.label.as_ref());
+                if !rule.overwrite_existing && has_response_robots_header(resp.get_headers()) {
+                    stripe.preserved_existing.fetch_add(1, Ordering::Relaxed);
+                    summary.outcome = XRobotsOutcome::PreservedExisting;
+                    if emit_diag {
+                        write_response_header_reuse(
+                            resp.get_mut_headers(),
+                            HEADER_X_ROBOTS_RULE,
+                            RULE_LABEL_PRESERVED,
+                        );
+                    }
+                    return (summary, RULE_LABEL_PRESERVED);
+                }
+                stamp_frozen_robots_headers(resp, rule.frozen_headers.as_ref());
+                summary.outcome = XRobotsOutcome::Applied;
+                summary.headers_written = rule.frozen_headers.len() as u16;
+                stripe.headers_applied.fetch_add(1, Ordering::Relaxed);
+                let rule_label: &str = rule.label.as_ref();
+                if emit_diag {
+                    write_response_header_reuse(
+                        resp.get_mut_headers(),
+                        HEADER_X_ROBOTS_RULE,
+                        rule_label,
+                    );
+                }
+                (summary, rule_label)
+            },
+        );
         summary
-    }
-
-    /// Finalizes response summary storage and optional `X-Robots-Rule` diagnostic header emission.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Context` - Active request/response context.
-    /// - `XRobotsTagSummary` - Finalized evaluation summary.
-    /// - `&str` - Diagnostic rule label for `X-Robots-Rule`.
-    #[inline(always)]
-    pub(crate) fn finish_response(
-        &self,
-        ctx: &mut Context,
-        summary: XRobotsTagSummary,
-        rule_label: &str,
-    ) {
-        let Self { inner } = self;
-        if inner.emit_diagnostic_header {
-            let _: &mut Response = ctx
-                .get_mut_response()
-                .set_header(HEADER_X_ROBOTS_RULE, rule_label);
-        }
-        store_summary(ctx, summary);
     }
 
     /// Aggregates a point-in-time telemetry snapshot across all 32 cache-line-aligned atomic stripes.

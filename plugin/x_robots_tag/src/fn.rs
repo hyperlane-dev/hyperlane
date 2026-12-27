@@ -719,9 +719,11 @@ pub(crate) fn find_request_host(headers: &RequestHeaders) -> Option<&str> {
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let hb: &[u8] = HOST.as_bytes();
+        let hlen: usize = hb.len();
         for (k, vals) in headers.iter() {
             let kb: &[u8] = k.as_bytes();
-            if kb.len() == HOST.len() && kb.eq_ignore_ascii_case(HOST.as_bytes()) {
+            if kb.len() == hlen && (kb == hb || kb.eq_ignore_ascii_case(hb)) {
                 return vals.back().map(String::as_str);
             }
         }
@@ -752,7 +754,7 @@ pub(crate) fn has_response_robots_header(headers: &ResponseHeaders) -> bool {
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter() {
             let kb: &[u8] = k.as_bytes();
-            if kb.len() == nlen && kb.eq_ignore_ascii_case(nb) && !vals.is_empty() {
+            if kb.len() == nlen && (kb == nb || kb.eq_ignore_ascii_case(nb)) && !vals.is_empty() {
                 return true;
             }
         }
@@ -763,20 +765,101 @@ pub(crate) fn has_response_robots_header(headers: &ResponseHeaders) -> bool {
         .is_some_and(|vals: &VecDeque<String>| !vals.is_empty())
 }
 
-/// Stamps one or more pre-frozen `X-Robots-Tag` header values onto `response`, reusing existing slots cleanly.
+/// Stamps one or more pre-frozen `X-Robots-Tag` header values onto `response`, reusing existing keep-alive slots in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Response` - Outgoing HTTP response.
 /// - `&[Box<str>]` - Non-empty pre-frozen header values.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stamp_frozen_robots_headers(response: &mut Response, values: &[Box<str>]) {
-    if let Some((first, rest)) = values.split_first() {
-        let _: &mut Response = response.set_header(HEADER_X_ROBOTS_TAG, first.as_ref());
-        for next in rest {
-            let _: &mut Response = response.add_header(HEADER_X_ROBOTS_TAG, next.as_ref());
-        }
+    if values.is_empty() {
+        return;
     }
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let slot_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nb: &[u8] = HEADER_X_ROBOTS_TAG.as_bytes();
+        let nlen: usize = nb.len();
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.len() == nlen && k.as_bytes() == nb {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get_mut(HEADER_X_ROBOTS_TAG)
+    };
+    if let Some(existing) = slot_opt {
+        let target_len: usize = values.len();
+        let mut idx: usize = 0;
+        for dst in existing.iter_mut().take(target_len) {
+            let val: &str = values[idx].as_ref();
+            if dst.as_str() != val {
+                dst.clear();
+                dst.push_str(val);
+            }
+            idx += 1;
+        }
+        existing.truncate(target_len);
+        while idx < target_len {
+            existing.push_back(values[idx].as_ref().to_owned());
+            idx += 1;
+        }
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(values.len());
+    for val in values {
+        deque.push_back(val.as_ref().to_owned());
+    }
+    let _: Option<VecDeque<String>> = headers.insert(HEADER_X_ROBOTS_TAG.to_owned(), deque);
+}
+
+/// Writes or updates a single response header while reusing existing keep-alive slot capacity.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target response header map.
+/// - `&str` - Lowercase static header name.
+/// - `&str` - Header value to write.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_response_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    let slot_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nb: &[u8] = name.as_bytes();
+        let nlen: usize = nb.len();
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.len() == nlen && k.as_bytes() == nb {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = slot_opt {
+        if let Some(first) = existing.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            existing.truncate(1);
+        } else {
+            existing.push_back(value.to_owned());
+        }
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
 }
 
 /// Stores [`XRobotsTagSummary`] into `ctx`, reusing any unique existing `Arc` slot on keep-alive connections.
@@ -805,7 +888,9 @@ pub(crate) fn store_summary(ctx: &mut Context, summary: XRobotsTagSummary) {
             if let Some(any_mut) = Arc::get_mut(slot)
                 && let Some(existing) = any_mut.downcast_mut::<XRobotsTagSummary>()
             {
-                *existing = summary;
+                if *existing != summary {
+                    *existing = summary;
+                }
                 return;
             }
             *slot = Arc::new(summary);
@@ -832,8 +917,10 @@ pub(crate) fn load_summary(ctx: &Context) -> Option<XRobotsTagSummary> {
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = ATTR_X_ROBOTS_SUMMARY_MAP_KEY.as_bytes();
+        let klen: usize = kb.len();
         for (k, v) in attrs.iter() {
-            if k == ATTR_X_ROBOTS_SUMMARY_MAP_KEY {
+            if k.len() == klen && k.as_bytes() == kb {
                 return v.downcast_ref::<XRobotsTagSummary>().copied();
             }
         }
@@ -843,4 +930,66 @@ pub(crate) fn load_summary(ctx: &Context) -> Option<XRobotsTagSummary> {
         .get(ATTR_X_ROBOTS_SUMMARY_MAP_KEY)
         .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<XRobotsTagSummary>())
         .copied()
+}
+
+/// Loads [`XRobotsTagSummary`] from `ctx` and updates it in place using a single compact attribute lookup when present.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request/response context.
+/// - `F` - Closure computing `(final_summary, diagnostic_rule_label)` from the optional existing summary.
+///
+/// # Returns
+///
+/// - `(XRobotsTagSummary, &'a str)` - Finalized summary and diagnostic rule label.
+#[inline(always)]
+pub(crate) fn update_summary_in_place<'a, F>(
+    ctx: &mut Context,
+    compute: F,
+) -> (XRobotsTagSummary, &'a str)
+where
+    F: FnOnce(Option<XRobotsTagSummary>, &Request, &mut Response) -> (XRobotsTagSummary, &'a str),
+{
+    let req_ptr: *const Request = ctx.get_request() as *const Request;
+    let resp_ptr: *mut Response = ctx.get_mut_response() as *mut Response;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = ATTR_X_ROBOTS_SUMMARY_MAP_KEY.as_bytes();
+        let klen: usize = kb.len();
+        let mut found: Option<&mut ArcAnySendSync> = None;
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == klen && k.as_bytes() == kb {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        attrs.get_mut(ATTR_X_ROBOTS_SUMMARY_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<XRobotsTagSummary>()
+        {
+            // SAFETY: `Request`, `Response`, and `attributes` are disjoint fields inside `Context`.
+            let (summary, label): (XRobotsTagSummary, &'a str) =
+                unsafe { compute(Some(*existing), &*req_ptr, &mut *resp_ptr) };
+            *existing = summary;
+            return (summary, label);
+        }
+        let prev: Option<XRobotsTagSummary> = slot.downcast_ref::<XRobotsTagSummary>().copied();
+        // SAFETY: `Request`, `Response`, and `attributes` are disjoint fields inside `Context`.
+        let (summary, label): (XRobotsTagSummary, &'a str) =
+            unsafe { compute(prev, &*req_ptr, &mut *resp_ptr) };
+        *slot = Arc::new(summary);
+        return (summary, label);
+    }
+    // SAFETY: `Request`, `Response`, and `attributes` are disjoint fields inside `Context`.
+    let (summary, label): (XRobotsTagSummary, &'a str) =
+        unsafe { compute(None, &*req_ptr, &mut *resp_ptr) };
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_X_ROBOTS_SUMMARY_MAP_KEY.to_owned(), Arc::new(summary));
+    (summary, label)
 }

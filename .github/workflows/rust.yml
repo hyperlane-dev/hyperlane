@@ -545,6 +545,7 @@ jobs:
             "hyperlane-plugin-idempotency"
             "hyperlane-plugin-ip-filter"
             "hyperlane-plugin-ip-reputation"
+            "hyperlane-plugin-jwks-verifier"
             "hyperlane-plugin-link-canonical"
             "hyperlane-plugin-link-preload"
             "hyperlane-plugin-load-shed"

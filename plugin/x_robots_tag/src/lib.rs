@@ -53,8 +53,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, Context, HOST, HashSetXxHash3_64, HashSetXxHash3_64Factory, RequestHeaders,
-        Response, ResponseHeaders, ServerHook, Status, Stream, request_middleware,
+        ArcAnySendSync, Context, HOST, HashSetXxHash3_64, HashSetXxHash3_64Factory, Request,
+        RequestHeaders, Response, ResponseHeaders, ServerHook, Status, Stream, request_middleware,
         response_middleware,
     },
     lombok_macros::*,

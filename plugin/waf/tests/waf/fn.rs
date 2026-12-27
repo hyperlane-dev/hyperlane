@@ -636,80 +636,33 @@ fn test_waf_dfa_x86_ssse3_and_scalar_parity() {
     let encoded_pct: &[u8] = b"01234567890123456789%3Cscript%3E";
     let encoded_plus: &[u8] = b"01234567890123456789+<script>";
     let false_pos: &[u8] = b"01234567890123456789<sc_harmless_payload_12345";
-    assert!(dfa.find_raw_x86_or_scalar(clean, false).is_none());
-    assert!(dfa.find_raw_x86_or_scalar(short_clean, false).is_none());
-    assert!(dfa.find_raw_x86_or_scalar(dirty, false).is_some());
+    assert!(dfa.find_raw_scalar(clean).is_none());
+    assert!(dfa.find_raw_scalar(short_clean).is_none());
+    assert!(dfa.find_raw_scalar(dirty).is_some());
+    assert!(dfa.find_teddy_scalar(tiny_clean, true, true).is_none());
+    assert!(dfa.find_teddy_scalar(clean, false, false).is_none());
+    assert!(dfa.find_teddy_scalar(clean, true, true).is_none());
+    assert!(dfa.find_teddy_scalar(false_pos, false, false).is_none());
+    assert!(dfa.find_teddy_scalar(dirty, false, false).is_some());
+    assert!(dfa.find_teddy_scalar(encoded_pct, true, false).is_some());
     assert!(
-        dfa.find_teddy_x86_or_scalar(tiny_clean, true, true, false)
-            .is_none()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(clean, false, false, false)
-            .is_none()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(clean, true, true, false)
-            .is_none()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(false_pos, false, false, false)
-            .is_none()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(dirty, false, false, false)
+        dfa.find_teddy_scalar(b"%3Cscript%3E", true, false)
             .is_some()
     );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(encoded_pct, true, false, false)
-            .is_some()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(b"%3Cscript%3E", true, false, false)
-            .is_some()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(encoded_plus, true, true, false)
-            .is_some()
-    );
-    assert!(
-        dfa.find_teddy_x86_or_scalar(b"+<script>", true, true, false)
-            .is_some()
-    );
-    if has_x86_ssse3() {
-        assert!(dfa.find_raw_x86_or_scalar(clean, true).is_none());
-        assert!(dfa.find_raw_x86_or_scalar(short_clean, true).is_none());
-        assert!(dfa.find_raw_x86_or_scalar(dirty, true).is_some());
-        assert!(
-            dfa.find_teddy_x86_or_scalar(tiny_clean, true, true, true)
-                .is_none()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(short_clean, true, true, true)
-                .is_none()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(clean, false, false, true)
-                .is_none()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(clean, true, true, true)
-                .is_none()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(false_pos, false, false, true)
-                .is_none()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(dirty, false, false, true)
-                .is_some()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(encoded_pct, true, false, true)
-                .is_some()
-        );
-        assert!(
-            dfa.find_teddy_x86_or_scalar(encoded_plus, true, true, true)
-                .is_some()
-        );
+    assert!(dfa.find_teddy_scalar(encoded_plus, true, true).is_some());
+    assert!(dfa.find_teddy_scalar(b"+<script>", true, true).is_some());
+    #[cfg(target_feature = "ssse3")]
+    {
+        assert!(dfa.find_raw_ssse3(clean).is_none());
+        assert!(dfa.find_raw_ssse3(short_clean).is_none());
+        assert!(dfa.find_raw_ssse3(dirty).is_some());
+        assert!(dfa.find_teddy_ssse3(tiny_clean, true, true).is_none());
+        assert!(dfa.find_teddy_ssse3(short_clean, true, true).is_none());
+        assert!(dfa.find_teddy_ssse3(clean, false, false).is_none());
+        assert!(dfa.find_teddy_ssse3(clean, true, true).is_none());
+        assert!(dfa.find_teddy_ssse3(false_pos, false, false).is_none());
+        assert!(dfa.find_teddy_ssse3(dirty, false, false).is_some());
+        assert!(dfa.find_teddy_ssse3(encoded_pct, true, false).is_some());
+        assert!(dfa.find_teddy_ssse3(encoded_plus, true, true).is_some());
     }
 }
