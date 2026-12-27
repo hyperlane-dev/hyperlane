@@ -27,6 +27,8 @@ pub(crate) struct H3ConnCell {
     pub(super) owner_thread: AtomicUsize,
     /// Lock-free notification flag set when peer unidirectional stream events arrive.
     pub(crate) uni_ready: AtomicBool,
+    /// Lock-free flag recording whether `serve_h3_connection` has suspended in-flight request futures.
+    pub(crate) driver_busy: AtomicBool,
     /// Protected QUIC connection protocol state.
     pub(super) inner: UnsafeCell<H3ConnInner>,
 }

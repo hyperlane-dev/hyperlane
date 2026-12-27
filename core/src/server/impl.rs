@@ -568,10 +568,15 @@ impl Server {
         stream: &mut Stream,
         ctx: &mut Context,
     ) {
+        let mut req_fut: Pin<&mut InlineRequestFuture<'_>> =
+            pin!(InlineRequestFuture::idle(pipeline));
         loop {
             match stream.try_fill_http_request(ctx.get_mut_request()).await {
                 Ok(()) => {
-                    if !pipeline.run_request(stream, ctx, None).await {
+                    req_fut
+                        .as_mut()
+                        .reset_h1(RawPtr::from_mut(stream), RawPtr::from_mut(ctx));
+                    if !req_fut.as_mut().await {
                         let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                         return;
                     }

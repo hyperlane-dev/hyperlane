@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-cookie-prefix-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise RFC 6265bis Cookie Prefix Security (__Host- and __Secure-) and Set-Cookie attribute hardening middleware plugin for Hyperlane with 16-byte NEON/SSE2 (+ 8-byte SWAR) inbound Cookie scanning, frozen HTTP/1.1 400 Bad Request wire frames with HTTP/2, HTTP/3, and HEAD fallbacks, zero-allocation fast paths, stack-buffered Set-Cookie normalization, segment-bounded path rules, presets, keep-alive Context slot reuse, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "cookie", "security", "rfc6265bis", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

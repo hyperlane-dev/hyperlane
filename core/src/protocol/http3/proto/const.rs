@@ -6,10 +6,10 @@ pub(crate) const H3_UDP_BATCH_SIZE: usize = 32;
 pub(crate) const H3_UDP_TX_BATCH_SIZE: usize = 64;
 
 /// Number of rotating `BytesMut` slabs in the UDP receive ring so multi-core workers always reclaim in place.
-pub(crate) const H3_RECV_SLAB_COUNT: usize = 8;
+pub(crate) const H3_RECV_SLAB_COUNT: usize = 32;
 
 /// Capacity of each rotating `BytesMut` slab supplying zero-alloc packet buffers to `quinn-proto`.
-pub(crate) const H3_RECV_SLAB_CAPACITY: usize = 64 * 1024;
+pub(crate) const H3_RECV_SLAB_CAPACITY: usize = 32 * 1024;
 
 /// Maximum number of UDP datagrams transmitted per connection poll before yielding.
 pub(crate) const H3_MAX_TRANSMIT_DATAGRAMS: usize = 64;
