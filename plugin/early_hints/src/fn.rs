@@ -1,13 +1,13 @@
 use super::*;
 
-/// Selects a cache-line-isolated telemetry stripe index using round-robin atomic fetch-add.
+/// Returns the calling thread's stable cache-line-isolated telemetry stripe index.
 ///
 /// # Returns
 ///
 /// - `usize` - Stripe index in `0..TELEMETRY_STRIPE_COUNT`.
 #[inline(always)]
 pub(crate) fn select_telemetry_stripe() -> usize {
-    NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (TELEMETRY_STRIPE_COUNT - 1)
+    TELEMETRY_STRIPE_INDEX.with(|idx: &usize| *idx)
 }
 
 /// Checks whether a byte slice contains any ASCII control byte (`< 0x20` or `0x7F`) using 16-byte SIMD/SWAR.
@@ -309,6 +309,13 @@ pub(crate) fn insert_prefix_trie(
                     let next_idx: usize = nodes.len();
                     nodes.push(PrefixTrieNode::default());
                     nodes[cursor].children.insert(segment.to_owned(), next_idx);
+                    if nodes[cursor].children.len() <= PREFIX_SMALL_CHILDREN_MAX {
+                        nodes[cursor]
+                            .small_children
+                            .push((Box::from(segment), next_idx));
+                    } else {
+                        nodes[cursor].small_children.clear();
+                    }
                     next_idx
                 }
             };
@@ -346,7 +353,23 @@ pub(crate) fn match_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option<
         if segment.is_empty() {
             break;
         }
-        let Some(&next) = nodes[cursor].children.get(segment) else {
+        let node: &PrefixTrieNode = &nodes[cursor];
+        let next_child: Option<usize> = if !node.small_children.is_empty() {
+            let sb: &[u8] = segment.as_bytes();
+            let slen: usize = sb.len();
+            let mut found: Option<usize> = None;
+            for (k, child_idx) in &node.small_children {
+                let kb: &[u8] = k.as_bytes();
+                if kb.len() == slen && kb == sb {
+                    found = Some(*child_idx);
+                    break;
+                }
+            }
+            found
+        } else {
+            node.children.get(segment).copied()
+        };
+        let Some(next) = next_child else {
             break;
         };
         cursor = next;
@@ -603,6 +626,9 @@ pub(crate) fn accepts_html(request: &Request, allow_wildcard: bool) -> bool {
     };
     for value in values {
         let bytes: &[u8] = value.as_bytes();
+        if bytes.starts_with(MIME_TEXT_HTML) {
+            return true;
+        }
         if bytes.len() <= BOT_UA_STACK_CAP {
             let mut stack: [MaybeUninit<u8>; BOT_UA_STACK_CAP] =
                 [const { MaybeUninit::uninit() }; BOT_UA_STACK_CAP];
@@ -668,6 +694,162 @@ pub(crate) fn is_xhr_request(request: &Request) -> bool {
     false
 }
 
+/// Builds a 2-byte NEON Teddy prefilter when every bot token has at least 2 bytes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized lowercase bot tokens.
+///
+/// # Returns
+///
+/// - `Option<BotTeddyFilter>` - Compiled nibble-mask prefilter, or `None` when inapplicable.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn compile_bot_teddy(bot_tokens: &[String]) -> Option<BotTeddyFilter> {
+    if bot_tokens.is_empty() || bot_tokens.iter().any(|t: &String| t.len() < 2) {
+        return None;
+    }
+    let mut lo0: [u8; 16] = [0u8; 16];
+    let mut hi0: [u8; 16] = [0u8; 16];
+    let mut lo1: [u8; 16] = [0u8; 16];
+    let mut hi1: [u8; 16] = [0u8; 16];
+    for (idx, tok) in bot_tokens.iter().enumerate() {
+        let bit: u8 = 1u8 << (idx & 7);
+        let b: &[u8] = tok.as_bytes();
+        lo0[(b[0] & 0x0F) as usize] |= bit;
+        hi0[(b[0] >> 4) as usize] |= bit;
+        lo1[(b[1] & 0x0F) as usize] |= bit;
+        hi1[(b[1] >> 4) as usize] |= bit;
+    }
+    Some(BotTeddyFilter { lo0, hi0, lo1, hi1 })
+}
+
+/// Checks whether already-lowercased `haystack` contains any token in `bot_tokens` using 2-byte NEON Teddy.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Already-lowercased User-Agent bytes.
+/// - `&[String]` - Normalized lowercase bot tokens (each `len >= 2`).
+/// - `&BotTeddyFilter` - Precomputed nibble-mask filter.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any bot token matches.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn contains_any_bot_teddy_neon(
+    haystack: &[u8],
+    bot_tokens: &[String],
+    teddy: &BotTeddyFilter,
+) -> bool {
+    let len: usize = haystack.len();
+    if len < 17 {
+        for token in bot_tokens {
+            if contains_lower_simd(haystack, token.as_bytes()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let ptr: *const u8 = haystack.as_ptr();
+    // SAFETY: NEON is mandatory on `aarch64`; `idx + 17 <= len` guarantees both `idx..idx+16` and `idx+1..idx+17` are in bounds.
+    unsafe {
+        let vlo0: uint8x16_t = vld1q_u8(teddy.lo0.as_ptr());
+        let vhi0: uint8x16_t = vld1q_u8(teddy.hi0.as_ptr());
+        let vlo1: uint8x16_t = vld1q_u8(teddy.lo1.as_ptr());
+        let vhi1: uint8x16_t = vld1q_u8(teddy.hi1.as_ptr());
+        let vmask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+        let mut idx: usize = 0;
+        let limit: usize = len - 17;
+        loop {
+            let c0: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let c1: uint8x16_t = vld1q_u8(ptr.add(idx + 1));
+            let m0: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(vlo0, vandq_u8(c0, vmask_lo)),
+                vqtbl1q_u8(vhi0, vshrq_n_u8::<4>(c0)),
+            );
+            let m1: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(vlo1, vandq_u8(c1, vmask_lo)),
+                vqtbl1q_u8(vhi1, vshrq_n_u8::<4>(c1)),
+            );
+            let hit: uint8x16_t = vandq_u8(m0, m1);
+            if vmaxvq_u8(hit) != 0 {
+                let mut lanes: [u8; 16] = [0u8; 16];
+                vst1q_u8(lanes.as_mut_ptr(), hit);
+                for (lane_off, &bucket_mask) in lanes.iter().enumerate() {
+                    if bucket_mask == 0 {
+                        continue;
+                    }
+                    let pos: usize = idx + lane_off;
+                    for (t_idx, tok) in bot_tokens.iter().enumerate() {
+                        if (bucket_mask & (1u8 << (t_idx & 7))) != 0 {
+                            let tb: &[u8] = tok.as_bytes();
+                            if pos + tb.len() <= len && haystack[pos..pos + tb.len()] == *tb {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if idx == limit {
+                break;
+            }
+            idx = (idx + 16).min(limit);
+        }
+    }
+    false
+}
+
+/// Checks whether a request's `User-Agent` matches any configured bot token in a single SIMD lowercase pass.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `&[String]` - Lowercase bot token substrings.
+/// - `Option<&BotTeddyFilter>` - Optional compiled 2-byte NEON Teddy prefilter (aarch64).
+///
+/// # Returns
+///
+/// - `bool` - `true` when any bot token matches the request `User-Agent`.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_bot_user_agent(
+    request: &Request,
+    bot_tokens: &[String],
+    bot_teddy: Option<&BotTeddyFilter>,
+) -> bool {
+    let Some(values) = request.get_headers().get(USER_AGENT) else {
+        return false;
+    };
+    for value in values {
+        let bytes: &[u8] = value.as_bytes();
+        if bytes.len() <= BOT_UA_STACK_CAP {
+            let mut stack: [MaybeUninit<u8>; BOT_UA_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; BOT_UA_STACK_CAP];
+            let lowered: &[u8] = lowercase_ascii_into(bytes, &mut stack);
+            if let Some(teddy) = bot_teddy {
+                if contains_any_bot_teddy_neon(lowered, bot_tokens, teddy) {
+                    return true;
+                }
+            } else {
+                for token in bot_tokens {
+                    if contains_lower_simd(lowered, token.as_bytes()) {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            for token in bot_tokens {
+                if contains_ascii_ignore_case(bytes, token.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Checks whether a request's `User-Agent` matches any configured bot token in a single SIMD lowercase pass.
 ///
 /// # Arguments
@@ -678,6 +860,7 @@ pub(crate) fn is_xhr_request(request: &Request) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when any bot token matches the request `User-Agent`.
+#[cfg(not(target_arch = "aarch64"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_bot_user_agent(request: &Request, bot_tokens: &[String]) -> bool {

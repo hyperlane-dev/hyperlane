@@ -117,6 +117,66 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
     }
 }
 
+/// Reports whether `bytes` contains either `,` or `;` in a single 16-byte SIMD pass.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input `Accept-Language` header bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `,` or `;` appears in `bytes`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_comma_or_semi_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let vcomma: uint8x16_t = vdupq_n_u8(BYTE_COMMA);
+            let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(idx));
+                if vmaxvq_u8(vorrq_u8(vceqq_u8(c, vcomma), vceqq_u8(c, vsemi))) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            return vmaxvq_u8(vorrq_u8(vceqq_u8(tail, vcomma), vceqq_u8(tail, vsemi))) != 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64` and every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vcomma: __m128i = _mm_set1_epi8(BYTE_COMMA as i8);
+            let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(c, vcomma), _mm_cmpeq_epi8(c, vsemi));
+                if _mm_movemask_epi8(hit) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let hit: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(tail, vcomma), _mm_cmpeq_epi8(tail, vsemi));
+            return _mm_movemask_epi8(hit) != 0;
+        }
+    }
+    bytes
+        .iter()
+        .any(|&b: &u8| b == BYTE_COMMA || b == BYTE_SEMICOLON)
+}
+
 /// Trims leading and trailing ASCII OWS (`' '` and `'\t'`) from a byte slice.
 ///
 /// # Arguments

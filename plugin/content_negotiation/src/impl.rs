@@ -451,6 +451,123 @@ impl CompiledProfile {
             set_content_type: profile.get_set_content_type(),
             set_content_language: profile.get_set_content_language(),
         });
+        let active_dims: usize = usize::from(!media_types.is_empty())
+            + usize::from(!languages.is_empty())
+            + usize::from(!encodings.is_empty())
+            + usize::from(!charsets.is_empty());
+        let single_dim_arcs: Option<Box<[ArcAnySendSync]>> = if active_dims == 1 {
+            let mut arcs: Vec<ArcAnySendSync> = Vec::new();
+            if !media_types.is_empty() {
+                arcs.reserve(media_types.len());
+                for m in &media_types {
+                    arcs.push(Arc::new(NegotiationResult {
+                        media_type: Some(m.canonical.clone()),
+                        media_quality: MAX_QUALITY_VALUE,
+                        language: None,
+                        language_quality: 0,
+                        encoding: None,
+                        encoding_quality: 0,
+                        charset: None,
+                        charset_quality: 0,
+                        vary_mask,
+                        used_fallback: false,
+                        vary_header: vary_header.clone(),
+                        set_content_type: profile.get_set_content_type(),
+                        set_content_language: profile.get_set_content_language(),
+                    }));
+                }
+            } else if !languages.is_empty() {
+                arcs.reserve(languages.len());
+                for l in &languages {
+                    arcs.push(Arc::new(NegotiationResult {
+                        media_type: None,
+                        media_quality: 0,
+                        language: Some(l.canonical.clone()),
+                        language_quality: MAX_QUALITY_VALUE,
+                        encoding: None,
+                        encoding_quality: 0,
+                        charset: None,
+                        charset_quality: 0,
+                        vary_mask,
+                        used_fallback: false,
+                        vary_header: vary_header.clone(),
+                        set_content_type: profile.get_set_content_type(),
+                        set_content_language: profile.get_set_content_language(),
+                    }));
+                }
+            } else if !encodings.is_empty() {
+                arcs.reserve(encodings.len());
+                for e in &encodings {
+                    arcs.push(Arc::new(NegotiationResult {
+                        media_type: None,
+                        media_quality: 0,
+                        language: None,
+                        language_quality: 0,
+                        encoding: Some(e.canonical.clone()),
+                        encoding_quality: MAX_QUALITY_VALUE,
+                        charset: None,
+                        charset_quality: 0,
+                        vary_mask,
+                        used_fallback: false,
+                        vary_header: vary_header.clone(),
+                        set_content_type: profile.get_set_content_type(),
+                        set_content_language: profile.get_set_content_language(),
+                    }));
+                }
+            } else {
+                arcs.reserve(charsets.len());
+                for c in &charsets {
+                    arcs.push(Arc::new(NegotiationResult {
+                        media_type: None,
+                        media_quality: 0,
+                        language: None,
+                        language_quality: 0,
+                        encoding: None,
+                        encoding_quality: 0,
+                        charset: Some(c.canonical.clone()),
+                        charset_quality: MAX_QUALITY_VALUE,
+                        vary_mask,
+                        used_fallback: false,
+                        vary_header: vary_header.clone(),
+                        set_content_type: profile.get_set_content_type(),
+                        set_content_language: profile.get_set_content_language(),
+                    }));
+                }
+            }
+            Some(arcs.into_boxed_slice())
+        } else {
+            None
+        };
+        let dual_media_enc_arcs: Option<Box<[ArcAnySendSync]>> = if active_dims == 2
+            && !media_types.is_empty()
+            && !encodings.is_empty()
+            && media_types.len().saturating_mul(encodings.len()) <= DUAL_CACHE_MAX_ENTRIES
+        {
+            let mut arcs: Vec<ArcAnySendSync> =
+                Vec::with_capacity(media_types.len() * encodings.len());
+            for m in &media_types {
+                for e in &encodings {
+                    arcs.push(Arc::new(NegotiationResult {
+                        media_type: Some(m.canonical.clone()),
+                        media_quality: MAX_QUALITY_VALUE,
+                        language: None,
+                        language_quality: 0,
+                        encoding: Some(e.canonical.clone()),
+                        encoding_quality: MAX_QUALITY_VALUE,
+                        charset: None,
+                        charset_quality: 0,
+                        vary_mask,
+                        used_fallback: false,
+                        vary_header: vary_header.clone(),
+                        set_content_type: profile.get_set_content_type(),
+                        set_content_language: profile.get_set_content_language(),
+                    }));
+                }
+            }
+            Some(arcs.into_boxed_slice())
+        } else {
+            None
+        };
         Ok(Self {
             media_types,
             languages,
@@ -464,6 +581,8 @@ impl CompiledProfile {
             wire_406_full: Arc::from(wire_406_full),
             wire_406_head: Arc::from(wire_406_head),
             default_matched_arc,
+            single_dim_arcs,
+            dual_media_enc_arcs,
         })
     }
 }
@@ -700,6 +819,26 @@ impl ContentNegotiationEngine {
                     NEGOTIATION_ATTR_MAP_KEY,
                     Arc::clone(&profile.default_matched_arc),
                 );
+                return Ok(Status::Continue);
+            }
+            if let Some(arcs) = profile.single_dim_arcs.as_deref() {
+                let single_hit: Option<usize> = media_match
+                    .or(lang_match)
+                    .or(enc_match)
+                    .or(cs_match)
+                    .filter(|(_, q): &(usize, u16)| *q == MAX_QUALITY_VALUE)
+                    .map(|(idx, _): (usize, u16)| idx);
+                if let Some(idx) = single_hit {
+                    set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::clone(&arcs[idx]));
+                    return Ok(Status::Continue);
+                }
+            }
+            if let Some(arcs) = profile.dual_media_enc_arcs.as_deref()
+                && let (Some((m_idx, MAX_QUALITY_VALUE)), Some((e_idx, MAX_QUALITY_VALUE))) =
+                    (media_match, enc_match)
+            {
+                let slot_idx: usize = m_idx * profile.encodings.len() + e_idx;
+                set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::clone(&arcs[slot_idx]));
                 return Ok(Status::Continue);
             }
             let result: NegotiationResult = NegotiationResult {

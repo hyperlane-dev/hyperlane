@@ -137,6 +137,11 @@ pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 pub(crate) const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// NEON byte-compaction indices packing 4x3 decoded Base64 bytes into the low 12 lanes.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64_DEC_COMPACT_NEON: [u8; 16] =
+    [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0];
+
 /// Default `Content-Type` header emitted on webhook rejection responses.
 pub(crate) const REJECT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 

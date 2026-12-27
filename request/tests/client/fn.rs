@@ -138,4 +138,26 @@ vPPiLiX9K2KPpoNX1b6Zzi+Ha0A2\n\
     assert_eq!(*tls_req.get_config().get_http_version(), HttpVersion::Http2);
     assert!(tls_req.get_config().get_redirect());
     assert_ne!(tls_req.get_tmp().root_cert_fingerprint(), 0);
+    let long_user: String = "u".repeat(160);
+    let long_pass: String = "p".repeat(160);
+    let simd_auth_client: HttpClient = HttpClient::builder()
+        .basic_auth("service-account-hyperlane", "s3cr3t_token_0123456789abcdef")
+        .build();
+    assert!(
+        simd_auth_client
+            .get("http://127.0.0.1/")
+            .build()
+            .get_headers()
+            .contains_key("authorization")
+    );
+    let heap_auth_client: HttpClient = HttpClient::builder()
+        .basic_auth(long_user.as_str(), long_pass.as_str())
+        .build();
+    assert!(
+        heap_auth_client
+            .get("http://127.0.0.1/")
+            .build()
+            .get_headers()
+            .contains_key("authorization")
+    );
 }

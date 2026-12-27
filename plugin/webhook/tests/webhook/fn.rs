@@ -807,6 +807,34 @@ fn test_webhook_replay_cache_and_endpoint_edge_cases() {
         multi_verifier.verify_context(&mut shop_bad),
         Err(WebhookRejectReason::MalformedSignature)
     );
+    assert!(parse_ascii_u64(b"").is_none());
+    assert!(parse_ascii_u64(b"123456789012345678901").is_none());
+    assert!(parse_ascii_u64(b"1234a").is_none());
+    assert_eq!(parse_ascii_u64(b"18446744073709551615"), Some(u64::MAX));
+    assert!(parse_ascii_u64(b"1844674407370955161a").is_none());
+    assert!(parse_ascii_u64(b"18446744073709551616").is_none());
+    assert!(parse_ascii_u64(b"99999999999999999999").is_none());
+    let valid_b64: String = WebhookVerifier::encode_base64_32(&[0x5Au8; 32]);
+    let mut bad_first: Vec<u8> = valid_b64.as_bytes().to_vec();
+    bad_first[0] = b'!';
+    let bad_first_str: String = String::from_utf8(bad_first).unwrap();
+    assert!(WebhookVerifier::decode_base64_32(&bad_first_str).is_none());
+    let mut bad_second: Vec<u8> = valid_b64.as_bytes().to_vec();
+    bad_second[16] = b'!';
+    let bad_second_str: String = String::from_utf8(bad_second).unwrap();
+    assert!(WebhookVerifier::decode_base64_32(&bad_second_str).is_none());
+    let mut bad_tail: Vec<u8> = valid_b64.as_bytes().to_vec();
+    bad_tail[35] = b'!';
+    let bad_tail_str: String = String::from_utf8(bad_tail).unwrap();
+    assert!(WebhookVerifier::decode_base64_32(&bad_tail_str).is_none());
+    let mut diff_hi: [u8; 32] = [0x5Au8; 32];
+    diff_hi[20] ^= 1;
+    assert!(!WebhookVerifier::constant_time_eq(&[0x5Au8; 32], &diff_hi));
+    assert!(!WebhookVerifier::constant_time_eq(
+        b"12345678a",
+        b"12345678b"
+    ));
+    assert!(!WebhookVerifier::constant_time_eq(b"12345678", b"12345679"));
 }
 
 #[test]

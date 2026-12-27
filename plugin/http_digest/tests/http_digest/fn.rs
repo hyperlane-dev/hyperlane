@@ -729,4 +729,65 @@ fn wave9_http_digest_branch_and_simd_coverage() {
         .set_header("Content-Digest", sha256_hdr.as_str())
         .set_body(body);
     assert_eq!(engine.sign_response(&mut sign_mixed_ctx), 0);
+
+    let body_60: [u8; 60] = [b'A'; 60];
+    let body_128: [u8; 128] = [b'B'; 128];
+    let hdr_60: String = HttpDigestEngine::compute_header_value(&body_60, DigestAlgorithm::Sha256);
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&hdr_60, &body_60),
+        Ok(DigestAlgorithm::Sha256)
+    );
+    let hdr_128: String =
+        HttpDigestEngine::compute_header_value(&body_128, DigestAlgorithm::Sha256);
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&hdr_128, &body_128),
+        Ok(DigestAlgorithm::Sha256)
+    );
+    let bad_canon_512: String = format!("sha-512=:{}!:", "A".repeat(87));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_canon_512, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let multi_256_512: String = format!("{sha256_hdr}, {sha512_hdr}");
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&multi_256_512, body),
+        Ok(DigestAlgorithm::Sha256)
+    );
+    let bad_256_len54_no_colon: String = format!("sha-256=:{}!", "A".repeat(44));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_256_len54_no_colon, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let bad_256_len54_prefix: String = format!("xxx-256=:{}:", "A".repeat(44));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_256_len54_prefix, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let bad_512_len98_no_colon: String = format!("sha-512=:{}!", "A".repeat(88));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_512_len98_no_colon, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let bad_512_len98_prefix: String = format!("xxx-512=:{}:", "A".repeat(88));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&bad_512_len98_prefix, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let multi_mismatch: String = format!("{sha256_hdr}, sha-512=:{}==:", "A".repeat(86));
+    assert_eq!(
+        HttpDigestEngine::verify_digest_header(&multi_mismatch, body),
+        Err(HttpDigestError::MalformedDigest)
+    );
+    let want_bad_single: WantDigestPreferences = parse_want_digest_header("sha-256=x, sha-512=10");
+    assert_eq!(want_bad_single.sha256, None);
+    assert_eq!(want_bad_single.sha512, Some(10));
+    let ow_engine: HttpDigestEngine =
+        HttpDigestEngine::new(HttpDigestConfig::default().with_overwrite_existing(true)).unwrap();
+    let mut empty_dq_ctx: Context = make_ctx(Method::Post, "/api/v1", body, &[]);
+    let _: Option<VecDeque<String>> = empty_dq_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_CONTENT_DIGEST.to_owned(), VecDeque::new());
+    empty_dq_ctx.get_mut_response().set_body(body);
+    assert!(ow_engine.sign_response(&mut empty_dq_ctx) > 0);
 }

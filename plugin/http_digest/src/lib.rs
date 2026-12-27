@@ -26,15 +26,26 @@ pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, veorq_u8, vget_lane_u64,
-    vld1q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
-    vshrn_n_u16,
+    uint8x16_t, uint8x16x4_t, uint32x4_t, vandq_u8, vandq_u32, vceqq_u8, vcgeq_u8, vcleq_u8,
+    vdupq_n_u8, vdupq_n_u32, veorq_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8,
+    vorrq_u32, vqtbl1q_u8, vqtbl4q_u8, vreinterpret_u64_u8, vreinterpretq_u8_u32,
+    vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshlq_n_u32, vshrn_n_u16, vshrq_n_u32, vst1q_u8,
+};
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+use std::arch::aarch64::{
+    vaddq_u32, vld1q_u32, vrev32q_u8, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
+    vsha256su1q_u32, vst1q_u32,
 };
 
 #[cfg(target_arch = "x86_64")]
+use std::ptr::read_unaligned;
+
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
-    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_xor_si128,
+    __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8,
+    _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi32, _mm_set1_epi8, _mm_set1_epi32,
+    _mm_slli_epi32, _mm_srli_epi32, _mm_storeu_si128, _mm_xor_si128,
 };
 
 use std::{
@@ -52,6 +63,9 @@ use std::{
     },
 };
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+use ring::digest::SHA256;
+
 use {
     hyperlane::{
         ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, Method, Request,
@@ -59,5 +73,5 @@ use {
         request_middleware, response_middleware,
     },
     lombok_macros::*,
-    ring::digest::{Digest, SHA256, SHA512, digest},
+    ring::digest::{Digest, SHA512, digest},
 };

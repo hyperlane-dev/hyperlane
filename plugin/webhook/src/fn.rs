@@ -577,6 +577,108 @@ pub(crate) fn hmac_finish_outer(mut opad_state: [u32; 8], inner_digest: &[u8; 32
     sha256_state_to_bytes(&opad_state)
 }
 
+/// Parses an unsigned ASCII decimal integer directly from `bytes` without generic `str::parse` overhead.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII decimal digit slice.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed integer, or `None` on empty, non-digit, or overflow.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 20 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    if bytes.len() <= 19 {
+        for &b in bytes {
+            let d: u8 = b.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            acc = acc * 10 + u64::from(d);
+        }
+        return Some(acc);
+    }
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    Some(acc)
+}
+
+/// Decodes 16 ASCII Base64 characters into 12 packed raw bytes in the low lanes on ARM64 NEON.
+///
+/// # Safety
+///
+/// - Caller must guarantee `src` is valid for 16 bytes of reads.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to 16 Base64 ASCII bytes.
+///
+/// # Returns
+///
+/// - `Option<uint8x16_t>` - Vector holding 12 decoded bytes in lanes `0..12`, or `None` if any byte is invalid.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn decode_base64_16_neon(src: *const u8) -> Option<uint8x16_t> {
+    unsafe {
+        let v: uint8x16_t = vld1q_u8(src);
+        let is_upper: uint8x16_t =
+            vandq_u8(vcgeq_u8(v, vdupq_n_u8(b'A')), vcleq_u8(v, vdupq_n_u8(b'Z')));
+        let is_lower: uint8x16_t =
+            vandq_u8(vcgeq_u8(v, vdupq_n_u8(b'a')), vcleq_u8(v, vdupq_n_u8(b'z')));
+        let is_digit: uint8x16_t =
+            vandq_u8(vcgeq_u8(v, vdupq_n_u8(b'0')), vcleq_u8(v, vdupq_n_u8(b'9')));
+        let is_plus: uint8x16_t = vceqq_u8(v, vdupq_n_u8(b'+'));
+        let is_slash: uint8x16_t = vceqq_u8(v, vdupq_n_u8(b'/'));
+        let valid: uint8x16_t = vorrq_u8(
+            vorrq_u8(is_upper, is_lower),
+            vorrq_u8(is_digit, vorrq_u8(is_plus, is_slash)),
+        );
+        if vminvq_u8(valid) == 0 {
+            return None;
+        }
+        let val: uint8x16_t = vbslq_u8(
+            is_upper,
+            vsubq_u8(v, vdupq_n_u8(65)),
+            vbslq_u8(
+                is_lower,
+                vsubq_u8(v, vdupq_n_u8(71)),
+                vbslq_u8(
+                    is_digit,
+                    vaddq_u8(v, vdupq_n_u8(4)),
+                    vbslq_u8(is_plus, vdupq_n_u8(62), vdupq_n_u8(63)),
+                ),
+            ),
+        );
+        let w: uint32x4_t = vreinterpretq_u32_u8(val);
+        let o0: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<2>(w), vdupq_n_u32(0x0000_00FC)),
+            vandq_u32(vshrq_n_u32::<12>(w), vdupq_n_u32(0x0000_0003)),
+        );
+        let o1: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<4>(w), vdupq_n_u32(0x0000_F000)),
+            vandq_u32(vshrq_n_u32::<10>(w), vdupq_n_u32(0x0000_0F00)),
+        );
+        let o2: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<6>(w), vdupq_n_u32(0x00C0_0000)),
+            vandq_u32(vshrq_n_u32::<8>(w), vdupq_n_u32(0x003F_0000)),
+        );
+        let packed: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(o0, o1), o2));
+        let compact: uint8x16_t = vld1q_u8(BASE64_DEC_COMPACT_NEON.as_ptr());
+        Some(vqtbl1q_u8(packed, compact))
+    }
+}
+
 /// Checks whether `timestamp` lies within `±tolerance_secs` of `now_secs`.
 ///
 /// # Arguments

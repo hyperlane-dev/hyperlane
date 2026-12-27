@@ -162,6 +162,10 @@ pub(crate) struct CompiledProfile {
     pub(crate) wire_406_head: Arc<[u8]>,
     /// Pre-allocated [`NegotiationResult`] `Arc` when every configured dimension matches offer `[0]` at `q = 1000`.
     pub(crate) default_matched_arc: ArcAnySendSync,
+    /// Pre-allocated per-offer `Arc` results when only one dimension is configured (`q = 1000`).
+    pub(crate) single_dim_arcs: Option<Box<[ArcAnySendSync]>>,
+    /// Pre-allocated `(media_idx * encodings.len() + enc_idx)` `Arc` matrix for media+encoding profiles (`q = 1000`).
+    pub(crate) dual_media_enc_arcs: Option<Box<[ArcAnySendSync]>>,
 }
 
 /// Segment-bounded prefix trie node mapping path segments to compiled profile indices.
@@ -169,7 +173,9 @@ pub(crate) struct CompiledProfile {
 pub(crate) struct PrefixTrieNode {
     /// Compiled profile index when a prefix profile ends at this segment.
     pub(crate) profile_idx: Option<usize>,
-    /// Child segment transitions.
+    /// Flat child transitions used when `children.len() <= PREFIX_SMALL_CHILDREN_MAX`.
+    pub(crate) small_children: Vec<(Box<str>, usize)>,
+    /// Child segment transitions for wide trie nodes.
     pub(crate) children: HashMapXxHash3_64<String, usize>,
 }
 

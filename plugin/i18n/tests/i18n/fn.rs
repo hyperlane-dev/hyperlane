@@ -859,4 +859,69 @@ fn wave9_i18n_slot_reuse_and_long_vary() {
             .expect("vary")
             .ends_with(", Accept-Language")
     );
+
+    let mut big_cat_builder: I18nCatalogBuilder = I18nCatalogBuilder::new("en-US");
+    let many_locales: [&str; 18] = [
+        "en-US", "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR", "nl-NL", "sv-SE", "da-DK", "fi-FI",
+        "nb-NO", "pl-PL", "cs-CZ", "hu-HU", "ro-RO", "ja-JP", "ko-KR", "zh-CN",
+    ];
+    for loc in many_locales {
+        big_cat_builder = big_cat_builder.insert(loc, "hi", loc);
+    }
+    let big_cat: I18nCatalog = big_cat_builder.build().expect("big catalog");
+    assert_eq!(big_cat.translate("zh-CN", "hi"), Some("zh-CN"));
+
+    let mut ctx_single_empty: Context = Context::default();
+    ctx_single_empty
+        .get_mut_request()
+        .set_path("/docs".to_owned());
+    put_req_header(ctx_single_empty.get_mut_request(), ACCEPT_LANGUAGE, "   ");
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx_single_empty)
+            .unwrap()
+            .get_tag(),
+        "en-US"
+    );
+    let mut ctx_single_star: Context = Context::default();
+    ctx_single_star
+        .get_mut_request()
+        .set_path("/docs".to_owned());
+    put_req_header(ctx_single_star.get_mut_request(), ACCEPT_LANGUAGE, "*");
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx_single_star)
+            .unwrap()
+            .get_tag(),
+        "en-US"
+    );
+    let mut ctx_single_miss: Context = Context::default();
+    ctx_single_miss
+        .get_mut_request()
+        .set_path("/docs".to_owned());
+    put_req_header(
+        ctx_single_miss.get_mut_request(),
+        ACCEPT_LANGUAGE,
+        "zh-Hans-CN-x-custom-long",
+    );
+    assert_eq!(
+        engine
+            .apply_request(&mut ctx_single_miss)
+            .unwrap()
+            .get_tag(),
+        "en-US"
+    );
+    let mut ctx_long_multi: Context = Context::default();
+    ctx_long_multi
+        .get_mut_request()
+        .set_path("/docs".to_owned());
+    put_req_header(
+        ctx_long_multi.get_mut_request(),
+        ACCEPT_LANGUAGE,
+        "de-DE, fr-FR;q=0.9, en-US;q=0.8, ja-JP;q=0.5",
+    );
+    assert_eq!(
+        engine.apply_request(&mut ctx_long_multi).unwrap().get_tag(),
+        "fr-FR"
+    );
 }

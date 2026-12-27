@@ -862,4 +862,89 @@ async fn wave9_simd_long_headers_and_hook_paths() {
     let mut wire_buf: [u8; 256] = [0u8; 256];
     let n_wire: usize = client_a.read(&mut wire_buf).await.unwrap();
     assert!(wire_buf[..n_wire].starts_with(b"HTTP/1.1 103 Early Hints\r\n"));
+
+    let mut wide_eh_cfg: EarlyHintsConfig = EarlyHintsConfig::default();
+    for i in 0..10usize {
+        wide_eh_cfg = wide_eh_cfg.with_prefix_rule(
+            EarlyHintsRule::for_path(format!("/seg{i}"))
+                .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+        );
+    }
+    let wide_eh_engine: EarlyHintsEngine = EarlyHintsEngine::compile(wide_eh_cfg).unwrap();
+    let mut wide_eh_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/seg9/page",
+        &[(ACCEPT, "application/xhtml+xml, text/html;q=0.9")],
+    );
+    assert_eq!(
+        wide_eh_engine.evaluate(&mut wide_eh_ctx),
+        EarlyHintsOutcome::Emitted
+    );
+    let mut med_tail_hit_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/seg9/page",
+        &[(ACCEPT, "image/png, audio/mp3, video/mp4, text/html")],
+    );
+    assert_eq!(
+        wide_eh_engine.evaluate(&mut med_tail_hit_ctx),
+        EarlyHintsOutcome::Emitted
+    );
+    let mut med_miss_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/seg9/page",
+        &[(ACCEPT, "application/octet-stream, image/png")],
+    );
+    assert_eq!(
+        wide_eh_engine.evaluate(&mut med_miss_ctx),
+        EarlyHintsOutcome::SkippedFilter
+    );
+    let mut teddy_fp_ctx: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/seg9/page",
+        &[
+            (ACCEPT, "text/html"),
+            (USER_AGENT, "Mozilla/5.0 (Macintosh) bold-crane-spin sp"),
+        ],
+    );
+    assert_eq!(
+        wide_eh_engine.evaluate(&mut teddy_fp_ctx),
+        EarlyHintsOutcome::Emitted
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    assert!(compile_bot_teddy(&[]).is_none());
+
+    let short_tok_engine: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_bot_token("z")
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/b")
+                    .with_link(EarlyHintLink::preload("/b.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    let mut st_hit: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/b",
+        &[(ACCEPT, "text/html"), (USER_AGENT, "MyZBot/1.0")],
+    );
+    assert_eq!(
+        short_tok_engine.evaluate(&mut st_hit),
+        EarlyHintsOutcome::SkippedFilter
+    );
+    let mut st_miss: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/b",
+        &[(ACCEPT, "text/html"), (USER_AGENT, "CleanBrowser/1.0")],
+    );
+    assert_eq!(
+        short_tok_engine.evaluate(&mut st_miss),
+        EarlyHintsOutcome::Emitted
+    );
 }
