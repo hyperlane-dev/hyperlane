@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-dns-prefetch-control"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise OWASP and Helmet browser hardening header bundle middleware plugin for Hyperlane managing X-DNS-Prefetch-Control, X-Permitted-Cross-Domain-Policies, X-Download-Options, X-Content-Type-Options, Origin-Agent-Cluster, and optional X-Hardening-Profile in a single zero-allocation pass with 256-bit prefix prefilter masks, segment-bounded path rules, branchless packed u64 HTML gating, keep-alive Context slot reuse, curated presets, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "security", "headers", "owasp", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
