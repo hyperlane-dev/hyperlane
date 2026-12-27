@@ -1539,7 +1539,7 @@ impl Transport for H2DirectTransport {
         if let Some((ct_field, zero_block)) = match_fast_h2_200_ct(response, is_head_call) {
             let body: &[u8] = response.get_body().as_slice();
             let body_len: usize = body.len();
-            let mut digits_buf: [u8; B_20] = [0; B_20];
+            let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             let (digits, zero_opt): (&[u8], Option<&[u8]>) = if body_len == 0 {
                 (&[], Some(zero_block))
             } else {

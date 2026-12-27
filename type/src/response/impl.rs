@@ -202,7 +202,7 @@ impl Response {
             };
             out.extend_from_slice(version_str.as_bytes());
             out.push(b' ');
-            let mut code: [u8; B_20] = [0; B_20];
+            let mut code: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             out.extend_from_slice(render_length(status_code, &mut code).as_bytes());
             out.push(b' ');
             out.extend_from_slice(self.get_reason_phrase().as_bytes());
@@ -1146,7 +1146,7 @@ impl Response {
         }
         let body_slice: &[u8] = self.get_body().as_slice();
         let body_len: usize = body_slice.len();
-        let mut digits: [u8; B_20] = [0; B_20];
+        let mut digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
         let digits_bytes: &[u8] = render_length(body_len, &mut digits).as_bytes();
         let prefix_len: usize = FAST_HTTP11_200_CL_PREFIX.len();
         let digits_len: usize = digits_bytes.len();
@@ -1193,7 +1193,7 @@ impl Response {
             && self.get_reason_phrase().as_str() == OK
             && *self.get_version() == HttpVersion::Http1_1
         {
-            let mut digits: [u8; B_20] = [0; B_20];
+            let mut digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             let digits_bytes: &[u8] = render_length(self.get_body().len(), &mut digits).as_bytes();
             let head_size: usize = FAST_HTTP11_200_CL_PREFIX.len()
                 + digits_bytes.len()
@@ -1237,7 +1237,7 @@ impl Response {
                 _ => None,
             };
             if let Some(prefix) = fast_prefix {
-                let mut digits: [u8; B_20] = [0; B_20];
+                let mut digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
                 let digits_bytes: &[u8] =
                     render_length(self.get_body().len(), &mut digits).as_bytes();
                 self.write_fast_default_200_into(prefix, digits_bytes, out);
@@ -1307,7 +1307,7 @@ impl Response {
         {
             let body_slice: &[u8] = self.get_body().as_slice();
             let body_len: usize = body_slice.len();
-            let mut digits: [u8; B_20] = [0; B_20];
+            let mut digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             let rendered_len: &str = render_length(body_len, &mut digits);
             let fast_prefix: Option<&[u8]> = if is_default_ok {
                 match self.get_version() {
@@ -1331,7 +1331,8 @@ impl Response {
                     HTTP_VERSION_1_1
                 };
                 let phrase_str: &str = self.get_reason_phrase().as_str();
-                let mut code_digits: [u8; B_20] = [0; B_20];
+                let mut code_digits: [MaybeUninit<u8>; B_20] =
+                    [const { MaybeUninit::uninit() }; B_20];
                 let rendered_code: &str = render_length(status_code, &mut code_digits);
                 let total_size: usize = version_str.len()
                     + 1
@@ -1475,7 +1476,7 @@ impl Response {
                 .as_deref()
                 .unwrap_or_else(|| self.get_body().as_slice());
             let emit_cl: bool = !has_transfer_encoding && !is_event_stream;
-            let mut cl_digits: [u8; B_20] = [0; B_20];
+            let mut cl_digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             let rendered_cl_str: &str = if emit_cl {
                 if body_len == 0 {
                     ZERO_STR
@@ -1496,7 +1497,8 @@ impl Response {
             } else {
                 None
             };
-            let mut status_code_digits: [u8; B_20] = [0; B_20];
+            let mut status_code_digits: [MaybeUninit<u8>; B_20] =
+                [const { MaybeUninit::uninit() }; B_20];
             let (status_ver, status_code_bytes, status_phrase, status_line_len): (
                 &[u8],
                 &[u8],
@@ -1749,7 +1751,8 @@ impl Response {
             } else {
                 None
             };
-            let mut status_code_digits: [u8; B_20] = [0; B_20];
+            let mut status_code_digits: [MaybeUninit<u8>; B_20] =
+                [const { MaybeUninit::uninit() }; B_20];
             let (status_ver, status_code_bytes, status_phrase, status_line_len): (
                 &[u8],
                 &[u8],
@@ -1781,7 +1784,7 @@ impl Response {
                         + HTTP_BR.len(),
                 )
             };
-            let mut cl_digits: [u8; B_20] = [0; B_20];
+            let mut cl_digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
             let cl_bytes: &[u8] = match emit_content_length {
                 Some(len) if len > 0 => render_length(len, &mut cl_digits).as_bytes(),
                 _ => &[],
@@ -1988,7 +1991,7 @@ impl Response {
     /// - `usize` - The selected representation's length in bytes.
     #[inline(always)]
     fn set_wire_content_length(&mut self, body_len: usize) {
-        let mut digits: [u8; B_20] = [0; B_20];
+        let mut digits: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
         let rendered: &str = render_length(body_len, &mut digits);
         self.set_header_without_check(CONTENT_LENGTH, rendered);
     }

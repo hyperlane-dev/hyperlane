@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-strict-origin-check"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path modern cross-origin and CSRF origin verification middleware plugin for Hyperlane combining single-pass Sec-Fetch-Site, Origin, Referer, Host, X-Forwarded-Host, X-Forwarded-Proto, and Cookie extraction with SIMD/SWAR ASCII case-insensitive origin parsing, default-port normalization, trusted exact and wildcard subdomain allowlists, segment-bounded path exclusions with 256-bit prefix masks, frozen HTTP/1.1 403 wire responses with HEAD and H2/H3 fallback, Vary merging, monitor-only audit mode, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "security", "csrf", "origin", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

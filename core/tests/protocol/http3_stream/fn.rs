@@ -2515,7 +2515,7 @@ async fn h3_fast_inline_data_and_error_branches() {
     cs_split.write_all(&hdr_get[4..]).await.unwrap();
     cs_split.finish().unwrap();
     assert!(h_split.await.unwrap().is_some());
-    let mut digits_buf: [u8; B_20] = [0; B_20];
+    let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
     assert_eq!(format_usize_digits(0, &mut digits_buf), b"0");
     assert_eq!(format_usize_digits(9, &mut digits_buf), b"9");
     assert_eq!(format_usize_digits(42, &mut digits_buf), b"42");

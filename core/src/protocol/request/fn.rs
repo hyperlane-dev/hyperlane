@@ -106,16 +106,14 @@ pub(crate) fn try_update_reused_protocol_header(
 ///
 /// # Arguments
 ///
-/// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline stack staging slots.
-/// - `&mut usize` - Active count of staged inline slots.
+/// - `&mut StackBuf<(String, VecDeque<String>), 4>` - Inline stack staging buffer.
 /// - `&mut Option<Vec<(String, VecDeque<String>)>>` - Overflow staging vector beyond four new headers.
 /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
 /// - `&str` - Incoming header name.
 /// - `&str` - Incoming header value.
 #[inline(always)]
 pub(crate) fn stage_new_protocol_header(
-    new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
-    new_len: &mut usize,
+    new_stack: &mut StackBuf<(String, VecDeque<String>), 4>,
     new_overflow: &mut Option<Vec<(String, VecDeque<String>)>>,
     local_pool: &mut Vec<(String, VecDeque<String>)>,
     key: &str,
@@ -140,13 +138,8 @@ pub(crate) fn stage_new_protocol_header(
         pooled_key.push_str(key);
     }
     write_single_protocol_value(&mut pooled_values, value);
-    if *new_len < new_stack.len() {
-        new_stack[*new_len] = Some((pooled_key, pooled_values));
-        *new_len += 1;
-    } else {
-        new_overflow
-            .get_or_insert_with(Vec::new)
-            .push((pooled_key, pooled_values));
+    if let Err(entry) = new_stack.try_push((pooled_key, pooled_values)) {
+        new_overflow.get_or_insert_with(Vec::new).push(entry);
     }
 }
 
@@ -183,8 +176,7 @@ fn insert_staged_protocol_header(
 /// - `&mut RequestHeaders` - Reused header map.
 /// - `u32` - Bitmask of previous entries matched in the current request.
 /// - `usize` - Entry count before parsing the current request.
-/// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline staged new entries.
-/// - `usize` - Number of inline staged new entries.
+/// - `&mut StackBuf<(String, VecDeque<String>), 4>` - Inline staged new entries.
 /// - `Option<Vec<(String, VecDeque<String>)>>` - Overflow staged new entries.
 /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
 #[inline(always)]
@@ -192,8 +184,7 @@ pub(crate) fn finalize_reused_protocol_headers(
     headers: &mut RequestHeaders,
     touched_mask: u32,
     prev_len: usize,
-    new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
-    new_len: usize,
+    new_stack: &mut StackBuf<(String, VecDeque<String>), 4>,
     new_overflow: Option<Vec<(String, VecDeque<String>)>>,
     local_pool: &mut Vec<(String, VecDeque<String>)>,
 ) {
@@ -210,16 +201,19 @@ pub(crate) fn finalize_reused_protocol_headers(
             push_protocol_entry_to_pool(local_pool, stale);
         }
     }
+    let new_len: usize = new_stack.len();
     if new_len == 0 {
         return;
     }
     if new_len == 1 {
-        for (name, values) in new_stack.iter_mut().take(1).filter_map(Option::take) {
+        for slot in new_stack.as_mut_slice() {
+            let (name, values): (String, VecDeque<String>) = mem::take(slot);
             let _: Option<VecDeque<String>> = headers.insert(name, values);
         }
         return;
     }
-    for (name, values) in new_stack.iter_mut().take(new_len).filter_map(Option::take) {
+    for slot in new_stack.as_mut_slice() {
+        let (name, values): (String, VecDeque<String>) = mem::take(slot);
         insert_staged_protocol_header(headers, name, values, local_pool);
     }
     if let Some(extra) = new_overflow {

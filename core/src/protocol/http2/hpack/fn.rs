@@ -416,8 +416,7 @@ pub(crate) fn decode_hpack_request(
         header_count: 0,
         reuse_headers,
         touched_mask: 0,
-        new_stack: [None, None, None, None],
-        new_len: 0,
+        new_stack: StackBuf::new(),
         new_overflow: None,
         header_seen_mask: 0,
         first_req_error: None,
@@ -477,7 +476,6 @@ pub(crate) fn decode_hpack_request(
         expect_continue,
         touched_mask,
         mut new_stack,
-        new_len,
         new_overflow,
         first_req_error,
         ..
@@ -492,7 +490,6 @@ pub(crate) fn decode_hpack_request(
             touched_mask,
             prev_len,
             &mut new_stack,
-            new_len,
             new_overflow,
             local_pool,
         );
@@ -939,7 +936,7 @@ pub(crate) fn encode_hpack_response_direct(
     let body_len: usize = response.get_body().len();
     let resp_headers: &ResponseHeaders = response.get_headers();
     if resp_headers.is_empty() && status_code == HttpStatus::Ok.code() && !is_head_call {
-        let mut digits_buf: [u8; B_20] = [0; B_20];
+        let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
         let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
         let total: usize = 4 + digits.len() + HPACK_FIELD_CT_HTML_UTF8.len();
         let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total);
@@ -1068,7 +1065,7 @@ pub(crate) fn encode_hpack_response_direct(
         None
     };
     if let Some(len) = emit_cl {
-        let mut digits_buf: [u8; B_20] = [0; B_20];
+        let mut digits_buf: [MaybeUninit<u8>; B_20] = [const { MaybeUninit::uninit() }; B_20];
         let digits: &[u8] = format_usize_digits(len, &mut digits_buf);
         out.extend_from_slice(&HPACK_LIT_CONTENT_LENGTH_NAME);
         out.push(digits.len() as u8);
@@ -1116,11 +1113,9 @@ pub(crate) fn encode_hpack_response_head(
     validate_status_code(status_code)?;
     let hide_length: bool = hides_entity_length(status_code);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
-    let mut parsed_lines: [(&str, &str); 32] = [("", ""); 32];
-    let mut parsed_count: usize = 0;
+    let mut parsed_lines: StackBuf<(&str, &str), 32> = StackBuf::new();
     let mut overflow_lines: Vec<(&str, &str)> = Vec::new();
-    let mut nominated: [&str; 8] = [""; 8];
-    let mut nominated_count: usize = 0;
+    let mut nominated: StackBuf<&str, 8> = StackBuf::new();
     let mut overflow_nominated: Vec<&str> = Vec::new();
     let mut announced_len: Option<usize> = None;
     for line in lines {
@@ -1148,13 +1143,9 @@ pub(crate) fn encode_hpack_response_head(
                 if !token.is_empty()
                     && !token.eq_ignore_ascii_case(KEEP_ALIVE)
                     && !token.eq_ignore_ascii_case(CLOSE)
+                    && let Err(extra) = nominated.try_push(token)
                 {
-                    if nominated_count < nominated.len() {
-                        nominated[nominated_count] = token;
-                        nominated_count += 1;
-                    } else {
-                        overflow_nominated.push(token);
-                    }
+                    overflow_nominated.push(extra);
                 }
             }
             continue;
@@ -1173,20 +1164,14 @@ pub(crate) fn encode_hpack_response_head(
                 continue;
             }
         }
-        if parsed_count < parsed_lines.len() {
-            parsed_lines[parsed_count] = (trimmed_name, trimmed_value);
-            parsed_count += 1;
-        } else {
-            overflow_lines.push((trimmed_name, trimmed_value));
+        if let Err(pair) = parsed_lines.try_push((trimmed_name, trimmed_value)) {
+            overflow_lines.push(pair);
         }
     }
     encode_hpack_status(status_code, out);
     let mut lower_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
-    let nom_slice: &[&str] = &nominated[..nominated_count];
-    for &(name, value) in parsed_lines[..parsed_count]
-        .iter()
-        .chain(overflow_lines.iter())
-    {
+    let nom_slice: &[&str] = nominated.as_slice();
+    for &(name, value) in parsed_lines.as_slice().iter().chain(overflow_lines.iter()) {
         if is_hop_by_hop_h3_header(name)
             || nom_slice
                 .iter()
