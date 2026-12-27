@@ -1356,6 +1356,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
         };
         last_now = now;
         let mut owner: H3ConnOwnerGuard<'_> = cell.acquire_owner();
+        let mut saw_driver_event: bool = close_requested || stamped_now.is_none();
         {
             let inner: &mut H3ConnInner = owner.get_mut();
             store_waker(&mut inner.endpoint_waker, cx.waker());
@@ -1409,6 +1410,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                     }
                     Event::Connected => {
                         handshake_deadline = None;
+                        saw_driver_event = true;
                         let conn_handle: H3QuicConn = H3QuicConn::from_cell(Arc::clone(&cell));
                         driver = Some(Box::pin(serve_h3_connection(
                             env.clone(),
@@ -1417,13 +1419,16 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                         )));
                     }
                     Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
+                        saw_driver_event = true;
                         wake_slot_if_external(&mut inner.accept_bi_waker, cur_waker);
                     }
                     Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
+                        saw_driver_event = true;
                         cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                         wake_slot_if_external(&mut inner.accept_uni_waker, cur_waker);
                     }
                     Event::Stream(StreamEvent::Readable { id }) => {
+                        saw_driver_event = true;
                         if id.dir() == Dir::Uni {
                             cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                         }
@@ -1433,12 +1438,14 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                     }
                     Event::Stream(StreamEvent::Writable { id })
                     | Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                        saw_driver_event = true;
                         if let Some(waker) = inner.blocked_writers.remove(&id) {
                             wake_if_external(waker, cur_waker);
                         }
                     }
                     Event::ConnectionLost { .. } => {
                         handshake_deadline = None;
+                        saw_driver_event = true;
                         inner.closed = true;
                         inner.wake_all();
                     }
@@ -1449,7 +1456,8 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                 }
             }
         }
-        if let Some(h3_driver) = driver.as_mut()
+        if (saw_driver_event || cell.driver_busy.load(sync::atomic::Ordering::Relaxed))
+            && let Some(h3_driver) = driver.as_mut()
             && h3_driver.as_mut().poll(cx).is_ready()
         {
             driver = None;

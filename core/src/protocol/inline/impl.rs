@@ -408,6 +408,45 @@ impl<'a> InlineRequestFuture<'a> {
         }
     }
 
+    /// Prepares and resets this pinned slot in place for an HTTP/1.x keep-alive request
+    /// without copying or initializing [`InlineStorage`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - Pinned request future slot to re-arm.
+    /// - `RawPtr<Stream>` - Stationary pointer to the active HTTP/1.x stream.
+    /// - `RawPtr<Context>` - Stationary pointer to the active request context.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn reset_h1(
+        self: Pin<&mut Self>,
+        new_stream: RawPtr<Stream>,
+        new_ctx: RawPtr<Context>,
+    ) {
+        // SAFETY: Only header fields are updated; `storage` remains stationary and uninitialized.
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let Self {
+            pipeline,
+            stream,
+            ctx,
+            phase,
+            index,
+            keep_alive,
+            check_keep_alive,
+            ..
+        } = this;
+        // SAFETY: Caller guarantees `new_stream` and `new_ctx` remain exclusively borrowed and
+        // stationary until this slot completes or is cleared.
+        let (req_keep_alive, initial_phase): (bool, InlinePipelinePhase) =
+            unsafe { pipeline.prepare_h1_request(new_stream.as_mut(), new_ctx.as_mut()) };
+        *stream = new_stream;
+        *ctx = new_ctx;
+        *phase = initial_phase;
+        *index = 0;
+        *keep_alive = req_keep_alive;
+        *check_keep_alive = true;
+    }
+
     /// Prepares and resets this pinned slot in place for a multiplexed protocol request
     /// without copying or initializing [`InlineStorage`].
     ///
@@ -439,13 +478,8 @@ impl<'a> InlineRequestFuture<'a> {
         } = this;
         // SAFETY: Caller guarantees `new_stream` and `new_ctx` remain exclusively borrowed and
         // stationary until this slot completes or is cleared.
-        unsafe {
-            pipeline.prepare_protocol_request(new_stream.as_mut(), new_ctx.as_mut(), target);
-        }
-        let initial_phase: InlinePipelinePhase = if pipeline.request_middleware.is_empty() {
-            InlinePipelinePhase::Route
-        } else {
-            InlinePipelinePhase::RequestMiddleware
+        let initial_phase: InlinePipelinePhase = unsafe {
+            pipeline.prepare_protocol_request(new_stream.as_mut(), new_ctx.as_mut(), target)
         };
         *stream = new_stream;
         *ctx = new_ctx;
@@ -1087,15 +1121,23 @@ impl CompiledPipeline {
         true
     }
 
-    /// Resets per-request response, attribute, and target state on `(stream, ctx)` for multiplexed protocols.
+    /// Resets response status, headers, body, version, route params, attributes, and stream state.
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - The active protocol stream.
+    /// - `&mut Stream` - The active stream.
     /// - `&mut Context` - The active request context.
-    /// - `String` - The complete original request target.
-    #[inline(always)]
-    fn prepare_protocol_request(&self, stream: &mut Stream, ctx: &mut Context, target: String) {
+    ///
+    /// # Returns
+    ///
+    /// - `InlinePipelinePhase` - Starting pipeline phase (`RequestMiddleware` or `Route`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn reset_request_response_state(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> InlinePipelinePhase {
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
         let req_version: &HttpVersion = ctx.get_request().get_version();
         let version_differs: bool = ctx.get_response().get_version() != req_version;
@@ -1121,12 +1163,71 @@ impl CompiledPipeline {
         let Self {
             request_middleware, ..
         } = self;
-        if !request_middleware.is_empty() {
+        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
+            InlinePipelinePhase::Route
+        } else {
             ctx.clear_route_params();
-        }
+            InlinePipelinePhase::RequestMiddleware
+        };
         ctx.reset_request_attributes();
-        ctx.set_request_target(target);
         stream.set_closed(false);
+        initial_phase
+    }
+
+    /// Resets per-request response, attribute, and target state on `(stream, ctx)` for HTTP/1.x keep-alive.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The active HTTP/1.x stream.
+    /// - `&mut Context` - The active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `(bool, InlinePipelinePhase)` - Request keep-alive flag and starting pipeline phase.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn prepare_h1_request(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> (bool, InlinePipelinePhase) {
+        let keep_alive: bool = stream
+            .get_parsed_keep_alive()
+            .unwrap_or_else(|| ctx.get_request().is_enable_keep_alive());
+        let initial_phase: InlinePipelinePhase = self.reset_request_response_state(stream, ctx);
+        let parsed_target: Option<&str> = stream.get_request_target_slice().or_else(|| {
+            let line: &str = stream.get_line_buffer();
+            line.split_ascii_whitespace().nth(1)
+        });
+        if let Some(target) = parsed_target {
+            ctx.set_request_target(target);
+        } else {
+            let _: Option<String> = ctx.take_original_target();
+        }
+        (keep_alive, initial_phase)
+    }
+
+    /// Resets per-request response, attribute, and target state on `(stream, ctx)` for multiplexed protocols.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The active protocol stream.
+    /// - `&mut Context` - The active request context.
+    /// - `String` - The complete original request target.
+    ///
+    /// # Returns
+    ///
+    /// - `InlinePipelinePhase` - Starting pipeline phase (`RequestMiddleware` or `Route`).
+    #[inline(always)]
+    fn prepare_protocol_request(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        target: String,
+    ) -> InlinePipelinePhase {
+        let initial_phase: InlinePipelinePhase = self.reset_request_response_state(stream, ctx);
+        ctx.set_request_target(target);
+        initial_phase
     }
 
     /// Executes a multiplexed protocol request pipeline synchronously via `ServerHook::try_handle_sync`,
@@ -1150,7 +1251,7 @@ impl CompiledPipeline {
         ctx: &mut Context,
         target: String,
     ) -> Option<(InlinePipelinePhase, usize)> {
-        self.prepare_protocol_request(stream, ctx, target);
+        let _: InlinePipelinePhase = self.prepare_protocol_request(stream, ctx, target);
         let Self {
             request_middleware,
             response_middleware,
@@ -1213,68 +1314,19 @@ impl CompiledPipeline {
         ctx: &'a mut Context,
         target: Option<String>,
     ) -> InlineRequestFuture<'a> {
-        let check_keep_alive: bool = target.is_none();
-        let keep_alive: bool = if check_keep_alive {
-            stream
-                .get_parsed_keep_alive()
-                .unwrap_or_else(|| ctx.get_request().is_enable_keep_alive())
-        } else {
-            false
-        };
-        ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
-        let req_version: &HttpVersion = ctx.get_request().get_version();
-        let version_differs: bool = ctx.get_response().get_version() != req_version;
-        let next_version: Option<HttpVersion> = if version_differs {
-            Some(req_version.clone())
-        } else {
-            None
-        };
-        let resp: &mut Response = ctx.get_mut_response();
-        resp.set_status_code(HttpStatus::Ok.code());
-        let stored_reason: &mut String = resp.get_mut_reason_phrase();
-        if stored_reason.as_str() != OK {
-            stored_reason.clear();
-            stored_reason.push_str(OK);
-        }
-        if !resp.get_headers().is_empty() {
-            resp.clear_headers();
-        }
-        resp.get_mut_body().clear();
-        if let Some(version) = next_version {
-            resp.set_version(version);
-        }
-        let Self {
-            request_middleware, ..
-        } = self;
-        if !request_middleware.is_empty() {
-            ctx.clear_route_params();
-        }
-        ctx.reset_request_attributes();
-        match target {
-            Some(target) => {
-                ctx.set_request_target(target);
-            }
-            None => {
-                let parsed_target: Option<&str> = stream.get_request_target_slice().or_else(|| {
-                    let line: &str = stream.get_line_buffer();
-                    line.split_ascii_whitespace().nth(1)
-                });
-                if let Some(target) = parsed_target {
-                    ctx.set_request_target(target);
-                } else {
-                    let _: Option<String> = ctx.take_original_target();
+        let (check_keep_alive, keep_alive, initial_phase): (bool, bool, InlinePipelinePhase) =
+            match target {
+                Some(target) => (
+                    false,
+                    false,
+                    self.prepare_protocol_request(stream, ctx, target),
+                ),
+                None => {
+                    let (req_keep_alive, phase): (bool, InlinePipelinePhase) =
+                        self.prepare_h1_request(stream, ctx);
+                    (true, req_keep_alive, phase)
                 }
-            }
-        }
-        stream.set_closed(false);
-        let Self {
-            request_middleware, ..
-        } = self;
-        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
-            InlinePipelinePhase::Route
-        } else {
-            InlinePipelinePhase::RequestMiddleware
-        };
+            };
         InlineRequestFuture {
             pipeline: self,
             stream: RawPtr::from_mut(stream),

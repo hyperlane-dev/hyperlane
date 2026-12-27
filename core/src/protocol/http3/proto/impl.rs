@@ -15,6 +15,7 @@ impl H3ConnCell {
         Self {
             owner_thread: AtomicUsize::new(0),
             uni_ready: AtomicBool::new(false),
+            driver_busy: AtomicBool::new(false),
             inner: UnsafeCell::new(H3ConnInner {
                 proto,
                 blocked_readers: HashMap::new(),
@@ -377,6 +378,18 @@ impl H3QuicConn {
         }
         cell.uni_ready.store(false, sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// Records whether the HTTP/3 connection driver has suspended in-flight request tasks.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` when at least one request future remains pending on the connection.
+    #[inline(always)]
+    pub(crate) fn set_driver_busy(&self, busy: bool) {
+        let Self { cell } = self;
+        cell.driver_busy
+            .store(busy, sync::atomic::Ordering::Relaxed);
     }
 
     /// Creates a lightweight send-stream handle bound to `id` on this connection.

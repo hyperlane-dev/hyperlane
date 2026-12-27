@@ -821,6 +821,11 @@ pub(crate) async fn serve_h3_connection(
                 || pushed_extra
                 || (accepted_bi > 0 && pre_existing_active != 0);
             if !need_loop {
+                let busy: bool = active_mask != 0
+                    || extra_reqs
+                        .as_ref()
+                        .is_some_and(|queue: &H3SlowTaskQueue<'_>| !queue.is_empty());
+                connection.set_driver_busy(busy);
                 return Poll::Pending;
             }
         }
