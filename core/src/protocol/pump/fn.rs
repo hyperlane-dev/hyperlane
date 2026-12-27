@@ -202,7 +202,8 @@ pub(crate) fn return_target_buffer(mut buffer: String) {
 /// # Arguments
 ///
 /// - `I` - Iterator yielding `(String, String)` pairs drained from a route param map.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn return_route_param_entries<I>(entries: I)
 where
     I: Iterator<Item = (String, String)>,
@@ -243,7 +244,8 @@ pub(crate) fn take_attr_key_buffer() -> String {
 /// # Arguments
 ///
 /// - `I` - Iterator yielding `(String, ArcAnySendSync)` pairs drained from `Context::attributes`.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn return_attr_entries<I>(entries: I)
 where
     I: Iterator<Item = (String, ArcAnySendSync)>,

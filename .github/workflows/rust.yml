@@ -572,6 +572,7 @@ jobs:
             "hyperlane-plugin-referrer-policy"
             "hyperlane-plugin-replay-guard"
             "hyperlane-plugin-reporting-api"
+            "hyperlane-plugin-request-coalesce"
             "hyperlane-plugin-request-id"
             "hyperlane-plugin-response-digest"
             "hyperlane-plugin-response-mask"

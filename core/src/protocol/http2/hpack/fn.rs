@@ -950,7 +950,7 @@ pub(crate) fn try_encode_fast_h2_200_wire_stack(
 /// # Returns
 ///
 /// - `Option<Result<H2EncodedResponseMeta, ResponseError>>` - Encoded framing metadata, or `None`.
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn encode_hpack_response_direct(
     response: &Response,
     is_head_call: bool,

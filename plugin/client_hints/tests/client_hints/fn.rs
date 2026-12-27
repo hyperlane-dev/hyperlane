@@ -1013,6 +1013,8 @@ fn client_hints_w15_simd_prefilter_and_large_map_edges() {
         .insert(REQ_SAVE_DATA.to_owned(), dq_sd_off);
     parse_eng.apply_request(&mut empty_after_parse_ctx);
     let mut fresh_arc_ctx: Context = Context::default();
+    fresh_arc_ctx.set_attribute("unrelated_ch_attr", 1u8);
+    put_snapshot_attr_arc(&mut fresh_arc_ctx, Arc::new(ClientHintsSnapshot::default()));
     put_snapshot_attr_arc(&mut fresh_arc_ctx, Arc::new(ClientHintsSnapshot::default()));
     let mut fresh_lg_arc_ctx: Context = Context::default();
     fresh_lg_arc_ctx.get_mut_attributes().reserve(32);

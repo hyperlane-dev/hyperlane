@@ -1304,6 +1304,10 @@ impl Request {
         let mut seen_mask: u64 = 0;
         loop {
             let rest: &[u8] = &buffer[pos..];
+            if rest.starts_with(b"\r\n") {
+                pos += 2;
+                break;
+            }
             let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
                 incomplete_head = true;
                 break;

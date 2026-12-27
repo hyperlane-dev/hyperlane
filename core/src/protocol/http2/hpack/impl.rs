@@ -107,7 +107,7 @@ impl HpackDynamicTable {
     /// # Arguments
     ///
     /// - `usize` - Maximum desired byte size after eviction.
-    #[inline(always)]
+    #[inline(never)]
     fn evict_to(&mut self, target_size: usize) {
         let Self {
             entries,
@@ -136,7 +136,8 @@ impl HpackDynamicTable {
     /// # Returns
     ///
     /// - `bool` - `true` when within `protocol_max_size`, or `false` on compression error.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn update_max_size(&mut self, new_max: usize) -> bool {
         let protocol_limit: usize = {
             let Self {
@@ -174,7 +175,7 @@ impl HpackDynamicTable {
     /// - `&str` - Lowercase header name.
     /// - `&str` - Validated header value.
     /// - `u8` - Pre-classified header tag (`HPACK_TAG_*`).
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn insert_tagged(&mut self, name: &str, value: &str, tag: u8) {
         let entry_size: usize = name
             .len()
