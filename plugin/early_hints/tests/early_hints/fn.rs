@@ -948,3 +948,144 @@ async fn wave9_simd_long_headers_and_hook_paths() {
         EarlyHintsOutcome::Emitted
     );
 }
+
+#[test]
+fn early_hints_wave14_large_maps_and_gating_flags_coverage() {
+    let mut ctx: Context = make_request_ctx(Method::Get, HttpVersion::Http2, "/open", &[]);
+    for i in 0..24usize {
+        ctx.get_mut_attributes()
+            .insert(format!("pad-{i}"), Arc::new(i));
+    }
+    assert!(find_attr_ref(&ctx, ATTR_MAP_KEY_EMITTED).is_none());
+    set_attr_reusing_slot(&mut ctx, ATTR_MAP_KEY_EMITTED, Arc::new(1u64));
+    assert!(find_attr_ref(&ctx, ATTR_MAP_KEY_EMITTED).is_some());
+    set_attr_reusing_slot(&mut ctx, ATTR_MAP_KEY_EMITTED, Arc::new(2u64));
+    assert_eq!(
+        find_attr_ref(&ctx, ATTR_MAP_KEY_EMITTED)
+            .and_then(|a: &ArcAnySendSync| a.downcast_ref::<u64>())
+            .copied(),
+        Some(2u64)
+    );
+
+    let empty_hdrs: RequestHeaders = RequestHeaders::default();
+    let empty_gating: GatingHeaders<'_> = extract_gating_headers(&empty_hdrs);
+    assert!(empty_gating.accept.is_none());
+    assert!(empty_gating.dest.is_none());
+    assert!(empty_gating.xhr.is_none());
+    assert!(empty_gating.ua.is_none());
+
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        big_hdrs.insert(format!("x-pad-{i}"), q);
+    }
+    let mut acc_q: VecDeque<String> = VecDeque::new();
+    acc_q.push_back("text/html".to_owned());
+    big_hdrs.insert(ACCEPT.to_owned(), acc_q);
+    let mut dest_q: VecDeque<String> = VecDeque::new();
+    dest_q.push_back("document".to_owned());
+    big_hdrs.insert(SEC_FETCH_DEST_HEADER.to_owned(), dest_q);
+    let mut xhr_q: VecDeque<String> = VecDeque::new();
+    xhr_q.push_back("XMLHttpRequest".to_owned());
+    big_hdrs.insert(X_REQUESTED_WITH_HEADER.to_owned(), xhr_q);
+    let mut ua_q: VecDeque<String> = VecDeque::new();
+    ua_q.push_back("Mozilla/5.0".to_owned());
+    big_hdrs.insert(USER_AGENT.to_owned(), ua_q);
+    let big_gating: GatingHeaders<'_> = extract_gating_headers(&big_hdrs);
+    assert!(big_gating.accept.is_some());
+    assert!(big_gating.dest.is_some());
+    assert!(big_gating.xhr.is_some());
+    assert!(big_gating.ua.is_some());
+
+    let no_gate_eng: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_require_html_accept(false)
+            .with_require_document_dest(false)
+            .with_skip_xhr(false)
+            .with_skip_bots(false)
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/open")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    let mut ctx_open: Context = make_request_ctx(Method::Get, HttpVersion::Http2, "/open", &[]);
+    assert_eq!(
+        no_gate_eng.evaluate(&mut ctx_open),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let dest_only_eng: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_require_html_accept(false)
+            .with_require_document_dest(true)
+            .with_skip_xhr(false)
+            .with_skip_bots(false)
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/open")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    let mut ctx_dest: Context = make_request_ctx(
+        Method::Get,
+        HttpVersion::Http2,
+        "/open",
+        &[(SEC_FETCH_DEST_HEADER, "document")],
+    );
+    assert_eq!(
+        dest_only_eng.evaluate(&mut ctx_dest),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let xhr_only_eng: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_require_html_accept(false)
+            .with_require_document_dest(false)
+            .with_skip_xhr(true)
+            .with_skip_bots(false)
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/open")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    let mut ctx_xhr: Context = make_request_ctx(Method::Get, HttpVersion::Http2, "/open", &[]);
+    assert_eq!(
+        xhr_only_eng.evaluate(&mut ctx_xhr),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let bot_only_eng: EarlyHintsEngine = EarlyHintsEngine::compile(
+        EarlyHintsConfig::default()
+            .with_require_html_accept(false)
+            .with_require_document_dest(false)
+            .with_skip_xhr(false)
+            .with_skip_bots(true)
+            .with_exact_rule(
+                EarlyHintsRule::for_path("/open")
+                    .with_link(EarlyHintLink::preload("/a.css", EarlyHintsAs::Style)),
+            ),
+    )
+    .unwrap();
+    let mut ctx_bot: Context = make_request_ctx(Method::Get, HttpVersion::Http2, "/open", &[]);
+    assert_eq!(
+        bot_only_eng.evaluate(&mut ctx_bot),
+        EarlyHintsOutcome::Emitted
+    );
+
+    let mut small_attr_ctx: Context =
+        make_request_ctx(Method::Get, HttpVersion::Http2, "/open", &[]);
+    small_attr_ctx
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    assert!(find_attr_ref(&small_attr_ctx, ATTR_MAP_KEY_EMITTED).is_none());
+
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut other_q: VecDeque<String> = VecDeque::new();
+    other_q.push_back("val".to_owned());
+    small_hdrs.insert("x-unrelated".to_owned(), other_q);
+    let sg: GatingHeaders<'_> = extract_gating_headers(&small_hdrs);
+    assert!(sg.ua.is_none());
+}

@@ -391,11 +391,49 @@ pub(crate) fn match_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option<
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_attr_reusing_slot(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing_slot {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
     }
+}
+
+/// Looks up an attribute slot in `ctx` avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute handle when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(ctx: &'a Context, map_key: &str) -> Option<&'a ArcAnySendSync> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
 }
 
 /// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 or scalar scan.
@@ -608,20 +646,20 @@ pub(crate) fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
     false
 }
 
-/// Checks whether a request's `Accept` header allows HTML Early Hints without allocating.
+/// Evaluates `Accept` values slice for `text/html` (or `*/*` when enabled).
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
+/// - `Option<&VecDeque<String>>` - Borrowed `Accept` header values, if present.
 /// - `bool` - Whether `*/*` wildcard satisfies HTML acceptance.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when an `Accept` header value advertises `text/html` (or `*/*` when enabled).
+/// - `bool` - `true` when HTML acceptance is satisfied.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn accepts_html(request: &Request, allow_wildcard: bool) -> bool {
-    let Some(values) = request.get_headers().get(ACCEPT) else {
+pub(crate) fn accepts_html_values(values: Option<&VecDeque<String>>, allow_wildcard: bool) -> bool {
+    let Some(values) = values else {
         return false;
     };
     for value in values {
@@ -647,21 +685,19 @@ pub(crate) fn accepts_html(request: &Request, allow_wildcard: bool) -> bool {
     false
 }
 
-/// Checks whether a request's `Sec-Fetch-Dest` header permits document-level Early Hints.
-///
-/// When `Sec-Fetch-Dest` is absent (older clients), the request is permitted; when present,
-/// it must equal `document` (case-insensitive).
+/// Evaluates `Sec-Fetch-Dest` values slice for document navigation eligibility.
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
+/// - `Option<&VecDeque<String>>` - Borrowed `Sec-Fetch-Dest` header values, if present.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when absent or equal to `document`.
-#[inline]
-pub(crate) fn is_document_fetch_dest(request: &Request) -> bool {
-    let Some(values) = request.get_headers().get(SEC_FETCH_DEST_HEADER) else {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_document_fetch_dest_values(values: Option<&VecDeque<String>>) -> bool {
+    let Some(values) = values else {
         return true;
     };
     for value in values {
@@ -672,18 +708,19 @@ pub(crate) fn is_document_fetch_dest(request: &Request) -> bool {
     true
 }
 
-/// Checks whether a request carries `X-Requested-With: XMLHttpRequest`.
+/// Evaluates `X-Requested-With` values slice for `XMLHttpRequest`.
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
+/// - `Option<&VecDeque<String>>` - Borrowed `X-Requested-With` header values, if present.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when the request is marked as an XHR/AJAX subrequest.
-#[inline]
-pub(crate) fn is_xhr_request(request: &Request) -> bool {
-    let Some(values) = request.get_headers().get(X_REQUESTED_WITH_HEADER) else {
+/// - `bool` - `true` when marked as an XHR subrequest.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_xhr_values(values: Option<&VecDeque<String>>) -> bool {
+    let Some(values) = values else {
         return false;
     };
     for value in values {
@@ -692,6 +729,58 @@ pub(crate) fn is_xhr_request(request: &Request) -> bool {
         }
     }
     false
+}
+
+/// Extracts `(Accept, Sec-Fetch-Dest, X-Requested-With, User-Agent)` in a single linear pass for compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+///
+/// # Returns
+///
+/// - `GatingHeaders<'a>` - Borrowed gating header queues.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn extract_gating_headers<'a>(headers: &'a RequestHeaders) -> GatingHeaders<'a> {
+    if headers.is_empty() {
+        return GatingHeaders {
+            accept: None,
+            dest: None,
+            xhr: None,
+            ua: None,
+        };
+    }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        let mut accept: Option<&'a VecDeque<String>> = None;
+        let mut dest: Option<&'a VecDeque<String>> = None;
+        let mut xhr: Option<&'a VecDeque<String>> = None;
+        let mut ua: Option<&'a VecDeque<String>> = None;
+        for (k, v) in headers.iter() {
+            let ks: &str = k.as_str();
+            if ks == ACCEPT {
+                accept = Some(v);
+            } else if ks == SEC_FETCH_DEST_HEADER {
+                dest = Some(v);
+            } else if ks == X_REQUESTED_WITH_HEADER {
+                xhr = Some(v);
+            } else if ks == USER_AGENT {
+                ua = Some(v);
+            }
+        }
+        return GatingHeaders {
+            accept,
+            dest,
+            xhr,
+            ua,
+        };
+    }
+    GatingHeaders {
+        accept: headers.get(ACCEPT),
+        dest: headers.get(SEC_FETCH_DEST_HEADER),
+        xhr: headers.get(X_REQUESTED_WITH_HEADER),
+        ua: headers.get(USER_AGENT),
+    }
 }
 
 /// Builds a 2-byte NEON Teddy prefilter when every bot token has at least 2 bytes.
@@ -800,11 +889,11 @@ fn contains_any_bot_teddy_neon(
     false
 }
 
-/// Checks whether a request's `User-Agent` matches any configured bot token in a single SIMD lowercase pass.
+/// Checks whether `User-Agent` values match any configured bot token in a single SIMD lowercase pass.
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
+/// - `Option<&VecDeque<String>>` - Borrowed `User-Agent` header values, if present.
 /// - `&[String]` - Lowercase bot token substrings.
 /// - `Option<&BotTeddyFilter>` - Optional compiled 2-byte NEON Teddy prefilter (aarch64).
 ///
@@ -814,12 +903,12 @@ fn contains_any_bot_teddy_neon(
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn is_bot_user_agent(
-    request: &Request,
+pub(crate) fn is_bot_user_agent_values(
+    values: Option<&VecDeque<String>>,
     bot_tokens: &[String],
     bot_teddy: Option<&BotTeddyFilter>,
 ) -> bool {
-    let Some(values) = request.get_headers().get(USER_AGENT) else {
+    let Some(values) = values else {
         return false;
     };
     for value in values {
@@ -850,11 +939,11 @@ pub(crate) fn is_bot_user_agent(
     false
 }
 
-/// Checks whether a request's `User-Agent` matches any configured bot token in a single SIMD lowercase pass.
+/// Checks whether `User-Agent` values match any configured bot token in a single SIMD lowercase pass.
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
+/// - `Option<&VecDeque<String>>` - Borrowed `User-Agent` header values, if present.
 /// - `&[String]` - Lowercase bot token substrings.
 ///
 /// # Returns
@@ -863,8 +952,11 @@ pub(crate) fn is_bot_user_agent(
 #[cfg(not(target_arch = "aarch64"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn is_bot_user_agent(request: &Request, bot_tokens: &[String]) -> bool {
-    let Some(values) = request.get_headers().get(USER_AGENT) else {
+pub(crate) fn is_bot_user_agent_values(
+    values: Option<&VecDeque<String>>,
+    bot_tokens: &[String],
+) -> bool {
+    let Some(values) = values else {
         return false;
     };
     for value in values {

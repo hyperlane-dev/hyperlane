@@ -865,3 +865,65 @@ fn bench_webhook_precomputed_hmac_verification() {
         ops_per_sec / 1e6
     );
 }
+
+#[test]
+fn webhook_wave14_large_headers_and_prefix_prefilter_coverage() {
+    let mut headers: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("val-{i}"));
+        headers.insert(format!("x-extra-{i}"), q);
+    }
+    let mut sig_q: VecDeque<String> = VecDeque::new();
+    sig_q.push_back("sig-latest".to_owned());
+    headers.insert("x-hub-signature-256".to_owned(), sig_q);
+    assert_eq!(
+        find_header_back_ref(&headers, "x-hub-signature-256"),
+        Some("sig-latest")
+    );
+    assert_eq!(find_header_back_ref(&headers, "x-absent"), None);
+
+    let root_cfg: WebhookConfig = WebhookConfig::default().with_endpoint(WebhookEndpoint::github(
+        "/",
+        vec![WebhookSecret::new(
+            "root",
+            b"root-secret-0123456789".to_vec(),
+        )],
+    ));
+    let root_verifier: WebhookVerifier = WebhookVerifier::new(root_cfg);
+    assert!(root_verifier.match_endpoint("/any/path").is_some());
+
+    let multi_cfg: WebhookConfig = WebhookConfig::default()
+        .with_endpoint(WebhookEndpoint::github(
+            "/webhooks/payments",
+            vec![WebhookSecret::new("pay", b"pay-secret-0123456789".to_vec())],
+        ))
+        .with_endpoint(WebhookEndpoint::github(
+            "/hooks",
+            vec![WebhookSecret::new(
+                "hook",
+                b"hook-secret-0123456789".to_vec(),
+            )],
+        ));
+    let multi_verifier: WebhookVerifier = WebhookVerifier::new(multi_cfg);
+    assert!(multi_verifier.match_endpoint("/").is_none());
+    assert!(multi_verifier.match_endpoint("/zzz/nope").is_none());
+    assert!(multi_verifier.match_endpoint("/wrong/path").is_none());
+    assert!(multi_verifier.match_endpoint("/hooks/ok").is_some());
+    assert!(
+        multi_verifier
+            .match_endpoint("/webhooks/payments/ok")
+            .is_some()
+    );
+
+    let single_cfg: WebhookConfig =
+        WebhookConfig::default().with_endpoint(WebhookEndpoint::github(
+            "/webhooks",
+            vec![WebhookSecret::new(
+                "s",
+                b"single-secret-0123456789".to_vec(),
+            )],
+        ));
+    let single_verifier: WebhookVerifier = WebhookVerifier::new(single_cfg);
+    assert!(single_verifier.match_endpoint("/wrong/path").is_none());
+}

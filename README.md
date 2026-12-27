@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 99 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 100 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 99 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 99 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 100 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["99 Opt-In Plugins\nACME · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bot Guard · Bulkhead · Cache · Cache Status · Chaos · Clear-Site-Data · Client Hints · Content Negotiation · Content-Type Guard · Cookie Prefix Guard · CORS · Cross-Origin Isolation · CSP · CSRF · Decompression · Dedup · Deprecation · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · GeoIP · GraphQL · gRPC · Header Size Guard · Header Transform · HSTS · HTTP Digest · HTTP Signatures · i18n · Link Preload · Load Shed · Method Override · OAuth2 · Open Redirect Guard · OpenAPI · Path Traversal Guard · Permissions Policy · Priority Hints · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Reporting API · Request ID · Robots · Server-Timing · Shadow · Signed Cookies · Signing · Surrogate Control · Trailing Slash · TUS · Validation · Vary Normalize · WAF ..."]
+    App --> Plugins["100 Opt-In Plugins\nACME · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bot Guard · Bulkhead · Cache · Cache Status · Chaos · Clear-Site-Data · Client Hints · Content Negotiation · Content-Type Guard · Cookie Prefix Guard · CORS · Cross-Origin Isolation · CSP · CSRF · Decompression · Dedup · Deprecation · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · GeoIP · GraphQL · gRPC · Header Size Guard · Header Transform · HSTS · HTTP Digest · HTTP Signatures · i18n · Link Preload · Load Shed · Method Override · OAuth2 · Open Redirect Guard · OpenAPI · Path Traversal Guard · Permissions Policy · Priority Hints · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Reporting API · Request ID · Robots · Server-Timing · Shadow · Signed Cookies · Signing · SSRF Guard · Surrogate Control · Trailing Slash · TUS · Validation · Vary Normalize · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -155,7 +155,7 @@ All 106 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rus
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (98)
+### Opt-In Plugin Ecosystem (100)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -248,6 +248,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-signed-cookies`](./plugin/signed_cookies/README.md)                 | `plugin/signed_cookies/`         | Zero-alloc RFC 6265bis HMAC-SHA256 signed cookies, key rotation, `__Host-`/`__Secure-` hardening, SIMD scan & telemetry                            |
 | [`hyperlane-plugin-signing`](./plugin/signing/README.md)                               | `plugin/signing/`                | Pure-Rust HMAC-SHA256 request signing, precomputed midstates, `O(1)` key rotation, streaming base & 64-shard replay                                |
 | [`hyperlane-plugin-sse`](./plugin/sse/README.md)                                       | `plugin/sse/`                    | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                                                        |
+| [`hyperlane-plugin-ssrf-guard`](./plugin/ssrf_guard/README.md)                         | `plugin/ssrf_guard/`             | Zero-alloc OWASP SSRF & cloud metadata guard, 16B SIMD prefilter, anti-obfuscation IPv4/IPv6/NAT64 & frozen `400`/`403` wire                       |
 | [`hyperlane-plugin-static-files`](./plugin/static_files/README.md)                     | `plugin/static_files/`           | Traversal-proof static server, MIME table, hot-file cache, `.br`/`.gz` sidecars, `Range` (`206`/`416`)                                             |
 | [`hyperlane-plugin-surrogate-control`](./plugin/surrogate_control/README.md)           | `plugin/surrogate_control/`      | Zero-alloc W3C `Surrogate-Control`, `Surrogate-Key`/`Cache-Tag`, RFC 9213 `CDN-Cache-Control`, SIMD sanitization & telemetry                       |
 | [`hyperlane-plugin-tenant`](./plugin/tenant/README.md)                                 | `plugin/tenant/`                 | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver` & `TenantContext`                                            |

@@ -35,7 +35,7 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
 }
 
 /// Reports whether `bytes` contains any control, whitespace, or non-ASCII byte (`<= 0x20` or `>= 0x7F`)
-/// using 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
+/// using 16-byte SSE2 SIMD or 8-byte SWAR fallback.
 ///
 /// # Arguments
 ///
@@ -44,34 +44,10 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
 /// # Returns
 ///
 /// - `bool` - `true` when any byte outside `0x21..=0x7E` is present.
+#[cfg(not(target_arch = "aarch64"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_non_vchar_bytes(bytes: &[u8]) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace_plus: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE + 1);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let low: uint8x16_t = vcltq_u8(chunk, vspace_plus);
-                let high: uint8x16_t = vcltq_u8(vdel, chunk);
-                let eq_del: uint8x16_t = vceqq_u8(chunk, vdel);
-                let bad: uint8x16_t = vorrq_u8(low, vorrq_u8(high, eq_del));
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
-                }
-                idx += 16;
-            }
-        }
-        bytes[idx..]
-            .iter()
-            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
-    }
     #[cfg(target_arch = "x86_64")]
     {
         let mut idx: usize = 0;
@@ -82,23 +58,30 @@ pub(crate) fn has_non_vchar_bytes(bytes: &[u8]) -> bool {
             let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
             let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
             let vzero: __m128i = _mm_setzero_si128();
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            if len >= 16 {
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(chunk) != 0
+                        || _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0
+                    {
+                        return true;
+                    }
+                    idx += 16;
+                }
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
                 let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
                 let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                if _mm_movemask_epi8(chunk) != 0
-                    || _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0
-                {
-                    return true;
-                }
-                idx += 16;
+                return _mm_movemask_epi8(chunk) != 0
+                    || _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b >= ASCII_DEL_BYTE)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
         for &block in chunks {
@@ -117,7 +100,7 @@ pub(crate) fn has_non_vchar_bytes(bytes: &[u8]) -> bool {
     }
 }
 
-/// Validates a non-empty RFC 7230 HTTP token (`1*tchar`) with SIMD pre-rejection and table lookup.
+/// Validates a non-empty RFC 7230 HTTP token (`1*tchar`) with 6-instruction NEON nibble LUT or SIMD + table lookup.
 ///
 /// # Arguments
 ///
@@ -129,13 +112,46 @@ pub(crate) fn has_non_vchar_bytes(bytes: &[u8]) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_baggage_token(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || has_non_vchar_bytes(bytes) {
+    let len: usize = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let hi_lut: uint8x16_t = vld1q_u8(TCHAR_HI_LUT_NEON.as_ptr());
+            let lo_lut: uint8x16_t = vld1q_u8(TCHAR_LO_LUT_NEON.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+                );
+                if vminvq_u8(ok) == 0 {
+                    return false;
+                }
+                idx += 16;
+            }
+            let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let ok: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+            );
+            return vminvq_u8(ok) != 0;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if has_non_vchar_bytes(bytes) {
         return false;
     }
     bytes.iter().all(|&b: &u8| TCHAR_TABLE[usize::from(b)])
 }
 
-/// Scans `bytes` with 16-byte NEON/SSE2 SIMD (or 8-byte SWAR) for forbidden `baggage-octet` bytes
+/// Scans `bytes` with 16-byte NEON nibble LUT / SSE2 SIMD (or 8-byte SWAR) for forbidden `baggage-octet` bytes
 /// (`<= 0x20`, `>= 0x7F`, `"`, `,`, `;`, `\`) and tracks whether any `%` byte requires hex validation.
 ///
 /// # Arguments
@@ -151,38 +167,45 @@ pub(crate) fn scan_baggage_octets(bytes: &[u8]) -> Option<bool> {
     let mut has_percent: bool = false;
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace_plus: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE + 1);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
-            let vquote: uint8x16_t = vdupq_n_u8(ASCII_QUOTE_BYTE);
-            let vcomma: uint8x16_t = vdupq_n_u8(ASCII_COMMA_BYTE);
-            let vsemi: uint8x16_t = vdupq_n_u8(ASCII_SEMI_BYTE);
-            let vslash: uint8x16_t = vdupq_n_u8(ASCII_BACKSLASH_BYTE);
-            let vpct: uint8x16_t = vdupq_n_u8(ASCII_PERCENT_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let bad_range: uint8x16_t = vorrq_u8(
-                    vcltq_u8(chunk, vspace_plus),
-                    vorrq_u8(vcltq_u8(vdel, chunk), vceqq_u8(chunk, vdel)),
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let hi_lut: uint8x16_t = vld1q_u8(BAGGAGE_OCTET_HI_LUT_NEON.as_ptr());
+                let lo_lut: uint8x16_t = vld1q_u8(BAGGAGE_OCTET_LO_LUT_NEON.as_ptr());
+                let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+                let vpct: uint8x16_t = vdupq_n_u8(ASCII_PERCENT_BYTE);
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let c: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let ok: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                        vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+                    );
+                    if vminvq_u8(ok) == 0 {
+                        return None;
+                    }
+                    if vmaxvq_u8(vceqq_u8(c, vpct)) != 0 {
+                        has_percent = true;
+                    }
+                    idx += 16;
+                }
+                let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
                 );
-                let bad_punct: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vcomma)),
-                    vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, vslash)),
-                );
-                if vmaxvq_u8(vorrq_u8(bad_range, bad_punct)) != 0 {
+                if vminvq_u8(ok) == 0 {
                     return None;
                 }
-                if vmaxvq_u8(vceqq_u8(chunk, vpct)) != 0 {
+                if vmaxvq_u8(vceqq_u8(c, vpct)) != 0 {
                     has_percent = true;
                 }
-                idx += 16;
+                return Some(has_percent);
             }
         }
-        for &b in &bytes[idx..] {
+        for &b in bytes {
             if !BAGGAGE_OCTET_TABLE[usize::from(b)] {
                 return None;
             }
@@ -194,21 +217,38 @@ pub(crate) fn scan_baggage_octets(bytes: &[u8]) -> Option<bool> {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
-            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
-            let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
-            let vcomma: __m128i = _mm_set1_epi8(ASCII_COMMA_BYTE as i8);
-            let vsemi: __m128i = _mm_set1_epi8(ASCII_SEMI_BYTE as i8);
-            let vslash: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
-            let vpct: __m128i = _mm_set1_epi8(ASCII_PERCENT_BYTE as i8);
-            let vzero: __m128i = _mm_setzero_si128();
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+                let vquote: __m128i = _mm_set1_epi8(ASCII_QUOTE_BYTE as i8);
+                let vcomma: __m128i = _mm_set1_epi8(ASCII_COMMA_BYTE as i8);
+                let vsemi: __m128i = _mm_set1_epi8(ASCII_SEMI_BYTE as i8);
+                let vslash: __m128i = _mm_set1_epi8(ASCII_BACKSLASH_BYTE as i8);
+                let vpct: __m128i = _mm_set1_epi8(ASCII_PERCENT_BYTE as i8);
+                let vzero: __m128i = _mm_setzero_si128();
+                let mut idx: usize = 0;
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    let bad_punct: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vcomma)),
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, vslash)),
+                    );
+                    let bad: __m128i = _mm_or_si128(_mm_or_si128(le_space, is_del), bad_punct);
+                    if _mm_movemask_epi8(chunk) != 0 || _mm_movemask_epi8(bad) != 0 {
+                        return None;
+                    }
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vpct)) != 0 {
+                        has_percent = true;
+                    }
+                    idx += 16;
+                }
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
                 let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
                 let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
                 let bad_punct: __m128i = _mm_or_si128(
@@ -222,10 +262,10 @@ pub(crate) fn scan_baggage_octets(bytes: &[u8]) -> Option<bool> {
                 if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vpct)) != 0 {
                     has_percent = true;
                 }
-                idx += 16;
+                return Some(has_percent);
             }
         }
-        for &b in &bytes[idx..] {
+        for &b in bytes {
             if !BAGGAGE_OCTET_TABLE[usize::from(b)] {
                 return None;
             }

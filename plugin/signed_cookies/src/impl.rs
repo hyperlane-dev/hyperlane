@@ -610,8 +610,22 @@ impl SignedCookiesEngine {
             exclude_paths.push(raw_path);
         }
         let mut exclude_prefixes: Vec<String> = Vec::with_capacity(raw_exclude_prefixes.len());
+        let mut min_exclude_prefix_len: usize = usize::MAX;
+        let mut exclude_prefix_byte1_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_exclude_prefix: bool = false;
         for raw_prefix in raw_exclude_prefixes {
-            exclude_prefixes.push(normalize_route_prefix(&raw_prefix)?);
+            let norm: String = normalize_route_prefix(&raw_prefix)?;
+            let pb: &[u8] = norm.as_bytes();
+            if norm == ROOT_PATH_STR {
+                has_root_exclude_prefix = true;
+            } else {
+                if pb.len() < min_exclude_prefix_len {
+                    min_exclude_prefix_len = pb.len();
+                }
+                let b1: usize = usize::from(pb[1]);
+                exclude_prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            }
+            exclude_prefixes.push(norm);
         }
         let key_index_map: Option<HashMapXxHash3_64<String, usize>> =
             if compiled_keys.len() > KEY_MAP_THRESHOLD {
@@ -637,6 +651,9 @@ impl SignedCookiesEngine {
             rotation_cookie_attributes,
             exclude_paths: exclude_paths.into_boxed_slice(),
             exclude_prefixes: exclude_prefixes.into_boxed_slice(),
+            min_exclude_prefix_len,
+            exclude_prefix_byte1_mask,
+            has_root_exclude_prefix,
             telemetry,
         };
         Ok(Self {
@@ -667,12 +684,26 @@ impl SignedCookiesEngine {
     #[inline]
     pub fn is_path_excluded(&self, path: &str) -> bool {
         let inner: &SignedCookiesEngineInner = self.inner_ref();
-        if inner
-            .exclude_paths
-            .iter()
-            .any(|exempt: &String| exempt.as_str() == path)
+        if !inner.exclude_paths.is_empty()
+            && inner
+                .exclude_paths
+                .iter()
+                .any(|exempt: &String| exempt.as_str() == path)
         {
             return true;
+        }
+        if inner.exclude_prefixes.is_empty() {
+            return false;
+        }
+        if !inner.has_root_exclude_prefix {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < inner.min_exclude_prefix_len {
+                return false;
+            }
+            let b1: usize = usize::from(pb[1]);
+            if (inner.exclude_prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
+                return false;
+            }
         }
         inner
             .exclude_prefixes
@@ -947,29 +978,31 @@ impl SignedCookiesEngine {
             return Err(SignedCookiesError::InvalidCookieName(name.to_owned()));
         }
         let inner: &SignedCookiesEngineInner = self.inner_ref();
-        let final_attrs: String =
+        let final_attrs: Cow<'_, str> =
             enforce_prefix_invariants(name, attrs_tail, inner.prefix_enforcement)?;
+        let final_attrs_str: &str = final_attrs.as_ref();
         if value.is_empty() {
-            let mut cleared: String = String::with_capacity(name.len() + 1 + final_attrs.len());
+            let mut cleared: String = String::with_capacity(name.len() + 1 + final_attrs_str.len());
             cleared.push_str(name);
             cleared.push('=');
-            cleared.push_str(final_attrs.as_str());
+            cleared.push_str(final_attrs_str);
             return Ok(cleared);
         }
-        let signed_value: String = if let Ok(verified) =
-            self.verify_cookie_value_at(name, value, now_unix)
-            && !verified.get_rotation_needed()
+        let signed_value: Cow<'_, str> = if let Ok((_, _, _, rotation_needed)) =
+            self.verify_cookie_slice_at(name, value, now_unix)
+            && !rotation_needed
         {
-            value.to_owned()
+            Cow::Borrowed(value)
         } else {
-            self.sign_cookie_value_at(name, value, now_unix)?
+            Cow::Owned(self.sign_cookie_value_at(name, value, now_unix)?)
         };
+        let signed_str: &str = signed_value.as_ref();
         let mut out: String =
-            String::with_capacity(name.len() + 1 + signed_value.len() + final_attrs.len());
+            String::with_capacity(name.len() + 1 + signed_str.len() + final_attrs_str.len());
         out.push_str(name);
         out.push('=');
-        out.push_str(signed_value.as_str());
-        out.push_str(final_attrs.as_str());
+        out.push_str(signed_str);
+        out.push_str(final_attrs_str);
         Ok(out)
     }
 
@@ -1003,7 +1036,9 @@ impl SignedCookiesEngine {
         let mut tampered_inc: u64 = 0;
         let mut expired_inc: u64 = 0;
         let rebuilt_cookie: Option<String> = {
-            let Some(raw_cookies) = ctx.get_request().get_headers().get(COOKIE) else {
+            let Some(raw_cookies) =
+                find_request_header_values(ctx.get_request().get_headers(), COOKIE)
+            else {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
                 return true;
             };
@@ -1172,7 +1207,7 @@ impl SignedCookiesEngine {
             rejected,
             has_rotation_needed,
         };
-        ctx.set_attribute(ATTR_SIGNED_COOKIES_REPORT, report);
+        store_report_reusing_slot(ctx, report);
         !should_reject
     }
 
@@ -1191,14 +1226,37 @@ impl SignedCookiesEngine {
         if self.is_path_excluded(path) {
             return 0;
         }
-        let rotation_report: Option<SignedCookiesReport> =
-            if inner.auto_rotate_on_response && inner.mode == SignedCookiesMode::Enforce {
-                ctx.try_get_attribute::<SignedCookiesReport, _>(ATTR_SIGNED_COOKIES_REPORT)
-                    .filter(|r: &SignedCookiesReport| r.get_has_rotation_needed())
-            } else {
-                None
-            };
-        let existing_set_cookies: Vec<String> = {
+        let has_rotation: bool = inner.auto_rotate_on_response
+            && inner.mode == SignedCookiesMode::Enforce
+            && find_report_ref(ctx).is_some_and(SignedCookiesReport::get_has_rotation_needed);
+        let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
+        let has_set_cookie: bool = if resp_headers.is_empty() {
+            false
+        } else if resp_headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+            resp_headers
+                .iter()
+                .any(|(name, values): (&String, &VecDeque<String>)| {
+                    !values.is_empty() && name.eq_ignore_ascii_case(SET_COOKIE)
+                })
+        } else {
+            resp_headers
+                .get(SET_COOKIE)
+                .is_some_and(|v: &VecDeque<String>| !v.is_empty())
+                || resp_headers
+                    .iter()
+                    .any(|(name, values): (&String, &VecDeque<String>)| {
+                        !values.is_empty() && name.eq_ignore_ascii_case(SET_COOKIE)
+                    })
+        };
+        if !has_set_cookie && !has_rotation {
+            return 0;
+        }
+        let rotation_report: Option<SignedCookiesReport> = if has_rotation {
+            find_report_ref(ctx).cloned()
+        } else {
+            None
+        };
+        let existing_set_cookies: Vec<String> = if has_set_cookie {
             let mut collected: Vec<String> = Vec::new();
             for (name, values) in ctx.get_response().get_headers() {
                 if name.eq_ignore_ascii_case(SET_COOKIE) {
@@ -1206,10 +1264,9 @@ impl SignedCookiesEngine {
                 }
             }
             collected
+        } else {
+            Vec::new()
         };
-        if existing_set_cookies.is_empty() && rotation_report.is_none() {
-            return 0;
-        }
         let now_unix: u64 = current_unix_secs();
         let stripe: &SignedCookiesTelemetryStripe = &inner.telemetry[current_stripe_idx()];
         let mut emitted_names: Vec<String> = Vec::with_capacity(existing_set_cookies.len());
@@ -1256,13 +1313,15 @@ impl SignedCookiesEngine {
                 } else {
                     format!("{COOKIE_PAIR_SEP}{}", inner.rotation_cookie_attributes)
                 };
-                let final_attrs: String = harden_prefix_attrs(name, attrs_prefix.as_str());
-                let mut sc_line: String =
-                    String::with_capacity(name.len() + 1 + signed_val.len() + final_attrs.len());
+                let final_attrs: Cow<'_, str> = harden_prefix_attrs(name, attrs_prefix.as_str());
+                let final_attrs_str: &str = final_attrs.as_ref();
+                let mut sc_line: String = String::with_capacity(
+                    name.len() + 1 + signed_val.len() + final_attrs_str.len(),
+                );
                 sc_line.push_str(name);
                 sc_line.push('=');
                 sc_line.push_str(signed_val.as_str());
-                sc_line.push_str(final_attrs.as_str());
+                sc_line.push_str(final_attrs_str);
                 updated_headers.push(sc_line);
                 rotated_count += 1;
             }
@@ -1415,7 +1474,7 @@ impl SignedCookiesPlugin {
     ///
     /// - `Option<SignedCookiesReport>` - Cloned verification report, or `None`.
     pub fn get_report(ctx: &Context) -> Option<SignedCookiesReport> {
-        ctx.try_get_attribute(ATTR_SIGNED_COOKIES_REPORT)
+        find_report_ref(ctx).cloned()
     }
 }
 

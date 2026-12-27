@@ -276,6 +276,12 @@ pub(crate) struct RobotsEngineInner {
     pub(crate) excluded_paths_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[String]>,
+    /// Minimum byte length across non-root `excluded_prefixes`.
+    pub(crate) min_excluded_prefix_len: usize,
+    /// 256-bit prefilter mask over byte index 1 of non-root `excluded_prefixes`.
+    pub(crate) excluded_prefix_byte1_mask: [u64; 4],
+    /// Whether any excluded prefix equals `"/"`.
+    pub(crate) has_root_excluded_prefix: bool,
     /// Precomputed flag indicating whether any exclusion is configured.
     pub(crate) has_exclusions: bool,
     /// Plain-text body bytes for `403 Forbidden` crawler rejections.

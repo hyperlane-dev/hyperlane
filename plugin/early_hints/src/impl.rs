@@ -654,7 +654,8 @@ impl EarlyHintsEngine {
     #[inline]
     pub(crate) fn match_route(&self, path: &str) -> Option<usize> {
         let Self { inner } = self;
-        let normalized: &str = if path.len() > 1 {
+        let bytes: &[u8] = path.as_bytes();
+        let normalized: &str = if bytes.len() > 1 && bytes[bytes.len() - 1] == BYTE_SLASH {
             let trimmed: &str = path.trim_end_matches('/');
             if trimmed.is_empty() {
                 ROOT_PATH
@@ -741,31 +742,46 @@ impl EarlyHintsEngine {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
-        if inner.require_html_accept && !accepts_html(request, inner.allow_wildcard_accept) {
+        let gating: GatingHeaders<'_> = if inner.require_html_accept
+            || inner.require_document_dest
+            || inner.skip_xhr
+            || inner.skip_bots
+        {
+            extract_gating_headers(request.get_headers())
+        } else {
+            GatingHeaders {
+                accept: None,
+                dest: None,
+                xhr: None,
+                ua: None,
+            }
+        };
+        if inner.require_html_accept
+            && !accepts_html_values(gating.accept, inner.allow_wildcard_accept)
+        {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
-        if inner.require_document_dest && !is_document_fetch_dest(request) {
+        if inner.require_document_dest && !is_document_fetch_dest_values(gating.dest) {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
-        if inner.skip_xhr && is_xhr_request(request) {
+        if inner.skip_xhr && is_xhr_values(gating.xhr) {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
         #[cfg(target_arch = "aarch64")]
         let is_bot: bool = inner.skip_bots
-            && is_bot_user_agent(request, &inner.bot_tokens, inner.bot_teddy.as_ref());
+            && is_bot_user_agent_values(gating.ua, &inner.bot_tokens, inner.bot_teddy.as_ref());
         #[cfg(not(target_arch = "aarch64"))]
-        let is_bot: bool = inner.skip_bots && is_bot_user_agent(request, &inner.bot_tokens);
+        let is_bot: bool =
+            inner.skip_bots && is_bot_user_agent_values(gating.ua, &inner.bot_tokens);
         if is_bot {
             stripe.skipped_filter.fetch_add(1, Ordering::Relaxed);
             return (EarlyHintsOutcome::SkippedFilter, None);
         }
         let rule: &CompiledHintRule = &inner.rules[rule_idx];
-        let existing_mask: u64 = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_EMITTED)
+        let existing_mask: u64 = find_attr_ref(ctx, ATTR_MAP_KEY_EMITTED)
             .and_then(|any: &ArcAnySendSync| any.downcast_ref::<u64>())
             .copied()
             .unwrap_or(0);
@@ -869,8 +885,8 @@ impl EarlyHintsEngine {
         if !(200..300).contains(&status) {
             return false;
         }
-        let Some(&rule_idx) =
-            ctx.try_get_attribute_ref::<usize, &str>(EARLY_HINTS_MATCHED_RULE_ATTR)
+        let Some(&rule_idx) = find_attr_ref(ctx, ATTR_MAP_KEY_MATCHED)
+            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<usize>())
         else {
             return false;
         };

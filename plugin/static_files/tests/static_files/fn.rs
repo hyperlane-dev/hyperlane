@@ -1402,3 +1402,27 @@ fn static_files_simd_chunk_and_tail_branch_coverage() {
         None
     );
 }
+
+#[test]
+fn static_files_wave14_swar_tail_and_large_headers_coverage() {
+    assert_eq!(find_byte_simd(b"0123456789abX", b'X'), Some(12));
+    assert_eq!(find_byte_simd(b"0123456789abc", b'X'), None);
+    assert_eq!(find_path_special_simd(b"0123456789ab/c"), Some(12));
+    assert_eq!(find_path_special_simd(b"0123456789abcd"), None);
+    let mut req: Request = Request::default();
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        req.get_mut_headers().insert(format!("x-pad-{i}"), q);
+    }
+    let mut target: VecDeque<String> = VecDeque::new();
+    target.push_back("first".to_owned());
+    target.push_back("last".to_owned());
+    req.get_mut_headers()
+        .insert("if-none-match".to_owned(), target);
+    assert_eq!(
+        get_request_header_back_ref(&req, "if-none-match"),
+        Some("last")
+    );
+    assert_eq!(get_request_header_back_ref(&req, "x-missing"), None);
+}

@@ -88,6 +88,21 @@ pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPE_COUNT - 1;
 /// Exact-path count threshold above which an `XxHash3_64` hash set replaces linear scanning.
 pub(crate) const EXACT_SET_THRESHOLD: usize = 8;
 
+/// Small-map capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
+
+/// NEON high-nibble class mask for exact RFC 9110 HTTP token (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HTTP_TOKEN_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact RFC 9110 HTTP token (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HTTP_TOKEN_LO_LUT_NEON: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
 /// Maximum permitted length for a version identifier or alias token.
 pub(crate) const MAX_VERSION_TOKEN_LEN: usize = 64;
 

@@ -734,11 +734,16 @@ impl BaggageEngine {
                 out.set_sanitized(true);
                 continue;
             }
-            let exists: bool = out
-                .get_entries()
-                .iter()
-                .any(|item: &BaggageEntry| item.get_key().as_str() == entry.get_key().as_str());
-            if !exists && out.get_entries().len() >= inner.max_members {
+            let existing_pos: Option<usize> =
+                out.get_entries().iter().position(|item: &BaggageEntry| {
+                    item.get_key().as_str() == entry.get_key().as_str()
+                });
+            if let Some(pos) = existing_pos {
+                out.get_mut_entries()[pos] = entry;
+                parsed_count += 1;
+                continue;
+            }
+            if out.get_entries().len() >= inner.max_members {
                 if inner.mode == BaggageMode::Enforce {
                     return Err(BaggageError::LimitsExceeded);
                 }
@@ -746,7 +751,7 @@ impl BaggageEngine {
                 out.set_sanitized(true);
                 continue;
             }
-            let _: bool = upsert_baggage_entry(out.get_mut_entries(), entry);
+            out.get_mut_entries().push(entry);
             parsed_count += 1;
         }
         for default_entry in inner.default_entries.iter() {
@@ -797,6 +802,10 @@ impl BaggageEngine {
             ctx.get_request().get_headers(),
             BAGGAGE_HEADER_NAME,
         ) {
+            Some(values) if values.len() == 1 => {
+                stack_buf.push_str(values[0].as_str());
+                true
+            }
             Some(values) if !values.is_empty() => {
                 for (idx, val) in values.iter().enumerate() {
                     if idx > 0 {
@@ -1023,7 +1032,7 @@ impl BaggagePlugin {
     /// - `Option<BaggageContext>` - Cloned baggage context, if present.
     #[must_use]
     pub fn get_context(ctx: &Context) -> Option<BaggageContext> {
-        ctx.try_get_attribute::<BaggageContext, _>(BAGGAGE_ATTR)
+        find_baggage_ref(ctx.get_attributes()).cloned()
     }
 
     /// Reads the value for `key` from `ctx`'s active W3C Baggage context.
@@ -1038,7 +1047,7 @@ impl BaggagePlugin {
     /// - `Option<String>` - Cloned value when `key` is present.
     #[must_use]
     pub fn get_baggage(ctx: &Context, key: &str) -> Option<String> {
-        ctx.try_get_attribute_ref::<BaggageContext, _>(BAGGAGE_ATTR)
+        find_baggage_ref(ctx.get_attributes())
             .and_then(|baggage: &BaggageContext| baggage.get_value(key).map(str::to_owned))
     }
 
@@ -1054,7 +1063,7 @@ impl BaggagePlugin {
     /// - `Option<BaggageEntry>` - Cloned entry when `key` is present.
     #[must_use]
     pub fn get_baggage_entry(ctx: &Context, key: &str) -> Option<BaggageEntry> {
-        ctx.try_get_attribute_ref::<BaggageContext, _>(BAGGAGE_ATTR)
+        find_baggage_ref(ctx.get_attributes())
             .and_then(|baggage: &BaggageContext| baggage.get_entry(key).cloned())
     }
 
@@ -1143,8 +1152,7 @@ impl BaggagePlugin {
     /// - `Option<String>` - Serialized W3C `baggage` header value, or `None` when empty.
     #[must_use]
     pub fn format_baggage_header(ctx: &Context) -> Option<String> {
-        ctx.try_get_attribute_ref::<BaggageContext, _>(BAGGAGE_ATTR)
-            .and_then(BaggageContext::to_header_value)
+        find_baggage_ref(ctx.get_attributes()).and_then(BaggageContext::to_header_value)
     }
 }
 

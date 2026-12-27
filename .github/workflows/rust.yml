@@ -571,6 +571,7 @@ jobs:
             "hyperlane-plugin-signed-cookies"
             "hyperlane-plugin-signing"
             "hyperlane-plugin-sse"
+            "hyperlane-plugin-ssrf-guard"
             "hyperlane-plugin-static-files"
             "hyperlane-plugin-surrogate-control"
             "hyperlane-plugin-tenant"

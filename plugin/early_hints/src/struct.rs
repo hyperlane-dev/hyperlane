@@ -191,6 +191,18 @@ pub(crate) struct EarlyHintsEngineInner {
     pub(crate) telemetry: Box<[EarlyHintsTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }
 
+/// Borrowed gating request headers extracted in a single pass over compact header maps.
+pub(crate) struct GatingHeaders<'a> {
+    /// Borrowed `Accept` header value queue.
+    pub(crate) accept: Option<&'a VecDeque<String>>,
+    /// Borrowed `Sec-Fetch-Dest` header value queue.
+    pub(crate) dest: Option<&'a VecDeque<String>>,
+    /// Borrowed `X-Requested-With` header value queue.
+    pub(crate) xhr: Option<&'a VecDeque<String>>,
+    /// Borrowed `User-Agent` header value queue.
+    pub(crate) ua: Option<&'a VecDeque<String>>,
+}
+
 /// Compiled zero-allocation HTTP `103 Early Hints` engine safe to share across worker threads.
 #[derive(Clone)]
 pub struct EarlyHintsEngine {

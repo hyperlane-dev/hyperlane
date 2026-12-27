@@ -1098,3 +1098,20 @@ fn sse_short_forbidden_and_multiline_growth_coverage() {
     assert!(out.starts_with(b"data: line-0\n"));
     assert!(out.ends_with(b"data: line-39\n\n"));
 }
+
+#[test]
+fn sse_wave14_swar_and_last_event_id_branch_coverage() {
+    assert_eq!(find_line_break(b"0123456789\n"), Some(10));
+    assert_eq!(find_line_break(b"0123456789\r"), Some(10));
+    assert_eq!(find_line_break(b"0123456789ab"), None);
+    assert_eq!(find_line_break(b"012\n456789ab"), Some(3));
+    assert_eq!(parse_last_event_id(Some("   ")), None);
+    assert_eq!(parse_last_event_id(Some("12a4")), None);
+    assert_eq!(
+        parse_last_event_id(Some("18446744073709551615")),
+        Some(u64::MAX)
+    );
+    assert_eq!(parse_last_event_id(Some("18446744073709551616")), None);
+    assert_eq!(parse_last_event_id(Some("1844674407370955161x")), None);
+    assert_eq!(parse_last_event_id(Some("999999999999999999999")), None);
+}

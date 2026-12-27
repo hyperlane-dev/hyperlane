@@ -136,7 +136,8 @@ pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `Option<usize>` - Byte index of the first line break, or `None` if single-line.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
@@ -205,6 +206,28 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
             }
         }
     }
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: `len >= 8` guarantees both overlapping 8-byte unaligned loads stay in bounds.
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let x_lf0: u64 = w0 ^ SWAR_LF;
+        let x_cr0: u64 = w0 ^ SWAR_CR;
+        let h0: u64 = (x_lf0.wrapping_sub(SWAR_LO_ONES) & !x_lf0 & SWAR_HI_BITS)
+            | (x_cr0.wrapping_sub(SWAR_LO_ONES) & !x_cr0 & SWAR_HI_BITS);
+        if h0 != 0 {
+            return Some((h0.trailing_zeros() as usize) >> 3);
+        }
+        let tail_start: usize = len - 8;
+        let w1: u64 = u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() });
+        let x_lf1: u64 = w1 ^ SWAR_LF;
+        let x_cr1: u64 = w1 ^ SWAR_CR;
+        let h1: u64 = (x_lf1.wrapping_sub(SWAR_LO_ONES) & !x_lf1 & SWAR_HI_BITS)
+            | (x_cr1.wrapping_sub(SWAR_LO_ONES) & !x_cr1 & SWAR_HI_BITS);
+        if h1 != 0 {
+            return Some(tail_start + ((h1.trailing_zeros() as usize) >> 3));
+        }
+        return None;
+    }
     let mut i: usize = 0;
     while i < len {
         let b: u8 = bytes[i];
@@ -257,6 +280,61 @@ pub(crate) unsafe fn write_sse_field_raw(mut dst: *mut u8, prefix: &[u8], raw: &
         }
         *dst = BYTE_LF;
         dst.add(1)
+    }
+}
+
+/// Encodes multi-line SSE `data` payload lines starting from `first_lb` into `out`.
+///
+/// # Arguments
+///
+/// - `&mut Vec<u8>` - Destination wire buffer with header fields already written.
+/// - `&[u8]` - Full raw `data` byte slice.
+/// - `usize` - Byte offset of the first `\r` or `\n` in `data_bytes`.
+#[cold]
+pub(crate) fn encode_multiline_sse_data(out: &mut Vec<u8>, data_bytes: &[u8], first_lb: usize) {
+    let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
+    let mut cur_len: usize = out.len();
+    let mut rest: &[u8] = data_bytes;
+    let mut lb: usize = first_lb;
+    unsafe {
+        loop {
+            let need: usize = data_prefix.len() + lb + 1;
+            if out.capacity() - cur_len < need {
+                out.reserve(need + rest.len());
+            }
+            let w: *mut u8 = out.as_mut_ptr().add(cur_len);
+            ptr::copy_nonoverlapping(data_prefix.as_ptr(), w, data_prefix.len());
+            ptr::copy_nonoverlapping(rest.as_ptr(), w.add(data_prefix.len()), lb);
+            *w.add(data_prefix.len() + lb) = BYTE_LF;
+            cur_len += need;
+            out.set_len(cur_len);
+            let advance: usize =
+                if rest[lb] == BYTE_CR && lb + 1 < rest.len() && rest[lb + 1] == BYTE_LF {
+                    lb + 2
+                } else {
+                    lb + 1
+                };
+            rest = &rest[advance..];
+            match find_line_break(rest) {
+                Some(next_lb) => lb = next_lb,
+                None => {
+                    let tail_need: usize = data_prefix.len() + rest.len() + SSE_DOUBLE_LF.len();
+                    if out.capacity() - cur_len < tail_need {
+                        out.reserve(tail_need);
+                    }
+                    let w: *mut u8 = out.as_mut_ptr().add(cur_len);
+                    ptr::copy_nonoverlapping(data_prefix.as_ptr(), w, data_prefix.len());
+                    ptr::copy_nonoverlapping(rest.as_ptr(), w.add(data_prefix.len()), rest.len());
+                    ptr::copy_nonoverlapping(
+                        SSE_DOUBLE_LF.as_ptr(),
+                        w.add(data_prefix.len() + rest.len()),
+                        SSE_DOUBLE_LF.len(),
+                    );
+                    out.set_len(cur_len + tail_need);
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -444,7 +522,29 @@ pub(crate) fn format_u64_string(value: u64) -> String {
 /// - `Option<u64>` - Parsed sequence id, or `None` when absent or non-numeric.
 #[inline]
 pub(crate) fn parse_last_event_id(raw: Option<&str>) -> Option<u64> {
-    raw.and_then(|text: &str| text.trim().parse::<u64>().ok())
+    let bytes: &[u8] = raw?.trim().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    if bytes.len() <= 19 {
+        for &b in bytes {
+            let d: u8 = b.wrapping_sub(BYTE_ZERO);
+            if d > 9 {
+                return None;
+            }
+            acc = acc * 10 + u64::from(d);
+        }
+        return Some(acc);
+    }
+    for &b in bytes {
+        let d: u8 = b.wrapping_sub(BYTE_ZERO);
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    Some(acc)
 }
 
 /// Takes a pooled scratch byte buffer for multi-event SSE wire coalescing.

@@ -798,3 +798,152 @@ fn test_plugin_lifecycle_and_end_to_end_server_hooks() {
         assert!(unwrap_mon_eng.verify_request(&mut ctx_um));
     });
 }
+
+#[test]
+fn signed_cookies_wave14_simd_prefix_large_maps_and_slot_reuse_coverage() {
+    assert!(constant_time_eq(b"12345678a", b"12345678a"));
+    assert!(!constant_time_eq(b"12345679a", b"12345678a"));
+    assert!(!constant_time_eq(b"12345678a", b"12345678b"));
+    assert!(!is_valid_cookie_name("0123456789abcde=0123456789"));
+
+    let sec_ok: Cow<'_, str> = harden_prefix_attrs("__Secure-sid", "; Secure");
+    assert!(matches!(sec_ok, Cow::Borrowed(_)));
+    let host_ok: Cow<'_, str> = harden_prefix_attrs("__Host-sid", "; Secure; Path=/");
+    assert!(matches!(host_ok, Cow::Borrowed(_)));
+    let host_bad_path: Cow<'_, str> = harden_prefix_attrs("__Host-sid", "; Path=/sub; Secure");
+    assert!(host_bad_path.contains("Path=/"));
+    assert!(!host_bad_path.contains("/sub"));
+    let host_bad_domain: Cow<'_, str> =
+        harden_prefix_attrs("__Host-sid", "; Domain=example.com; Path=/; Secure");
+    assert!(!host_bad_domain.contains("Domain"));
+    let sec_add: Cow<'_, str> = harden_prefix_attrs("__Secure-sid", "; Path=/app");
+    assert!(sec_add.contains("Secure"));
+    let host_missing_path: Cow<'_, str> = harden_prefix_attrs("__Host-sid", "; Secure");
+    assert!(host_missing_path.contains("Path=/"));
+
+    let empty_hdrs: RequestHeaders = RequestHeaders::default();
+    assert!(find_request_header_values(&empty_hdrs, COOKIE).is_none());
+    let mut small_req_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut other_sq: VecDeque<String> = VecDeque::new();
+    other_sq.push_back("v".to_owned());
+    small_req_hdrs.insert("x-other".to_owned(), other_sq);
+    assert!(find_request_header_values(&small_req_hdrs, COOKIE).is_none());
+    let mut big_req_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        big_req_hdrs.insert(format!("x-pad-{i}"), q);
+    }
+    let mut ck_q: VecDeque<String> = VecDeque::new();
+    ck_q.push_back("a=1".to_owned());
+    big_req_hdrs.insert(COOKIE.to_owned(), ck_q);
+    assert!(find_request_header_values(&big_req_hdrs, COOKIE).is_some());
+    assert!(find_request_header_values(&big_req_hdrs, "x-missing").is_none());
+
+    let mut ctx_small: Context = make_ctx("/p", None);
+    ctx_small
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    assert!(find_report_ref(&ctx_small).is_none());
+    ctx_small
+        .get_mut_attributes()
+        .insert(ATTR_REPORT_MAP_KEY.to_owned(), Arc::new(42usize));
+    store_report_reusing_slot(&mut ctx_small, SignedCookiesReport::default());
+    store_report_reusing_slot(&mut ctx_small, SignedCookiesReport::default());
+    let shared_small: ArcAnySendSync = ctx_small
+        .get_attributes()
+        .get(ATTR_REPORT_MAP_KEY)
+        .cloned()
+        .unwrap();
+    store_report_reusing_slot(&mut ctx_small, SignedCookiesReport::default());
+    drop(shared_small);
+
+    let mut ctx_big: Context = make_ctx("/p", None);
+    for i in 0..24usize {
+        ctx_big
+            .get_mut_attributes()
+            .insert(format!("pad-{i}"), Arc::new(i));
+    }
+    assert!(find_report_ref(&ctx_big).is_none());
+    store_report_reusing_slot(&mut ctx_big, SignedCookiesReport::default());
+    assert!(find_report_ref(&ctx_big).is_some());
+    store_report_reusing_slot(&mut ctx_big, SignedCookiesReport::default());
+
+    let root_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", b"0123456789abcdef".to_vec())
+            .with_exclude_prefix("/"),
+    )
+    .unwrap();
+    assert!(root_eng.is_path_excluded("/anything"));
+
+    let multi_eng: SignedCookiesEngine = SignedCookiesEngine::new(
+        SignedCookiesConfig::with_active_key("k1", b"0123456789abcdef".to_vec())
+            .with_exclude_prefix("/pub")
+            .with_exclude_prefix("/health/live"),
+    )
+    .unwrap();
+    assert!(!multi_eng.is_path_excluded("/"));
+    assert!(!multi_eng.is_path_excluded("/zzz/page"));
+    assert!(!multi_eng.is_path_excluded("/p/miss"));
+    assert!(multi_eng.is_path_excluded("/pub/ok"));
+
+    let mut ctx_empty_sc: Context = make_ctx("/api", None);
+    ctx_empty_sc
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(SET_COOKIE.to_owned(), VecDeque::new());
+    assert_eq!(multi_eng.sign_response(&mut ctx_empty_sc), 0);
+
+    let mut ctx_big_none: Context = make_ctx("/api", None);
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        ctx_big_none
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-r-{i}"), q);
+    }
+    ctx_big_none
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    assert_eq!(multi_eng.sign_response(&mut ctx_big_none), 0);
+
+    let mut ctx_big_lower: Context = make_ctx("/api", None);
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        ctx_big_lower
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-r-{i}"), q);
+    }
+    let mut sc_q: VecDeque<String> = VecDeque::new();
+    sc_q.push_back("sid=hello; Path=/".to_owned());
+    ctx_big_lower
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(SET_COOKIE.to_owned(), sc_q);
+    assert_eq!(multi_eng.sign_response(&mut ctx_big_lower), 1);
+
+    let mut ctx_big_mixed: Context = make_ctx("/api", None);
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        ctx_big_mixed
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-r-{i}"), q);
+    }
+    ctx_big_mixed
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(SET_COOKIE.to_owned(), VecDeque::new());
+    let mut sc_mixed: VecDeque<String> = VecDeque::new();
+    sc_mixed.push_back("sid=mixed; Path=/".to_owned());
+    ctx_big_mixed
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("Set-Cookie".to_owned(), sc_mixed);
+    assert_eq!(multi_eng.sign_response(&mut ctx_big_mixed), 1);
+}

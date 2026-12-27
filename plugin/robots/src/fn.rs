@@ -157,44 +157,61 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 /// - `bool` - `true` when an illegal control byte is present.
 #[inline(always)]
 pub(crate) fn has_invalid_header_byte_simd(bytes: &[u8]) -> bool {
-    let mut idx: usize = 0;
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-        let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
-        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(len - 16));
             let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
             let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
-            if vmaxvq_u8(bad) != 0 {
-                return true;
-            }
-            idx += 16;
+            return vmaxvq_u8(bad) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vzero: __m128i = _mm_set1_epi8(0);
-        let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
-        let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
-        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+        // SAFETY: SSE2 is mandatory on `x86_64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+            let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
             let is_low: __m128i =
                 _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
             let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
             let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-            if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
-                return true;
-            }
-            idx += 16;
+            return _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0;
         }
     }
-    for &b in &bytes[idx..] {
+    for &b in bytes {
         if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
             return true;
         }
@@ -528,10 +545,46 @@ pub(crate) fn request_header_back<'a>(
     if headers.is_empty() {
         return None;
     }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == lower_name {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
     headers
         .get(lower_name)
         .and_then(|vals: &VecDeque<String>| vals.back())
         .map(String::as_str)
+}
+
+/// Looks up an attribute slot in `ctx` avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute handle when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(ctx: &'a Context, map_key: &str) -> Option<&'a ArcAnySendSync> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
 }
 
 /// Compiles one RFC 9309 `Allow` or `Disallow` pattern into a fast matcher structure.

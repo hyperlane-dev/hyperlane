@@ -220,6 +220,12 @@ pub(crate) struct SignedCookiesEngineInner {
     pub(crate) exclude_paths: Box<[String]>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// Minimum byte length across non-root `exclude_prefixes`.
+    pub(crate) min_exclude_prefix_len: usize,
+    /// 256-bit prefilter mask over byte index 1 of non-root `exclude_prefixes`.
+    pub(crate) exclude_prefix_byte1_mask: [u64; 4],
+    /// Whether any excluded prefix equals `"/"`.
+    pub(crate) has_root_exclude_prefix: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[SignedCookiesTelemetryStripe; TELEMETRY_STRIPES]>,
 }
