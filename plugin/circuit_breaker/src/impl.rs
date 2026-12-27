@@ -335,11 +335,12 @@ impl FastDiv64 {
 
 /// Ensures an abandoned `HalfOpen` probe releases its probe slot atomically.
 impl Drop for HalfOpenProbeGuardInner {
-    /// Decrements `half_open_in_flight` if [`HalfOpenProbeGuard::mark_completed`] was never invoked.
+    /// Decrements `half_open_in_flight` and engine-wide `active_probes` if [`HalfOpenProbeGuard::mark_completed`] was never invoked.
     fn drop(&mut self) {
         let Self {
             completed,
             breakers,
+            active_probes,
             slot_idx,
         } = self;
         if !*completed.get_mut() {
@@ -347,13 +348,14 @@ impl Drop for HalfOpenProbeGuardInner {
                 .counters
                 .half_open_in_flight
                 .fetch_sub(1, Ordering::Release);
+            active_probes.count.fetch_sub(1, Ordering::Release);
         }
     }
 }
 
 /// Inherent helpers for [`HalfOpenProbeGuard`].
 impl HalfOpenProbeGuard {
-    /// Marks the probe completed and releases its in-flight probe slot exactly once.
+    /// Marks the probe completed and releases its in-flight probe slot and engine probe counter exactly once.
     ///
     /// # Returns
     ///
@@ -367,6 +369,7 @@ impl HalfOpenProbeGuard {
             .counters
             .half_open_in_flight
             .fetch_sub(1, Ordering::Release);
+        inner.active_probes.count.fetch_sub(1, Ordering::Release);
         true
     }
 
@@ -641,19 +644,25 @@ impl CompiledBreaker {
     /// # Arguments
     ///
     /// - `&Arc<[Self]>` - Shared reference to the compiled breaker slice.
+    /// - `&Arc<PaddedHalfOpenProbes>` - Shared engine-wide active probe counter.
     /// - `usize` - Index of this breaker in the parent engine.
     ///
     /// # Returns
     ///
     /// - `Option<BreakerPermit>` - Admitted permit, or `None` when short-circuited (`503`).
-    #[inline(always)]
-    pub(crate) fn try_admit(breakers: &Arc<[Self]>, slot_idx: usize) -> Option<BreakerPermit> {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_admit(
+        breakers: &Arc<[Self]>,
+        active_probes: &Arc<PaddedHalfOpenProbes>,
+        slot_idx: usize,
+    ) -> Option<BreakerPermit> {
         let breaker: &Self = &breakers[slot_idx];
         let current_state: u8 = breaker.state.load(Ordering::Relaxed);
         if current_state == STATE_CLOSED {
             return Some(BreakerPermit::Closed { slot_idx });
         }
-        Self::try_admit_non_closed(breakers, slot_idx, current_state)
+        Self::try_admit_non_closed(breakers, active_probes, slot_idx, current_state)
     }
 
     /// Attempts to claim a `HalfOpen` probe slot starting from a preloaded `inflight` count.
@@ -661,15 +670,18 @@ impl CompiledBreaker {
     /// # Arguments
     ///
     /// - `&Arc<[Self]>` - Shared reference to the compiled breaker slice.
+    /// - `&Arc<PaddedHalfOpenProbes>` - Shared engine-wide active probe counter.
     /// - `usize` - Index of this breaker in the parent engine.
     /// - `u32` - Initial observed `half_open_in_flight` count.
     ///
     /// # Returns
     ///
     /// - `Option<BreakerPermit>` - Admitted permit, or `None` when short-circuited (`503`).
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn try_admit_half_open_loop(
         breakers: &Arc<[Self]>,
+        active_probes: &Arc<PaddedHalfOpenProbes>,
         slot_idx: usize,
         inflight: u32,
     ) -> Option<BreakerPermit> {
@@ -686,13 +698,17 @@ impl CompiledBreaker {
                     .then_some(cur.wrapping_add(1))
             },
         ) {
-            Ok(_) => Some(BreakerPermit::HalfOpenProbe(HalfOpenProbeGuard {
-                inner: Arc::new(HalfOpenProbeGuardInner {
-                    completed: AtomicBool::new(false),
-                    breakers: Arc::clone(breakers),
-                    slot_idx,
-                }),
-            })),
+            Ok(_) => {
+                active_probes.count.fetch_add(1, Ordering::Release);
+                Some(BreakerPermit::HalfOpenProbe(HalfOpenProbeGuard {
+                    inner: Arc::new(HalfOpenProbeGuardInner {
+                        completed: AtomicBool::new(false),
+                        breakers: Arc::clone(breakers),
+                        active_probes: Arc::clone(active_probes),
+                        slot_idx,
+                    }),
+                }))
+            }
             Err(_) => {
                 if live_state == STATE_CLOSED {
                     return Some(BreakerPermit::Closed { slot_idx });
@@ -711,6 +727,7 @@ impl CompiledBreaker {
     /// # Arguments
     ///
     /// - `&Arc<[Self]>` - Shared reference to the compiled breaker slice.
+    /// - `&Arc<PaddedHalfOpenProbes>` - Shared engine-wide active probe counter.
     /// - `usize` - Index of this breaker in the parent engine.
     /// - `u8` - Observed non-closed state tag.
     ///
@@ -720,6 +737,7 @@ impl CompiledBreaker {
     #[cold]
     pub(crate) fn try_admit_non_closed(
         breakers: &Arc<[Self]>,
+        active_probes: &Arc<PaddedHalfOpenProbes>,
         slot_idx: usize,
         current_state: u8,
     ) -> Option<BreakerPermit> {
@@ -755,7 +773,7 @@ impl CompiledBreaker {
             }
         }
         let inflight: u32 = breaker.counters.half_open_in_flight.load(Ordering::Acquire);
-        Self::try_admit_half_open_loop(breakers, slot_idx, inflight)
+        Self::try_admit_half_open_loop(breakers, active_probes, slot_idx, inflight)
     }
 
     /// Records a completed response outcome for a closed-circuit request without permit indirection.
@@ -903,9 +921,10 @@ impl CircuitBreakerEngine {
             .collect();
         compiled.sort_by_key(|b: &CompiledBreaker| (b.is_catch_all, Reverse(b.prefix.len())));
         let single_catch_all: bool = compiled.len() == 1 && compiled[0].is_catch_all;
-        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
         let mut non_root_count: usize = 0;
         let mut catch_all_slot: Option<usize> = None;
+        let mut prefix_entries: Vec<CompactPrefixEntry> = Vec::new();
         for (idx, breaker) in compiled.iter().enumerate() {
             if breaker.is_catch_all {
                 if catch_all_slot.is_none() {
@@ -915,15 +934,28 @@ impl CircuitBreakerEngine {
                 non_root_count = idx + 1;
                 let bytes: &[u8] = breaker.prefix.as_bytes();
                 if bytes.len() >= 2 {
-                    let b: u8 = bytes[1];
-                    prefix_first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    prefix_min_len = prefix_min_len.min(bytes.len());
                 }
+                prefix_entries.push(CompactPrefixEntry {
+                    prefix: Box::from(bytes),
+                    slot_idx: idx,
+                });
+            }
+        }
+        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
+        for entry in &prefix_entries {
+            if entry.prefix.len() >= 2 {
+                let bit: usize = prefix_mix_bit(&entry.prefix, prefix_min_len);
+                prefix_first_mask[bit >> 6] |= 1u64 << (bit & 63);
             }
         }
         Self {
             breakers: Arc::from(compiled),
+            prefix_entries: Arc::from(prefix_entries),
+            active_probes: Arc::new(PaddedHalfOpenProbes::default()),
             single_catch_all,
             prefix_first_mask,
+            prefix_min_len,
             non_root_count,
             catch_all_slot,
         }
@@ -937,21 +969,8 @@ impl CircuitBreakerEngine {
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn has_active_half_open_probes(&self) -> bool {
-        let Self {
-            breakers,
-            single_catch_all,
-            ..
-        } = self;
-        if *single_catch_all {
-            return breakers[0]
-                .counters
-                .half_open_in_flight
-                .load(Ordering::Relaxed)
-                != 0;
-        }
-        breakers
-            .iter()
-            .any(|b: &CompiledBreaker| b.counters.half_open_in_flight.load(Ordering::Relaxed) != 0)
+        let Self { active_probes, .. } = self;
+        active_probes.count.load(Ordering::Relaxed) != 0
     }
 
     /// Finds the index of the longest matching route breaker for `path`.
@@ -963,23 +982,28 @@ impl CircuitBreakerEngine {
     /// # Returns
     ///
     /// - `Option<usize>` - Matched breaker index, if any.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn match_slot(&self, path: &str) -> Option<usize> {
         let Self {
-            breakers,
+            prefix_entries,
             single_catch_all,
             prefix_first_mask,
+            prefix_min_len,
             non_root_count,
             catch_all_slot,
+            ..
         } = self;
         if *single_catch_all {
             return Some(0);
         }
         let path_bytes: &[u8] = path.as_bytes();
-        if *non_root_count > 0 && prefix_mask_may_match(path_bytes, prefix_first_mask) {
-            for (idx, breaker) in breakers[..*non_root_count].iter().enumerate() {
-                if path_matches_non_root_prefix(path_bytes, breaker.prefix.as_bytes()) {
-                    return Some(idx);
+        if *non_root_count > 0
+            && prefix_mask_may_match(path_bytes, prefix_first_mask, *prefix_min_len)
+        {
+            for entry in prefix_entries.iter() {
+                if path_matches_non_root_prefix(path_bytes, &entry.prefix) {
+                    return Some(entry.slot_idx);
                 }
             }
         }
@@ -995,13 +1019,18 @@ impl CircuitBreakerEngine {
     /// # Returns
     ///
     /// - `Result<Option<BreakerPermit>, usize>` - Permit when admitted, or rejected breaker slot index.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn before_request_slot(&self, path: &str) -> Result<Option<BreakerPermit>, usize> {
-        let Self { breakers, .. } = self;
+        let Self {
+            breakers,
+            active_probes,
+            ..
+        } = self;
         let Some(slot_idx) = self.match_slot(path) else {
             return Ok(None);
         };
-        match CompiledBreaker::try_admit(breakers, slot_idx) {
+        match CompiledBreaker::try_admit(breakers, active_probes, slot_idx) {
             Some(permit) => Ok(Some(permit)),
             None => Err(slot_idx),
         }
@@ -1016,7 +1045,8 @@ impl CircuitBreakerEngine {
     /// # Returns
     ///
     /// - `Option<&CompiledBreaker>` - Matching compiled breaker reference.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn breaker_for_slot(&self, slot_idx: usize) -> Option<&CompiledBreaker> {
         let Self { breakers, .. } = self;
         breakers.get(slot_idx)
@@ -1031,16 +1061,21 @@ impl CircuitBreakerEngine {
     /// # Returns
     ///
     /// - `Result<Option<BreakerPermit>, &CompiledBreaker>` - Admitted permit or rejected breaker reference.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn before_request_breaker(
         &self,
         path: &str,
     ) -> Result<Option<BreakerPermit>, &CompiledBreaker> {
-        let Self { breakers, .. } = self;
+        let Self {
+            breakers,
+            active_probes,
+            ..
+        } = self;
         let Some(slot_idx) = self.match_slot(path) else {
             return Ok(None);
         };
-        match CompiledBreaker::try_admit(breakers, slot_idx) {
+        match CompiledBreaker::try_admit(breakers, active_probes, slot_idx) {
             Some(permit) => Ok(Some(permit)),
             None => Err(&breakers[slot_idx]),
         }

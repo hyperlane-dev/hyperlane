@@ -428,4 +428,17 @@ fn test_wave14_branch_coverage() {
             .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
             .is_some()
     );
+
+    let two_char_plugin: TimeoutPlugin = TimeoutPlugin::new(
+        TimeoutConfig::default()
+            .with_default_timeout_ms(5_000)
+            .with_prefix_timeout("/a", 1_500)
+            .with_prefix_timeout("/b", 2_500),
+    );
+    let mut req_a: Request = Request::default();
+    req_a.set_path("/a/item".to_owned());
+    assert_eq!(two_char_plugin.resolve_budget_ms(&req_a), 1_500);
+    let mut req_c: Request = Request::default();
+    req_c.set_path("/c/item".to_owned());
+    assert_eq!(two_char_plugin.resolve_budget_ms(&req_c), 5_000);
 }

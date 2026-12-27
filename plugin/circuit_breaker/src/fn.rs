@@ -107,20 +107,48 @@ pub(crate) fn find_attr_mut<'a>(
     attrs.get_mut(key)
 }
 
-/// Reports whether `path` passes the 256-bit prefilter mask over byte 1 of non-root prefixes.
+/// Computes a 256-bit prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate or rule path bytes.
+/// - `usize` - Minimum normalized length across non-root prefixes (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn prefix_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Reports whether `path` passes the 256-bit mixed prefilter mask and minimum length over non-root prefixes.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Incoming request path bytes.
-/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `&[u64; 4]` - 256-bit prefilter mask.
+/// - `usize` - Minimum normalized byte length across non-root prefixes.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when `path` may match a non-root prefix breaker.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn prefix_mask_may_match(path: &[u8], mask: &[u64; 4]) -> bool {
-    path.len() >= 2 && (mask[(path[1] >> 6) as usize] & (1u64 << (path[1] & 63))) != 0
+pub(crate) fn prefix_mask_may_match(path: &[u8], mask: &[u64; 4], min_len: usize) -> bool {
+    if path.len() < min_len {
+        return false;
+    }
+    let bit: usize = prefix_mix_bit(path, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
 }
 
 /// Stashes a rejected breaker slot index in `ctx` so `handle` sends `503` without re-evaluating.

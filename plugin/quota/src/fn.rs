@@ -86,6 +86,8 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 
 /// Reports whether `path` matches `prefix` on an exact path or `/` segment boundary.
 ///
+/// Checks length, boundary `'/'`, and last byte before full prefix slice comparison.
+///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
@@ -94,15 +96,43 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == QUOTA_ROOT_SLASH {
-        return path.starts_with('/');
+    let pb: &[u8] = prefix.as_bytes();
+    let plen: usize = pb.len();
+    let path_bytes: &[u8] = path.as_bytes();
+    if plen == 1 {
+        return !path_bytes.is_empty() && path_bytes[0] == QUOTA_BYTE_SLASH;
     }
-    if !path.starts_with(prefix) {
+    if path_bytes.len() < plen {
         return false;
     }
-    path.len() == prefix.len() || path.as_bytes()[prefix.len()] == QUOTA_BYTE_SLASH
+    if path_bytes.len() > plen && path_bytes[plen] != QUOTA_BYTE_SLASH {
+        return false;
+    }
+    if path_bytes[plen - 1] != pb[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == pb
+}
+
+/// Computes `ms.div_ceil(1000)` using branchless 32-bit reciprocal multiplication on the common path.
+///
+/// # Arguments
+///
+/// - `u64` - Remaining milliseconds.
+///
+/// # Returns
+///
+/// - `u64` - Whole seconds rounded up.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn div_ceil_1000_fast(ms: u64) -> u64 {
+    if ms <= FAST_DIV1000_MAX {
+        return ((ms + 999).wrapping_mul(RECIP_DIV1000_MUL)) >> RECIP_DIV1000_SHIFT;
+    }
+    ms.div_ceil(QUOTA_MS_PER_SEC)
 }
 
 /// Formats an unsigned 64-bit integer into an uninitialized 20-byte stack buffer without zeroing.
@@ -115,14 +145,20 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `&str` - Borrowed ASCII decimal slice inside `buf`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_u64_uninit(mut value: u64, buf: &mut [MaybeUninit<u8>; 20]) -> &str {
     let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = 20;
     unsafe {
         while value >= 100 {
-            let pair: usize = ((value % 100) as usize) * 2;
-            value /= 100;
+            let q: u64 = if value <= FAST_DIV100_MAX {
+                value.wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT
+            } else {
+                value / 100
+            };
+            let pair: usize = ((value - q * 100) as usize) * 2;
+            value = q;
             pos -= 2;
             base.add(pos).write(QUOTA_DEC_DIGITS_LUT[pair]);
             base.add(pos + 1).write(QUOTA_DEC_DIGITS_LUT[pair + 1]);
@@ -180,7 +216,30 @@ pub(crate) fn build_429_wire_uninit(
     }
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask and root flag over normalized paths/prefixes.
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate or configured path bytes.
+/// - `usize` - Minimum normalized length across non-root entries (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds a 256-bit mixed prefilter mask, minimum non-root length, and root flag over path strings.
 ///
 /// # Arguments
 ///
@@ -188,28 +247,36 @@ pub(crate) fn build_429_wire_uninit(
 ///
 /// # Returns
 ///
-/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
-pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
-    let mut mask: [u64; 4] = [0u64; 4];
+/// - `([u64; 4], usize, bool)` - `(mix_mask, min_non_root_len, has_root_entry)`.
+pub(crate) fn build_path_mix_mask(entries: &[&str]) -> ([u64; 4], usize, bool) {
+    let mut min_len: usize = usize::MAX;
     let mut has_root: bool = false;
     for &entry in entries {
-        let bytes: &[u8] = entry.as_bytes();
-        if bytes.len() <= 1 {
+        let len: usize = entry.len();
+        if len <= 1 {
             has_root = true;
-        } else {
-            let b: u8 = bytes[1];
-            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        } else if len < min_len {
+            min_len = len;
         }
     }
-    (mask, has_root)
+    let mut mask: [u64; 4] = [0u64; 4];
+    for &entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() > 1 {
+            let bit: usize = path_mix_bit(bytes, min_len);
+            mask[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    (mask, min_len, has_root)
 }
 
-/// Reports whether `path` passes the 256-bit first-segment byte prefilter mask.
+/// Reports whether `path` passes the 256-bit mixed prefilter mask and minimum non-root length.
 ///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
-/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `&[u64; 4]` - 256-bit mixed prefilter mask.
+/// - `usize` - Minimum normalized length across non-root entries.
 /// - `bool` - Whether a root `"/"` entry is present.
 ///
 /// # Returns
@@ -217,12 +284,134 @@ pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
 /// - `bool` - `true` when `path` may match one of the guarded entries.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+pub(crate) fn path_mix_may_match(
+    path: &str,
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+) -> bool {
     if has_root {
         return true;
     }
     let bytes: &[u8] = path.as_bytes();
-    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+    if bytes.len() < min_len {
+        return false;
+    }
+    let bit: usize = path_mix_bit(bytes, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Updates all `X-Quota-*` response headers in a single pass on small maps, avoiding repeated scans and reallocations.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Preformatted `X-Quota-Limit` value.
+/// - `&str` - Formatted `X-Quota-Remaining` value.
+/// - `&str` - Formatted `X-Quota-Reset` value.
+/// - `Option<&str>` - Optional `X-Quota-Warning` value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_quota_headers_single_pass(
+    response: &mut Response,
+    limit: &str,
+    remaining: &str,
+    reset: &str,
+    warning: Option<&str>,
+) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        match warning {
+            Some(warn) => {
+                response.set_headers_batch(&[
+                    (HEADER_X_QUOTA_LIMIT, limit),
+                    (HEADER_X_QUOTA_REMAINING, remaining),
+                    (HEADER_X_QUOTA_RESET, reset),
+                    (HEADER_X_QUOTA_WARNING, warn),
+                ]);
+            }
+            None => {
+                response.set_headers_batch(&[
+                    (HEADER_X_QUOTA_LIMIT, limit),
+                    (HEADER_X_QUOTA_REMAINING, remaining),
+                    (HEADER_X_QUOTA_RESET, reset),
+                ]);
+            }
+        }
+        return;
+    }
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut set_limit: bool = false;
+        let mut set_rem: bool = false;
+        let mut set_reset: bool = false;
+        let mut set_warn: bool = warning.is_none();
+        for (k, vals) in headers.iter_mut() {
+            let target_val: Option<&str> = match k.len() {
+                13 => {
+                    if k.as_str() == HEADER_X_QUOTA_LIMIT {
+                        set_limit = true;
+                        Some(limit)
+                    } else if k.as_str() == HEADER_X_QUOTA_RESET {
+                        set_reset = true;
+                        Some(reset)
+                    } else {
+                        None
+                    }
+                }
+                15 => {
+                    if k.as_str() == HEADER_X_QUOTA_WARNING {
+                        set_warn = true;
+                        warning
+                    } else {
+                        None
+                    }
+                }
+                17 => {
+                    if k.as_str() == HEADER_X_QUOTA_REMAINING {
+                        set_rem = true;
+                        Some(remaining)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(val) = target_val {
+                if let Some(slot) = vals.back_mut() {
+                    if slot.as_str() != val {
+                        slot.clear();
+                        slot.push_str(val);
+                    }
+                } else {
+                    vals.push_back(val.to_owned());
+                }
+                if set_limit && set_rem && set_reset && set_warn {
+                    return;
+                }
+            }
+        }
+        if !set_limit {
+            response.set_header(HEADER_X_QUOTA_LIMIT, limit);
+        }
+        if !set_rem {
+            response.set_header(HEADER_X_QUOTA_REMAINING, remaining);
+        }
+        if !set_reset {
+            response.set_header(HEADER_X_QUOTA_RESET, reset);
+        }
+        if let Some(warn) = warning
+            && !set_warn
+        {
+            response.set_header(HEADER_X_QUOTA_WARNING, warn);
+        }
+        return;
+    }
+    upsert_response_header_fast(response, HEADER_X_QUOTA_LIMIT, limit);
+    upsert_response_header_fast(response, HEADER_X_QUOTA_REMAINING, remaining);
+    upsert_response_header_fast(response, HEADER_X_QUOTA_RESET, reset);
+    if let Some(warn) = warning {
+        upsert_response_header_fast(response, HEADER_X_QUOTA_WARNING, warn);
+    }
 }
 
 /// Updates an existing response header in place on small response maps, avoiding SipHash and reallocation.
@@ -304,6 +493,19 @@ pub(crate) fn request_key_tier_headers<'a>(
     if headers.is_empty() {
         return (None, None);
     }
+    if headers.capacity() > SMALL_MAP_SCAN_LIMIT {
+        let found_key: Option<&'a str> = headers
+            .get(key_lower)
+            .and_then(|vals: &VecDeque<String>| vals.front())
+            .map(|v: &String| v.trim())
+            .filter(|s: &&str| !s.is_empty());
+        let found_tier: Option<&'a str> = headers
+            .get(tier_lower)
+            .and_then(|vals: &VecDeque<String>| vals.front())
+            .map(|v: &String| v.trim())
+            .filter(|s: &&str| !s.is_empty());
+        return (found_key, found_tier);
+    }
     let mut found_key: Option<&'a str> = None;
     let mut found_tier: Option<&'a str> = None;
     for (name, vals) in headers.iter() {
@@ -313,11 +515,17 @@ pub(crate) fn request_key_tier_headers<'a>(
                 .front()
                 .map(|v: &String| v.trim())
                 .filter(|s: &&str| !s.is_empty());
+            if found_tier.is_some() {
+                break;
+            }
         } else if found_tier.is_none() && ns == tier_lower {
             found_tier = vals
                 .front()
                 .map(|v: &String| v.trim())
                 .filter(|s: &&str| !s.is_empty());
+            if found_key.is_some() {
+                break;
+            }
         }
     }
     (found_key, found_tier)

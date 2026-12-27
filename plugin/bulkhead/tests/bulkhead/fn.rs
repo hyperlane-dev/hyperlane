@@ -735,10 +735,53 @@ fn bulkhead_wave15_lut_large_maps_and_mask_edges() {
     assert_eq!(format_usize_stack(5, &mut buf), "5");
     assert_eq!(format_usize_stack(42, &mut buf), "42");
     assert_eq!(format_usize_stack(12345, &mut buf), "12345");
+    let huge_u: usize = FAST_DIV100_MAX.saturating_add(54321);
+    assert_eq!(format_usize_stack(huge_u, &mut buf), huge_u.to_string());
 
-    let (mask, no_root): ([u64; 4], bool) = build_path_first_mask(&["/payments"]);
+    assert!(!prefix_matches("", "/"));
+    assert!(!prefix_matches("abc", "/"));
+    assert!(!prefix_matches("/paymentsx", "/payments"));
+    assert!(!prefix_matches("/paymentx", "/payments"));
+    assert!(prefix_matches("/payments/1", "/payments"));
+
+    let (mask, min_len, no_root): ([u64; 4], usize, bool) = build_path_mix_mask(&["/payments"]);
     assert!(!no_root);
-    assert!(!path_mask_may_match("/", &mask, no_root));
+    assert_eq!(min_len, 9);
+    assert!(!path_mix_may_match("/", &mask, min_len, no_root));
+    assert!(path_mix_may_match("/payments/1", &mask, min_len, no_root));
+    let (mask2, min_len2, has_root2): ([u64; 4], usize, bool) =
+        build_path_mix_mask(&["/", "/a", "/api"]);
+    assert!(has_root2);
+    assert_eq!(min_len2, 2);
+    assert!(path_mix_may_match("/x", &mask2, min_len2, has_root2));
+    assert!(path_mix_may_match("/a/1", &mask2, min_len2, false));
+    assert!(!path_mix_may_match("/z/1", &mask2, min_len2, false));
+
+    let mut small_resp: Response = Response::default();
+    upsert_response_header_fast(&mut small_resp, HEADER_BULKHEAD_PARTITION, "default");
+    upsert_response_header_fast(&mut small_resp, HEADER_BULKHEAD_PARTITION, "default");
+    upsert_response_header_fast(&mut small_resp, HEADER_BULKHEAD_PARTITION, "payments");
+    assert_eq!(
+        small_resp.try_get_header_front(HEADER_BULKHEAD_PARTITION),
+        Some("payments".to_owned())
+    );
+    let _: Option<VecDeque<String>> = small_resp
+        .get_mut_headers()
+        .insert(HEADER_BULKHEAD_PARTITION.to_owned(), VecDeque::new());
+    upsert_response_header_fast(&mut small_resp, HEADER_BULKHEAD_PARTITION, "empty-slot");
+    assert_eq!(
+        small_resp.try_get_header_front(HEADER_BULKHEAD_PARTITION),
+        Some("empty-slot".to_owned())
+    );
+    let mut large_resp: Response = Response::default();
+    for i in 0..24usize {
+        large_resp.set_header(format!("x-bh-{i}"), "1");
+    }
+    upsert_response_header_fast(&mut large_resp, HEADER_BULKHEAD_PARTITION, "large");
+    assert_eq!(
+        large_resp.try_get_header_front(HEADER_BULKHEAD_PARTITION),
+        Some("large".to_owned())
+    );
 
     let mut big_req: Request = Request::default();
     for i in 0..24usize {
@@ -785,11 +828,39 @@ fn bulkhead_wave15_lut_large_maps_and_mask_edges() {
 
     let tenant_only: BulkheadEngine = BulkheadEngine::new(
         BulkheadConfig::default()
-            .with_tenant_header("x-tenant")
-            .with_partition(BulkheadPartitionConfig::new("vip", 4).with_tenant_value("v1")),
+            .with_tenant_header("x-tenant-id")
+            .with_partition(BulkheadPartitionConfig::new("vip", 4).with_tenant_value("v1"))
+            .with_partition(BulkheadPartitionConfig::new("vip2", 4).with_tenant_value("v2")),
     );
     assert_eq!(
         tenant_only.resolve_partition_name(&req_miss),
+        DEFAULT_PARTITION_NAME
+    );
+    let req_empty_tenant: Request = make_request("/other", Some(""));
+    assert_eq!(
+        tenant_only.resolve_partition_name(&req_empty_tenant),
+        DEFAULT_PARTITION_NAME
+    );
+    let req_unknown_tenant: Request = make_request("/other", Some("v999"));
+    assert_eq!(
+        tenant_only.resolve_partition_name(&req_unknown_tenant),
+        DEFAULT_PARTITION_NAME
+    );
+
+    let mut many_cfg: BulkheadConfig = BulkheadConfig::default().with_tenant_header("x-tenant-id");
+    for idx in 0..10usize {
+        many_cfg = many_cfg.with_partition(
+            BulkheadPartitionConfig::new(format!("p{idx}"), 4)
+                .with_tenant_value(format!("tenant-{idx}")),
+        );
+    }
+    let many_eng: BulkheadEngine = BulkheadEngine::new(many_cfg);
+    assert_eq!(
+        many_eng.resolve_partition_name(&make_request("/any", Some("tenant-7"))),
+        "p7"
+    );
+    assert_eq!(
+        many_eng.resolve_partition_name(&make_request("/any", Some("tenant-miss"))),
         DEFAULT_PARTITION_NAME
     );
 }

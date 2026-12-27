@@ -380,6 +380,86 @@ impl QuotaConfig {
 }
 
 /// Inherent lock-free sliding-window helpers for [`QuotaSlot`].
+/// Fast invariant-divisor unsigned 64-bit reciprocal division for sliding-window quota math.
+impl FastDiv64 {
+    /// Precomputes multiplier and shift constants for `divisor` (`>= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Positive divisor.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed fast divider.
+    pub(crate) fn new(divisor: u64) -> Self {
+        let d: u64 = divisor.max(1);
+        if d.is_power_of_two() {
+            return Self {
+                divisor: d,
+                magic: 0,
+                shift: d.trailing_zeros(),
+            };
+        }
+        if d >= FAST_DIV_MAX {
+            return Self {
+                divisor: d,
+                magic: 0,
+                shift: u32::MAX,
+            };
+        }
+        let sh: u32 = 63 - d.leading_zeros();
+        let magic: u64 = (((1u128 << (64 + sh)) / u128::from(d)) + 1) as u64;
+        Self {
+            divisor: d,
+            magic,
+            shift: sh,
+        }
+    }
+
+    /// Computes `n / self.divisor` without hardware division on the common path.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact quotient.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn div(self, n: u64) -> u64 {
+        let Self {
+            divisor,
+            magic,
+            shift,
+        } = self;
+        if magic != 0 && n < FAST_DIV_MAX {
+            return ((u128::from(n).wrapping_mul(u128::from(magic))) >> (64 + shift)) as u64;
+        }
+        if shift != u32::MAX && magic == 0 {
+            return n >> shift;
+        }
+        n / divisor
+    }
+
+    /// Computes `(n / self.divisor, n % self.divisor)` in one reciprocal multiply.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Exact `(quotient, remainder)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn div_rem(self, n: u64) -> (u64, u64) {
+        let Self { divisor, .. } = self;
+        let q: u64 = self.div(n);
+        (q, n - q.wrapping_mul(divisor))
+    }
+}
+
 impl QuotaSlot {
     /// Creates an empty [`QuotaSlot`] initialized at `now_ms`.
     ///
@@ -446,11 +526,12 @@ impl QuotaSlot {
             last_seen_ms,
         } = self;
         let window_ms: u64 = plan.window_ms;
-        let win_idx: u32 = ((now_ms / window_ms).saturating_add(1)) as u32;
-        let elapsed_in_win: u64 = now_ms % window_ms;
+        let window_ms_div: FastDiv64 = plan.window_ms_div;
+        let (win_quot, elapsed_in_win): (u64, u64) = window_ms_div.div_rem(now_ms);
+        let win_idx: u32 = (win_quot.saturating_add(1)) as u32;
         let remaining_ms: u64 = window_ms - elapsed_in_win;
-        let reset_after_secs: u64 = remaining_ms.div_ceil(QUOTA_MS_PER_SEC);
-        let hard_ceiling: u64 = plan.budget.saturating_add(plan.overage_limit);
+        let reset_after_secs: u64 = div_ceil_1000_fast(remaining_ms);
+        let hard_ceiling: u64 = plan.hard_ceiling;
         let mut observed_prev: u64 = 0;
         let mut observed_estimated_before: u64 = 0;
         let mut observed_estimated_after: u64 = 0;
@@ -459,8 +540,16 @@ impl QuotaSlot {
             state.try_update(Ordering::AcqRel, Ordering::Acquire, |packed: u64| {
                 let (eff_prev, eff_curr, rotated): (u64, u64, bool) =
                     Self::resolve_window_counts(packed, prev_used, win_idx);
-                let weighted_prev: u64 = ((u128::from(eff_prev) * u128::from(remaining_ms))
-                    / u128::from(window_ms)) as u64;
+                let weighted_prev: u64 = if eff_prev == 0 {
+                    0
+                } else {
+                    let prod: u128 = u128::from(eff_prev) * u128::from(remaining_ms);
+                    if prod < u128::from(FAST_DIV_MAX) {
+                        window_ms_div.div(prod as u64)
+                    } else {
+                        (prod / u128::from(window_ms)) as u64
+                    }
+                };
                 let est_before: u64 = weighted_prev.saturating_add(eff_curr);
                 let est_after: u64 = est_before.saturating_add(cost);
                 observed_prev = eff_prev;
@@ -492,10 +581,7 @@ impl QuotaSlot {
         let remaining: u64 = plan.budget.saturating_sub(observed_estimated_after);
         let outcome: QuotaOutcome = if observed_estimated_after > plan.budget {
             QuotaOutcome::OverageAllowed
-        } else if plan.soft_warn_bps > 0
-            && observed_estimated_after.saturating_mul(u64::from(QUOTA_BPS_MAX))
-                >= plan.budget.saturating_mul(u64::from(plan.soft_warn_bps))
-        {
+        } else if observed_estimated_after >= plan.soft_warn_threshold {
             QuotaOutcome::Warned
         } else {
             QuotaOutcome::Allowed
@@ -523,8 +609,7 @@ impl QuotaSlot {
             prev_used,
             last_seen_ms,
         } = self;
-        let window_ms: u64 = plan.window_ms;
-        let win_idx: u32 = ((now_ms / window_ms).saturating_add(1)) as u32;
+        let win_idx: u32 = (plan.window_ms_div.div(now_ms).saturating_add(1)) as u32;
         let mut observed_prev: u64 = 0;
         let mut window_rotated: bool = false;
         let _: Result<u64, u64> =
@@ -794,13 +879,23 @@ impl CompiledQuota {
             max_window_ms = max_window_ms.max(window_ms);
             let idx: usize = plans_vec.len();
             plan_index.insert(trimmed_name.to_ascii_lowercase(), idx);
+            let budget: u64 = plan.get_budget();
+            let soft_warn_bps: u16 = plan.get_soft_warn_bps();
+            let soft_warn_threshold: u64 = if soft_warn_bps == 0 {
+                u64::MAX
+            } else {
+                let prod: u128 = u128::from(budget) * u128::from(soft_warn_bps);
+                let thresh: u128 = prod.div_ceil(u128::from(QUOTA_BPS_MAX));
+                thresh.min(u128::from(u64::MAX)) as u64
+            };
             plans_vec.push(CompiledPlan {
                 name: trimmed_name.to_owned(),
                 window_ms,
-                budget: plan.get_budget(),
-                soft_warn_bps: plan.get_soft_warn_bps(),
-                overage_limit: plan.get_overage_limit(),
-                limit_str: plan.get_budget().to_string(),
+                window_ms_div: FastDiv64::new(window_ms),
+                budget,
+                hard_ceiling: budget.saturating_add(plan.get_overage_limit()),
+                soft_warn_threshold,
+                limit_str: budget.to_string(),
             });
         }
         let default_lower: String = config.get_default_plan().trim().to_ascii_lowercase();
@@ -842,14 +937,15 @@ impl CompiledQuota {
             exact_routes.insert(path, rules.into_boxed_slice());
         }
         let exact_refs: Vec<&str> = exact_routes.keys().map(String::as_str).collect();
-        let (exact_first_mask, has_root_exact): ([u64; 4], bool) =
-            build_path_first_mask(&exact_refs);
+        let (exact_first_mask, exact_min_len, has_root_exact): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&exact_refs);
         let prefix_refs: Vec<&str> = prefix_list
             .iter()
             .map(|r: &CompiledRouteCost| r.prefix.as_str())
             .collect();
-        let (prefix_first_mask, has_root_prefix): ([u64; 4], bool) =
-            build_path_first_mask(&prefix_refs);
+        let (prefix_first_mask, prefix_min_len, has_root_prefix): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&prefix_refs);
+        let has_routes: bool = !exact_routes.is_empty() || !prefix_list.is_empty();
         let exempt_prefixes: Box<[String]> = config
             .get_exempt_prefixes()
             .iter()
@@ -858,8 +954,8 @@ impl CompiledQuota {
             .collect::<Vec<String>>()
             .into_boxed_slice();
         let exempt_refs: Vec<&str> = exempt_prefixes.iter().map(String::as_str).collect();
-        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
-            build_path_first_mask(&exempt_refs);
+        let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&exempt_refs);
         let key_header_lower: String = config.get_key_header().trim().to_ascii_lowercase();
         let tier_header_lower: String = config.get_tier_header().trim().to_ascii_lowercase();
         let stale_after_ms: u64 = max_window_ms.saturating_mul(2);
@@ -870,12 +966,16 @@ impl CompiledQuota {
             default_plan_idx,
             exact_routes,
             exact_first_mask,
+            exact_min_len,
             has_root_exact,
             prefix_routes: prefix_list.into_boxed_slice(),
             prefix_first_mask,
+            prefix_min_len,
             has_root_prefix,
+            has_routes,
             exempt_prefixes,
             exempt_first_mask,
+            exempt_min_len,
             has_root_exempt,
             mode: config.get_mode(),
             key_header_lower,
@@ -918,15 +1018,17 @@ impl CompiledQuota {
         let Self {
             exact_routes,
             exact_first_mask,
+            exact_min_len,
             has_root_exact,
             prefix_routes,
             prefix_first_mask,
+            prefix_min_len,
             has_root_prefix,
             default_cost,
             ..
         } = self;
         if !exact_routes.is_empty()
-            && path_mask_may_match(path, exact_first_mask, *has_root_exact)
+            && path_mix_may_match(path, exact_first_mask, *exact_min_len, *has_root_exact)
             && let Some(bucket) = exact_routes.get(path)
         {
             for rule in bucket.iter() {
@@ -936,7 +1038,7 @@ impl CompiledQuota {
             }
         }
         if !prefix_routes.is_empty()
-            && path_mask_may_match(path, prefix_first_mask, *has_root_prefix)
+            && path_mix_may_match(path, prefix_first_mask, *prefix_min_len, *has_root_prefix)
             && let Some(rule) = prefix_routes.iter().find(|rule: &&CompiledRouteCost| {
                 (rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0)
                     && path_matches_prefix(path, &rule.prefix)
@@ -1015,8 +1117,11 @@ impl CompiledQuota {
         let Self {
             plans,
             default_plan_idx,
+            has_routes,
+            default_cost,
             exempt_prefixes,
             exempt_first_mask,
+            exempt_min_len,
             has_root_exempt,
             include_headers,
             response_bytes_per_unit,
@@ -1026,7 +1131,7 @@ impl CompiledQuota {
         } = self;
         let is_exempt: bool = !exempt_prefixes.is_empty() && {
             let path: &str = ctx.get_request().get_path();
-            path_mask_may_match(path, exempt_first_mask, *has_root_exempt)
+            path_mix_may_match(path, exempt_first_mask, *exempt_min_len, *has_root_exempt)
                 && exempt_prefixes
                     .iter()
                     .any(|prefix: &String| path_matches_prefix(path, prefix))
@@ -1063,7 +1168,11 @@ impl CompiledQuota {
         ) = {
             let (key, plan_idx): (&str, usize) = self.resolve_key_and_plan(ctx);
             let req: &Request = ctx.get_request();
-            let cost: u64 = self.route_cost(req.get_path(), method_to_bit(req.get_method()));
+            let cost: u64 = if *has_routes {
+                self.route_cost(req.get_path(), method_to_bit(req.get_method()))
+            } else {
+                *default_cost
+            };
             let plan: &CompiledPlan = &plans[plan_idx];
             let (outcome, used, remaining, reset_after_secs, retry_after_secs): (
                 QuotaOutcome,
@@ -1105,55 +1214,18 @@ impl CompiledQuota {
             let mut reset_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
             let rem_str: &str = format_u64_uninit(remaining, &mut rem_buf);
             let reset_str: &str = format_u64_uninit(reset_after_secs, &mut reset_buf);
-            let resp: &mut Response = ctx.get_mut_response();
-            if resp.get_headers().is_empty() {
-                match outcome {
-                    QuotaOutcome::Warned => {
-                        resp.set_headers_batch(&[
-                            (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
-                            (HEADER_X_QUOTA_REMAINING, rem_str),
-                            (HEADER_X_QUOTA_RESET, reset_str),
-                            (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_SOFT),
-                        ]);
-                    }
-                    QuotaOutcome::OverageAllowed => {
-                        resp.set_headers_batch(&[
-                            (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
-                            (HEADER_X_QUOTA_REMAINING, rem_str),
-                            (HEADER_X_QUOTA_RESET, reset_str),
-                            (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_OVERAGE),
-                        ]);
-                    }
-                    _ => {
-                        resp.set_headers_batch(&[
-                            (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
-                            (HEADER_X_QUOTA_REMAINING, rem_str),
-                            (HEADER_X_QUOTA_RESET, reset_str),
-                        ]);
-                    }
-                }
-            } else {
-                upsert_response_header_fast(resp, HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str());
-                upsert_response_header_fast(resp, HEADER_X_QUOTA_REMAINING, rem_str);
-                upsert_response_header_fast(resp, HEADER_X_QUOTA_RESET, reset_str);
-                match outcome {
-                    QuotaOutcome::Warned => {
-                        upsert_response_header_fast(
-                            resp,
-                            HEADER_X_QUOTA_WARNING,
-                            QUOTA_WARNING_SOFT,
-                        );
-                    }
-                    QuotaOutcome::OverageAllowed => {
-                        upsert_response_header_fast(
-                            resp,
-                            HEADER_X_QUOTA_WARNING,
-                            QUOTA_WARNING_OVERAGE,
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            let warning: Option<&str> = match outcome {
+                QuotaOutcome::Warned => Some(QUOTA_WARNING_SOFT),
+                QuotaOutcome::OverageAllowed => Some(QUOTA_WARNING_OVERAGE),
+                _ => None,
+            };
+            upsert_quota_headers_single_pass(
+                ctx.get_mut_response(),
+                plan.limit_str.as_str(),
+                rem_str,
+                reset_str,
+                warning,
+            );
         }
         let meter_info: Option<(&str, usize)> = if need_meter {
             let mkey: &str = match key_heap.as_deref() {

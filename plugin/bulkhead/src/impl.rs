@@ -630,19 +630,36 @@ impl BulkheadEngine {
             .iter()
             .map(|r: &CompiledPrefixRoute| r.prefix.as_str())
             .collect();
-        let (prefix_first_mask, has_root_prefix): ([u64; 4], bool) =
-            build_path_first_mask(&prefix_refs);
+        let (prefix_first_mask, prefix_min_len, has_root_prefix): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&prefix_refs);
         let tenant_header_lower: Option<String> = config
             .try_get_tenant_header()
             .map(|h: String| h.trim().to_ascii_lowercase())
             .filter(|h: &String| !h.is_empty());
+        let mut tenant_first_mask: [u64; 4] = [0u64; 4];
+        for k in tenant_routes.keys() {
+            let b: u8 = k.as_bytes()[0];
+            tenant_first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        let tenant_small: Box<[(Box<str>, usize)]> =
+            if tenant_routes.len() <= TENANT_LINEAR_THRESHOLD {
+                let mut entries: Vec<(Box<str>, usize)> = tenant_routes
+                    .drain()
+                    .map(|(k, v): (String, usize)| (k.into_boxed_str(), v))
+                    .collect();
+                entries.sort_by(|a: &(Box<str>, usize), b: &(Box<str>, usize)| a.0.cmp(&b.0));
+                entries.into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         let raw_exempt: &Vec<String> = config.get_exempt_paths();
         let has_exempt_paths: bool = !raw_exempt.is_empty();
         let exempt_refs: Vec<&str> = raw_exempt.iter().map(String::as_str).collect();
-        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
-            build_path_first_mask(&exempt_refs);
-        let single_default: bool = prefix_routes_vec.is_empty()
-            && (tenant_header_lower.is_none() || tenant_routes.is_empty());
+        let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&exempt_refs);
+        let has_tenant_routes: bool = !tenant_small.is_empty() || !tenant_routes.is_empty();
+        let single_default: bool =
+            prefix_routes_vec.is_empty() && (tenant_header_lower.is_none() || !has_tenant_routes);
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if raw_exempt.len() > EXEMPT_HASH_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -664,13 +681,17 @@ impl BulkheadEngine {
                 partitions: partitions_vec.into_boxed_slice(),
                 partition_by_name,
                 tenant_header_lower,
+                tenant_small,
+                tenant_first_mask,
                 tenant_routes,
                 prefix_routes: prefix_routes_vec.into_boxed_slice(),
                 prefix_first_mask,
+                prefix_min_len,
                 has_root_prefix,
                 exempt_small,
                 exempt_set,
                 exempt_first_mask,
+                exempt_min_len,
                 has_root_exempt,
                 prebuilt_reject_wire,
                 prebuilt_reject_head_wire,
@@ -706,7 +727,12 @@ impl BulkheadEngine {
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
         if !inner.has_exempt_paths
-            || !path_mask_may_match(path, &inner.exempt_first_mask, inner.has_root_exempt)
+            || !path_mix_may_match(
+                path,
+                &inner.exempt_first_mask,
+                inner.exempt_min_len,
+                inner.has_root_exempt,
+            )
         {
             return false;
         }
@@ -736,15 +762,32 @@ impl BulkheadEngine {
             return 0;
         }
         if let Some(ref header_name) = inner.tenant_header_lower
-            && !inner.tenant_routes.is_empty()
+            && (!inner.tenant_small.is_empty() || !inner.tenant_routes.is_empty())
             && let Some(tenant_val) = find_req_header_front(request.get_headers(), header_name)
-            && let Some(&idx) = inner.tenant_routes.get(tenant_val)
         {
-            return idx;
+            let tb: &[u8] = tenant_val.as_bytes();
+            if !tb.is_empty()
+                && (inner.tenant_first_mask[(tb[0] >> 6) as usize] & (1u64 << (tb[0] & 63))) != 0
+            {
+                if !inner.tenant_small.is_empty() {
+                    for (k, idx) in inner.tenant_small.iter() {
+                        if k.as_ref() == tenant_val {
+                            return *idx;
+                        }
+                    }
+                } else if let Some(&idx) = inner.tenant_routes.get(tenant_val) {
+                    return idx;
+                }
+            }
         }
         if !inner.prefix_routes.is_empty() {
             let path: &str = request.get_path().as_str();
-            if path_mask_may_match(path, &inner.prefix_first_mask, inner.has_root_prefix) {
+            if path_mix_may_match(
+                path,
+                &inner.prefix_first_mask,
+                inner.prefix_min_len,
+                inner.has_root_prefix,
+            ) {
                 for route in inner.prefix_routes.iter() {
                     if prefix_matches(path, &route.prefix) {
                         return route.partition_idx;
@@ -1029,10 +1072,16 @@ impl BulkheadEngine {
         let partition_name: &str = permit.partition_name();
         let mut inflight_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
         let inflight_str: &str = format_usize_stack(permit.observed_inflight(), &mut inflight_buf);
-        ctx.get_mut_response().set_headers_batch(&[
-            (HEADER_BULKHEAD_PARTITION, partition_name),
-            (HEADER_BULKHEAD_INFLIGHT, inflight_str),
-        ]);
+        let resp: &mut Response = ctx.get_mut_response();
+        if resp.get_headers().is_empty() {
+            resp.set_headers_batch(&[
+                (HEADER_BULKHEAD_PARTITION, partition_name),
+                (HEADER_BULKHEAD_INFLIGHT, inflight_str),
+            ]);
+        } else {
+            upsert_response_header_fast(resp, HEADER_BULKHEAD_PARTITION, partition_name);
+            upsert_response_header_fast(resp, HEADER_BULKHEAD_INFLIGHT, inflight_str);
+        }
     }
 }
 
@@ -1222,10 +1271,27 @@ impl ServerHook for BulkheadResponseHook {
         let Some(plugin) = BulkheadPlugin::get() else {
             return Some(Status::Continue);
         };
-        if !ctx.get_attributes().is_empty()
-            && let Some(raw) = ctx
-                .get_mut_attributes()
-                .remove(ATTR_BULKHEAD_PERMIT_MAP_KEY)
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if attrs.is_empty() {
+            return Some(Status::Continue);
+        }
+        let raw_opt: Option<ArcAnySendSync> = if attrs.len() == 1 {
+            let matches_sole: bool = attrs
+                .keys()
+                .next()
+                .is_some_and(|k: &String| k.as_str() == ATTR_BULKHEAD_PERMIT_MAP_KEY);
+            if matches_sole {
+                attrs
+                    .drain()
+                    .next()
+                    .map(|(_, v): (String, ArcAnySendSync)| v)
+            } else {
+                None
+            }
+        } else {
+            attrs.remove(ATTR_BULKHEAD_PERMIT_MAP_KEY)
+        };
+        if let Some(raw) = raw_opt
             && let Some(permit) = raw.downcast_ref::<BulkheadPermit>()
         {
             plugin.get_engine().apply_diagnostic_headers(ctx, permit);

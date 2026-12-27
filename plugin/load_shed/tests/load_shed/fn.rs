@@ -382,7 +382,7 @@ fn deterministic_red_curve_and_hard_overload_shedding() {
     );
     drop((u1, u2, u3));
     assert_eq!(
-        compute_red_drop_bp(2, 1, 3, LoadPriority::Critical, true),
+        compute_red_drop_bp_fast(2, 1, FastDiv64::new(2), LoadPriority::Critical, true),
         0
     );
 }
@@ -708,9 +708,39 @@ async fn hooks_wire_rejection_h1_h2_head_and_e2e_server() {
 
 #[test]
 fn load_shed_wave15_large_maps_and_mask_edges() {
-    let (mask, no_root): ([u64; 4], bool) = build_path_first_mask(&["/payments"]);
+    assert!(!prefix_matches("", "/"));
+    assert!(!prefix_matches("abc", "/"));
+    assert!(!prefix_matches("/a", "/payments"));
+    assert!(!prefix_matches("/paymentx", "/payments"));
+    assert!(prefix_matches("/payments/1", "/payments"));
+
+    let fd_pow2: FastDiv64 = FastDiv64::new(64);
+    assert_eq!(fd_pow2.div(640), 10);
+    let fd_norm: FastDiv64 = FastDiv64::new(100);
+    assert_eq!(fd_norm.div(5_000), 50);
+    let huge_n: u64 = FAST_DIV_MAX + 500;
+    assert_eq!(fd_norm.div(huge_n), huge_n / 100);
+    let fd_huge: FastDiv64 = FastDiv64::new(FAST_DIV_MAX + 1);
+    assert_eq!(fd_huge.div((FAST_DIV_MAX + 1) * 3 + 7), 3);
+    assert_eq!(
+        compute_red_drop_bp_fast(60, 10, fd_norm, LoadPriority::Critical, true),
+        0
+    );
+    assert_eq!(
+        compute_red_drop_bp_fast(60, 10, fd_norm, LoadPriority::Critical, false),
+        1_250
+    );
+
+    let (mask, min_len, no_root): ([u64; 4], usize, bool) = build_path_mix_mask(&["/payments"]);
     assert!(!no_root);
-    assert!(!path_mask_may_match("/", &mask, no_root));
+    assert!(!path_mix_may_match("/", &mask, min_len, no_root));
+    assert!(path_mix_may_match("/payments/1", &mask, min_len, no_root));
+    let (mask2, min_len2, has_root2): ([u64; 4], usize, bool) =
+        build_path_mix_mask(&["/", "/a", "/api"]);
+    assert!(has_root2);
+    assert_eq!(min_len2, 2);
+    assert!(path_mix_may_match("/a/1", &mask2, min_len2, false));
+    assert!(!path_mix_may_match("/z/1", &mask2, min_len2, false));
 
     let mut big_req: Request = Request::default();
     for i in 0..24usize {
@@ -727,7 +757,47 @@ fn load_shed_wave15_large_maps_and_mask_edges() {
         None
     );
 
-    let eng: LoadShedEngine = LoadShedEngine::new(LoadShedConfig::default());
+    let eng: LoadShedEngine = LoadShedEngine::new(
+        LoadShedConfig::new(20, 100)
+            .with_inflight_thresholds(1, 5)
+            .with_emit_headers(true),
+    );
+    let mut ctx_hold1: Context = Context::default();
+    ctx_hold1.get_mut_request().set_path("/work".to_owned());
+    assert!(eng.try_admit_context_sync(&mut ctx_hold1));
+    eng.record_sojourn_at_us(80_000, 10_000);
+    eng.record_sojourn_at_us(80_000, 150_000);
+    let mut req_high_drop: Request = Request::default();
+    req_high_drop.set_path("/work".to_owned());
+    let _: Option<VecDeque<String>> = req_high_drop.get_mut_headers().insert(
+        DEFAULT_PRIORITY_HEADER.to_owned(),
+        VecDeque::from(["high".to_owned()]),
+    );
+    let _: Result<LoadShedTicket, LoadShedDecision> = eng.try_admit(&req_high_drop);
+    let mut ctx_hold2: Context = Context::default();
+    ctx_hold2.get_mut_request().set_path("/work".to_owned());
+    let _: bool = eng.try_admit_context_sync(&mut ctx_hold2);
+    ctx_hold1
+        .get_mut_response()
+        .set_header(HEADER_X_LOAD_PRIORITY, "normal")
+        .set_header(HEADER_X_LOAD_SHED_STATE, "other");
+    eng.complete_context_sync(&mut ctx_hold1);
+    let _: Option<VecDeque<String>> = ctx_hold2
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_X_LOAD_PRIORITY.to_owned(), VecDeque::new());
+    eng.complete_context_sync(&mut ctx_hold2);
+
+    let mut resp_large: Response = Response::default();
+    for i in 0..24usize {
+        resp_large.set_header(format!("x-ls-{i}"), "1");
+    }
+    upsert_response_header_fast(&mut resp_large, HEADER_X_LOAD_PRIORITY, "high");
+    assert_eq!(
+        resp_large.try_get_header_front(HEADER_X_LOAD_PRIORITY),
+        Some("high".to_owned())
+    );
+
     let mut big_ctx: Context = Context::default();
     for i in 0..24usize {
         big_ctx.set_attribute(format!("k{i}"), i);

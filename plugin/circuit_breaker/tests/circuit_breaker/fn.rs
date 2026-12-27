@@ -415,12 +415,24 @@ fn test_circuit_breaker_helpers_fast_div_stripes_and_cas_paths() {
     );
     b.state.store(STATE_OPEN, Ordering::Release);
     b.record_closed_outcome(500);
-    assert!(CompiledBreaker::try_admit_non_closed(&engine.breakers, 0, STATE_HALF_OPEN).is_none());
+    assert!(
+        CompiledBreaker::try_admit_non_closed(
+            &engine.breakers,
+            &engine.active_probes,
+            0,
+            STATE_HALF_OPEN
+        )
+        .is_none()
+    );
     b.state.store(STATE_CLOSED, Ordering::Release);
     b.counters.opened_at_ms.store(0, Ordering::Release);
     thread::sleep(Duration::from_millis(5));
-    let closed_fallback: Option<BreakerPermit> =
-        CompiledBreaker::try_admit_non_closed(&engine.breakers, 0, STATE_OPEN);
+    let closed_fallback: Option<BreakerPermit> = CompiledBreaker::try_admit_non_closed(
+        &engine.breakers,
+        &engine.active_probes,
+        0,
+        STATE_OPEN,
+    );
     assert!(matches!(
         closed_fallback,
         Some(BreakerPermit::Closed { .. })
@@ -428,9 +440,11 @@ fn test_circuit_breaker_helpers_fast_div_stripes_and_cas_paths() {
     b.state.store(STATE_HALF_OPEN, Ordering::Release);
     b.counters.half_open_in_flight.store(1, Ordering::Release);
     let cas_retry_probe: BreakerPermit =
-        CompiledBreaker::try_admit_half_open_loop(&engine.breakers, 0, 0).unwrap();
+        CompiledBreaker::try_admit_half_open_loop(&engine.breakers, &engine.active_probes, 0, 0)
+            .unwrap();
     drop(cas_retry_probe);
-    let probe_double: BreakerPermit = CompiledBreaker::try_admit(&engine.breakers, 0).unwrap();
+    let probe_double: BreakerPermit =
+        CompiledBreaker::try_admit(&engine.breakers, &engine.active_probes, 0).unwrap();
     b.record_outcome(&probe_double, 500);
     b.record_outcome(&probe_double, 200);
     assert_eq!(
@@ -439,7 +453,8 @@ fn test_circuit_breaker_helpers_fast_div_stripes_and_cas_paths() {
     );
     b.state.store(STATE_HALF_OPEN, Ordering::Release);
     b.counters.half_open_in_flight.store(0, Ordering::Release);
-    let probe_race: BreakerPermit = CompiledBreaker::try_admit(&engine.breakers, 0).unwrap();
+    let probe_race: BreakerPermit =
+        CompiledBreaker::try_admit(&engine.breakers, &engine.active_probes, 0).unwrap();
     b.state.store(STATE_OPEN, Ordering::Release);
     b.record_outcome(&probe_race, 200);
     assert_eq!(
@@ -605,4 +620,13 @@ fn test_circuit_breaker_wave15_mask_and_large_attr_edges() {
     assert!(eng_dups.match_slot("/").is_some());
     assert!(eng_dups.match_slot("/other").is_some());
     assert!(eng_dups.match_slot("/p_miss").is_some());
+
+    let eng_two: CircuitBreakerEngine = CircuitBreakerEngine::new(
+        CircuitBreakerConfig::default()
+            .with_rule(BreakerRule::new("/a"))
+            .with_rule(BreakerRule::new("/api")),
+    );
+    assert_eq!(eng_two.match_slot("/a/1"), Some(1));
+    assert_eq!(eng_two.match_slot("/api/1"), Some(0));
+    assert!(eng_two.match_slot("/b").is_none());
 }

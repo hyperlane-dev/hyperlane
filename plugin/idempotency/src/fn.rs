@@ -245,15 +245,21 @@ pub(crate) fn build_storage_key_stack<'a>(
 /// # Returns
 ///
 /// - `&[u8]` - Borrowed initialized ASCII decimal slice inside `buf`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_usize_stack(
     mut value: usize,
     buf: &mut [MaybeUninit<u8>; DEC_STACK_BUF_LEN],
 ) -> &[u8] {
     let mut pos: usize = DEC_STACK_BUF_LEN;
     while value >= 100 {
-        let pair: usize = (value % 100) * 2;
-        value /= 100;
+        let q: usize = if value <= FAST_DIV100_MAX {
+            ((value as u64).wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT) as usize
+        } else {
+            value / 100
+        };
+        let pair: usize = (value - q * 100) * 2;
+        value = q;
         pos -= 2;
         buf[pos].write(IDEMP_DIGITS_200[pair]);
         buf[pos + 1].write(IDEMP_DIGITS_200[pair + 1]);
@@ -270,7 +276,7 @@ pub(crate) fn format_usize_stack(
     unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), DEC_STACK_BUF_LEN - pos) }
 }
 
-/// Checks whether `bytes` contains only printable bytes (`>= 0x20`, `!= 0x7F`) or optional `'\t'` using 16-byte SIMD.
+/// Checks whether `bytes` contains only printable bytes (`>= 0x20`, `!= 0x7F`) or optional `'\t'` using overlapping-tail 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -285,26 +291,48 @@ pub(crate) fn is_wire_safe_value_bytes(bytes: &[u8], allow_tab: bool) -> bool {
     let len: usize = bytes.len();
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
         let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
+        let mut hit_bad: bool = false;
         while i + 16 <= len {
             let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
             let bad: uint8x16_t =
                 unsafe { vorrq_u8(vcltq_u8(chunk, v_sp), vceqq_u8(chunk, v_del)) };
             if unsafe { vmaxvq_u8(bad) } != 0 {
+                if !allow_tab {
+                    return false;
+                }
+                hit_bad = true;
                 break;
             }
             i += 16;
         }
+        if !hit_bad {
+            if i < len {
+                let tail: uint8x16_t = unsafe { vld1q_u8(ptr.add(len - 16)) };
+                let bad: uint8x16_t =
+                    unsafe { vorrq_u8(vcltq_u8(tail, v_sp), vceqq_u8(tail, v_del)) };
+                if unsafe { vmaxvq_u8(bad) } != 0 {
+                    if !allow_tab {
+                        return false;
+                    }
+                } else {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
         let v_sp_biased: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
         let v_del: __m128i = unsafe { _mm_set1_epi8(0x7F) };
+        let mut hit_bad: bool = false;
         while i + 16 <= len {
             let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
             let bad: __m128i = unsafe {
@@ -314,9 +342,33 @@ pub(crate) fn is_wire_safe_value_bytes(bytes: &[u8], allow_tab: bool) -> bool {
                 )
             };
             if unsafe { _mm_movemask_epi8(bad) } != 0 {
+                if !allow_tab {
+                    return false;
+                }
+                hit_bad = true;
                 break;
             }
             i += 16;
+        }
+        if !hit_bad {
+            if i < len {
+                let tail: __m128i = unsafe { _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()) };
+                let bad: __m128i = unsafe {
+                    _mm_or_si128(
+                        _mm_cmplt_epi8(_mm_add_epi8(tail, v_bias), v_sp_biased),
+                        _mm_cmpeq_epi8(tail, v_del),
+                    )
+                };
+                if unsafe { _mm_movemask_epi8(bad) } != 0 {
+                    if !allow_tab {
+                        return false;
+                    }
+                } else {
+                    return true;
+                }
+            } else {
+                return true;
+            }
         }
     }
     while i < len {
@@ -372,37 +424,51 @@ pub(crate) fn build_replayed_wire(
     let mut extra_headers_bytes: usize = 0;
     let mut can_fast_path: bool = true;
     for (name, val) in headers {
-        if name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED) {
+        let nlen: usize = name.len();
+        if nlen == HEADER_IDEMPOTENT_REPLAYED.len()
+            && name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED)
+        {
             continue;
         }
         if !is_wire_safe_header(name, val) {
             can_fast_path = false;
             break;
         }
-        if name.eq_ignore_ascii_case(CONTENT_ENCODING)
-            || name.eq_ignore_ascii_case(TRANSFER_ENCODING)
-            || name.eq_ignore_ascii_case(CONTENT_LENGTH)
-        {
-            can_fast_path = false;
-            break;
-        }
-        if name.eq_ignore_ascii_case(CONNECTION) {
-            has_connection = true;
-        } else if name.eq_ignore_ascii_case(CONTENT_TYPE) {
-            has_content_type = true;
-            let media: &str = val.split(';').next().unwrap_or("").trim();
-            if media.eq_ignore_ascii_case(TEXT_EVENT_STREAM) {
+        match nlen {
+            10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                has_connection = true;
+            }
+            12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                has_content_type = true;
+                let media: &str = val.split(';').next().unwrap_or("").trim();
+                if media.eq_ignore_ascii_case(TEXT_EVENT_STREAM) {
+                    can_fast_path = false;
+                    break;
+                }
+            }
+            14 if name.eq_ignore_ascii_case(CONTENT_LENGTH) => {
                 can_fast_path = false;
                 break;
             }
+            16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                can_fast_path = false;
+                break;
+            }
+            17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                can_fast_path = false;
+                break;
+            }
+            _ => {}
         }
-        extra_headers_bytes += name.len() + 1 + val.len() + WIRE_CRLF.len();
+        extra_headers_bytes += nlen + 1 + val.len() + WIRE_CRLF.len();
     }
     if !can_fast_path {
         let mut replay_resp: Response = Response::default();
         replay_resp.set_status_code(status_code);
         for (name, val) in headers {
-            if !name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED) {
+            if !(name.len() == HEADER_IDEMPOTENT_REPLAYED.len()
+                && name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED))
+            {
                 replay_resp.set_header(name, val);
             }
         }
@@ -455,35 +521,79 @@ pub(crate) fn build_replayed_wire(
         + WIRE_CRLF.len()
         + wire_body.len();
     let mut out: Vec<u8> = Vec::with_capacity(total_len);
-    out.extend_from_slice(WIRE_HTTP11_PREFIX);
-    out.extend_from_slice(code_bytes);
-    out.push(b' ');
-    out.extend_from_slice(phrase.as_bytes());
-    out.extend_from_slice(WIRE_CRLF);
-    for (name, val) in headers {
-        if !name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED) {
-            out.extend_from_slice(name.as_bytes());
-            out.push(ASCII_COLON);
-            out.extend_from_slice(val.as_bytes());
-            out.extend_from_slice(WIRE_CRLF);
+    // SAFETY: `total_len` is the exact sum of all written bytes below.
+    unsafe {
+        let base: *mut u8 = out.as_mut_ptr();
+        let mut pos: usize = 0;
+        ptr::copy_nonoverlapping(
+            WIRE_HTTP11_PREFIX.as_ptr(),
+            base.add(pos),
+            WIRE_HTTP11_PREFIX.len(),
+        );
+        pos += WIRE_HTTP11_PREFIX.len();
+        ptr::copy_nonoverlapping(code_bytes.as_ptr(), base.add(pos), code_bytes.len());
+        pos += code_bytes.len();
+        *base.add(pos) = b' ';
+        pos += 1;
+        ptr::copy_nonoverlapping(phrase.as_ptr(), base.add(pos), phrase.len());
+        pos += phrase.len();
+        ptr::copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+        pos += WIRE_CRLF.len();
+        for (name, val) in headers {
+            if !(name.len() == HEADER_IDEMPOTENT_REPLAYED.len()
+                && name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED))
+            {
+                ptr::copy_nonoverlapping(name.as_ptr(), base.add(pos), name.len());
+                pos += name.len();
+                *base.add(pos) = ASCII_COLON;
+                pos += 1;
+                ptr::copy_nonoverlapping(val.as_ptr(), base.add(pos), val.len());
+                pos += val.len();
+                ptr::copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+                pos += WIRE_CRLF.len();
+            }
         }
+        ptr::copy_nonoverlapping(
+            WIRE_REPLAYED_LINE.as_ptr(),
+            base.add(pos),
+            WIRE_REPLAYED_LINE.len(),
+        );
+        pos += WIRE_REPLAYED_LINE.len();
+        if !has_connection {
+            ptr::copy_nonoverlapping(
+                WIRE_CONN_KEEP_ALIVE.as_ptr(),
+                base.add(pos),
+                WIRE_CONN_KEEP_ALIVE.len(),
+            );
+            pos += WIRE_CONN_KEEP_ALIVE.len();
+        }
+        if !is_bodyless && !has_content_type {
+            ptr::copy_nonoverlapping(
+                WIRE_DEFAULT_CONTENT_TYPE.as_ptr(),
+                base.add(pos),
+                WIRE_DEFAULT_CONTENT_TYPE.len(),
+            );
+            pos += WIRE_DEFAULT_CONTENT_TYPE.len();
+        }
+        if !is_bodyless {
+            ptr::copy_nonoverlapping(WIRE_CL_PREFIX.as_ptr(), base.add(pos), WIRE_CL_PREFIX.len());
+            pos += WIRE_CL_PREFIX.len();
+            ptr::copy_nonoverlapping(cl_bytes.as_ptr(), base.add(pos), cl_bytes.len());
+            pos += cl_bytes.len();
+            ptr::copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+            pos += WIRE_CRLF.len();
+        } else if status_code == HttpStatus::ResetContent.code() {
+            ptr::copy_nonoverlapping(WIRE_CL_ZERO.as_ptr(), base.add(pos), WIRE_CL_ZERO.len());
+            pos += WIRE_CL_ZERO.len();
+        }
+        ptr::copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+        pos += WIRE_CRLF.len();
+        if !wire_body.is_empty() {
+            ptr::copy_nonoverlapping(wire_body.as_ptr(), base.add(pos), wire_body.len());
+            pos += wire_body.len();
+        }
+        out.set_len(pos);
     }
-    out.extend_from_slice(WIRE_REPLAYED_LINE);
-    if !has_connection {
-        out.extend_from_slice(WIRE_CONN_KEEP_ALIVE);
-    }
-    if !is_bodyless && !has_content_type {
-        out.extend_from_slice(WIRE_DEFAULT_CONTENT_TYPE);
-    }
-    if !is_bodyless {
-        out.extend_from_slice(WIRE_CL_PREFIX);
-        out.extend_from_slice(cl_bytes);
-        out.extend_from_slice(WIRE_CRLF);
-    } else if status_code == HttpStatus::ResetContent.code() {
-        out.extend_from_slice(WIRE_CL_ZERO);
-    }
-    out.extend_from_slice(WIRE_CRLF);
-    out.extend_from_slice(wire_body);
     out
 }
 
@@ -641,6 +751,8 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 
 /// Reports whether `path` matches normalized `prefix` on a segment boundary.
 ///
+/// Checks length, boundary `'/'`, and last byte before full prefix slice comparison.
+///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
@@ -649,15 +761,25 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
+    let pb: &[u8] = prefix.as_bytes();
+    let plen: usize = pb.len();
+    if plen == 1 {
         return true;
     }
-    let Some(rest) = path.strip_prefix(prefix) else {
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
         return false;
-    };
-    rest.is_empty() || rest.starts_with('/')
+    }
+    if path_bytes.len() > plen && path_bytes[plen] != ASCII_SLASH {
+        return false;
+    }
+    if path_bytes[plen - 1] != pb[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == pb
 }
 
 /// Estimates heap byte usage of one completed [`StoredIdempotentResponse`] plus its storage key.

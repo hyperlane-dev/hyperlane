@@ -196,20 +196,28 @@ pub(crate) struct BulkheadEngineInner {
     pub(crate) partition_by_name: HashMapXxHash3_64<String, usize>,
     /// Lowercased tenant header key when per-tenant routing is enabled.
     pub(crate) tenant_header_lower: Option<String>,
-    /// `O(1)` tenant header value to partition index table.
+    /// Flat linear tenant lookup table when configured tenant routes `<= TENANT_LINEAR_THRESHOLD`.
+    pub(crate) tenant_small: Box<[(Box<str>, usize)]>,
+    /// 256-bit first-byte prefilter mask over all configured tenant header values.
+    pub(crate) tenant_first_mask: [u64; 4],
+    /// `O(1)` tenant header value to partition index table when tenant routes exceed [`TENANT_LINEAR_THRESHOLD`].
     pub(crate) tenant_routes: HashMapXxHash3_64<String, usize>,
     /// Segment-bounded prefix routes sorted from longest prefix to shortest prefix.
     pub(crate) prefix_routes: Box<[CompiledPrefixRoute]>,
-    /// 256-bit prefilter mask over byte 1 of non-root prefix routes.
+    /// 256-bit mixed prefilter mask over non-root prefix routes.
     pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root prefix routes (`usize::MAX` when none).
+    pub(crate) prefix_min_len: usize,
     /// Whether a root `"/"` prefix route is configured.
     pub(crate) has_root_prefix: bool,
     /// Small inline exempt path list when `len <= EXEMPT_HASH_THRESHOLD`.
     pub(crate) exempt_small: Box<[String]>,
     /// `O(1)` exempt path hash set when `len > EXEMPT_HASH_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
+    /// 256-bit mixed prefilter mask over non-root exempt paths.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// Minimum byte length across non-root exempt paths (`usize::MAX` when none).
+    pub(crate) exempt_min_len: usize,
     /// Whether a root `"/"` exempt path is configured.
     pub(crate) has_root_exempt: bool,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.

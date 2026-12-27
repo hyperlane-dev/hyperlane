@@ -108,3 +108,6 @@ pub(crate) const STATE_LABEL_DROPPING: &str = "dropping";
 
 /// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Upper bound below which precomputed 64-bit reciprocal division is exact.
+pub(crate) const FAST_DIV_MAX: u64 = 1u64 << 62;

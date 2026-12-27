@@ -461,6 +461,11 @@ impl DedupEngine {
             .map(|path: &String| path.trim().to_owned())
             .filter(|path: &String| !path.is_empty())
             .collect();
+        let (bypass_exact_mask, bypass_exact_min_len, has_root_bypass_exact): (
+            [u64; 4],
+            usize,
+            bool,
+        ) = build_path_mix_mask(&exact_list);
         let (bypass_path_set, bypass_paths_small): (
             Option<HashSetXxHash3_64<String>>,
             Box<[String]>,
@@ -481,8 +486,11 @@ impl DedupEngine {
             .map(|prefix: &String| normalize_prefix(prefix))
             .collect::<Vec<String>>()
             .into_boxed_slice();
-        let (bypass_prefix_mask, has_root_bypass_prefix): ([u64; 4], bool) =
-            build_bypass_prefix_mask(&bypass_prefixes);
+        let (bypass_prefix_mask, bypass_prefix_min_len, has_root_bypass_prefix): (
+            [u64; 4],
+            usize,
+            bool,
+        ) = build_path_mix_mask(&bypass_prefixes);
         let has_path_bypasses: bool = bypass_path_set.is_some()
             || !bypass_paths_small.is_empty()
             || !bypass_prefixes.is_empty();
@@ -496,8 +504,12 @@ impl DedupEngine {
                 vary_headers_lower,
                 bypass_path_set,
                 bypass_paths_small,
+                bypass_exact_mask,
+                bypass_exact_min_len,
+                has_root_bypass_exact,
                 bypass_prefixes,
                 bypass_prefix_mask,
+                bypass_prefix_min_len,
                 has_root_bypass_prefix,
                 has_path_bypasses,
                 shards,
@@ -543,30 +555,36 @@ impl DedupEngine {
         if !inner.has_path_bypasses {
             return false;
         }
-        if let Some(ref set) = inner.bypass_path_set {
-            if set.contains(path) {
+        if path_mix_may_match(
+            path,
+            &inner.bypass_exact_mask,
+            inner.bypass_exact_min_len,
+            inner.has_root_bypass_exact,
+        ) {
+            if let Some(ref set) = inner.bypass_path_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if inner
+                .bypass_paths_small
+                .iter()
+                .any(|exact: &String| exact.as_str() == path)
+            {
                 return true;
             }
-        } else if inner
-            .bypass_paths_small
-            .iter()
-            .any(|exact: &String| exact.as_str() == path)
-        {
-            return true;
         }
-        if !inner.bypass_prefixes.is_empty() {
-            let p_bytes: &[u8] = path.as_bytes();
-            let may_match: bool = inner.has_root_bypass_prefix
-                || (p_bytes.len() >= 2
-                    && (inner.bypass_prefix_mask[(p_bytes[1] >> 6) as usize]
-                        & (1u64 << (p_bytes[1] & 63)))
-                        != 0);
-            if may_match {
-                return inner
-                    .bypass_prefixes
-                    .iter()
-                    .any(|prefix: &String| path_matches_prefix(path, prefix));
-            }
+        if !inner.bypass_prefixes.is_empty()
+            && path_mix_may_match(
+                path,
+                &inner.bypass_prefix_mask,
+                inner.bypass_prefix_min_len,
+                inner.has_root_bypass_prefix,
+            )
+        {
+            return inner
+                .bypass_prefixes
+                .iter()
+                .any(|prefix: &String| path_matches_prefix(path, prefix));
         }
         false
     }
@@ -607,6 +625,19 @@ impl DedupEngine {
         if self.should_bypass_request(request) {
             return None;
         }
+        Some(self.derive_key_unchecked(request))
+    }
+
+    /// Derives the canonical singleflight key assuming `request` has already passed bypass checks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request already verified eligible for coalescing.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Canonical singleflight key.
+    fn derive_key_unchecked(&self, request: &Request) -> String {
         let Self { inner } = self;
         let config: &DedupConfig = &inner.config;
         let path: &str = request.get_path().as_str();
@@ -617,6 +648,20 @@ impl DedupEngine {
         };
         let querys: &RequestQuerys = request.get_querys();
         let include_q: bool = config.get_include_query() && !querys.is_empty();
+        if !include_q && inner.vary_headers_lower.is_empty() {
+            let total: usize = method_str.len() + 1 + path.len();
+            let mut key_bytes: Vec<u8> = Vec::with_capacity(total);
+            // SAFETY: `method_str`, `KEY_DELIM` (`0x1f`), and `path` are valid UTF-8 and fit in `total`.
+            unsafe {
+                let dst: *mut u8 = key_bytes.as_mut_ptr();
+                copy_nonoverlapping(method_str.as_ptr(), dst, method_str.len());
+                *dst.add(method_str.len()) = KEY_DELIM as u8;
+                copy_nonoverlapping(path.as_ptr(), dst.add(method_str.len() + 1), path.len());
+                key_bytes.set_len(total);
+                return String::from_utf8_unchecked(key_bytes);
+            }
+        }
+        let req_headers: &RequestHeaders = request.get_headers();
         let mut key: String = String::with_capacity(
             method_str.len()
                 + 1
@@ -700,7 +745,6 @@ impl DedupEngine {
                 }
             }
         }
-        let req_headers: &RequestHeaders = request.get_headers();
         for header_name in inner.vary_headers_lower.iter() {
             key.push(KEY_DELIM);
             key.push_str(header_name);
@@ -714,7 +758,50 @@ impl DedupEngine {
                 }
             }
         }
-        Some(key)
+        key
+    }
+
+    /// Derives a simple (no-query, no-vary) singleflight key into a stack buffer with zero heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request already verified not to bypass.
+    /// - `&'a mut [MaybeUninit<u8>; STACK_KEY_CAP]` - Uninitialized stack output buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a str>` - Borrowed stack key when simple and within [`STACK_KEY_CAP`].
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_derive_simple_key_stack<'a>(
+        &self,
+        request: &Request,
+        buf: &'a mut [MaybeUninit<u8>; STACK_KEY_CAP],
+    ) -> Option<&'a str> {
+        let Self { inner } = self;
+        if (inner.config.get_include_query() && !request.get_querys().is_empty())
+            || !inner.vary_headers_lower.is_empty()
+        {
+            return None;
+        }
+        let method_str: &str = if request.get_method().is_head() {
+            HEAD
+        } else {
+            GET
+        };
+        let path: &str = request.get_path().as_str();
+        let total: usize = method_str.len() + 1 + path.len();
+        if total > STACK_KEY_CAP {
+            return None;
+        }
+        let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total <= STACK_KEY_CAP` and all written bytes are valid UTF-8.
+        unsafe {
+            copy_nonoverlapping(method_str.as_ptr(), dst, method_str.len());
+            *dst.add(method_str.len()) = KEY_DELIM as u8;
+            copy_nonoverlapping(path.as_ptr(), dst.add(method_str.len() + 1), path.len());
+            Some(from_utf8_unchecked(from_raw_parts(dst.cast_const(), total)))
+        }
     }
 
     /// Transmits a coalesced response to a waiting follower across HTTP/1.1, HTTP/2, HTTP/3, and `HEAD`.
@@ -762,6 +849,80 @@ impl DedupEngine {
         }
     }
 
+    /// Elects a leader or returns a shared follower flight handle synchronously before any `.await`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<DedupFlight>>` - `Some(flight)` when this request is a follower, `None` when elected leader or bypassed.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn try_elect_or_follow_sync(&self, ctx: &mut Context) -> Option<Arc<DedupFlight>> {
+        let Self { inner } = self;
+        if self.should_bypass_request(ctx.get_request()) {
+            inner
+                .metrics
+                .stripe()
+                .bypassed_total
+                .fetch_add(1, Ordering::Relaxed);
+            mark_bypassed(ctx);
+            return None;
+        }
+        let mut key_buf: [MaybeUninit<u8>; STACK_KEY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_KEY_CAP];
+        let key_cow: Cow<'_, str> =
+            match self.try_derive_simple_key_stack(ctx.get_request(), &mut key_buf) {
+                Some(stack_key) => Cow::Borrowed(stack_key),
+                None => Cow::Owned(self.derive_key_unchecked(ctx.get_request())),
+            };
+        let key_str: &str = key_cow.as_ref();
+        let shard_idx: usize = dedup_shard_index(key_str);
+        let max_flights: usize = inner.config.get_max_inflight_flights();
+        let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+            lock_shard(&inner.shards[shard_idx]);
+        if let Some(existing) = map.get(key_str) {
+            return Some(Arc::clone(existing));
+        }
+        let current: usize = inner.metrics.active_flights.load(Ordering::Relaxed);
+        if current >= max_flights {
+            drop(map);
+            inner
+                .metrics
+                .stripe()
+                .bypassed_total
+                .fetch_add(1, Ordering::Relaxed);
+            mark_bypassed(ctx);
+            return None;
+        }
+        let leader_key: String = key_cow.into_owned();
+        let created: Arc<DedupFlight> = Arc::new(DedupFlight {
+            notify: Notify::new(),
+            outcome: OnceLock::new(),
+        });
+        let _: Option<Arc<DedupFlight>> = map.insert(leader_key.clone(), Arc::clone(&created));
+        drop(map);
+        inner.metrics.active_flights.fetch_add(1, Ordering::Relaxed);
+        inner
+            .metrics
+            .stripe()
+            .leaders_total
+            .fetch_add(1, Ordering::Relaxed);
+        put_leader_guard(
+            ctx,
+            DedupLeaderGuard {
+                engine: Arc::clone(inner),
+                shard_idx,
+                key: leader_key,
+                flight: created,
+                finished: false,
+            },
+        );
+        None
+    }
+
     /// Handles request entry against this engine (leader election, follower coalescing, or bypass).
     ///
     /// # Arguments
@@ -774,59 +935,7 @@ impl DedupEngine {
     /// - `Status` - `Status::Reject` when satisfied via coalescing, `Status::Continue` otherwise.
     pub async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Self { inner } = self;
-        let Some(key) = self.derive_key(ctx.get_request()) else {
-            inner
-                .metrics
-                .stripe()
-                .bypassed_total
-                .fetch_add(1, Ordering::Relaxed);
-            mark_bypassed(ctx);
-            return Status::Continue;
-        };
-        let shard_idx: usize = dedup_shard_index(&key);
-        let max_flights: usize = inner.config.get_max_inflight_flights();
-        let follower_flight: Option<Arc<DedupFlight>> = {
-            let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
-                lock_shard(&inner.shards[shard_idx]);
-            if let Some(existing) = map.get(key.as_str()) {
-                Some(Arc::clone(existing))
-            } else {
-                let current: usize = inner.metrics.active_flights.load(Ordering::Relaxed);
-                if current >= max_flights {
-                    drop(map);
-                    inner
-                        .metrics
-                        .stripe()
-                        .bypassed_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    mark_bypassed(ctx);
-                    return Status::Continue;
-                }
-                let created: Arc<DedupFlight> = Arc::new(DedupFlight {
-                    notify: Notify::new(),
-                    outcome: OnceLock::new(),
-                });
-                let _: Option<Arc<DedupFlight>> = map.insert(key.clone(), Arc::clone(&created));
-                inner.metrics.active_flights.fetch_add(1, Ordering::Relaxed);
-                inner
-                    .metrics
-                    .stripe()
-                    .leaders_total
-                    .fetch_add(1, Ordering::Relaxed);
-                put_leader_guard(
-                    ctx,
-                    DedupLeaderGuard {
-                        engine: Arc::clone(inner),
-                        shard_idx,
-                        key,
-                        flight: created,
-                        finished: false,
-                    },
-                );
-                None
-            }
-        };
-        let Some(flight) = follower_flight else {
+        let Some(flight) = self.try_elect_or_follow_sync(ctx) else {
             return Status::Continue;
         };
         let wait_ms: u64 = inner.config.get_wait_timeout_ms();
@@ -916,14 +1025,20 @@ impl DedupEngine {
                 guard.complete(DedupOutcome::Aborted);
             }
             if emit_header {
-                ctx.get_mut_response()
-                    .set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_LEADER);
+                upsert_response_header_fast(
+                    ctx.get_mut_response(),
+                    HEADER_X_DEDUP_STATUS,
+                    DEDUP_STATUS_LEADER,
+                );
             }
             return Status::Continue;
         }
         if take_bypassed(ctx) && emit_header {
-            ctx.get_mut_response()
-                .set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_BYPASS);
+            upsert_response_header_fast(
+                ctx.get_mut_response(),
+                HEADER_X_DEDUP_STATUS,
+                DEDUP_STATUS_BYPASS,
+            );
         }
         Status::Continue
     }

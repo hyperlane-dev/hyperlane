@@ -36,7 +36,8 @@ impl StoredIdempotentResponse {
     pub fn capture(response: &Response) -> Self {
         let mut headers: Vec<(String, String)> = Vec::with_capacity(response.get_headers().len());
         for (name, values) in response.get_headers() {
-            if !name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED)
+            if !(name.len() == HEADER_IDEMPOTENT_REPLAYED.len()
+                && name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED))
                 && let Some(last) = values.back()
             {
                 headers.push((name.clone(), last.clone()));
@@ -967,21 +968,21 @@ impl IdempotencyPlugin {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if let Some(slot) = find_attr_slot_mut(attrs, ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY) {
             if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<IdempotencyPendingReject>()
+                && let Some(existing) = any_mut.downcast_mut::<Option<IdempotencyPendingReject>>()
             {
-                *existing = reject;
+                *existing = Some(reject);
                 return;
             }
-            *slot = Arc::new(reject);
+            *slot = Arc::new(Some(reject));
             return;
         }
         attrs.insert(
             ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY.to_owned(),
-            Arc::new(reject),
+            Arc::new(Some(reject)),
         );
     }
 
-    /// Removes and returns a stashed synchronous rejection or replay outcome from `ctx`.
+    /// Consumes and returns a stashed synchronous rejection or replay outcome from `ctx`, retaining the slot for keep-alive reuse.
     ///
     /// # Arguments
     ///
@@ -993,22 +994,15 @@ impl IdempotencyPlugin {
     #[inline(always)]
     pub(crate) fn take_pending_reject(ctx: &mut Context) -> Option<IdempotencyPendingReject> {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if attrs.is_empty() {
-            return None;
+        let slot: &mut ArcAnySendSync =
+            find_attr_slot_mut(attrs, ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)?;
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<IdempotencyPendingReject>>()
+        {
+            return existing.take();
         }
-        if attrs.len() == 1 {
-            let matches_sole: bool = attrs
-                .keys()
-                .next()
-                .is_some_and(|k: &String| k.as_str() == ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY);
-            if !matches_sole {
-                return None;
-            }
-            let (_, arc): (String, ArcAnySendSync) = attrs.drain().next()?;
-            return arc.downcast_ref::<IdempotencyPendingReject>().cloned();
-        }
-        let arc: ArcAnySendSync = attrs.remove(ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)?;
-        arc.downcast_ref::<IdempotencyPendingReject>().cloned()
+        slot.downcast_ref::<Option<IdempotencyPendingReject>>()
+            .and_then(Clone::clone)
     }
 
     /// Converts an [`IdempotencyLookup`] result into an acquired `(storage_key, fingerprint)` or rejection decision.

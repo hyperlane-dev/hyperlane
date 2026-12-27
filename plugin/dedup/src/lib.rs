@@ -23,7 +23,8 @@ pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vbicq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
+    uint8x16_t, vandq_u8, vbicq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vminvq_u8,
+    vorrq_u8, vqtbl1q_u8, vshrq_n_u8,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -34,11 +35,13 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
     ptr::copy_nonoverlapping,
     slice::{from_raw_parts, from_raw_parts_mut},
+    str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -52,7 +55,7 @@ use {
         AUTHORIZATION, ArcAnySendSync, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
         COOKIE, Context, GET, HEAD, HashMapXxHash3_64, HashMapXxHash3_64Factory, HashSetXxHash3_64,
         HashSetXxHash3_64Factory, HttpStatus, Method, Request, RequestHeaders, RequestQuerys,
-        Response, ResponseError, ServerHook, Status, Stream, TRANSFER_ENCODING,
+        Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream, TRANSFER_ENCODING,
         tokio::{
             sync::{Notify, futures::Notified},
             time::timeout,

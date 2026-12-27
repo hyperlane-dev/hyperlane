@@ -79,7 +79,7 @@ pub(crate) fn take_compression_reject(ctx: &mut Context) -> Option<HttpStatus> {
     None
 }
 
-/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 scanning.
 ///
 /// # Arguments
 ///
@@ -92,38 +92,58 @@ pub(crate) fn take_compression_reject(ctx: &mut Context) -> Option<HttpStatus> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
-    let mut idx: usize = 0;
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vneedle: uint8x16_t = vdupq_n_u8(needle);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
-            if vmaxvq_u8(eq) != 0 {
-                let nibbles: u64 = vget_lane_u64(
-                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
-                    0,
-                );
-                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                if idx + 16 >= len {
+                    return None;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
-            idx += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-            if mask != 0 {
-                return Some(idx + (mask.trailing_zeros() as usize));
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                if idx + 16 >= len {
+                    return None;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
-            idx += 16;
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         if bytes[idx] == needle {
             return Some(idx);
@@ -186,8 +206,13 @@ pub(crate) fn format_usize_stack(
     let mut pos: usize = USIZE_STACK_BUF_LEN;
     unsafe {
         while value >= 100 {
-            let pair: usize = (value % 100) * 2;
-            value /= 100;
+            let q: usize = if value <= FAST_DIV100_MAX {
+                ((value as u64).wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT) as usize
+            } else {
+                value / 100
+            };
+            let pair: usize = (value - q * 100) * 2;
+            value = q;
             pos -= 2;
             base.add(pos).write(DEC_DIGITS_LUT[pair]);
             base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
@@ -249,44 +274,86 @@ pub(crate) fn status_has_no_body(status: usize) -> bool {
     (100..200).contains(&status) || status == 204 || status == 304
 }
 
-/// Builds a 256-bit first-byte prefilter mask covering lowercased and uppercased leading bytes of `prefixes`.
+/// Builds a bucketed first-byte and `application/*` byte-12 prefilter index over excluded MIME prefixes.
 ///
 /// # Arguments
 ///
-/// - `&[String]` - Non-empty lowercased excluded MIME prefixes.
+/// - `Vec<String>` - Non-empty lowercased excluded MIME prefixes.
 ///
 /// # Returns
 ///
-/// - `[u64; 4]` - 256-bit first-byte lookup mask.
-pub(crate) fn build_mime_first_byte_mask(prefixes: &[String]) -> [u64; 4] {
-    let mut mask: [u64; 4] = [0u64; 4];
-    for prefix in prefixes {
-        let lower: u8 = prefix.as_bytes()[0];
-        let upper: u8 = lower.to_ascii_uppercase();
-        mask[(lower >> 6) as usize] |= 1u64 << (lower & 63);
-        mask[(upper >> 6) as usize] |= 1u64 << (upper & 63);
+/// - `MimeFilterIndex` - Precompiled sorted prefix buckets and 256-bit masks.
+pub(crate) fn build_mime_filter_index(mut prefixes: Vec<String>) -> MimeFilterIndex {
+    prefixes.sort_by_key(|p: &String| p.as_bytes()[0]);
+    let mut first_mask: [u64; 4] = [0u64; 4];
+    let mut buckets: Box<[(u16, u16); 256]> = Box::new([(0u16, 0u16); 256]);
+    let mut app_byte12_mask: [u64; 4] = [0u64; 4];
+    let mut app_has_short: bool = false;
+    let mut min_len: usize = usize::MAX;
+    let mut idx: usize = 0;
+    while idx < prefixes.len() {
+        let first: u8 = prefixes[idx].as_bytes()[0];
+        let start: usize = idx;
+        while idx < prefixes.len() && prefixes[idx].as_bytes()[0] == first {
+            let pb: &[u8] = prefixes[idx].as_bytes();
+            min_len = min_len.min(pb.len());
+            if first == BYTE_LOWER_A {
+                if pb.len() > APPLICATION_SLASH_LEN && pb.starts_with(APPLICATION_SLASH_PREFIX) {
+                    let b12: u8 = pb[APPLICATION_SLASH_LEN];
+                    let b12_up: u8 = b12.to_ascii_uppercase();
+                    app_byte12_mask[(b12 >> 6) as usize] |= 1u64 << (b12 & 63);
+                    app_byte12_mask[(b12_up >> 6) as usize] |= 1u64 << (b12_up & 63);
+                } else if pb.len() <= APPLICATION_SLASH_LEN
+                    && APPLICATION_SLASH_PREFIX.starts_with(pb)
+                {
+                    app_has_short = true;
+                }
+            }
+            idx += 1;
+        }
+        let upper: u8 = first.to_ascii_uppercase();
+        first_mask[(first >> 6) as usize] |= 1u64 << (first & 63);
+        first_mask[(upper >> 6) as usize] |= 1u64 << (upper & 63);
+        buckets[usize::from(first)] = (start as u16, idx as u16);
+        buckets[usize::from(upper)] = (start as u16, idx as u16);
     }
-    mask
+    MimeFilterIndex {
+        prefixes: prefixes.into_boxed_slice(),
+        first_mask,
+        buckets,
+        app_byte12_mask,
+        app_has_short,
+        min_len,
+    }
 }
 
 /// Checks whether a `Content-Type` value matches any excluded MIME prefix case-insensitively.
 ///
-/// Uses an `O(1)` 256-bit first-byte prefilter to reject non-excluded media types in two instructions.
+/// Uses an `O(1)` 256-bit first-byte prefilter, an `application/*` byte-12 prefilter, and per-byte buckets.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw `Content-Type` header value.
-/// - `&[String]` - Lowercased excluded MIME prefixes.
+/// - `&[String]` - Lowercased excluded MIME prefixes sorted by first byte.
 /// - `&[u64; 4]` - Precomputed 256-bit first-byte filter mask.
+/// - `&[(u16, u16); 256]` - Per-byte bucket `(start, end)` ranges into `excluded_prefixes`.
+/// - `&[u64; 4]` - Precomputed 256-bit byte-12 mask for `application/*` rules.
+/// - `bool` - Whether a short `application/` prefix could match any `application/*` type.
+/// - `usize` - Minimum byte length across all excluded prefixes.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when response compression should be skipped.
-#[inline]
-pub(crate) fn is_mime_excluded(
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_mime_excluded_indexed(
     content_type: &str,
     excluded_prefixes: &[String],
     first_mask: &[u64; 4],
+    buckets: &[(u16, u16); 256],
+    app_byte12_mask: &[u64; 4],
+    app_has_short: bool,
+    min_len: usize,
 ) -> bool {
     let raw: &[u8] = content_type.as_bytes();
     let head: &[u8] = match find_byte_simd(raw, BYTE_SEMICOLON) {
@@ -295,14 +362,25 @@ pub(crate) fn is_mime_excluded(
     };
     let media_bytes: &[u8] = head.trim_ascii();
     let media_len: usize = media_bytes.len();
-    if media_len == 0 {
+    if media_len < min_len {
         return false;
     }
     let first: u8 = media_bytes[0];
     if (first_mask[(first >> 6) as usize] & (1u64 << (first & 63))) == 0 {
         return false;
     }
-    for prefix in excluded_prefixes {
+    if !app_has_short
+        && (first | ASCII_CASE_BIT) == BYTE_LOWER_A
+        && media_len > APPLICATION_SLASH_LEN
+        && media_bytes[..APPLICATION_SLASH_LEN].eq_ignore_ascii_case(APPLICATION_SLASH_PREFIX)
+    {
+        let b12: u8 = media_bytes[APPLICATION_SLASH_LEN];
+        if (app_byte12_mask[(b12 >> 6) as usize] & (1u64 << (b12 & 63))) == 0 {
+            return false;
+        }
+    }
+    let (start, end): (u16, u16) = buckets[usize::from(first)];
+    for prefix in &excluded_prefixes[usize::from(start)..usize::from(end)] {
         let p_bytes: &[u8] = prefix.as_bytes();
         let p_len: usize = p_bytes.len();
         if media_len >= p_len
@@ -315,7 +393,7 @@ pub(crate) fn is_mime_excluded(
     false
 }
 
-/// Checks whether a `Cache-Control` value contains the `no-transform` directive.
+/// Checks whether `raw` contains a standalone RFC 9111 `no-transform` directive using 3-byte SIMD prefiltering.
 ///
 /// # Arguments
 ///
@@ -327,25 +405,126 @@ pub(crate) fn is_mime_excluded(
 #[inline]
 pub(crate) fn has_no_transform(cache_control: &str) -> bool {
     let raw: &[u8] = cache_control.as_bytes();
-    if raw.len() < NO_TRANSFORM_LEN {
+    let len: usize = raw.len();
+    if len < NO_TRANSFORM_LEN {
         return false;
     }
     let target: &[u8] = CACHE_CONTROL_NO_TRANSFORM.as_bytes();
-    let mut rest: &[u8] = raw;
-    loop {
-        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, &[]),
-        };
-        let trimmed: &[u8] = part.trim_ascii();
-        if trimmed.len() == NO_TRANSFORM_LEN && trimmed.eq_ignore_ascii_case(target) {
+    if len == NO_TRANSFORM_LEN {
+        return raw.eq_ignore_ascii_case(target);
+    }
+    let limit: usize = len - NO_TRANSFORM_LEN;
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if limit + 1 >= 16 {
+        let ptr: *const u8 = raw.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; `idx + 3 + 16 <= len` holds for every vector load.
+        unsafe {
+            let vcase: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+            let vn: uint8x16_t = vdupq_n_u8(BYTE_LOWER_N);
+            let vdash: uint8x16_t = vdupq_n_u8(BYTE_DASH);
+            let vt: uint8x16_t = vdupq_n_u8(BYTE_LOWER_T);
+            while idx + 16 <= limit + 1 {
+                let c0: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let c2: uint8x16_t = vld1q_u8(ptr.add(idx + 2));
+                let c3: uint8x16_t = vld1q_u8(ptr.add(idx + 3));
+                let hit: uint8x16_t = vandq_u8(
+                    vandq_u8(vceqq_u8(vorrq_u8(c0, vcase), vn), vceqq_u8(c2, vdash)),
+                    vceqq_u8(vorrq_u8(c3, vcase), vt),
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    let mut nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    while nibbles != 0 {
+                        let offset: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                        let pos: usize = idx + offset;
+                        if is_no_transform_at(raw, pos, target) {
+                            return true;
+                        }
+                        nibbles &= !(0xFu64 << (offset << 2));
+                    }
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if limit + 1 >= 16 {
+        let ptr: *const u8 = raw.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; `idx + 3 + 16 <= len` holds for every vector load.
+        unsafe {
+            let vcase: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+            let vn: __m128i = _mm_set1_epi8(BYTE_LOWER_N as i8);
+            let vdash: __m128i = _mm_set1_epi8(BYTE_DASH as i8);
+            let vt: __m128i = _mm_set1_epi8(BYTE_LOWER_T as i8);
+            while idx + 16 <= limit + 1 {
+                let c0: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let c2: __m128i = _mm_loadu_si128(ptr.add(idx + 2).cast::<__m128i>());
+                let c3: __m128i = _mm_loadu_si128(ptr.add(idx + 3).cast::<__m128i>());
+                let hit: __m128i = _mm_and_si128(
+                    _mm_and_si128(
+                        _mm_cmpeq_epi8(_mm_or_si128(c0, vcase), vn),
+                        _mm_cmpeq_epi8(c2, vdash),
+                    ),
+                    _mm_cmpeq_epi8(_mm_or_si128(c3, vcase), vt),
+                );
+                let mut mask: i32 = _mm_movemask_epi8(hit);
+                while mask != 0 {
+                    let offset: usize = mask.trailing_zeros() as usize;
+                    let pos: usize = idx + offset;
+                    if is_no_transform_at(raw, pos, target) {
+                        return true;
+                    }
+                    mask &= mask - 1;
+                }
+                idx += 16;
+            }
+        }
+    }
+    while idx <= limit {
+        if (raw[idx] | ASCII_CASE_BIT) == BYTE_LOWER_N
+            && raw[idx + 2] == BYTE_DASH
+            && (raw[idx + 3] | ASCII_CASE_BIT) == BYTE_LOWER_T
+            && is_no_transform_at(raw, idx, target)
+        {
             return true;
         }
-        if next_rest.is_empty() {
-            return false;
-        }
-        rest = next_rest;
+        idx += 1;
     }
+    false
+}
+
+/// Verifies that `raw[pos..pos + NO_TRANSFORM_LEN]` is an isolated `no-transform` directive token.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full `Cache-Control` header bytes.
+/// - `usize` - Candidate start byte offset.
+/// - `&[u8]` - Canonical `"no-transform"` byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the token matches and is bounded by commas or string edges with optional ASCII whitespace.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_no_transform_at(raw: &[u8], pos: usize, target: &[u8]) -> bool {
+    if !raw[pos..pos + NO_TRANSFORM_LEN].eq_ignore_ascii_case(target) {
+        return false;
+    }
+    let mut left: usize = pos;
+    while left > 0 && raw[left - 1].is_ascii_whitespace() {
+        left -= 1;
+    }
+    if left > 0 && raw[left - 1] != BYTE_COMMA {
+        return false;
+    }
+    let mut right: usize = pos + NO_TRANSFORM_LEN;
+    while right < raw.len() && raw[right].is_ascii_whitespace() {
+        right += 1;
+    }
+    right == raw.len() || raw[right] == BYTE_COMMA
 }
 
 /// Reports whether `haystack` contains lowercase ASCII `needle` ignoring ASCII case using 16-byte SIMD first-byte scanning.

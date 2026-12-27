@@ -37,8 +37,8 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
-        HttpStatus, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError, ServerHook,
-        Status, Stream,
+        HttpStatus, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

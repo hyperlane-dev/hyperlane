@@ -132,10 +132,18 @@ pub(crate) struct DedupEngineInner {
     pub(crate) bypass_path_set: Option<HashSetXxHash3_64<String>>,
     /// Small linear list of exact bypass paths when hash set is not used.
     pub(crate) bypass_paths_small: Box<[String]>,
+    /// 256-bit mixed prefilter mask over non-root exact bypass paths.
+    pub(crate) bypass_exact_mask: [u64; 4],
+    /// Minimum byte length across non-root exact bypass paths (`usize::MAX` when none).
+    pub(crate) bypass_exact_min_len: usize,
+    /// Whether a root `"/"` exact bypass path is configured.
+    pub(crate) has_root_bypass_exact: bool,
     /// Normalized segment-bounded bypass path prefixes.
     pub(crate) bypass_prefixes: Box<[String]>,
-    /// 256-bit prefilter mask over byte 1 of every non-root bypass prefix.
+    /// 256-bit mixed prefilter mask over non-root bypass prefixes.
     pub(crate) bypass_prefix_mask: [u64; 4],
+    /// Minimum byte length across non-root bypass prefixes (`usize::MAX` when none).
+    pub(crate) bypass_prefix_min_len: usize,
     /// Whether a root `"/"` bypass prefix is configured.
     pub(crate) has_root_bypass_prefix: bool,
     /// Fast boolean skipping all path bypass checks when none are configured.

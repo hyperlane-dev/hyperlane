@@ -76,6 +76,18 @@ pub(crate) const MAX_DECREASE_PERCENT: usize = 99;
 /// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// Maximum tenant routes stored in a flat linear slice before switching to `HashMapXxHash3_64`.
+pub(crate) const TENANT_LINEAR_THRESHOLD: usize = 8;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: usize = u32::MAX as usize;
+
 /// Two-digit ASCII decimal lookup pairs for zero-allocation stack integer formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

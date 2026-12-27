@@ -52,14 +52,38 @@ pub struct CompressionPlugin {
     pub(crate) enable_deflate: bool,
     /// Cached flag set when at least one response codec is enabled.
     pub(crate) any_codec_enabled: bool,
-    /// Lowercased excluded MIME prefixes.
+    /// Lowercased excluded MIME prefixes sorted by first byte for O(1) bucketed lookup.
     pub(crate) skip_mime_lower: Box<[String]>,
     /// 256-bit first-byte filter mask over `skip_mime_lower` (both lower and upper ASCII forms).
     pub(crate) skip_mime_first_mask: [u64; 4],
+    /// Per-first-byte `(start, end)` bucket slices into `skip_mime_lower`.
+    pub(crate) skip_mime_buckets: Box<[(u16, u16); 256]>,
+    /// 256-bit prefilter mask over byte 12 of `application/*` excluded MIME prefixes.
+    pub(crate) skip_mime_app_byte12_mask: [u64; 4],
+    /// Whether any excluded prefix starts with `"application/"` and has length `<= 12` (or starts with `'a'` without `"application/"`).
+    pub(crate) skip_mime_app_has_short: bool,
+    /// Minimum byte length across all configured excluded MIME prefixes.
+    pub(crate) skip_mime_min_len: usize,
     /// Prebuilt `415 Unsupported Media Type` wire response.
     pub(crate) unsupported_wire: Vec<u8>,
     /// Prebuilt `413 Payload Too Large` wire response.
     pub(crate) limit_wire: Vec<u8>,
+}
+
+/// Precompiled bucketed MIME exclusion filter index built once in [`CompressionPlugin::new`].
+pub(crate) struct MimeFilterIndex {
+    /// Excluded lowercase prefixes sorted by first byte.
+    pub(crate) prefixes: Box<[String]>,
+    /// 256-bit first-byte prefilter mask (both lower and upper ASCII forms).
+    pub(crate) first_mask: [u64; 4],
+    /// Per-first-byte `(start, end)` bucket ranges into `prefixes`.
+    pub(crate) buckets: Box<[(u16, u16); 256]>,
+    /// 256-bit prefilter mask over byte 12 for `application/*` excluded prefixes.
+    pub(crate) app_byte12_mask: [u64; 4],
+    /// `true` when an `'a'`-prefixed rule could match `application/*` without matching byte 12.
+    pub(crate) app_has_short: bool,
+    /// Minimum prefix byte length across `prefixes`.
+    pub(crate) min_len: usize,
 }
 
 /// Keep-alive reusable attribute slot staging a synchronous `413`/`415` rejection across `try_handle_sync -> handle`.

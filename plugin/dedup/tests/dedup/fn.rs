@@ -840,4 +840,149 @@ fn test_wave14_branch_coverage() {
     mark_bypassed(&mut large_ctx);
     assert!(take_bypassed(&mut large_ctx));
     assert!(!take_bypassed(&mut large_ctx));
+
+    assert!(!path_matches_prefix("/a", "/api"));
+    assert!(!path_matches_prefix("/apx", "/api"));
+    assert_eq!(path_mix_bit(b"/a", 2), b'a' as usize);
+
+    let mut stack_buf: MaybeUninit<[u8; U64_STACK_BUF_LEN]> = MaybeUninit::uninit();
+    let big_val: usize = FAST_DIV100_MAX.saturating_add(98_765);
+    assert_eq!(
+        format_usize_stack(big_val, &mut stack_buf),
+        big_val.to_string().as_bytes()
+    );
+
+    assert!(!is_valid_wire_header_name("x-invalid-header-16\x01"));
+    assert!(is_valid_wire_header_name("x-valid-header-name1"));
+    assert!(is_valid_wire_header_name(
+        "x-valid-header-name-32-bytes-len"
+    ));
+    assert!(is_valid_wire_header_value(
+        "0123456789abcdef0123456789abcdef"
+    ));
+    assert!(is_valid_wire_header_value("0123456789abcdef01234"));
+
+    let mut resp_upsert: Response = Response::default();
+    resp_upsert.set_header("x-other", "1");
+    let _: Option<VecDeque<String>> = resp_upsert
+        .get_mut_headers()
+        .insert(HEADER_X_DEDUP_STATUS.to_owned(), VecDeque::new());
+    upsert_response_header_fast(&mut resp_upsert, HEADER_X_DEDUP_STATUS, DEDUP_STATUS_LEADER);
+    upsert_response_header_fast(&mut resp_upsert, "x-brand-new", "v1");
+    assert_eq!(
+        resp_upsert.try_get_header_front(HEADER_X_DEDUP_STATUS),
+        Some(DEDUP_STATUS_LEADER.to_owned())
+    );
+    let mut large_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_resp.set_header(format!("x-r-{i}"), "1");
+    }
+    upsert_response_header_fast(&mut large_resp, HEADER_X_DEDUP_STATUS, DEDUP_STATUS_LEADER);
+    assert_eq!(
+        large_resp.try_get_header_front(HEADER_X_DEDUP_STATUS),
+        Some(DEDUP_STATUS_LEADER.to_owned())
+    );
+
+    let mut req_non_auth: Request = Request::default();
+    req_non_auth
+        .get_mut_headers()
+        .insert("x-six6".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_non_auth
+        .get_mut_headers()
+        .insert("x-thirteen-13".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(!has_auth_or_cookie_header(req_non_auth.get_headers()));
+
+    let wire_resp: CoalescedResponse = CoalescedResponse {
+        status_code: 200,
+        headers: vec![
+            ("x-ten-byte".to_owned(), "v10".to_owned()),
+            ("x-twelve-chr".to_owned(), "v12".to_owned()),
+            ("x-fourteen-chr".to_owned(), "v14".to_owned()),
+            ("x-sixteen-chars1".to_owned(), "v16".to_owned()),
+            ("x-seventeen-char1".to_owned(), "v17".to_owned()),
+        ],
+        body: b"ok".to_vec(),
+    };
+    let wire_bytes: Vec<u8> = build_coalesced_h11_wire(&wire_resp, true, false);
+    assert!(
+        from_utf8(&wire_bytes)
+            .unwrap()
+            .contains("x-fourteen-chr: v14\r\n")
+    );
+
+    let eng_small_bp: DedupEngine = DedupEngine::new(
+        DedupConfig::default()
+            .with_bypass_paths(["/alpha"])
+            .with_bypass_prefixes(["/a"]),
+    );
+    let mut req_bp_miss: Request = Request::default();
+    req_bp_miss.set_method(Method::Get);
+    req_bp_miss.set_path("/al-other".to_owned());
+    assert!(eng_small_bp.derive_key(&req_bp_miss).is_some());
+
+    let many_paths: Vec<String> = (0..10usize).map(|idx: usize| format!("/bp{idx}")).collect();
+    let eng_many_bp: DedupEngine =
+        DedupEngine::new(DedupConfig::default().with_bypass_paths(many_paths));
+    let mut req_many_miss: Request = Request::default();
+    req_many_miss.set_method(Method::Get);
+    req_many_miss.set_path("/bp-other".to_owned());
+    assert!(eng_many_bp.derive_key(&req_many_miss).is_some());
+
+    let eng_vary: DedupEngine = DedupEngine::new(
+        DedupConfig::default()
+            .with_include_query(true)
+            .with_vary_headers(["accept-language"]),
+    );
+    let mut ctx_q: Context = Context::default();
+    ctx_q.get_mut_request().set_method(Method::Get);
+    ctx_q.get_mut_request().set_path("/items".to_owned());
+    ctx_q
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("k".to_owned(), VecDeque::from(["v".to_owned()]));
+    let rt_key: Runtime = Runtime::new().unwrap();
+    rt_key.block_on(async {
+        let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;
+        assert_eq!(
+            eng_vary.handle_request(&mut stream, &mut ctx_q).await,
+            Status::Continue
+        );
+        ctx_q.get_mut_response().set_status_code(200).set_body(b"q");
+        eng_vary.handle_response(&mut ctx_q);
+    });
+    let mut ctx_long: Context = Context::default();
+    ctx_long.get_mut_request().set_method(Method::Get);
+    ctx_long
+        .get_mut_request()
+        .set_path(format!("/{}", "a".repeat(300)));
+    let eng_plain: DedupEngine = DedupEngine::new(DedupConfig::default());
+    rt_key.block_on(async {
+        let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;
+        assert_eq!(
+            eng_plain.handle_request(&mut stream, &mut ctx_long).await,
+            Status::Continue
+        );
+        ctx_long
+            .get_mut_response()
+            .set_status_code(200)
+            .set_body(b"long");
+        eng_plain.handle_response(&mut ctx_long);
+    });
+    let mut ctx_vary_only: Context = Context::default();
+    ctx_vary_only.get_mut_request().set_method(Method::Get);
+    ctx_vary_only.get_mut_request().set_path("/v".to_owned());
+    let mut key_buf: [MaybeUninit<u8>; STACK_KEY_CAP] =
+        [const { MaybeUninit::uninit() }; STACK_KEY_CAP];
+    assert!(
+        eng_vary
+            .try_derive_simple_key_stack(ctx_vary_only.get_request(), &mut key_buf)
+            .is_none()
+    );
+    let eng_no_query: DedupEngine =
+        DedupEngine::new(DedupConfig::default().with_include_query(false));
+    assert!(
+        eng_no_query
+            .try_derive_simple_key_stack(ctx_q.get_request(), &mut key_buf)
+            .is_some()
+    );
 }

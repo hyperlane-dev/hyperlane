@@ -141,19 +141,32 @@ pub struct QuotaRequestHook;
 #[hyperlane::response_middleware(80)]
 pub struct QuotaResponseHook;
 
-/// Compiled immutable plan parameters with precomputed millisecond windows.
+/// Precomputed unsigned 64-bit reciprocal divider eliminating hardware `udiv` and `__udivti3` on hot paths.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastDiv64 {
+    /// Positive divisor (`>= 1`).
+    pub(crate) divisor: u64,
+    /// Precomputed reciprocal multiplier (`0` for power-of-two or `>= FAST_DIV_MAX`).
+    pub(crate) magic: u64,
+    /// Post-multiplication right shift (`u32::MAX` for fallback path).
+    pub(crate) shift: u32,
+}
+
+/// Compiled immutable plan parameters with precomputed millisecond windows and reciprocal dividers.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPlan {
     /// Plan name.
     pub(crate) name: String,
     /// Window length in milliseconds (`window_secs * 1000`).
     pub(crate) window_ms: u64,
+    /// Precomputed reciprocal divider for `window_ms`.
+    pub(crate) window_ms_div: FastDiv64,
     /// Nominal budget per window.
     pub(crate) budget: u64,
-    /// Soft-warning threshold in basis points (`0..=10_000`).
-    pub(crate) soft_warn_bps: u16,
-    /// Additional overage units admitted beyond `budget`.
-    pub(crate) overage_limit: u64,
+    /// Precomputed hard ceiling (`budget + overage_limit`).
+    pub(crate) hard_ceiling: u64,
+    /// Precomputed minimum usage units triggering soft warning (`u64::MAX` when disabled).
+    pub(crate) soft_warn_threshold: u64,
     /// Preformatted `X-Quota-Limit` ASCII string.
     pub(crate) limit_str: String,
 }
@@ -272,20 +285,28 @@ pub(crate) struct CompiledQuota {
     pub(crate) default_plan_idx: usize,
     /// `O(1)` exact-path route cost lookup table.
     pub(crate) exact_routes: HashMapXxHash3_64<String, Box<[CompiledRouteCost]>>,
-    /// 256-bit prefilter mask over byte 1 of non-root exact routes.
+    /// 256-bit mixed prefilter mask over non-root exact routes.
     pub(crate) exact_first_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root exact routes.
+    pub(crate) exact_min_len: usize,
     /// Whether a root `"/"` exact route is configured.
     pub(crate) has_root_exact: bool,
     /// Longest-first sorted segment-bounded prefix route cost list.
     pub(crate) prefix_routes: Box<[CompiledRouteCost]>,
-    /// 256-bit prefilter mask over byte 1 of non-root prefix routes.
+    /// 256-bit mixed prefilter mask over non-root prefix routes.
     pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root prefix routes.
+    pub(crate) prefix_min_len: usize,
     /// Whether a root `"/"` prefix route is configured.
     pub(crate) has_root_prefix: bool,
+    /// Fast flag skipping all route cost checks when neither exact nor prefix routes exist.
+    pub(crate) has_routes: bool,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    /// 256-bit mixed prefilter mask over non-root exempt prefixes.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// Minimum normalized byte length across non-root exempt prefixes.
+    pub(crate) exempt_min_len: usize,
     /// Whether a root `"/"` exempt prefix is configured.
     pub(crate) has_root_exempt: bool,
     /// Enforcement mode (`Block` or `Monitor`).

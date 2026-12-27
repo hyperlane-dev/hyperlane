@@ -100,14 +100,13 @@ impl CompressionPlugin {
     ///
     /// - `Self` - Compiled compression plugin.
     pub fn new(config: CompressionConfig) -> Self {
-        let skip_mime_lower: Box<[String]> = config
+        let raw_skip_mime: Vec<String> = config
             .get_skip_mime_prefixes()
             .iter()
             .map(|s: &String| s.trim().to_ascii_lowercase())
             .filter(|s: &String| !s.is_empty())
-            .collect::<Vec<String>>()
-            .into_boxed_slice();
-        let skip_mime_first_mask: [u64; 4] = build_mime_first_byte_mask(&skip_mime_lower);
+            .collect();
+        let mime_idx: MimeFilterIndex = build_mime_filter_index(raw_skip_mime);
         let mut r415: Response = Response::default();
         r415.set_status_code(HttpStatus::UnsupportedMediaType.code())
             .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
@@ -138,8 +137,12 @@ impl CompressionPlugin {
             enable_gzip,
             enable_deflate,
             any_codec_enabled,
-            skip_mime_lower,
-            skip_mime_first_mask,
+            skip_mime_lower: mime_idx.prefixes,
+            skip_mime_first_mask: mime_idx.first_mask,
+            skip_mime_buckets: mime_idx.buckets,
+            skip_mime_app_byte12_mask: mime_idx.app_byte12_mask,
+            skip_mime_app_has_short: mime_idx.app_has_short,
+            skip_mime_min_len: mime_idx.min_len,
             unsupported_wire,
             limit_wire,
         }
@@ -196,10 +199,17 @@ impl CompressionPlugin {
                 return Ok(false);
             };
             let trimmed: &str = raw.trim_ascii();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
-                return Ok(false);
+            let tb: &[u8] = trimmed.as_bytes();
+            match tb.len() {
+                0 => return Ok(false),
+                2 if tb.eq_ignore_ascii_case(BR_TOKEN_BYTES) => Compress::Br,
+                4 if tb.eq_ignore_ascii_case(GZIP_TOKEN_BYTES) => Compress::Gzip,
+                7 if tb.eq_ignore_ascii_case(DEFLATE_TOKEN_BYTES) => Compress::Deflate,
+                8 if tb.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY.as_bytes()) => {
+                    return Ok(false);
+                }
+                _ => trimmed.parse::<Compress>().unwrap_or_default(),
             }
-            trimmed.parse::<Compress>().unwrap_or_default()
         };
         if codec.is_unknown() {
             if *reject_unknown_encoding {
@@ -226,7 +236,17 @@ impl CompressionPlugin {
         let _: Option<VecDeque<String>> = request.get_mut_headers().remove(CONTENT_ENCODING);
         let mut len_buf: MaybeUninit<[u8; USIZE_STACK_BUF_LEN]> = MaybeUninit::uninit();
         let len_str: &str = format_usize_stack(new_len, &mut len_buf);
-        if let Some(existing) = request.get_mut_headers().get_mut(CONTENT_LENGTH) {
+        let req_headers: &mut RequestHeaders = request.get_mut_headers();
+        let cl_slot: Option<&mut VecDeque<String>> =
+            if req_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                req_headers
+                    .iter_mut()
+                    .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == CONTENT_LENGTH)
+                    .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+            } else {
+                req_headers.get_mut(CONTENT_LENGTH)
+            };
+        if let Some(existing) = cl_slot {
             if let Some(slot) = existing.front_mut() {
                 slot.clear();
                 slot.push_str(len_str);
@@ -237,9 +257,8 @@ impl CompressionPlugin {
         } else {
             let mut cl_deque: VecDeque<String> = VecDeque::with_capacity(1);
             cl_deque.push_back(len_str.to_owned());
-            let _: Option<VecDeque<String>> = request
-                .get_mut_headers()
-                .insert(CONTENT_LENGTH.to_owned(), cl_deque);
+            let _: Option<VecDeque<String>> =
+                req_headers.insert(CONTENT_LENGTH.to_owned(), cl_deque);
         }
         Ok(true)
     }
@@ -264,6 +283,10 @@ impl CompressionPlugin {
             any_codec_enabled,
             skip_mime_lower,
             skip_mime_first_mask,
+            skip_mime_buckets,
+            skip_mime_app_byte12_mask,
+            skip_mime_app_has_short,
+            skip_mime_min_len,
             ..
         } = self;
         if !*compress_responses || !*any_codec_enabled {
@@ -280,24 +303,35 @@ impl CompressionPlugin {
         if !resp_headers.is_empty() {
             if resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
                 for (key, vals) in resp_headers {
-                    if key.as_str() == CONTENT_ENCODING {
-                        return false;
-                    }
-                    if key.as_str() == CACHE_CONTROL
-                        && vals.back().is_some_and(|cc: &String| has_no_transform(cc))
-                    {
-                        return false;
-                    }
-                    if key.as_str() == CONTENT_TYPE
-                        && !skip_mime_lower.is_empty()
-                        && vals.back().is_some_and(|ct: &String| {
-                            is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
-                        })
-                    {
-                        return false;
-                    }
-                    if key.as_str() == VARY {
-                        has_vary = true;
+                    match key.len() {
+                        4 if key.as_str() == VARY => {
+                            has_vary = true;
+                        }
+                        12 if !skip_mime_lower.is_empty()
+                            && key.as_str() == CONTENT_TYPE
+                            && vals.back().is_some_and(|ct: &String| {
+                                is_mime_excluded_indexed(
+                                    ct,
+                                    skip_mime_lower,
+                                    skip_mime_first_mask,
+                                    skip_mime_buckets,
+                                    skip_mime_app_byte12_mask,
+                                    *skip_mime_app_has_short,
+                                    *skip_mime_min_len,
+                                )
+                            }) =>
+                        {
+                            return false;
+                        }
+                        13 if key.as_str() == CACHE_CONTROL
+                            && vals.back().is_some_and(|cc: &String| has_no_transform(cc)) =>
+                        {
+                            return false;
+                        }
+                        16 if key.as_str() == CONTENT_ENCODING => {
+                            return false;
+                        }
+                        _ => {}
                     }
                 }
             } else {
@@ -315,7 +349,15 @@ impl CompressionPlugin {
                     && let Some(ct) = resp_headers
                         .get(CONTENT_TYPE)
                         .and_then(|vals: &VecDeque<String>| vals.back())
-                    && is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
+                    && is_mime_excluded_indexed(
+                        ct,
+                        skip_mime_lower,
+                        skip_mime_first_mask,
+                        skip_mime_buckets,
+                        skip_mime_app_byte12_mask,
+                        *skip_mime_app_has_short,
+                        *skip_mime_min_len,
+                    )
                 {
                     return false;
                 }

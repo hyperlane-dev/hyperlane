@@ -22,6 +22,7 @@ use hyperlane::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        runtime::Runtime,
         spawn,
         sync::Notify,
         task::JoinHandle,

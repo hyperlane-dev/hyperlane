@@ -115,6 +115,30 @@ pub(crate) const BYTE_SPACE: u8 = b' ';
 /// ASCII DEL byte (`0x7F`).
 pub(crate) const BYTE_DEL: u8 = 0x7F;
 
+/// Stack buffer capacity for zero-allocation singleflight key assembly on follower/cap paths.
+pub(crate) const STACK_KEY_CAP: usize = 256;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: usize = u32::MAX as usize;
+
+/// NEON `vqtbl1q_u8` low-nibble lookup table for exact RFC 9110 `tchar` validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_TCHAR_LO_LUT: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
+/// NEON `vqtbl1q_u8` high-nibble lookup table for exact RFC 9110 `tchar` validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_TCHAR_HI_LUT: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Two-digit ASCII decimal lookup table for branch-light wire integer formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 

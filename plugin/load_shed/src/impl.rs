@@ -402,6 +402,69 @@ impl Default for CoDelState {
 }
 
 /// Lock-free Nichols-Jacobson CoDel sojourn-time state machine implementation.
+/// Fast invariant-divisor unsigned 64-bit reciprocal division for RED drop pressure math.
+impl FastDiv64 {
+    /// Precomputes multiplier and shift constants for `divisor` (`>= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Positive divisor.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed fast divider.
+    pub(crate) fn new(divisor: u64) -> Self {
+        let d: u64 = divisor.max(1);
+        if d.is_power_of_two() {
+            return Self {
+                divisor: d,
+                magic: 0,
+                shift: d.trailing_zeros(),
+            };
+        }
+        if d >= FAST_DIV_MAX {
+            return Self {
+                divisor: d,
+                magic: 0,
+                shift: u32::MAX,
+            };
+        }
+        let sh: u32 = 63 - d.leading_zeros();
+        let magic: u64 = (((1u128 << (64 + sh)) / u128::from(d)) + 1) as u64;
+        Self {
+            divisor: d,
+            magic,
+            shift: sh,
+        }
+    }
+
+    /// Computes `n / self.divisor` without hardware division on the common path.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact quotient.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn div(self, n: u64) -> u64 {
+        let Self {
+            divisor,
+            magic,
+            shift,
+        } = self;
+        if magic != 0 && n < FAST_DIV_MAX {
+            return ((u128::from(n).wrapping_mul(u128::from(magic))) >> (64 + shift)) as u64;
+        }
+        if shift != u32::MAX && magic == 0 {
+            return n >> shift;
+        }
+        n / divisor
+    }
+}
+
 impl CoDelState {
     /// Records a completed request's sojourn latency at monotonic timestamp `now_us`.
     ///
@@ -442,7 +505,7 @@ impl CoDelState {
             if first_above_us.load(Ordering::Relaxed) != 0 {
                 first_above_us.store(0, Ordering::Relaxed);
             }
-            if drop_state.dropping.load(Ordering::Acquire) {
+            if drop_state.dropping.load(Ordering::Relaxed) {
                 drop_state.dropping.store(false, Ordering::Release);
             }
             return;
@@ -519,11 +582,14 @@ impl LoadShedEngineInner {
             exempt_small,
             exempt_set,
             exempt_first_mask,
+            exempt_min_len,
             has_root_exempt,
             has_exempt_paths,
             ..
         } = self;
-        if !*has_exempt_paths || !path_mask_may_match(path, exempt_first_mask, *has_root_exempt) {
+        if !*has_exempt_paths
+            || !path_mix_may_match(path, exempt_first_mask, *exempt_min_len, *has_root_exempt)
+        {
             return false;
         }
         if let Some(set) = exempt_set {
@@ -548,16 +614,21 @@ impl LoadShedEngineInner {
     pub(crate) fn classify_priority(&self, request: &Request) -> LoadPriority {
         let Self {
             config,
+            fixed_default_priority,
             priority_header_lower,
             route_rules,
             route_first_mask,
+            route_min_len,
             has_root_route,
             has_route_rules,
             ..
         } = self;
+        if *fixed_default_priority {
+            return config.get_default_priority();
+        }
         if *has_route_rules {
             let path: &str = request.get_path().as_str();
-            if path_mask_may_match(path, route_first_mask, *has_root_route) {
+            if path_mix_may_match(path, route_first_mask, *route_min_len, *has_root_route) {
                 for rule in route_rules.iter() {
                     if prefix_matches(path, rule.prefix.as_str()) {
                         return rule.priority;
@@ -594,12 +665,20 @@ impl LoadShedEngineInner {
     ) -> LoadShedDecision {
         let Self {
             config,
+            red_span_div,
             in_flight,
             codel,
             ..
         } = self;
-        let protect_critical: bool = config.get_protect_critical();
         let current_inflight: usize = in_flight.count.load(Ordering::Relaxed);
+        let soft_inflight: usize = config.get_soft_inflight();
+        if current_inflight < soft_inflight && !codel.drop_state.dropping.load(Ordering::Relaxed) {
+            return LoadShedDecision::Admit {
+                priority,
+                protected_critical: false,
+            };
+        }
+        let protect_critical: bool = config.get_protect_critical();
         let hard_inflight: usize = config.get_hard_inflight();
         if current_inflight >= hard_inflight {
             if priority == LoadPriority::Critical && protect_critical {
@@ -627,29 +706,32 @@ impl LoadShedEngineInner {
                     reason: LoadShedReason::CoDel,
                 };
             }
-        }
-        let soft_inflight: usize = config.get_soft_inflight();
-        if current_inflight >= soft_inflight {
-            if priority == LoadPriority::Critical && protect_critical {
+            if current_inflight < soft_inflight {
                 return LoadShedDecision::Admit {
                     priority,
-                    protected_critical: true,
+                    protected_critical: false,
                 };
             }
-            let drop_bp: u64 = compute_red_drop_bp(
-                current_inflight,
-                soft_inflight,
-                hard_inflight,
+        }
+        if priority == LoadPriority::Critical && protect_critical {
+            return LoadShedDecision::Admit {
                 priority,
-                protect_critical,
-            );
-            let roll_bp: u64 = roll_bp_opt.unwrap_or_else(next_red_roll_bp);
-            if roll_bp < drop_bp {
-                return LoadShedDecision::Shed {
-                    priority,
-                    reason: LoadShedReason::Red,
-                };
-            }
+                protected_critical: true,
+            };
+        }
+        let drop_bp: u64 = compute_red_drop_bp_fast(
+            current_inflight,
+            soft_inflight,
+            *red_span_div,
+            priority,
+            protect_critical,
+        );
+        let roll_bp: u64 = roll_bp_opt.unwrap_or_else(next_red_roll_bp);
+        if roll_bp < drop_bp {
+            return LoadShedDecision::Shed {
+                priority,
+                reason: LoadShedReason::Red,
+            };
         }
         LoadShedDecision::Admit {
             priority,
@@ -825,8 +907,8 @@ impl LoadShedEngine {
             .iter()
             .map(|r: &CompiledPriorityRule| r.prefix.as_str())
             .collect();
-        let (route_first_mask, has_root_route): ([u64; 4], bool) =
-            build_path_first_mask(&route_refs);
+        let (route_first_mask, route_min_len, has_root_route): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&route_refs);
         let exempt_clean: Vec<String> = config
             .get_exempt_paths()
             .iter()
@@ -835,9 +917,15 @@ impl LoadShedEngine {
             .collect();
         let has_exempt_paths: bool = !exempt_clean.is_empty();
         let exempt_refs: Vec<&str> = exempt_clean.iter().map(String::as_str).collect();
-        let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
-            build_path_first_mask(&exempt_refs);
+        let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
+            build_path_mix_mask(&exempt_refs);
         let has_route_rules: bool = !route_rules.is_empty();
+        let fixed_default_priority: bool = !has_route_rules && !config.get_honor_priority_header();
+        let red_span: u64 = config
+            .get_hard_inflight()
+            .saturating_sub(config.get_soft_inflight())
+            .max(1) as u64;
+        let red_span_div: FastDiv64 = FastDiv64::new(red_span);
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_clean.len() > EXEMPT_HASH_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -858,13 +946,17 @@ impl LoadShedEngine {
                 epoch: Instant::now(),
                 target_us,
                 interval_us,
+                red_span_div,
+                fixed_default_priority,
                 priority_header_lower,
                 route_rules: route_rules.into_boxed_slice(),
                 route_first_mask,
+                route_min_len,
                 has_root_route,
                 exempt_small,
                 exempt_set,
                 exempt_first_mask,
+                exempt_min_len,
                 has_root_exempt,
                 prebuilt_reject_wire,
                 prebuilt_reject_head_wire,
@@ -1130,7 +1222,12 @@ impl LoadShedEngine {
             return;
         }
         let Self { inner } = self;
-        let is_dropping: bool = inner.codel.drop_state.dropping.load(Ordering::Acquire);
+        let emit_headers: bool = inner.config.get_emit_headers();
+        let is_dropping: bool = if emit_headers {
+            inner.codel.drop_state.dropping.load(Ordering::Acquire)
+        } else {
+            false
+        };
         let priority: LoadPriority = if let Some(slot) =
             find_attr_mut(ctx.get_mut_attributes(), ATTR_LOAD_SHED_TICKET)
             && let Some(any_mut) = Arc::get_mut(slot)
@@ -1143,16 +1240,22 @@ impl LoadShedEngine {
         } else {
             return;
         };
-        if inner.config.get_emit_headers() {
+        if emit_headers {
             let state_label: &str = if is_dropping {
                 STATE_LABEL_DROPPING
             } else {
                 STATE_LABEL_NORMAL
             };
-            ctx.get_mut_response().set_headers_batch(&[
-                (HEADER_X_LOAD_PRIORITY, priority.as_str()),
-                (HEADER_X_LOAD_SHED_STATE, state_label),
-            ]);
+            let resp: &mut Response = ctx.get_mut_response();
+            if resp.get_headers().is_empty() {
+                resp.set_headers_batch(&[
+                    (HEADER_X_LOAD_PRIORITY, priority.as_str()),
+                    (HEADER_X_LOAD_SHED_STATE, state_label),
+                ]);
+            } else {
+                upsert_response_header_fast(resp, HEADER_X_LOAD_PRIORITY, priority.as_str());
+                upsert_response_header_fast(resp, HEADER_X_LOAD_SHED_STATE, state_label);
+            }
         }
     }
 
