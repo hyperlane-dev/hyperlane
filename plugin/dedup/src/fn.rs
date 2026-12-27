@@ -73,6 +73,8 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 
 /// Reports whether `path` matches `prefix` on a path segment boundary.
 ///
+/// Checks length, boundary `'/'`, and last byte before full prefix slice comparison.
+///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
@@ -81,42 +83,143 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when `path` equals `prefix` or begins with `prefix/` (or `prefix == "/"`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == PATH_SLASH {
+    let pb: &[u8] = prefix.as_bytes();
+    let plen: usize = pb.len();
+    if plen == 1 {
         return true;
     }
-    let Some(rest) = path.strip_prefix(prefix) else {
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
         return false;
-    };
-    rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
+    }
+    if path_bytes.len() > plen && path_bytes[plen] != PATH_SLASH_BYTE {
+        return false;
+    }
+    if path_bytes[plen - 1] != pb[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == pb
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask and root-slash flag over normalized bypass prefixes.
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
 ///
 /// # Arguments
 ///
-/// - `&[String]` - Normalized bypass path prefixes starting with `/`.
+/// - `&[u8]` - Candidate or configured path bytes.
+/// - `usize` - Minimum normalized length across non-root entries (`>= 2`).
 ///
 /// # Returns
 ///
-/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_prefix)`.
-pub(crate) fn build_bypass_prefix_mask(prefixes: &[String]) -> ([u64; 4], bool) {
-    let mut mask: [u64; 4] = [0u64; 4];
-    let mut has_root: bool = false;
-    for prefix in prefixes {
-        let bytes: &[u8] = prefix.as_bytes();
-        if bytes.len() <= 1 {
-            has_root = true;
-        } else {
-            let b: u8 = bytes[1];
-            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
     }
-    (mask, has_root)
 }
 
-/// Checks whether `headers` contains `Authorization` or `Cookie` in a single pass on small maps.
+/// Builds a 256-bit mixed prefilter mask, minimum non-root length, and root-slash flag over paths/prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path or prefix strings starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], usize, bool)` - `(mix_mask, min_non_root_len, has_root_entry)`.
+pub(crate) fn build_path_mix_mask(entries: &[String]) -> ([u64; 4], usize, bool) {
+    let mut min_len: usize = usize::MAX;
+    let mut has_root: bool = false;
+    for entry in entries {
+        let len: usize = entry.len();
+        if len <= 1 {
+            has_root = true;
+        } else if len < min_len {
+            min_len = len;
+        }
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() > 1 {
+            let bit: usize = path_mix_bit(bytes, min_len);
+            mask[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    (mask, min_len, has_root)
+}
+
+/// Reports whether `path` passes the 256-bit mixed prefilter mask and minimum non-root length.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit mixed prefilter mask.
+/// - `usize` - Minimum normalized length across non-root entries.
+/// - `bool` - Whether a root `"/"` entry is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match one of the guarded entries.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_may_match(
+    path: &str,
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() < min_len {
+        return false;
+    }
+    let bit: usize = path_mix_bit(bytes, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Updates an existing response header in place on small response maps, avoiding SipHash and reallocation.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Header value to assign.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_response_header_fast(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == name {
+                if let Some(slot) = vals.front_mut() {
+                    if slot.as_str() != value {
+                        slot.clear();
+                        slot.push_str(value);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(value.to_owned());
+                }
+                return;
+            }
+        }
+    }
+    response.set_header(name, value);
+}
+
+/// Checks whether `headers` contains `Authorization` or `Cookie` in a length-dispatched single pass on small maps.
 ///
 /// # Arguments
 ///
@@ -133,8 +236,10 @@ pub(crate) fn has_auth_or_cookie_header(headers: &RequestHeaders) -> bool {
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for key in headers.keys() {
-            if key.as_str() == AUTHORIZATION || key.as_str() == COOKIE {
-                return true;
+            match key.len() {
+                6 if key.as_str() == COOKIE => return true,
+                13 if key.as_str() == AUTHORIZATION => return true,
+                _ => {}
             }
         }
         return false;
@@ -309,7 +414,8 @@ pub(crate) fn take_bypassed(ctx: &mut Context) -> bool {
 /// # Returns
 ///
 /// - `&[u8]` - Formatted ASCII decimal byte slice inside `buf`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_usize_stack(
     mut value: usize,
     buf: &mut MaybeUninit<[u8; U64_STACK_BUF_LEN]>,
@@ -318,8 +424,13 @@ pub(crate) fn format_usize_stack(
     let mut pos: usize = U64_STACK_BUF_LEN;
     unsafe {
         while value >= 100 {
-            let pair: usize = (value % 100) * 2;
-            value /= 100;
+            let q: usize = if value <= FAST_DIV100_MAX {
+                ((value as u64).wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT) as usize
+            } else {
+                value / 100
+            };
+            let pair: usize = (value - q * 100) * 2;
+            value = q;
             pos -= 2;
             base.add(pos).write(DEC_DIGITS_LUT[pair]);
             base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
@@ -337,7 +448,7 @@ pub(crate) fn format_usize_stack(
     }
 }
 
-/// Reports whether `name` is a non-empty valid RFC 9110 HTTP header token.
+/// Reports whether `name` is a non-empty valid RFC 9110 HTTP header token using 6-instruction NEON LUTs or [`TCHAR_LUT`].
 ///
 /// # Arguments
 ///
@@ -346,13 +457,44 @@ pub(crate) fn format_usize_stack(
 /// # Returns
 ///
 /// - `bool` - `true` when all bytes are valid `tchar`s.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_wire_header_name(name: &str) -> bool {
     let bytes: &[u8] = name.as_bytes();
-    !bytes.is_empty() && bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
+    let len: usize = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_TCHAR_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_TCHAR_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let lo: uint8x16_t = vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f));
+                let hi: uint8x16_t = vqtbl1q_u8(hi_lut, vshrq_n_u8(chunk, 4));
+                if vminvq_u8(vandq_u8(lo, hi)) == 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
+            }
+        }
+    }
+    bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
 }
 
-/// Reports whether `value` contains only valid RFC 9110 HTTP header field-value bytes using 16-byte NEON/SSE2 scanning.
+/// Reports whether `value` contains only valid RFC 9110 HTTP header field-value bytes using overlapping-tail 16-byte NEON/SSE2 scanning.
 ///
 /// # Arguments
 ///
@@ -361,46 +503,67 @@ pub(crate) fn is_valid_wire_header_name(name: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when safe for direct HTTP/1.1 wire emission.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_wire_header_value(value: &str) -> bool {
     let bytes: &[u8] = value.as_bytes();
     let len: usize = bytes.len();
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-        let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
-        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
-            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
-            if vmaxvq_u8(bad) != 0 {
-                return false;
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
-            idx += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let vzero: __m128i = _mm_set1_epi8(0);
-        let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
-        let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
-        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let is_low: __m128i =
-                _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
-            let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
-            let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-            if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
-                return false;
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+            let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let mut idx: usize = 0;
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                    return false;
+                }
+                if idx + 16 >= len {
+                    return true;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
-            idx += 16;
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
         if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
@@ -440,30 +603,43 @@ pub(crate) fn build_coalesced_h11_wire(
     let mut custom_hdr_bytes: usize = 0;
     if !use_fallback {
         for (name, value) in headers {
-            if name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                || (emit_header && name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS))
+            let nlen: usize = name.len();
+            if nlen == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+                continue;
+            }
+            if emit_header
+                && nlen == HEADER_X_DEDUP_STATUS.len()
+                && name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS)
             {
                 continue;
             }
-            if name.eq_ignore_ascii_case(CONTENT_ENCODING)
-                || name.eq_ignore_ascii_case(TRANSFER_ENCODING)
-                || !is_valid_wire_header_name(name)
-                || !is_valid_wire_header_value(value)
-            {
+            if !is_valid_wire_header_name(name) || !is_valid_wire_header_value(value) {
                 use_fallback = true;
                 break;
             }
-            if name.eq_ignore_ascii_case(CONNECTION) {
-                has_connection = true;
-            } else if name.eq_ignore_ascii_case(CONTENT_TYPE) {
-                has_content_type = true;
-                let media: &str = value.split(';').next().unwrap_or_default().trim_ascii();
-                if media.eq_ignore_ascii_case(TEXT_EVENT_STREAM_MEDIA) {
+            match nlen {
+                10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                    has_connection = true;
+                }
+                12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                    has_content_type = true;
+                    let media: &str = value.split(';').next().unwrap_or_default().trim_ascii();
+                    if media.eq_ignore_ascii_case(TEXT_EVENT_STREAM_MEDIA) {
+                        use_fallback = true;
+                        break;
+                    }
+                }
+                16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
                     use_fallback = true;
                     break;
                 }
+                17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                    use_fallback = true;
+                    break;
+                }
+                _ => {}
             }
-            custom_hdr_bytes += name.len() + WIRE_COLON_SPACE.len() + value.len() + WIRE_CRLF.len();
+            custom_hdr_bytes += nlen + WIRE_COLON_SPACE.len() + value.len() + WIRE_CRLF.len();
         }
     }
     if use_fallback {

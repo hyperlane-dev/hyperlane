@@ -110,16 +110,52 @@ fn test_compression_helpers_negotiation_matrix_and_edge_cases() {
     assert!(status_has_no_body(304));
     assert!(!status_has_no_body(200));
     let skip_list: Vec<String> = vec!["image/".to_owned()];
-    let skip_mask: [u64; 4] = build_mime_first_byte_mask(&skip_list);
-    assert!(is_mime_excluded("image/jpeg; q=1", &skip_list, &skip_mask));
-    assert!(is_mime_excluded(
-        "image/vnd.long-type-name; charset=binary",
-        &skip_list,
-        &skip_mask
+    let idx: MimeFilterIndex = build_mime_filter_index(skip_list);
+    assert!(is_mime_excluded_indexed(
+        "image/jpeg; q=1",
+        &idx.prefixes,
+        &idx.first_mask,
+        &idx.buckets,
+        &idx.app_byte12_mask,
+        idx.app_has_short,
+        idx.min_len
     ));
-    assert!(!is_mime_excluded("img", &skip_list, &skip_mask));
-    assert!(!is_mime_excluded("text/plain", &skip_list, &skip_mask));
-    assert!(!is_mime_excluded("", &skip_list, &skip_mask));
+    assert!(is_mime_excluded_indexed(
+        "image/vnd.long-type-name; charset=binary",
+        &idx.prefixes,
+        &idx.first_mask,
+        &idx.buckets,
+        &idx.app_byte12_mask,
+        idx.app_has_short,
+        idx.min_len
+    ));
+    assert!(!is_mime_excluded_indexed(
+        "img",
+        &idx.prefixes,
+        &idx.first_mask,
+        &idx.buckets,
+        &idx.app_byte12_mask,
+        idx.app_has_short,
+        idx.min_len
+    ));
+    assert!(!is_mime_excluded_indexed(
+        "text/plain",
+        &idx.prefixes,
+        &idx.first_mask,
+        &idx.buckets,
+        &idx.app_byte12_mask,
+        idx.app_has_short,
+        idx.min_len
+    ));
+    assert!(!is_mime_excluded_indexed(
+        "",
+        &idx.prefixes,
+        &idx.first_mask,
+        &idx.buckets,
+        &idx.app_byte12_mask,
+        idx.app_has_short,
+        idx.min_len
+    ));
     assert!(has_no_transform("public, NO-TRANSFORM"));
     assert!(has_no_transform(
         "public, max-age=3600, no-transform, private"
@@ -643,4 +679,125 @@ fn test_wave14_branch_coverage() {
         .get_mut_response()
         .set_header(CONTENT_TYPE, "image/png");
     assert!(no_skip_plugin.apply_response_compression(&mut c_no_skip));
+
+    assert_eq!(find_byte_simd(b"0123456789abcdef0123,xyz", b','), Some(20));
+    assert_eq!(find_byte_simd(b"0123456789abcdef01234567", b','), None);
+
+    let mut len_buf: MaybeUninit<[u8; USIZE_STACK_BUF_LEN]> = MaybeUninit::uninit();
+    let big_len: usize = FAST_DIV100_MAX.saturating_add(77_777);
+    assert_eq!(
+        format_usize_stack(big_len, &mut len_buf),
+        big_len.to_string()
+    );
+
+    assert!(!has_no_transform(
+        "public, max-age=3600, s-maxage=7200, must-revalidate"
+    ));
+    assert!(!has_no_transform(
+        "public, max-age=3600, nx-transform, max-age=10"
+    ));
+    assert!(has_no_transform(
+        "public, max-age=3600, nx-transform, no-transform  , public"
+    ));
+    assert!(!has_no_transform(
+        "public, max-age=3600, xno-transform, public"
+    ));
+    assert!(!has_no_transform(
+        "public, max-age=3600, no-transformx, public"
+    ));
+    assert!(!has_no_transform("public, n1x, n1-x, n1-trxxxxxxx"));
+    assert!(!has_no_transform("public, n1-x, max-age=1"));
+    assert!(!has_no_transform("xno-transform, public"));
+    assert!(has_no_transform("no-transform  , public"));
+
+    let mut short_app_cfg: CompressionConfig = CompressionConfig::default().with_min_body_bytes(4);
+    short_app_cfg.set_skip_mime_prefixes(vec![
+        "application/".to_owned(),
+        "audio/x-custom-codec".to_owned(),
+        "img".to_owned(),
+        "image/png".to_owned(),
+        "x-custom-type/foo".to_owned(),
+    ]);
+    let short_app_plugin: CompressionPlugin = CompressionPlugin::new(short_app_cfg);
+    let mut c_short_ct: Context = Context::default();
+    put_req_header(c_short_ct.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    c_short_ct
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "x")
+        .set_body(b"hello world");
+    assert!(short_app_plugin.apply_response_compression(&mut c_short_ct));
+
+    let mut c_miss_first: Context = Context::default();
+    put_req_header(c_miss_first.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    c_miss_first
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "zzz/plain")
+        .set_body(b"hello world");
+    assert!(short_app_plugin.apply_response_compression(&mut c_miss_first));
+
+    let mut c_app_hit: Context = Context::default();
+    put_req_header(c_app_hit.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    c_app_hit
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "application/json")
+        .set_body(b"hello world");
+    assert!(!short_app_plugin.apply_response_compression(&mut c_app_hit));
+
+    for ct in [
+        "application",
+        "a123456789012345",
+        "application/gzix",
+        "application/gxxp",
+    ] {
+        let mut c_ct: Context = Context::default();
+        put_req_header(c_ct.get_mut_request(), ACCEPT_ENCODING, "gzip");
+        c_ct.get_mut_response()
+            .set_status_code(200)
+            .set_header(CONTENT_TYPE, ct)
+            .set_body(b"hello world");
+        assert!(plugin.apply_response_compression(&mut c_ct));
+    }
+
+    let mut c_non_match_lens: Context = Context::default();
+    put_req_header(c_non_match_lens.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    c_non_match_lens
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header("x-44", "1")
+        .set_header("x-twelve-chr", "1")
+        .set_header("x-thirteen-13", "1")
+        .set_header("x-sixteen-chars1", "1")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut c_non_match_lens));
+
+    let br_body: Vec<u8> = Compress::Br
+        .encode(b"hello brotli payload", 1024)
+        .into_owned();
+    let mut req_br: Request = Request::default();
+    put_req_header(&mut req_br, CONTENT_ENCODING, "br");
+    req_br.set_body(br_body);
+    assert_eq!(plugin.decompress_request(&mut req_br), Ok(true));
+
+    for bad_ce in ["xx", "xxxxxxx", "xxxxxxxx"] {
+        let mut req_bad: Request = Request::default();
+        put_req_header(&mut req_bad, CONTENT_ENCODING, bad_ce);
+        req_bad.set_body(b"abc".to_vec());
+        assert_eq!(
+            plugin.decompress_request(&mut req_bad),
+            Err(HttpStatus::UnsupportedMediaType)
+        );
+    }
+
+    let gz_body: Vec<u8> = Compress::Gzip.encode(b"hello large map", 1024).into_owned();
+    let mut req_large_cl: Request = Request::default();
+    for i in 0..20usize {
+        put_req_header(&mut req_large_cl, &format!("x-lh-{i}"), "1");
+    }
+    put_req_header(&mut req_large_cl, CONTENT_ENCODING, "gzip");
+    put_req_header(&mut req_large_cl, CONTENT_LENGTH, "999");
+    req_large_cl.set_body(gz_body);
+    assert_eq!(plugin.decompress_request(&mut req_large_cl), Ok(true));
 }

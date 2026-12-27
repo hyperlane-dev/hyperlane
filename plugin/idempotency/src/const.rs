@@ -125,6 +125,18 @@ pub(crate) const ASCII_COLON: u8 = b':';
 /// Maximum map capacity eligible for zero-hash linear scan fast paths.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: usize = u32::MAX as usize;
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';
+
 /// Second wyhash secret constant used for zero-allocation 64-bit request fingerprinting.
 pub(crate) const FP_SECRET1: u64 = 0xe703_7ed1_a0b4_28db;
 

@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-stale-while-revalidate"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation RFC 5861 stale-while-revalidate and stale-if-error Cache-Control directive compiler and middleware plugin for Hyperlane with 16-byte NEON/SSE2 and 8-byte SWAR existing Cache-Control inspection, 512-byte stack directive merging, segment-bounded path rules, case-insensitive extension rules with 256-bit prefilter masks, configurable status-code bitmasks, Set-Cookie/Authorization sensitivity guards, audit-only mode, optional X-SWR-Rule/X-SWR-Action diagnostics, keep-alive Context slot reuse, zero-future synchronous hooks, 5 enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "cache-control", "rfc5861", "middleware", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

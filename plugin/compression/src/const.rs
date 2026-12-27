@@ -110,5 +110,35 @@ pub(crate) const NO_TRANSFORM_LEN: usize = CACHE_CONTROL_NO_TRANSFORM.len();
 /// Maximum hash map bucket capacity eligible for linear scan fast paths.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// Lowercase `"application/"` media-type prefix used for fast subtype prefiltering.
+pub(crate) const APPLICATION_SLASH_PREFIX: &[u8] = b"application/";
+
+/// Byte length of [`APPLICATION_SLASH_PREFIX`].
+pub(crate) const APPLICATION_SLASH_LEN: usize = 12;
+
+/// Lowercase ASCII `'a'` byte used to detect `application/*` media types.
+pub(crate) const BYTE_LOWER_A: u8 = b'a';
+
+/// Lowercase ASCII `'n'` byte starting `"no-transform"`.
+pub(crate) const BYTE_LOWER_N: u8 = b'n';
+
+/// ASCII hyphen byte `'-'` at offset 2 of `"no-transform"`.
+pub(crate) const BYTE_DASH: u8 = b'-';
+
+/// Lowercase ASCII `'t'` byte at offset 3 of `"no-transform"`.
+pub(crate) const BYTE_LOWER_T: u8 = b't';
+
+/// Lowercase ASCII `"br"` content-encoding token bytes.
+pub(crate) const BR_TOKEN_BYTES: &[u8] = b"br";
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: usize = u32::MAX as usize;
+
 /// Two-digit ASCII decimal lookup table for branch-light integer formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";

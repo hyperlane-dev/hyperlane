@@ -1375,4 +1375,74 @@ fn test_idempotency_wave16_small_large_maps_and_prefilter_branches() {
         Some(IdempotencyPendingReject::FingerprintMismatch)
     ));
     assert!(IdempotencyPlugin::take_pending_reject(&mut ctx_pending).is_none());
+
+    let mut dec_buf: [MaybeUninit<u8>; DEC_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); DEC_STACK_BUF_LEN];
+    let big_val: usize = FAST_DIV100_MAX.saturating_add(12_345);
+    assert_eq!(
+        format_usize_stack(big_val, &mut dec_buf),
+        big_val.to_string().as_bytes()
+    );
+
+    assert!(!is_wire_safe_value_bytes(b"0123456789abcdef\x01xyz", false));
+    assert!(!is_wire_safe_value_bytes(b"0123456789abcdef\x01xyz", true));
+    assert!(!is_wire_safe_value_bytes(b"0123456789abcdef\txyz", false));
+    assert!(is_wire_safe_value_bytes(b"0123456789abcdef\txyz", true));
+    assert!(is_wire_safe_value_bytes(
+        b"0123456789abcdef0123456789abcdef",
+        false
+    ));
+    assert!(is_wire_safe_value_bytes(
+        b"0123456789abcdef0123456789abcdef",
+        true
+    ));
+    assert!(!path_matches_prefix("/api/v2", "/api/v1"));
+
+    let custom_len_headers: Vec<(String, String)> = vec![
+        ("x-ten-byte".to_owned(), "v10".to_owned()),
+        ("x-twelve-chr".to_owned(), "v12".to_owned()),
+        ("x-fourteen-chr".to_owned(), "v14".to_owned()),
+        ("x-sixteen-chars1".to_owned(), "v16".to_owned()),
+        ("x-seventeen-char1".to_owned(), "v17".to_owned()),
+        ("x-nineteen-chars-19".to_owned(), "v19".to_owned()),
+    ];
+    let wire_fast: Vec<u8> = build_replayed_wire(200, &custom_len_headers, b"ok");
+    assert!(
+        from_utf8(&wire_fast)
+            .unwrap()
+            .contains("x-nineteen-chars-19:v19\r\n")
+    );
+    let mut fallback_headers: Vec<(String, String)> = custom_len_headers.clone();
+    fallback_headers.push((CONTENT_LENGTH.to_owned(), "2".to_owned()));
+    let wire_fallback: Vec<u8> = build_replayed_wire(200, &fallback_headers, b"ok");
+    assert!(
+        from_utf8(&wire_fallback)
+            .unwrap()
+            .contains("x-nineteen-chars-19")
+    );
+    let mut cap_resp: Response = Response::default();
+    cap_resp
+        .set_status_code(200)
+        .set_header("x-nineteen-chars-19", "v19")
+        .set_body(b"ok");
+    let captured: StoredIdempotentResponse = StoredIdempotentResponse::capture(&cap_resp);
+    assert_eq!(captured.get_headers().len(), 1);
+
+    IdempotencyPlugin::put_pending_reject(&mut ctx_pending, IdempotencyPendingReject::BadKey);
+    let shared_take: ArcAnySendSync = Arc::clone(
+        ctx_pending
+            .get_attributes()
+            .get(ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(matches!(
+        IdempotencyPlugin::take_pending_reject(&mut ctx_pending),
+        Some(IdempotencyPendingReject::BadKey)
+    ));
+    drop(shared_take);
+    let _: Option<ArcAnySendSync> = ctx_pending.get_mut_attributes().insert(
+        ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY.to_owned(),
+        Arc::new(1u8),
+    );
+    assert!(IdempotencyPlugin::take_pending_reject(&mut ctx_pending).is_none());
 }

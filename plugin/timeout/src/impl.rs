@@ -353,10 +353,10 @@ impl TimeoutPlugin {
             let path: &str = request.get_path();
             let path_bytes: &[u8] = path.as_bytes();
             let may_match: bool = *has_root_prefix
-                || (path_bytes.len() >= *min_prefix_len
-                    && (prefix_first_mask[(path_bytes[1] >> 6) as usize]
-                        & (1u64 << (path_bytes[1] & 63)))
-                        != 0);
+                || (path_bytes.len() >= *min_prefix_len && {
+                    let bit: usize = prefix_mix_bit(path_bytes, *min_prefix_len);
+                    (prefix_first_mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+                });
             if may_match {
                 for (prefix, ms) in prefix_rules.iter() {
                     if path_matches_prefix(path, prefix) {

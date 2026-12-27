@@ -148,6 +148,17 @@ pub(crate) struct CompiledPriorityRule {
     pub(crate) priority: LoadPriority,
 }
 
+/// Precomputed unsigned 64-bit reciprocal divider eliminating hardware `udiv` on RED pressure paths.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastDiv64 {
+    /// Positive divisor (`>= 1`).
+    pub(crate) divisor: u64,
+    /// Precomputed reciprocal multiplier (`0` for power-of-two or `>= FAST_DIV_MAX`).
+    pub(crate) magic: u64,
+    /// Post-multiplication right shift (`u32::MAX` for fallback path).
+    pub(crate) shift: u32,
+}
+
 /// Shared interior state of [`LoadShedEngine`] referenced by RAII tickets and middleware hooks.
 #[derive(Debug)]
 pub(crate) struct LoadShedEngineInner {
@@ -159,20 +170,28 @@ pub(crate) struct LoadShedEngineInner {
     pub(crate) target_us: u64,
     /// Precomputed CoDel observation interval in microseconds.
     pub(crate) interval_us: u64,
+    /// Precomputed fast divider for RED concurrency span (`hard_inflight - soft_inflight`).
+    pub(crate) red_span_div: FastDiv64,
+    /// Fast flag set when neither route rules nor priority header classification is enabled.
+    pub(crate) fixed_default_priority: bool,
     /// Lowercased inbound priority header name for zero-alloc lookup.
     pub(crate) priority_header_lower: String,
     /// Normalized longest-prefix-first route priority rules.
     pub(crate) route_rules: Box<[CompiledPriorityRule]>,
-    /// 256-bit prefilter mask over byte 1 of non-root route priority rules.
+    /// 256-bit mixed prefilter mask over non-root route priority rules.
     pub(crate) route_first_mask: [u64; 4],
+    /// Minimum byte length across non-root route priority rules (`usize::MAX` when none).
+    pub(crate) route_min_len: usize,
     /// Whether a root `"/"` route priority rule is configured.
     pub(crate) has_root_route: bool,
     /// Small linear exempt path slice when `len <= EXEMPT_HASH_THRESHOLD`.
     pub(crate) exempt_small: Box<[String]>,
     /// `O(1)` hash set of exact exempt paths when `len > EXEMPT_HASH_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
-    /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
+    /// 256-bit mixed prefilter mask over non-root exempt paths.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// Minimum byte length across non-root exempt paths (`usize::MAX` when none).
+    pub(crate) exempt_min_len: usize,
     /// Whether a root `"/"` exempt path is configured.
     pub(crate) has_root_exempt: bool,
     /// Prebuilt HTTP/1.1 `503 Service Unavailable` + `Retry-After` wire bytes.

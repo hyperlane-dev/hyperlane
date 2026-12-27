@@ -24,7 +24,30 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
     }
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask, root-rule flag, and minimum length over `rules`.
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum normalized length across non-root prefix rules (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn prefix_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds a 256-bit mixed prefilter mask, root-rule flag, and minimum non-root length over `rules`.
 ///
 /// # Arguments
 ///
@@ -32,20 +55,24 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 ///
 /// # Returns
 ///
-/// - `([u64; 4], bool, usize)` - `(first_byte_mask, has_root_prefix, min_prefix_len)`.
+/// - `([u64; 4], bool, usize)` - `(mix_mask, has_root_prefix, min_non_root_len)`.
 pub(crate) fn build_prefix_filter(rules: &[(String, u64)]) -> ([u64; 4], bool, usize) {
-    let mut mask: [u64; 4] = [0u64; 4];
     let mut has_root: bool = false;
     let mut min_len: usize = usize::MAX;
     for (prefix, _) in rules {
-        let bytes: &[u8] = prefix.as_bytes();
-        let len: usize = bytes.len();
-        min_len = min_len.min(len);
+        let len: usize = prefix.len();
         if len == 1 {
             has_root = true;
-        } else {
-            let b: u8 = bytes[1];
-            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        } else if len < min_len {
+            min_len = len;
+        }
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for (prefix, _) in rules {
+        let bytes: &[u8] = prefix.as_bytes();
+        if bytes.len() > 1 {
+            let bit: usize = prefix_mix_bit(bytes, min_len);
+            mask[bit >> 6] |= 1u64 << (bit & 63);
         }
     }
     (mask, has_root, min_len)
@@ -174,8 +201,13 @@ pub(crate) fn format_u64_decimal_stack(
     let mut pos: usize = U64_STACK_BUF_LEN;
     unsafe {
         while value >= 100 {
-            let pair: usize = ((value % 100) as usize) * 2;
-            value /= 100;
+            let q: u64 = if value <= FAST_DIV100_MAX {
+                value.wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT
+            } else {
+                value / 100
+            };
+            let pair: usize = ((value - q * 100) as usize) * 2;
+            value = q;
             pos -= 2;
             base.add(pos).write(DEC_DIGITS_LUT[pair]);
             base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);

@@ -157,5 +157,26 @@ pub(crate) const QUOTA_BYTE_SLASH: u8 = b'/';
 /// ASCII `'0'` byte for decimal digit rendering.
 pub(crate) const QUOTA_BYTE_ZERO: u8 = b'0';
 
+/// Upper bound below which precomputed 64-bit reciprocal division is exact.
+pub(crate) const FAST_DIV_MAX: u64 = 1u64 << 62;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
+pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const FAST_DIV100_MAX: u64 = u32::MAX as u64;
+
+/// Reciprocal multiplier for branchless `u32` division by `1000` (`ceil(2^38 / 1000)`).
+pub(crate) const RECIP_DIV1000_MUL: u64 = 0x1062_4DD3;
+
+/// Right-shift applied after [`RECIP_DIV1000_MUL`] multiplication.
+pub(crate) const RECIP_DIV1000_SHIFT: u32 = 38;
+
+/// Upper bound below which 32-bit reciprocal `div_ceil(1000)` is exact.
+pub(crate) const FAST_DIV1000_MAX: u64 = (u32::MAX as u64) - 999;
+
 /// Two-digit ASCII decimal lookup table for branch-light `u64` serialization.
 pub(crate) const QUOTA_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";

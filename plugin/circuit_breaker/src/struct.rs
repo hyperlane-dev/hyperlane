@@ -124,12 +124,30 @@ pub(crate) struct CompiledBreaker {
     pub(crate) prebuilt_reject_head_wire: Box<[u8]>,
 }
 
+/// Compact SoA prefix entry keeping multi-rule path matching inside a single L1 cache line.
+pub(crate) struct CompactPrefixEntry {
+    /// Normalized non-root prefix bytes.
+    pub(crate) prefix: Box<[u8]>,
+    /// Index of the owning [`CompiledBreaker`] in `CircuitBreakerEngine::breakers`.
+    pub(crate) slot_idx: usize,
+}
+
+/// Cache-line-isolated engine-wide active `HalfOpen` probe counter enabling O(1) steady-state checks.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct PaddedHalfOpenProbes {
+    /// Total in-flight `HalfOpen` probes across all breakers in the engine.
+    pub(crate) count: AtomicU32,
+}
+
 /// Interior RAII guard releasing a `HalfOpen` probe slot if the handler exits early or panics.
 pub(crate) struct HalfOpenProbeGuardInner {
     /// Single-release atomic guard preventing double decrements.
     pub(crate) completed: AtomicBool,
     /// Owning compiled breaker array reference.
     pub(crate) breakers: Arc<[CompiledBreaker]>,
+    /// Engine-wide active `HalfOpen` probe counter decremented once on completion or drop.
+    pub(crate) active_probes: Arc<PaddedHalfOpenProbes>,
     /// Index of this breaker in [`CircuitBreakerEngine`].
     pub(crate) slot_idx: usize,
 }
@@ -169,10 +187,16 @@ pub struct BreakerSnapshot {
 pub struct CircuitBreakerEngine {
     /// Compiled route breakers sorted from longest prefix to shortest prefix in a single allocation.
     pub(crate) breakers: Arc<[CompiledBreaker]>,
+    /// Compact SoA non-root prefix matching table avoiding 512B struct strides during route lookup.
+    pub(crate) prefix_entries: Arc<[CompactPrefixEntry]>,
+    /// Engine-wide active `HalfOpen` probe count eliminating per-response loops over all breakers.
+    pub(crate) active_probes: Arc<PaddedHalfOpenProbes>,
     /// Fast flag set when the engine contains a single `"/"` catch-all breaker at slot `0`.
     pub(crate) single_catch_all: bool,
-    /// 256-bit prefilter mask over byte 1 of all non-root prefixes.
+    /// 256-bit mixed 2-byte prefilter mask over non-root prefixes.
     pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum normalized byte length across all non-root prefixes (`usize::MAX` when none).
+    pub(crate) prefix_min_len: usize,
     /// Number of leading non-root prefix breakers in `breakers`.
     pub(crate) non_root_count: usize,
     /// Index of the first `"/"` catch-all breaker, if configured.

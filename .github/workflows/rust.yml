@@ -576,6 +576,7 @@ jobs:
             "hyperlane-plugin-signing"
             "hyperlane-plugin-sse"
             "hyperlane-plugin-ssrf-guard"
+            "hyperlane-plugin-stale-while-revalidate"
             "hyperlane-plugin-static-files"
             "hyperlane-plugin-surrogate-control"
             "hyperlane-plugin-tenant"

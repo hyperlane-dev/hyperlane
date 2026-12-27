@@ -765,10 +765,180 @@ fn quota_shard_word_and_u64_stack_formatting_edges() {
 
 #[test]
 fn quota_wave15_large_maps_upsert_and_many_plans_edges() {
+    assert!(!path_matches_prefix("", "/"));
     assert!(!path_matches_prefix("no-leading-slash", "/"));
-    let (mask, no_root): ([u64; 4], bool) = build_path_first_mask(&["/api".to_owned().as_str()]);
+    assert!(!path_matches_prefix("/a", "/api"));
+    assert!(!path_matches_prefix("/apx", "/api"));
+    assert!(path_matches_prefix("/api/1", "/api"));
+
+    let big_ms: u64 = FAST_DIV1000_MAX + 5_000;
+    assert_eq!(div_ceil_1000_fast(big_ms), big_ms.div_ceil(1_000));
+    let mut num_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let big_u64: u64 = FAST_DIV100_MAX + 12_345;
+    assert_eq!(
+        format_u64_uninit(big_u64, &mut num_buf),
+        big_u64.to_string()
+    );
+
+    let (mask, min_len, no_root): ([u64; 4], usize, bool) = build_path_mix_mask(&["/api"]);
     assert!(!no_root);
-    assert!(!path_mask_may_match("/", &mask, no_root));
+    assert!(!path_mix_may_match("/", &mask, min_len, no_root));
+    let (mask2, min_len2, has_root2): ([u64; 4], usize, bool) =
+        build_path_mix_mask(&["/", "/a", "/b"]);
+    assert!(has_root2);
+    assert_eq!(min_len2, 2);
+    assert!(path_mix_may_match("/a/1", &mask2, min_len2, false));
+    assert!(!path_mix_may_match("/z/1", &mask2, min_len2, false));
+
+    let fd_pow2: FastDiv64 = FastDiv64::new(1024);
+    assert_eq!(fd_pow2.div_rem(4099), (4, 3));
+    let fd_norm: FastDiv64 = FastDiv64::new(60_000);
+    let huge_n: u64 = FAST_DIV_MAX + 123_456;
+    assert_eq!(fd_norm.div_rem(huge_n), (huge_n / 60_000, huge_n % 60_000));
+    let fd_huge: FastDiv64 = FastDiv64::new(FAST_DIV_MAX + 1);
+    assert_eq!(fd_huge.div_rem((FAST_DIV_MAX + 1) * 2 + 9), (2, 9));
+
+    let mut sp_resp: Response = Response::default();
+    sp_resp
+        .set_header("x-thirteen-13", "1")
+        .set_header("x-fifteen-char1", "1")
+        .set_header("x-seventeen-char1", "1")
+        .set_header(HEADER_X_QUOTA_LIMIT, "100")
+        .set_header(HEADER_X_QUOTA_RESET, "60")
+        .set_header(HEADER_X_QUOTA_REMAINING, "50");
+    let _: Option<VecDeque<String>> = sp_resp
+        .get_mut_headers()
+        .insert(HEADER_X_QUOTA_WARNING.to_owned(), VecDeque::new());
+    upsert_quota_headers_single_pass(&mut sp_resp, "100", "49", "59", Some("soft-limit"));
+    assert_eq!(
+        sp_resp
+            .try_get_header_back(HEADER_X_QUOTA_WARNING)
+            .as_deref(),
+        Some("soft-limit")
+    );
+    let mut sp_miss_warn: Response = Response::default();
+    sp_miss_warn.set_header("x-pre", "1");
+    upsert_quota_headers_single_pass(&mut sp_miss_warn, "10", "9", "5", Some("warn"));
+    assert_eq!(
+        sp_miss_warn
+            .try_get_header_back(HEADER_X_QUOTA_WARNING)
+            .as_deref(),
+        Some("warn")
+    );
+    let mut sp_only_warn: Response = Response::default();
+    sp_only_warn.set_header(HEADER_X_QUOTA_WARNING, "old-warn");
+    upsert_quota_headers_single_pass(&mut sp_only_warn, "10", "9", "5", Some("new-warn"));
+    assert_eq!(
+        sp_only_warn
+            .try_get_header_back(HEADER_X_QUOTA_WARNING)
+            .as_deref(),
+        Some("new-warn")
+    );
+    let mut sp_large: Response = Response::default();
+    for i in 0..24usize {
+        sp_large.set_header(format!("x-ql-{i}"), "1");
+    }
+    upsert_quota_headers_single_pass(&mut sp_large, "10", "8", "5", None);
+    upsert_quota_headers_single_pass(&mut sp_large, "10", "7", "5", Some("warn-large"));
+    assert_eq!(
+        sp_large
+            .try_get_header_back(HEADER_X_QUOTA_WARNING)
+            .as_deref(),
+        Some("warn-large")
+    );
+
+    let mut req_large_kt: Request = Request::default();
+    for i in 0..24usize {
+        let _: Option<VecDeque<String>> = req_large_kt
+            .get_mut_headers()
+            .insert(format!("x-lk-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> = req_large_kt
+        .get_mut_headers()
+        .insert("x-api-key".to_owned(), VecDeque::from(["k-big".to_owned()]));
+    let _: Option<VecDeque<String>> = req_large_kt.get_mut_headers().insert(
+        "x-quota-tier".to_owned(),
+        VecDeque::from(["pro".to_owned()]),
+    );
+    assert_eq!(
+        request_key_tier_headers(&req_large_kt, "x-api-key", "x-quota-tier"),
+        (Some("k-big"), Some("pro"))
+    );
+    let mut req_tier_first: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_tier_first
+        .get_mut_headers()
+        .insert("x-tier-a".to_owned(), VecDeque::from(["t1".to_owned()]));
+    let _: Option<VecDeque<String>> = req_tier_first
+        .get_mut_headers()
+        .insert("x-key-b".to_owned(), VecDeque::from(["k1".to_owned()]));
+    assert_eq!(
+        request_key_tier_headers(&req_tier_first, "x-key-b", "x-tier-a"),
+        (Some("k1"), Some("t1"))
+    );
+    assert_eq!(
+        request_key_tier_headers(&req_tier_first, "x-tier-a", "x-key-b"),
+        (Some("t1"), Some("k1"))
+    );
+
+    let huge_win_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("huge")
+            .with_plan(QuotaPlan::new("huge", 2_000_000, u64::from(u32::MAX)))
+            .with_route(RouteCost::prefix("/bulk", u64::from(u32::MAX))),
+    )
+    .expect("compile huge");
+    let mut ctx_huge: Context = make_ctx(
+        Method::Get,
+        "/bulk/run",
+        &[("x-api-key", "huge-u1")],
+        HttpVersion::Http1_1,
+    );
+    let d_h1: QuotaDecision = huge_win_plugin.evaluate_at_ms(&mut ctx_huge, 1_000);
+    assert_eq!(d_h1.get_outcome(), QuotaOutcome::Allowed);
+    let mut ctx_huge2: Context = make_ctx(
+        Method::Get,
+        "/other",
+        &[("x-api-key", "huge-u1")],
+        HttpVersion::Http1_1,
+    );
+    let d_h2: QuotaDecision = huge_win_plugin.evaluate_at_ms(&mut ctx_huge2, 2_000_001_000);
+    assert_eq!(d_h2.get_outcome(), QuotaOutcome::Allowed);
+
+    let exact_only_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("p")
+            .with_plan(QuotaPlan::new("p", 60, 100))
+            .with_route(RouteCost::exact("/only-exact", 5)),
+    )
+    .expect("compile exact");
+    let mut ctx_eo: Context = make_ctx(
+        Method::Get,
+        "/miss",
+        &[("x-api-key", "u-eo")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        exact_only_plugin
+            .evaluate_at_ms(&mut ctx_eo, 1_000)
+            .get_cost(),
+        1
+    );
+    let prefix_only_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("p")
+            .with_plan(QuotaPlan::new("p", 60, 100))
+            .with_route(RouteCost::prefix("/api", 5)),
+    )
+    .expect("compile prefix");
+    let mut ctx_po: Context = make_ctx(
+        Method::Get,
+        "/apx",
+        &[("x-api-key", "u-po")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        prefix_only_plugin
+            .evaluate_at_ms(&mut ctx_po, 1_000)
+            .get_cost(),
+        1
+    );
 
     let mut small_resp: Response = Response::default();
     let _: Option<VecDeque<String>> = small_resp

@@ -37,6 +37,8 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 
 /// Reports whether `path` matches `normalized_prefix` on a clean `/` segment boundary.
 ///
+/// Checks length, boundary `'/'`, and last byte before full prefix slice comparison.
+///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
@@ -45,15 +47,25 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when `path` equals or is nested beneath `normalized_prefix`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
-    if normalized_prefix == PATH_SLASH {
-        return path.starts_with(PATH_SLASH);
+    let pb: &[u8] = normalized_prefix.as_bytes();
+    let plen: usize = pb.len();
+    let path_bytes: &[u8] = path.as_bytes();
+    if plen == 1 {
+        return !path_bytes.is_empty() && path_bytes[0] == PATH_SLASH_BYTE;
     }
-    let Some(rest) = path.strip_prefix(normalized_prefix) else {
+    if path_bytes.len() < plen {
         return false;
-    };
-    rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
+    }
+    if path_bytes.len() > plen && path_bytes[plen] != PATH_SLASH_BYTE {
+        return false;
+    }
+    if path_bytes[plen - 1] != pb[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == pb
 }
 
 /// Attempts a wait-free atomic increment of `counter` while keeping the new value `<= limit`.
@@ -117,8 +129,13 @@ pub(crate) fn format_usize_stack(mut value: usize, dst: &mut [MaybeUninit<u8>; 2
     // SAFETY: All written bytes in `pos..20` are valid ASCII decimal digits.
     unsafe {
         while value >= 100 {
-            let pair: usize = (value % 100) * 2;
-            value /= 100;
+            let q: usize = if value <= FAST_DIV100_MAX {
+                ((value as u64).wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT) as usize
+            } else {
+                value / 100
+            };
+            let pair: usize = (value - q * 100) * 2;
+            value = q;
             pos -= 2;
             base.add(pos).write(DEC_DIGITS_LUT[pair]);
             base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
@@ -136,7 +153,30 @@ pub(crate) fn format_usize_stack(mut value: usize, dst: &mut [MaybeUninit<u8>; 2
     }
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask and root flag over path strings.
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate or configured path bytes.
+/// - `usize` - Minimum normalized length across non-root entries (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds a 256-bit mixed prefilter mask, minimum non-root length, and root flag over path strings.
 ///
 /// # Arguments
 ///
@@ -144,28 +184,36 @@ pub(crate) fn format_usize_stack(mut value: usize, dst: &mut [MaybeUninit<u8>; 2
 ///
 /// # Returns
 ///
-/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
-pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
-    let mut mask: [u64; 4] = [0u64; 4];
+/// - `([u64; 4], usize, bool)` - `(mix_mask, min_non_root_len, has_root_entry)`.
+pub(crate) fn build_path_mix_mask(entries: &[&str]) -> ([u64; 4], usize, bool) {
+    let mut min_len: usize = usize::MAX;
     let mut has_root: bool = false;
     for &entry in entries {
-        let bytes: &[u8] = entry.as_bytes();
-        if bytes.len() <= 1 {
+        let len: usize = entry.len();
+        if len <= 1 {
             has_root = true;
-        } else {
-            let b: u8 = bytes[1];
-            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        } else if len < min_len {
+            min_len = len;
         }
     }
-    (mask, has_root)
+    let mut mask: [u64; 4] = [0u64; 4];
+    for &entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() > 1 {
+            let bit: usize = path_mix_bit(bytes, min_len);
+            mask[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    (mask, min_len, has_root)
 }
 
-/// Reports whether `path` passes the 256-bit first-segment byte prefilter mask.
+/// Reports whether `path` passes the 256-bit mixed prefilter mask and minimum non-root length.
 ///
 /// # Arguments
 ///
 /// - `&str` - Incoming request path.
-/// - `&[u64; 4]` - 256-bit prefilter mask over byte 1.
+/// - `&[u64; 4]` - 256-bit mixed prefilter mask.
+/// - `usize` - Minimum normalized length across non-root entries.
 /// - `bool` - Whether a root `"/"` entry is present.
 ///
 /// # Returns
@@ -173,12 +221,51 @@ pub(crate) fn build_path_first_mask(entries: &[&str]) -> ([u64; 4], bool) {
 /// - `bool` - `true` when `path` may match one of the guarded entries.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
+pub(crate) fn path_mix_may_match(
+    path: &str,
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+) -> bool {
     if has_root {
         return true;
     }
     let bytes: &[u8] = path.as_bytes();
-    bytes.len() >= 2 && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+    if bytes.len() < min_len {
+        return false;
+    }
+    let bit: usize = path_mix_bit(bytes, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Updates an existing response header in place on small response maps, avoiding SipHash and reallocation.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Target HTTP response.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Header value to assign.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_response_header_fast(response: &mut Response, name: &str, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == name {
+                if let Some(slot) = vals.front_mut() {
+                    if slot.as_str() != value {
+                        slot.clear();
+                        slot.push_str(value);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(value.to_owned());
+                }
+                return;
+            }
+        }
+    }
+    response.set_header(name, value);
 }
 
 /// Borrows the first value of a request header using linear scan on small maps to avoid SipHash.

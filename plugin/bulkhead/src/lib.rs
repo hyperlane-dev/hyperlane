@@ -40,7 +40,7 @@ use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
         HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, RETRY_AFTER, Request,
-        RequestHeaders, Response, ResponseError, ServerHook, Status, Stream,
+        RequestHeaders, Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream,
         tokio::{
             sync::{Notify, futures::Notified},
             time::timeout,
