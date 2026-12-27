@@ -318,24 +318,18 @@ pub(crate) fn scan_baggage_octets(bytes: &[u8]) -> Option<bool> {
     }
 }
 
-/// Validates a W3C Baggage value (`*baggage-octet`) including strict `%HH` percent-encoding validation.
+/// Outlined cold path validating `%HH` percent-encoded hex escapes inside a baggage value.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Candidate baggage value or property value bytes.
+/// - `&[u8]` - Candidate baggage value bytes known to contain at least one `%`.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when all octets are valid and every `%` precedes two ASCII hex digits.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn is_valid_baggage_value(bytes: &[u8]) -> bool {
-    let Some(has_percent) = scan_baggage_octets(bytes) else {
-        return false;
-    };
-    if !has_percent {
-        return true;
-    }
+/// - `bool` - `true` when every `%` is followed by two ASCII hex digits.
+#[cold]
+#[inline(never)]
+pub(crate) fn validate_baggage_percent_escapes(bytes: &[u8]) -> bool {
     let mut idx: usize = 0;
     let len: usize = bytes.len();
     while idx < len {
@@ -354,7 +348,28 @@ pub(crate) fn is_valid_baggage_value(bytes: &[u8]) -> bool {
     true
 }
 
-/// Builds pre-baked frozen HTTP/1.1 `400 Bad Request` wire bytes for zero-alloc `Enforce` rejection.
+/// Validates a W3C Baggage value (`*baggage-octet`) including strict `%HH` percent-encoding validation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate baggage value or property value bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all octets are valid and every `%` precedes two ASCII hex digits.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn is_valid_baggage_value(bytes: &[u8]) -> bool {
+    let Some(has_percent) = scan_baggage_octets(bytes) else {
+        return false;
+    };
+    if !has_percent {
+        return true;
+    }
+    validate_baggage_percent_escapes(bytes)
+}
+
+/// Builds pre-baked frozen HTTP/1.1 `400 Bad Request` full and `HEAD` wire bytes.
 ///
 /// # Arguments
 ///
@@ -362,32 +377,32 @@ pub(crate) fn is_valid_baggage_value(bytes: &[u8]) -> bool {
 ///
 /// # Returns
 ///
-/// - `Box<[u8]>` - Immutable pre-serialized HTTP/1.1 response wire buffer.
-pub(crate) fn build_reject_wire(body: &str) -> Box<[u8]> {
+/// - `(Box<[u8]>, Box<[u8]>)` - `(full_wire, head_wire)` pre-serialized HTTP/1.1 response buffers.
+pub(crate) fn build_reject_wires(body: &str) -> (Box<[u8]>, Box<[u8]>) {
     let len_str: String = body.len().to_string();
-    let total: usize =
-        REJECT_H1_PREFIX.len() + len_str.len() + REJECT_H1_HEAD_END.len() + body.len();
+    let head_len: usize = REJECT_H1_PREFIX.len() + len_str.len() + REJECT_H1_HEAD_END.len();
+    let total: usize = head_len + body.len();
     let mut wire: Vec<u8> = Vec::with_capacity(total);
     wire.extend_from_slice(REJECT_H1_PREFIX.as_bytes());
     wire.extend_from_slice(len_str.as_bytes());
     wire.extend_from_slice(REJECT_H1_HEAD_END.as_bytes());
     wire.extend_from_slice(body.as_bytes());
-    wire.into_boxed_slice()
+    let head: Box<[u8]> = wire[..head_len].to_vec().into_boxed_slice();
+    (wire.into_boxed_slice(), head)
 }
 
-/// Serializes `entries` into a [`StackBaggageBuf`] without allocating when total length fits in 512 bytes.
+/// Serializes `entries` directly into a caller-owned [`StackBaggageBuf`] without moving the 512-byte buffer by value.
 ///
 /// # Arguments
 ///
 /// - `&[BaggageEntry]` - Ordered baggage entries to serialize.
-///
-/// # Returns
-///
-/// - `StackBaggageBuf` - Stack-backed serialized baggage buffer.
+/// - `&mut StackBaggageBuf` - Destination stack-backed buffer.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn serialize_baggage_entries_buf(entries: &[BaggageEntry]) -> StackBaggageBuf {
-    let mut stack: StackBaggageBuf = StackBaggageBuf::new();
+pub(crate) fn serialize_baggage_entries_into(
+    entries: &[BaggageEntry],
+    stack: &mut StackBaggageBuf,
+) {
     for (idx, entry) in entries.iter().enumerate() {
         if idx > 0 {
             stack.push_byte(ASCII_COMMA_BYTE);
@@ -404,7 +419,6 @@ pub(crate) fn serialize_baggage_entries_buf(entries: &[BaggageEntry]) -> StackBa
             }
         }
     }
-    stack
 }
 
 /// Serializes `entries` into a W3C Baggage header string via a 512-byte stack `MaybeUninit` buffer.
@@ -417,7 +431,9 @@ pub(crate) fn serialize_baggage_entries_buf(entries: &[BaggageEntry]) -> StackBa
 ///
 /// - `String` - Canonical comma-separated W3C Baggage header value.
 pub(crate) fn serialize_baggage_entries(entries: &[BaggageEntry]) -> String {
-    serialize_baggage_entries_buf(entries).into_string()
+    let mut stack: StackBaggageBuf = StackBaggageBuf::new();
+    serialize_baggage_entries_into(entries, &mut stack);
+    stack.into_string()
 }
 
 /// Validates a single [`BaggageEntry`] against configured key/value length and W3C syntax constraints.
@@ -755,6 +771,28 @@ pub(crate) fn write_validated_properties(
     dst.truncate(used);
 }
 
+/// Outlined cold path joining multiple incoming `baggage` header values with `,` delimiters.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Multi-value `baggage` request header queue.
+///
+/// # Returns
+///
+/// - `StackBaggageBuf` - Joined header bytes.
+#[cold]
+#[inline(never)]
+pub(crate) fn join_multi_baggage_headers(values: &VecDeque<String>) -> StackBaggageBuf {
+    let mut stack_buf: StackBaggageBuf = StackBaggageBuf::new();
+    for (idx, val) in values.iter().enumerate() {
+        if idx > 0 {
+            stack_buf.push_byte(ASCII_COMMA_BYTE);
+        }
+        stack_buf.push_str(val.as_str());
+    }
+    stack_buf
+}
+
 /// Borrows the value queue for `lower_name` from `headers`, avoiding SipHash on compact maps.
 ///
 /// # Arguments
@@ -774,9 +812,10 @@ pub(crate) fn find_request_header_values<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let target_len: usize = lower_name.len();
         for (key, vals) in headers.iter() {
-            if key.as_str() == lower_name {
+            if key.len() == target_len && key.as_str() == lower_name {
                 return Some(vals);
             }
         }
@@ -800,7 +839,7 @@ pub(crate) fn find_baggage_ref(attrs: &HashMap<String, ArcAnySendSync>) -> Optio
     if attrs.is_empty() {
         return None;
     }
-    let slot: &ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter()
             .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == BAGGAGE_ATTR_MAP_KEY)
@@ -816,14 +855,14 @@ pub(crate) fn find_baggage_ref(attrs: &HashMap<String, ArcAnySendSync>) -> Optio
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `&mut dyn FnMut(&mut BaggageContext)` - Callback mutating the reused or newly allocated [`BaggageContext`].
+/// - `&mut dyn FnMut(&mut BaggageContext)` - Mutator updating the reused or newly allocated [`BaggageContext`].
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn mutate_baggage_slot(ctx: &mut Context, f: &mut dyn FnMut(&mut BaggageContext)) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == BAGGAGE_ATTR_MAP_KEY)
@@ -913,7 +952,7 @@ pub(crate) fn response_has_header(headers: &ResponseHeaders, header_name: &str) 
         })
 }
 
-/// Marks `ctx` with a zero-sized rejection marker staged by [`BaggageRequestHook::try_handle_sync`].
+/// Marks `ctx` with a keep-alive reusable rejection flag staged by [`BaggageRequestHook::try_handle_sync`].
 ///
 /// # Arguments
 ///
@@ -921,14 +960,32 @@ pub(crate) fn response_has_header(headers: &ResponseHeaders, header_name: &str) 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stage_reject_marker(ctx: &mut Context) {
-    let marker: ArcAnySendSync =
-        Arc::clone(REJECT_MARKER_ARC.get_or_init(|| Arc::new(BaggageRejectMarker)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_BAGGAGE_REJECT_MAP_KEY.to_owned(), marker);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_BAGGAGE_REJECT_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)
+    } else {
+        attrs.get(ATTR_BAGGAGE_REJECT_MAP_KEY)
+    };
+    if let Some(existing) = slot_opt
+        && let Some(flag) = existing.downcast_ref::<PendingBaggageReject>()
+    {
+        flag.pending.store(true, Ordering::Release);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_BAGGAGE_REJECT_MAP_KEY.to_owned(),
+        Arc::new(PendingBaggageReject {
+            pending: AtomicBool::new(true),
+        }),
+    );
 }
 
-/// Consumes and reports whether [`BaggageRequestHook::try_handle_sync`] staged a rejection on `ctx`.
+/// Consumes and reports whether [`BaggageRequestHook::try_handle_sync`] staged a rejection on `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -936,13 +993,23 @@ pub(crate) fn stage_reject_marker(ctx: &mut Context) {
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when a staged rejection marker was present and removed.
+/// - `bool` - `true` when a staged rejection flag was active.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_reject_marker(ctx: &mut Context) -> bool {
-    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
     if attrs.is_empty() {
         return false;
     }
-    attrs.remove(ATTR_BAGGAGE_REJECT_MAP_KEY).is_some()
+    let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_BAGGAGE_REJECT_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)
+    } else {
+        attrs.get(ATTR_BAGGAGE_REJECT_MAP_KEY)
+    };
+    slot_opt
+        .and_then(|v: &ArcAnySendSync| v.downcast_ref::<PendingBaggageReject>())
+        .is_some_and(|flag: &PendingBaggageReject| flag.pending.swap(false, Ordering::AcqRel))
 }

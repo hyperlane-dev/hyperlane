@@ -52,7 +52,10 @@ use std::{
     pin::Pin,
     ptr::copy_nonoverlapping,
     str::from_utf8,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 

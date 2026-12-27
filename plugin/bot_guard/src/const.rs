@@ -321,3 +321,18 @@ pub(crate) const BYTE_COMMA: u8 = b',';
 
 /// Prefix for formatted hexadecimal anomaly mask header values (`0x`).
 pub(crate) const HEX_PREFIX_BYTES: [u8; 2] = *b"0x";
+
+/// Bit shift packing the 40-bit monotonic millisecond window start inside `BotRateShard::fast_state`.
+pub(crate) const FAST_RATE_WINDOW_SHIFT: u32 = 24;
+
+/// 24-bit mask extracting the packed request count inside `BotRateShard::fast_state`.
+pub(crate) const FAST_RATE_COUNT_MASK: u64 = 0x00FF_FFFF;
+
+/// Exclusive upper bound on monotonic milliseconds representable in the lock-free hot slot.
+pub(crate) const FAST_RATE_MAX_MS: u64 = 1u64 << 40;
+
+/// Saturation guard bit (bit 23) preventing `fetch_add(1)` from carrying into the 40-bit timestamp field.
+pub(crate) const FAST_RATE_SATURATE_BIT: u64 = 0x0080_0000;
+
+/// Maximum request limit supported by the lock-free wait-free hot slot before mutex fallback.
+pub(crate) const FAST_RATE_MAX_LIMIT: u32 = 0x007F_FFFE;

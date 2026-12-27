@@ -166,7 +166,7 @@ impl UaDfa {
     /// # Returns
     ///
     /// - `(BotCategory, u8)` - Highest-priority matched classification and [`UA_HINT_*`](crate) mask.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     #[target_feature(enable = "ssse3")]
     pub(crate) unsafe fn classify_ssse3_with_hints(&self, ua_bytes: &[u8]) -> (BotCategory, u8) {
         let Self {
@@ -275,7 +275,7 @@ impl UaDfa {
     /// # Returns
     ///
     /// - `(BotCategory, u8)` - Highest-priority matched classification and [`UA_HINT_*`](crate) mask.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn classify_x86_or_scalar_with_hints(
@@ -300,7 +300,7 @@ impl UaDfa {
     /// # Returns
     ///
     /// - `BotCategory` - A `BotCategory` value.
-    #[cfg(all(target_arch = "x86_64", test))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", test))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn classify_x86_or_scalar(&self, ua_bytes: &[u8], use_ssse3: bool) -> BotCategory {
@@ -340,7 +340,16 @@ impl UaDfa {
             let mut state: usize = 0;
             let mut acc: u32 = 0;
             unsafe {
-                if *use_teddy3 && len >= 18 {
+                if len < 16 {
+                    while idx < len {
+                        let byte: u8 = *in_ptr.add(idx);
+                        idx += 1;
+                        let sym: usize = usize::from(*cm_ptr.add(usize::from(byte)));
+                        let packed: u32 = *t_ptr.add(state + sym);
+                        state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                        acc |= packed;
+                    }
+                } else if *use_teddy3 && len >= 18 {
                     let t0: uint8x16x4_t = uint8x16x4_t(
                         vld1q_u8(teddy_t0.as_ptr()),
                         vld1q_u8(teddy_t0.as_ptr().add(16)),
@@ -422,11 +431,14 @@ impl UaDfa {
             let hints: u8 = ((acc >> DFA_HINT_SHIFT) & DFA_HINT_MASK) as u8;
             (dfa_acc_to_category(acc), hints)
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         {
-            self.classify_x86_or_scalar_with_hints(ua_bytes, has_x86_ssse3())
+            self.classify_x86_or_scalar_with_hints(ua_bytes, true)
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "ssse3")
+        )))]
         {
             self.classify_scalar_with_hints(ua_bytes)
         }
@@ -472,9 +484,41 @@ impl BotRateShard {
         max_requests: u32,
         per_shard_cap: usize,
     ) -> bool {
-        let Self { entries } = self;
+        let Self {
+            fast_key,
+            fast_state,
+            entries,
+        } = self;
+        let fast_eligible: bool = per_shard_cap >= 2
+            && key_hash != 0
+            && now_ms < FAST_RATE_MAX_MS
+            && max_requests <= FAST_RATE_MAX_LIMIT;
+        if fast_eligible && fast_key.load(Ordering::Acquire) == key_hash {
+            let cur_state: u64 = fast_state.load(Ordering::Relaxed);
+            let win_start: u64 = cur_state >> FAST_RATE_WINDOW_SHIFT;
+            if now_ms.saturating_sub(win_start) >= window_ms {
+                fast_state.store((now_ms << FAST_RATE_WINDOW_SHIFT) | 1u64, Ordering::Relaxed);
+                return false;
+            }
+            if (cur_state & FAST_RATE_SATURATE_BIT) != 0 {
+                return true;
+            }
+            let prev: u64 = fast_state.fetch_add(1, Ordering::Relaxed);
+            let next_cnt: u32 = ((prev & FAST_RATE_COUNT_MASK) as u32).saturating_add(1);
+            return next_cnt > max_requests;
+        }
         let mut guard: MutexGuard<'_, Vec<BotRateEntry>> =
             entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if fast_eligible && fast_key.load(Ordering::Relaxed) == 0 {
+            fast_state.store((now_ms << FAST_RATE_WINDOW_SHIFT) | 1u64, Ordering::Release);
+            fast_key.store(key_hash, Ordering::Release);
+            return false;
+        }
+        let overflow_cap: usize = if per_shard_cap >= 2 && fast_key.load(Ordering::Relaxed) != 0 {
+            per_shard_cap - 1
+        } else {
+            per_shard_cap
+        };
         let mut expired_slot: Option<usize> = None;
         let mut oldest_idx: usize = 0;
         let mut oldest_ts: u64 = u64::MAX;
@@ -503,7 +547,7 @@ impl BotRateShard {
         };
         if let Some(slot) = expired_slot {
             guard[slot] = fresh;
-        } else if guard.len() < per_shard_cap {
+        } else if guard.len() < overflow_cap {
             guard.push(fresh);
         } else {
             guard[oldest_idx] = fresh;
@@ -657,8 +701,8 @@ impl BotGuardEngineInner {
     ///
     /// - `&mut Context` - Active Hyperlane request context.
     /// - `BotAssessment` - Evaluated bot assessment.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn apply_tag_headers(&self, ctx: &mut Context, assessment: BotAssessment) {
         let Self {
             tag_request_headers,
@@ -848,6 +892,8 @@ impl BotGuardEngine {
         let per_shard_cap: usize = max_clients.div_ceil(RATE_SHARD_COUNT).max(1);
         let rate_shards: Box<[BotRateShard; RATE_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| BotRateShard {
+                fast_key: AtomicU64::new(0),
+                fast_state: AtomicU64::new(0),
                 entries: Mutex::new(Vec::new()),
             }));
         let telemetry: Box<[BotTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
@@ -981,7 +1027,17 @@ impl BotGuardEngine {
         let bypass_rate: bool =
             category == BotCategory::VerifiedCrawler && inner.trust_verified_crawlers;
         if inner.rate_max_requests > 0 && !bypass_rate {
-            let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
+            let has_proxy_hint: bool = scanned
+                .x_forwarded_for
+                .is_some_and(|v: &str| !v.trim_ascii().is_empty())
+                || scanned
+                    .x_real_ip
+                    .is_some_and(|v: &str| !v.trim_ascii().is_empty());
+            let peer_addr: Option<SocketAddr> = if has_proxy_hint {
+                None
+            } else {
+                stream.get_peer_addr().ok()
+            };
             let key_hash: u64 = compute_client_key_hash_from_scan(
                 peer_addr,
                 scanned.x_forwarded_for,

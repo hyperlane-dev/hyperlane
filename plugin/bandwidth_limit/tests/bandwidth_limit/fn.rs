@@ -1032,7 +1032,7 @@ fn test_atomic_cas_contention_multi_thread() {
         let barrier: Arc<Barrier> = Arc::clone(&barrier_allow);
         handles.push(thread::spawn(move || {
             let _: BarrierWaitResult = barrier.wait();
-            for _ in 0..2_000 {
+            for _ in 0..4_000 {
                 let _: BucketConsumeResult = consume_bucket_atomic(
                     &cell,
                     1_000_000_000,
@@ -1300,4 +1300,201 @@ async fn test_wire_hooks_and_global_plugin_lifecycle() {
     let rh3: BandwidthLimitResponseHook =
         BandwidthLimitResponseHook::new(&mut s_r, &mut ctx_r3).await;
     assert_eq!(rh3.handle(&mut s_r, &mut ctx_r3).await, Status::Continue);
+}
+
+#[tokio::test]
+async fn test_bandwidth_limit_r88_u128_large_maps_slots_and_hooks() {
+    assert!(compute_cost_ns(u64::MAX / 2, 1_000_000_000) > 0);
+    assert!(remaining_bytes_from_ns(u64::MAX, 1_000_000_000) > 0);
+    let mut req_h: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> =
+        req_h.insert("X-Foo-Bar".to_owned(), VecDeque::from(["v1".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        req_h.insert("x-other99".to_owned(), VecDeque::from(["v2".to_owned()]));
+    assert_eq!(find_request_header(&req_h, "x-foo-bar"), Some("v1"));
+    assert_eq!(find_request_header(&req_h, "x-missing"), None);
+    let mut resp_h: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> = resp_h.insert(
+        "Content-Type".to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> =
+        resp_h.insert("x-twelvechar".to_owned(), VecDeque::from(["z".to_owned()]));
+    assert_eq!(
+        find_response_header(&resp_h, "content-type"),
+        Some("text/plain")
+    );
+    assert_eq!(find_response_header(&resp_h, "x-notpresent"), None);
+    set_response_header_case_insensitive(&mut resp_h, "content-type", "text/plain");
+    let _: Option<VecDeque<String>> = resp_h.insert("x-empty-dq".to_owned(), VecDeque::new());
+    set_response_header_case_insensitive(&mut resp_h, "x-empty-dq", "filled");
+    assert_eq!(find_response_header(&resp_h, "x-empty-dq"), Some("filled"));
+    let mut big_resp_h: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            big_resp_h.insert(format!("x-bh-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> =
+        big_resp_h.insert("X-Mixed".to_owned(), VecDeque::from(["m1".to_owned()]));
+    set_response_header_case_insensitive(&mut big_resp_h, "x-bh-1", "updated");
+    set_response_header_case_insensitive(&mut big_resp_h, "x-mixed", "m2");
+    set_response_header_case_insensitive(&mut big_resp_h, "x-brand-new", "n1");
+    assert_eq!(find_response_header(&big_resp_h, "x-mixed"), Some("m2"));
+    assert_eq!(find_response_header(&big_resp_h, "x-brand-new"), Some("n1"));
+    let mut ctx_attrs: Context = Context::default();
+    assert!(find_attr_ref(ctx_attrs.get_attributes(), BANDWIDTH_SUMMARY_MAP_KEY).is_none());
+    assert!(
+        find_attr_slot_mut(ctx_attrs.get_mut_attributes(), BANDWIDTH_SUMMARY_MAP_KEY).is_none()
+    );
+    ctx_attrs.set_attribute("other", 1u8);
+    assert!(find_attr_ref(ctx_attrs.get_attributes(), BANDWIDTH_SUMMARY_MAP_KEY).is_none());
+    assert!(
+        find_attr_slot_mut(ctx_attrs.get_mut_attributes(), BANDWIDTH_SUMMARY_MAP_KEY).is_none()
+    );
+    let mut big_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("bk-{i}"), i);
+    }
+    assert!(find_attr_ref(big_ctx.get_attributes(), BANDWIDTH_SUMMARY_MAP_KEY).is_none());
+    assert!(find_attr_slot_mut(big_ctx.get_mut_attributes(), BANDWIDTH_SUMMARY_MAP_KEY).is_none());
+    set_summary_attr_reusing_slot(&mut big_ctx, BandwidthLimitSummary::default());
+    let shared_sum: ArcAnySendSync = big_ctx
+        .get_attributes()
+        .get(BANDWIDTH_SUMMARY_MAP_KEY)
+        .unwrap()
+        .clone();
+    set_summary_attr_reusing_slot(&mut big_ctx, BandwidthLimitSummary::default());
+    drop(shared_sum);
+    big_ctx
+        .get_mut_attributes()
+        .insert(BANDWIDTH_SUMMARY_MAP_KEY.to_owned(), Arc::new(9u8));
+    set_summary_attr_reusing_slot(&mut big_ctx, BandwidthLimitSummary::default());
+    set_pending_request_action(&mut big_ctx, PendingAsyncAction::Reject(1, 100));
+    set_pending_request_action(&mut big_ctx, PendingAsyncAction::Reject(2, 200));
+    let shared_act: ArcAnySendSync = big_ctx
+        .get_attributes()
+        .get(PENDING_REQ_MAP_KEY)
+        .unwrap()
+        .clone();
+    assert!(take_pending_request_action(&mut big_ctx).is_some());
+    set_pending_request_action(&mut big_ctx, PendingAsyncAction::Reject(3, 300));
+    drop(shared_act);
+    assert!(take_pending_request_action(&mut big_ctx).is_some());
+    big_ctx
+        .get_mut_attributes()
+        .insert(PENDING_REQ_MAP_KEY.to_owned(), Arc::new(5u8));
+    assert!(take_pending_request_action(&mut big_ctx).is_none());
+    set_pending_request_action(&mut big_ctx, PendingAsyncAction::Reject(4, 400));
+    assert!(take_pending_request_action(&mut big_ctx).is_some());
+    let mut cfg_rule: BandwidthLimitConfig = BandwidthLimitConfig::default_api();
+    let _: &mut BandwidthLimitConfig = cfg_rule
+        .set_bytes_per_sec(1_000)
+        .set_burst_bytes(1_000)
+        .set_min_response_bytes(10)
+        .set_emit_headers(true)
+        .set_meter_response_body(true)
+        .set_client_key_source(ClientKeySource::RemoteIp)
+        .add_excluded_content_type("text/event-stream")
+        .add_path_rule(BandwidthPathRule::new("/custom", 500, 500));
+    let eng_rule: BandwidthLimitEngine = BandwidthLimitEngine::compile(&cfg_rule).unwrap();
+    let mut ctx_cr: Context = make_ctx("/custom");
+    let _: &mut Response = ctx_cr
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "application/octet-stream")
+        .set_body(vec![b'a'; 100]);
+    let s_cr: BandwidthLimitSummary = eng_rule.evaluate_response_at(&mut ctx_cr, None, 100);
+    assert_eq!(s_cr.get_limit_bytes_per_sec(), 500);
+    let mut ctx_exmime: Context = make_ctx("/custom");
+    let _: BandwidthLimitSummary = eng_rule.evaluate_request_at(&mut ctx_exmime, None, 100);
+    let _: &mut Response = ctx_exmime
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "text/event-stream")
+        .set_body(vec![b'a'; 100]);
+    assert_eq!(
+        eng_rule
+            .evaluate_response_at(&mut ctx_exmime, None, 100)
+            .get_decision(),
+        BandwidthLimitDecision::AllowExcludedMime
+    );
+    let mut cfg_thr: BandwidthLimitConfig = BandwidthLimitConfig::default_api();
+    let _: &mut BandwidthLimitConfig = cfg_thr
+        .set_bytes_per_sec(100)
+        .set_burst_bytes(100)
+        .set_min_response_bytes(10)
+        .set_action(BandwidthAction::Throttle)
+        .set_max_throttle_delay_ms(5_000)
+        .set_client_key_source(ClientKeySource::RemoteIp);
+    let eng_thr: BandwidthLimitEngine = BandwidthLimitEngine::compile(&cfg_thr).unwrap();
+    let mut ctx_t: Context = make_ctx("/t");
+    let _: BandwidthLimitSummary = eng_thr.evaluate_request_at(&mut ctx_t, None, 100);
+    let _: &mut Response = ctx_t
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "application/octet-stream")
+        .set_body(vec![b'a'; 200]);
+    assert_eq!(
+        eng_thr
+            .evaluate_response_at(&mut ctx_t, None, 100)
+            .get_decision(),
+        BandwidthLimitDecision::ThrottlePaced
+    );
+    let mut cfg_rej: BandwidthLimitConfig = BandwidthLimitConfig::default_api();
+    let _: &mut BandwidthLimitConfig = cfg_rej
+        .set_bytes_per_sec(100)
+        .set_burst_bytes(100)
+        .set_min_response_bytes(10)
+        .set_action(BandwidthAction::Reject)
+        .set_client_key_source(ClientKeySource::RemoteIp);
+    let eng_rej: BandwidthLimitEngine = BandwidthLimitEngine::compile(&cfg_rej).unwrap();
+    let mut ctx_rj: Context = make_ctx("/r");
+    let _: BandwidthLimitSummary = eng_rej.evaluate_request_at(&mut ctx_rj, None, 100);
+    let _: &mut Response = ctx_rj
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "application/octet-stream")
+        .set_body(vec![b'a'; 200]);
+    assert_eq!(
+        eng_rej
+            .evaluate_response_at(&mut ctx_rj, None, 100)
+            .get_decision(),
+        BandwidthLimitDecision::RejectResponseRateExceeded
+    );
+    let mut cfg_mon_r: BandwidthLimitConfig = cfg_rej.clone();
+    let _: &mut BandwidthLimitConfig = cfg_mon_r.set_monitor_only(true);
+    let eng_mon_r: BandwidthLimitEngine = BandwidthLimitEngine::compile(&cfg_mon_r).unwrap();
+    let mut ctx_mr: Context = make_ctx("/mr");
+    let _: BandwidthLimitSummary = eng_mon_r.evaluate_request_at(&mut ctx_mr, None, 100);
+    let _: &mut Response = ctx_mr
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "application/octet-stream")
+        .set_body(vec![b'a'; 200]);
+    assert!(
+        eng_mon_r
+            .evaluate_response_at(&mut ctx_mr, None, 100)
+            .get_monitor_only()
+    );
+    let (mut st_ip, _cl_ip): (Stream, TcpStream) = make_connected_stream_pair().await;
+    let mut ctx_ip: Context = make_ctx("/ip");
+    assert_eq!(
+        eng_rule.process_request_sync(&st_ip, &mut ctx_ip),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        eng_rule.process_response_sync(&st_ip, &mut ctx_ip),
+        Some(Status::Continue)
+    );
+    let mut ctx_ip2: Context = make_ctx("/ip");
+    assert_eq!(
+        eng_rule.process_response_sync(&st_ip, &mut ctx_ip2),
+        Some(Status::Continue)
+    );
+    let mut ctx_ip3: Context = make_ctx("/ip");
+    assert_eq!(
+        eng_rule
+            .process_request_async(&mut st_ip, &mut ctx_ip3)
+            .await,
+        Status::Continue
+    );
+    assert_eq!(
+        eng_rule.process_response_async(&st_ip, &mut ctx_ip3).await,
+        Status::Continue
+    );
 }

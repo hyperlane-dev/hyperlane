@@ -415,6 +415,15 @@ pub(crate) const B64STD_NEON_LO64: [u8; 64] = {
     t
 };
 
+/// Pending synchronous rejection marker value meaning no rejection is staged.
+pub(crate) const PENDING_AUTH_REJECT_NONE: u8 = 0;
+
+/// Pending synchronous rejection marker value for `401 Unauthorized`.
+pub(crate) const PENDING_AUTH_REJECT_401: u8 = 1;
+
+/// Pending synchronous rejection marker value for `403 Forbidden`.
+pub(crate) const PENDING_AUTH_REJECT_403: u8 = 2;
+
 /// NEON 16-byte standard base64 decode table for ASCII `0x6B..=0x7A` (`val | 0x80` when valid, `0` when invalid).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const B64STD_NEON_HI16: [u8; 16] = {

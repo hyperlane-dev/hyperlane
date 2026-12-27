@@ -277,6 +277,20 @@ pub(crate) struct CompiledPathRule {
     pub(crate) action: Option<BandwidthAction>,
 }
 
+/// Stack-allocated [`fmt::Write`] cursor formatting IPv6 addresses into [`ClientKeyStackBuf`] without heap allocation.
+pub(crate) struct ClientIpStackCursor<'a> {
+    /// Destination uninitialized stack buffer.
+    pub(crate) dst: &'a mut ClientKeyStackBuf,
+    /// Number of valid bytes written into `dst`.
+    pub(crate) len: usize,
+}
+
+/// Keep-alive reusable attribute slot bridging synchronous pending async actions without map removal.
+pub(crate) struct PendingActionSlot {
+    /// Staged pending action (`None` when idle).
+    pub(crate) action: Option<PendingAsyncAction>,
+}
+
 /// Result of attempting atomic GCRA token-bucket byte consumption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BucketConsumeResult {
@@ -358,6 +372,8 @@ pub(crate) struct BandwidthLimitEngineInner {
     pub(crate) prebuilt_reject_wire: Box<[u8]>,
     /// Frozen HTTP/1.1 `HEAD` rejection wire frame (`Retry-After: 1` + default limit, zero body).
     pub(crate) prebuilt_reject_head_wire: Box<[u8]>,
+    /// Preformatted default `bytes_per_sec` decimal header string avoiding per-response formatting.
+    pub(crate) default_limit_str: Box<str>,
     /// Lock-free atomic global token bucket used when `client_key_source == ClientKeySource::Global`.
     pub(crate) global_buckets: Box<[AtomicTokenBucket]>,
     /// 32 cache-line-aligned atomic client bucket stripes (`32 * 64 = 2048` lock-free slots).

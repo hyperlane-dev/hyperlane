@@ -157,8 +157,18 @@ async fn test_body_limit_hook_uninitialized_and_initialized() {
         hook_uninit.handle(&mut stream, &mut ctx).await,
         Status::Continue
     );
-    let _: &BodyLimitPlugin =
-        BodyLimitPlugin::init(BodyLimitConfig::default().with_default_max_bytes(10));
+    let _: &BodyLimitPlugin = BodyLimitPlugin::init(
+        BodyLimitConfig::default()
+            .with_default_max_bytes(10)
+            .with_prefix_limit("/big", 64),
+    );
+    let mut big_allow_ctx: Context = Context::default();
+    big_allow_ctx.get_mut_request().set_path("/big".to_owned());
+    big_allow_ctx.get_mut_request().set_body(vec![b'a'; 20]);
+    assert_eq!(
+        BodyLimitHook::try_handle_sync(&mut stream, &mut big_allow_ctx),
+        Some(Status::Continue)
+    );
     let mut small_ctx: Context = Context::default();
     small_ctx.get_mut_request().set_body(vec![b'a'; 4]);
     assert_eq!(
@@ -421,4 +431,53 @@ fn test_body_limit_wave20_full_coverage() {
     assert!(!take_body_limit_reject(&small_ctx));
     stash_body_limit_reject(&mut small_ctx);
     assert!(take_body_limit_reject(&small_ctx));
+}
+
+#[test]
+fn test_body_limit_r88_min_nonzero_and_fast_admission() {
+    let unlimited_plugin: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_default_max_bytes(0)
+            .with_prefix_limit("/free", 0)
+            .with_mime_limit("text/plain", 0),
+    );
+    let mut req_unlim: Request = Request::default();
+    req_unlim.set_body(vec![b'x'; 2048]);
+    assert!(unlimited_plugin.is_definitely_allowed(&req_unlim));
+    let mixed_plugin: BodyLimitPlugin = BodyLimitPlugin::new(
+        BodyLimitConfig::default()
+            .with_default_max_bytes(1024)
+            .with_prefix_limit("/upload", 4096)
+            .with_prefix_limit("/free", 0)
+            .with_mime_limit("text/plain", 512)
+            .with_mime_limit("application/octet-stream", 0),
+    );
+    let mut req_small: Request = Request::default();
+    req_small.set_body(vec![b'a'; 128]);
+    assert!(mixed_plugin.is_definitely_allowed(&req_small));
+    let mut req_cl_ok: Request = Request::default();
+    req_cl_ok.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["256".to_owned()]),
+    );
+    assert!(mixed_plugin.is_definitely_allowed(&req_cl_ok));
+    let mut req_cl_bad: Request = Request::default();
+    req_cl_bad.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["abc".to_owned()]),
+    );
+    assert!(mixed_plugin.is_definitely_allowed(&req_cl_bad));
+    let mut req_cl_big: Request = Request::default();
+    req_cl_big.get_mut_headers().insert(
+        CONTENT_LENGTH.to_owned(),
+        VecDeque::from(["1000".to_owned()]),
+    );
+    assert!(!mixed_plugin.is_definitely_allowed(&req_cl_big));
+    let mut req_body_big: Request = Request::default();
+    req_body_big.set_body(vec![b'b'; 600]);
+    assert!(!mixed_plugin.is_definitely_allowed(&req_body_big));
+    let mut no_cl_cfg: BodyLimitConfig = BodyLimitConfig::default().with_default_max_bytes(512);
+    no_cl_cfg.set_check_content_length(false);
+    let no_cl_plugin: BodyLimitPlugin = BodyLimitPlugin::new(no_cl_cfg);
+    assert!(no_cl_plugin.is_definitely_allowed(&req_cl_big));
 }

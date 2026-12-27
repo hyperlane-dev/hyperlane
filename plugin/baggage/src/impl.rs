@@ -629,7 +629,8 @@ impl BaggageEngine {
             Some(serialize_baggage_entries(&defaults))
         };
         let reject_body: String = config.get_reject_body().clone();
-        let prebuilt_reject_wire: Box<[u8]> = build_reject_wire(reject_body.as_str());
+        let (prebuilt_reject_wire, prebuilt_reject_head_wire): (Box<[u8]>, Box<[u8]>) =
+            build_reject_wires(reject_body.as_str());
         let allowlist: Box<[String]> = config.get_allowlist().clone().into_boxed_slice();
         let (allow_len_mask, allow_has_long): (u64, bool) = build_key_len_mask(&allowlist);
         let denylist: Box<[String]> = config.get_denylist().clone().into_boxed_slice();
@@ -657,6 +658,7 @@ impl BaggageEngine {
                 preserve_existing_response_header: config.get_preserve_existing_response_header(),
                 reject_body,
                 prebuilt_reject_wire,
+                prebuilt_reject_head_wire,
                 telemetry,
             }),
         })
@@ -847,27 +849,9 @@ impl BaggageEngine {
         let Self { inner } = self;
         let stripe: &BaggageTelemetryStripe = &inner.telemetry[current_telemetry_stripe_index()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        let mut stack_buf: StackBaggageBuf = StackBaggageBuf::new();
-        let has_header: bool = match find_request_header_values(
-            ctx.get_request().get_headers(),
-            BAGGAGE_HEADER_NAME,
-        ) {
-            Some(values) if values.len() == 1 => {
-                stack_buf.push_str(values[0].as_str());
-                true
-            }
-            Some(values) if !values.is_empty() => {
-                for (idx, val) in values.iter().enumerate() {
-                    if idx > 0 {
-                        stack_buf.push_byte(ASCII_COMMA_BYTE);
-                    }
-                    stack_buf.push_str(val.as_str());
-                }
-                true
-            }
-            _ => false,
-        };
-        if !has_header {
+        let values_opt: Option<&VecDeque<String>> =
+            find_request_header_values(ctx.get_request().get_headers(), BAGGAGE_HEADER_NAME);
+        let Some(values) = values_opt.filter(|v: &&VecDeque<String>| !v.is_empty()) else {
             stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
             if let Some(existing) = find_baggage_ref(ctx.get_attributes())
                 && existing.get_raw_bytes() == 0
@@ -886,13 +870,28 @@ impl BaggageEngine {
                 }
             });
             return Some(Status::Continue);
-        }
+        };
         stripe.parsed_headers.fetch_add(1, Ordering::Relaxed);
-        let raw_bytes: &[u8] = stack_buf.as_str().as_bytes();
         let mut parse_res: Result<(), BaggageError> = Ok(());
-        mutate_baggage_slot(ctx, &mut |baggage_ctx: &mut BaggageContext| {
-            parse_res = self.parse_bytes_into(raw_bytes, baggage_ctx, stripe);
-        });
+        if values.len() == 1 && values[0].len() <= STACK_SERIALIZE_CAP {
+            let src: &[u8] = values[0].as_bytes();
+            let slen: usize = src.len();
+            let mut raw_stack: [MaybeUninit<u8>; STACK_SERIALIZE_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_SERIALIZE_CAP];
+            let raw_bytes: &[u8] = unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), raw_stack.as_mut_ptr().cast::<u8>(), slen);
+                slice::from_raw_parts(raw_stack.as_ptr().cast::<u8>(), slen)
+            };
+            mutate_baggage_slot(ctx, &mut |baggage_ctx: &mut BaggageContext| {
+                parse_res = self.parse_bytes_into(raw_bytes, baggage_ctx, stripe);
+            });
+        } else {
+            let joined: StackBaggageBuf = join_multi_baggage_headers(values);
+            let raw_bytes: &[u8] = joined.as_str().as_bytes();
+            mutate_baggage_slot(ctx, &mut |baggage_ctx: &mut BaggageContext| {
+                parse_res = self.parse_bytes_into(raw_bytes, baggage_ctx, stripe);
+            });
+        }
         match parse_res {
             Ok(()) => Some(Status::Continue),
             Err(_) => {
@@ -903,7 +902,7 @@ impl BaggageEngine {
         }
     }
 
-    /// Sends the `400 Bad Request` enforcement response via frozen HTTP/1.1 wire bytes or H2/H3/HEAD fallback.
+    /// Sends the `400 Bad Request` enforcement response via frozen HTTP/1.1 full/`HEAD` wire bytes or H2/H3 fallback.
     ///
     /// # Arguments
     ///
@@ -911,9 +910,13 @@ impl BaggageEngine {
     /// - `&mut Context` - Active request context.
     pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
         let Self { inner } = self;
-        if ctx.get_request().get_version().is_http1_1() && !ctx.get_request().get_method().is_head()
-        {
-            let _: Result<(), ResponseError> = stream.try_send(&inner.prebuilt_reject_wire).await;
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = if ctx.get_request().get_method().is_head() {
+                &inner.prebuilt_reject_head_wire
+            } else {
+                &inner.prebuilt_reject_wire
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         let response: &mut Response = ctx.get_mut_response();
@@ -988,7 +991,8 @@ impl BaggageEngine {
                 frozen,
             );
         } else {
-            let stack_buf: StackBaggageBuf = serialize_baggage_entries_buf(entries);
+            let mut stack_buf: StackBaggageBuf = StackBaggageBuf::new();
+            serialize_baggage_entries_into(entries, &mut stack_buf);
             set_response_header_in_place(
                 ctx.get_mut_response(),
                 inner.response_header_name.as_str(),

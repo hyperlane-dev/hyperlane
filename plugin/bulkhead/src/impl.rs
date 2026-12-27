@@ -412,17 +412,11 @@ impl CompiledPartition {
         }
     }
 
-    /// Wakes the single oldest FIFO waiter when the bounded wait queue is non-empty.
-    #[inline]
-    pub(crate) fn wake_next_waiter(&self) {
-        let Self {
-            queued_waiters,
-            wait_queue,
-            ..
-        } = self;
-        if queued_waiters.load(Ordering::Acquire) == 0 {
-            return;
-        }
+    /// Outlined cold path popping and waking the oldest queued FIFO waiter under the shard lock.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn wake_next_waiter_slow(&self) {
+        let Self { wait_queue, .. } = self;
         let next_waiter: Option<Arc<Notify>> = {
             let mut guard: MutexGuard<'_, VecDeque<Arc<Notify>>> =
                 wait_queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -431,6 +425,17 @@ impl CompiledPartition {
         if let Some(waiter) = next_waiter {
             waiter.notify_one();
         }
+    }
+
+    /// Wakes the single oldest FIFO waiter when the bounded wait queue is non-empty.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn wake_next_waiter(&self) {
+        let Self { queued_waiters, .. } = self;
+        if queued_waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.wake_next_waiter_slow();
     }
 
     /// Removes `waiter` from this partition's FIFO wait queue if still enqueued.
@@ -481,6 +486,36 @@ impl Drop for QueueWaitGuard<'_> {
 
 /// Inherent single-release logic for [`BulkheadPermitInner`].
 impl BulkheadPermitInner {
+    /// Releases the held partition permit assuming exclusive mutable ownership without an atomic swap.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn release_exclusive(&mut self) {
+        let Self {
+            engine,
+            partition_idx,
+            acquired_at_us,
+            released,
+            ..
+        } = self;
+        if *released.get_mut() {
+            return;
+        }
+        *released.get_mut() = true;
+        let partition: &CompiledPartition = &engine.partitions[*partition_idx];
+        let _: usize = partition
+            .active_permits
+            .count
+            .fetch_sub(1, Ordering::AcqRel);
+        let _: u64 = engine.metrics.stripes[current_bulkhead_stripe()]
+            .released
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(adaptive) = partition.adaptive {
+            let elapsed_us: u64 = elapsed_micros_u64(engine.epoch).saturating_sub(*acquired_at_us);
+            record_adaptive_latency(partition, adaptive, elapsed_us);
+        }
+        partition.wake_next_waiter();
+    }
+
     /// Releases the held partition permit at most once, updates adaptive latency, and wakes one waiter.
     #[inline]
     pub(crate) fn release_once(&self) {
@@ -558,6 +593,7 @@ impl BulkheadPermit {
     /// # Returns
     ///
     /// - `usize` - Observed partition in-flight count.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn observed_inflight(&self) -> usize {
         let Self { inner } = self;
@@ -576,7 +612,9 @@ impl BulkheadPermit {
     #[inline]
     pub fn from_context(ctx: &Context) -> Option<Self> {
         find_attr_ref(ctx.get_attributes(), ATTR_BULKHEAD_PERMIT_MAP_KEY)
-            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Self>().cloned())
+            .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Self>())
+            .filter(|permit: &&Self| permit.inner.active_in_ctx.load(Ordering::Relaxed))
+            .cloned()
     }
 }
 
@@ -657,6 +695,17 @@ impl BulkheadEngine {
         let exempt_refs: Vec<&str> = raw_exempt.iter().map(String::as_str).collect();
         let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
             build_path_mix_mask(&exempt_refs);
+        let mut exempt_len_mask: u64 = 0;
+        let mut exempt_max_len: usize = 0;
+        for path in raw_exempt.iter() {
+            let plen: usize = path.len();
+            if plen < 64 {
+                exempt_len_mask |= 1u64 << plen;
+            }
+            if plen > exempt_max_len {
+                exempt_max_len = plen;
+            }
+        }
         let has_tenant_routes: bool = !tenant_small.is_empty() || !tenant_routes.is_empty();
         let single_default: bool =
             prefix_routes_vec.is_empty() && (tenant_header_lower.is_none() || !has_tenant_routes);
@@ -691,6 +740,8 @@ impl BulkheadEngine {
                 exempt_small,
                 exempt_set,
                 exempt_first_mask,
+                exempt_len_mask,
+                exempt_max_len,
                 exempt_min_len,
                 has_root_exempt,
                 prebuilt_reject_wire,
@@ -726,7 +777,10 @@ impl BulkheadEngine {
     #[inline]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
+        let plen: usize = path.len();
         if !inner.has_exempt_paths
+            || plen > inner.exempt_max_len
+            || (plen < 64 && ((inner.exempt_len_mask >> plen) & 1) == 0)
             || !path_mix_may_match(
                 path,
                 &inner.exempt_first_mask,
@@ -840,8 +894,91 @@ impl BulkheadEngine {
                 acquired_at_us,
                 observed_inflight,
                 released: AtomicBool::new(false),
+                active_in_ctx: AtomicBool::new(true),
             }),
         }
+    }
+
+    /// Attempts a wait-free CAS acquisition on partition `idx`, returning only the observed in-flight count.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Target partition index.
+    /// - `bool` - Whether failure should record `rejected_full` and apply adaptive backoff.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, BulkheadRejectReason>` - Observed in-flight count on success, or `QueueFull`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_acquire_raw_index(
+        &self,
+        idx: usize,
+        record_reject: bool,
+    ) -> Result<usize, BulkheadRejectReason> {
+        let Self { inner } = self;
+        let partition: &CompiledPartition = &inner.partitions[idx];
+        let limit: usize = partition.effective_limit.load(Ordering::Relaxed);
+        if let Some(inflight) = try_cas_inc_bounded(&partition.active_permits.count, limit) {
+            let _: u64 = inner.metrics.stripes[current_bulkhead_stripe()]
+                .acquired_immediate
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(inflight);
+        }
+        if record_reject {
+            let _: u64 = inner.metrics.stripes[current_bulkhead_stripe()]
+                .rejected_full
+                .fetch_add(1, Ordering::Relaxed);
+            backoff_on_rejection(partition);
+        }
+        Err(BulkheadRejectReason::QueueFull)
+    }
+
+    /// Stores a newly acquired permit in `ctx`, reusing any retired keep-alive permit slot in place without allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    /// - `usize` - Target partition index.
+    /// - `usize` - Observed active in-flight count.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn store_or_reuse_permit_slot(
+        &self,
+        ctx: &mut Context,
+        partition_idx: usize,
+        observed_inflight: usize,
+    ) {
+        let Self { inner } = self;
+        let acquired_at_us: u64 = if inner.partitions[partition_idx].adaptive.is_some() {
+            elapsed_micros_u64(inner.epoch)
+        } else {
+            0
+        };
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_BULKHEAD_PERMIT_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(permit_mut) = any_mut.downcast_mut::<BulkheadPermit>()
+                && let Some(inner_mut) = Arc::get_mut(&mut permit_mut.inner)
+                && Arc::ptr_eq(&inner_mut.engine, inner)
+            {
+                if !*inner_mut.released.get_mut() {
+                    inner_mut.release_exclusive();
+                }
+                inner_mut.partition_idx = partition_idx;
+                inner_mut.acquired_at_us = acquired_at_us;
+                inner_mut.observed_inflight = observed_inflight;
+                *inner_mut.released.get_mut() = false;
+                *inner_mut.active_in_ctx.get_mut() = true;
+                return;
+            }
+            *slot = Arc::new(self.build_permit(partition_idx, observed_inflight));
+            return;
+        }
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ATTR_BULKHEAD_PERMIT_MAP_KEY.to_owned(),
+            Arc::new(self.build_permit(partition_idx, observed_inflight)),
+        );
     }
 
     /// Attempts a wait-free immediate permit acquisition without queuing.
@@ -1056,23 +1193,43 @@ impl BulkheadEngine {
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
     }
 
-    /// Emits optional `X-Bulkhead-Partition` and `X-Bulkhead-Inflight` diagnostic headers on `ctx`.
+    /// Test-only helper delegating to [`Self::apply_diagnostic_headers_raw`] with a [`BulkheadPermit`].
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active request context.
-    /// - `&BulkheadPermit` - Permit whose partition and in-flight count are reported.
+    /// - `&BulkheadPermit` - Active permit handle.
+    #[cfg(test)]
+    pub(crate) fn apply_diagnostic_headers(&self, ctx: &mut Context, permit: &BulkheadPermit) {
+        self.apply_diagnostic_headers_raw(
+            ctx.get_mut_response(),
+            permit.inner.partition_idx,
+            permit.observed_inflight(),
+        );
+    }
+
+    /// Stamps diagnostic bulkhead partition and in-flight response headers when enabled.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Response` - Active HTTP response.
+    /// - `usize` - Target partition index.
+    /// - `usize` - Observed active in-flight count at acquisition.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn apply_diagnostic_headers(&self, ctx: &mut Context, permit: &BulkheadPermit) {
+    pub(crate) fn apply_diagnostic_headers_raw(
+        &self,
+        resp: &mut Response,
+        partition_idx: usize,
+        observed_inflight: usize,
+    ) {
         let Self { inner } = self;
         if !inner.config.get_emit_headers() {
             return;
         }
-        let partition_name: &str = permit.partition_name();
+        let partition_name: &str = inner.partitions[partition_idx].name.as_str();
         let mut inflight_buf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
-        let inflight_str: &str = format_usize_stack(permit.observed_inflight(), &mut inflight_buf);
-        let resp: &mut Response = ctx.get_mut_response();
+        let inflight_str: &str = format_usize_stack(observed_inflight, &mut inflight_buf);
         if resp.get_headers().is_empty() {
             resp.set_headers_batch(&[
                 (HEADER_BULKHEAD_PARTITION, partition_name),
@@ -1187,11 +1344,9 @@ impl ServerHook for BulkheadRequestHook {
         let partition: &CompiledPartition = &engine.inner.partitions[idx];
         let fail_fast: bool =
             partition.max_wait_queue == 0 || partition.max_wait_duration.is_zero();
-        match engine.try_acquire_index(idx, fail_fast) {
-            Ok(permit) => {
-                let _: Option<ArcAnySendSync> = ctx
-                    .get_mut_attributes()
-                    .insert(ATTR_BULKHEAD_PERMIT_MAP_KEY.to_owned(), Arc::new(permit));
+        match engine.try_acquire_raw_index(idx, fail_fast) {
+            Ok(inflight) => {
+                engine.store_or_reuse_permit_slot(ctx, idx, inflight);
                 Some(Status::Continue)
             }
             Err(_) => {
@@ -1272,30 +1427,46 @@ impl ServerHook for BulkheadResponseHook {
             return Some(Status::Continue);
         };
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if attrs.is_empty() {
+        let Some(slot) = find_attr_slot_mut(attrs, ATTR_BULKHEAD_PERMIT_MAP_KEY) else {
             return Some(Status::Continue);
-        }
-        let raw_opt: Option<ArcAnySendSync> = if attrs.len() == 1 {
-            let matches_sole: bool = attrs
-                .keys()
-                .next()
-                .is_some_and(|k: &String| k.as_str() == ATTR_BULKHEAD_PERMIT_MAP_KEY);
-            if matches_sole {
-                attrs
-                    .drain()
-                    .next()
-                    .map(|(_, v): (String, ArcAnySendSync)| v)
-            } else {
-                None
-            }
-        } else {
-            attrs.remove(ATTR_BULKHEAD_PERMIT_MAP_KEY)
         };
-        if let Some(raw) = raw_opt
-            && let Some(permit) = raw.downcast_ref::<BulkheadPermit>()
+        let released_info: Option<(usize, usize)> = if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(permit_mut) = any_mut.downcast_mut::<BulkheadPermit>()
         {
-            plugin.get_engine().apply_diagnostic_headers(ctx, permit);
+            if !permit_mut.inner.active_in_ctx.load(Ordering::Relaxed) {
+                None
+            } else {
+                let info: (usize, usize) = (
+                    permit_mut.inner.partition_idx,
+                    permit_mut.inner.observed_inflight,
+                );
+                if let Some(inner_mut) = Arc::get_mut(&mut permit_mut.inner) {
+                    *inner_mut.active_in_ctx.get_mut() = false;
+                    inner_mut.release_exclusive();
+                } else {
+                    permit_mut
+                        .inner
+                        .active_in_ctx
+                        .store(false, Ordering::Relaxed);
+                    permit_mut.release();
+                }
+                Some(info)
+            }
+        } else if let Some(permit) = slot.downcast_ref::<BulkheadPermit>()
+            && permit.inner.active_in_ctx.swap(false, Ordering::Relaxed)
+        {
+            let info: (usize, usize) = (permit.inner.partition_idx, permit.inner.observed_inflight);
             permit.release();
+            Some(info)
+        } else {
+            None
+        };
+        if let Some((partition_idx, observed_inflight)) = released_info {
+            plugin.get_engine().apply_diagnostic_headers_raw(
+                ctx.get_mut_response(),
+                partition_idx,
+                observed_inflight,
+            );
         }
         Some(Status::Continue)
     }

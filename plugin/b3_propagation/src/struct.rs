@@ -189,6 +189,8 @@ pub(crate) struct B3PropagationEngineInner {
     pub(crate) exempt_small: Box<[String]>,
     /// `XxHash3_64` hash set of normalized exact exempt paths (`> 4` entries).
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 64-bit length bitmask over exact exempt paths (`len < 64`).
+    pub(crate) exempt_exact_len_mask: u64,
     /// 256-bit mixed prefilter mask for exact exempt paths.
     pub(crate) exempt_exact_mask: [u64; 4],
     /// Minimum normalized length across non-root exact exempt paths.
@@ -211,6 +213,8 @@ pub(crate) struct B3PropagationEngineInner {
     pub(crate) reject_body: String,
     /// Frozen pre-serialized HTTP/1.1 `400 Bad Request` wire frame.
     pub(crate) reject_wire: Arc<[u8]>,
+    /// Frozen pre-serialized HTTP/1.1 `400 Bad Request` `HEAD` wire frame.
+    pub(crate) reject_head_wire: Arc<[u8]>,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[B3TelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }

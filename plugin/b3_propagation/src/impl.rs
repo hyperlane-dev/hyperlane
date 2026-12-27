@@ -504,8 +504,12 @@ impl B3PropagationEngine {
             }
         }
         let mut exempt_exact_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_exact_len_mask: u64 = 0;
         for path in &normalized_paths {
             let pb: &[u8] = path.as_bytes();
+            if pb.len() < 64 {
+                exempt_exact_len_mask |= 1u64 << pb.len();
+            }
             if pb.len() > 1 {
                 let b: usize = path_filter_bit(pb, exempt_exact_min_len);
                 exempt_exact_mask[b >> 6] |= 1u64 << (b & 63);
@@ -548,7 +552,8 @@ impl B3PropagationEngine {
         }
         let has_exemptions: bool =
             !exempt_small.is_empty() || exempt_set.is_some() || !normalized_prefixes.is_empty();
-        let reject_wire: Arc<[u8]> = build_reject_wire(&reject_body);
+        let (reject_wire, reject_head_wire): (Arc<[u8]>, Arc<[u8]>) =
+            build_reject_wires(&reject_body);
         let telemetry: Box<[B3TelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| B3TelemetryStripe::default()));
         Ok(Self {
@@ -565,6 +570,7 @@ impl B3PropagationEngine {
                 create_child_span,
                 exempt_small,
                 exempt_set,
+                exempt_exact_len_mask,
                 exempt_exact_mask,
                 exempt_exact_min_len,
                 exempt_exact_max_len,
@@ -576,6 +582,7 @@ impl B3PropagationEngine {
                 has_exemptions,
                 reject_body,
                 reject_wire,
+                reject_head_wire,
                 telemetry,
             }),
         })
@@ -623,7 +630,10 @@ impl B3PropagationEngine {
         if !inner.exempt_small.is_empty() || inner.exempt_set.is_some() {
             let exact_possible: bool = if len <= 1 {
                 inner.exempt_exact_has_root
-            } else if len < inner.exempt_exact_min_len || len > inner.exempt_exact_max_len {
+            } else if len < inner.exempt_exact_min_len
+                || len > inner.exempt_exact_max_len
+                || (len < 64 && ((inner.exempt_exact_len_mask >> len) & 1) == 0)
+            {
                 false
             } else {
                 let b: usize = path_filter_bit(bytes, inner.exempt_exact_min_len);
@@ -683,9 +693,7 @@ impl B3PropagationEngine {
             ctx.get_request().get_headers(),
             inner.w3c_traceparent_bridge,
         );
-        if !inner.create_child_span
-            && let Some(raw_single) = extracted.single
-        {
+        if let Some(raw_single) = extracted.single {
             let trimmed: &str = raw_single.trim_ascii();
             let tb: &[u8] = trimmed.as_bytes();
             if tb.len() == 51 && tb[32] == BYTE_DASH && tb[49] == BYTE_DASH {
@@ -696,7 +704,12 @@ impl B3PropagationEngine {
                     && is_valid_nonzero_lower_hex_16(sid_arr)
                 {
                     let tid_copy: [u8; 32] = *tid_arr;
-                    let sid_copy: [u8; 16] = *sid_arr;
+                    let (sid_copy, parent_copy): ([u8; 16], Option<[u8; 16]>) =
+                        if inner.create_child_span {
+                            (encode_hex_u64(next_nonzero_u64()), Some(*sid_arr))
+                        } else {
+                            (*sid_arr, None)
+                        };
                     stripe.single_header_parsed.fetch_add(1, Ordering::Relaxed);
                     let mut final_state: B3SampleState = parsed_state;
                     if final_state == B3SampleState::Debug && !inner.honor_debug_flag {
@@ -711,11 +724,14 @@ impl B3PropagationEngine {
                     }
                     let trace_str: &str = unsafe { from_utf8_unchecked(&tid_copy) };
                     let span_str: &str = unsafe { from_utf8_unchecked(&sid_copy) };
+                    let parent_str: Option<&str> = parent_copy
+                        .as_ref()
+                        .map(|p: &[u8; 16]| unsafe { from_utf8_unchecked(p) });
                     put_b3_context_slices(
                         ctx,
                         trace_str,
                         span_str,
-                        None,
+                        parent_str,
                         final_state,
                         B3Origin::SingleHeader,
                     );
@@ -803,20 +819,18 @@ impl B3PropagationEngine {
             bridged
         } else {
             stripe.generated_traces.fetch_add(1, Ordering::Relaxed);
+            let (r0, r1, r2): (u64, u64, u64) = next_nonzero_u64_triple();
             let (trace_buf, trace_len): ([u8; 32], usize) = if inner.generate_128bit_trace_id {
-                (
-                    encode_hex_u128(next_nonzero_u64(), next_nonzero_u64()),
-                    B3_TRACE_ID_128_LEN,
-                )
+                (encode_hex_u128(r0, r1), B3_TRACE_ID_128_LEN)
             } else {
                 let mut buf: [u8; 32] = [BYTE_ZERO; 32];
-                let tid64: [u8; 16] = encode_hex_u64(next_nonzero_u64());
+                let tid64: [u8; 16] = encode_hex_u64(r0);
                 unsafe {
                     copy_nonoverlapping(tid64.as_ptr(), buf.as_mut_ptr(), 16);
                 }
                 (buf, B3_TRACE_ID_64_LEN)
             };
-            let span_buf: [u8; 16] = encode_hex_u64(next_nonzero_u64());
+            let span_buf: [u8; 16] = encode_hex_u64(r2);
             let initial_state: B3SampleState = short_sample_hint.unwrap_or(B3SampleState::Defer);
             ParsedB3Fields {
                 trace_buf,
@@ -957,48 +971,95 @@ impl B3PropagationEngine {
         };
         let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let skip_probe: bool = resp_headers.is_empty();
-        if single_len > 0 {
-            let single_str: &str = unsafe {
+        let mut single_opt: Option<&str> = if single_len > 0 {
+            Some(unsafe {
                 from_utf8_unchecked(from_raw_parts(single_buf.as_ptr().cast::<u8>(), single_len))
-            };
-            set_header_fast(resp_headers, B3_WIRE_SINGLE, single_str, skip_probe);
-        }
+            })
+        } else {
+            None
+        };
+        let mut trace_opt: Option<&str> = None;
+        let mut span_opt: Option<&str> = None;
+        let mut parent_opt: Option<&str> = None;
+        let mut sampled_opt: Option<&str> = None;
+        let mut flags_opt: Option<&str> = None;
         if inner.emit_format != B3HeaderFormat::Single {
-            let trace_str: &str = unsafe {
+            trace_opt = Some(unsafe {
                 from_utf8_unchecked(from_raw_parts(trace_copy.as_ptr().cast::<u8>(), trace_len))
-            };
-            let span_str: &str =
-                unsafe { from_utf8_unchecked(from_raw_parts(span_copy.as_ptr().cast::<u8>(), 16)) };
-            set_header_fast(resp_headers, B3_WIRE_TRACE_ID, trace_str, skip_probe);
-            set_header_fast(resp_headers, B3_WIRE_SPAN_ID, span_str, skip_probe);
+            });
+            span_opt = Some(unsafe {
+                from_utf8_unchecked(from_raw_parts(span_copy.as_ptr().cast::<u8>(), 16))
+            });
             if has_parent {
-                let parent_str: &str = unsafe {
+                parent_opt = Some(unsafe {
                     from_utf8_unchecked(from_raw_parts(parent_copy.as_ptr().cast::<u8>(), 16))
-                };
-                set_header_fast(resp_headers, B3_WIRE_PARENT_SPAN_ID, parent_str, skip_probe);
+                });
             }
             match sample_state {
-                B3SampleState::Accept => {
-                    set_header_fast(resp_headers, B3_WIRE_SAMPLED, B3_VAL_ONE, skip_probe)
-                }
-                B3SampleState::Deny => {
-                    set_header_fast(resp_headers, B3_WIRE_SAMPLED, B3_VAL_ZERO, skip_probe)
-                }
-                B3SampleState::Debug => {
-                    set_header_fast(resp_headers, B3_WIRE_FLAGS, B3_VAL_ONE, skip_probe)
-                }
+                B3SampleState::Accept => sampled_opt = Some(B3_VAL_ONE),
+                B3SampleState::Deny => sampled_opt = Some(B3_VAL_ZERO),
+                B3SampleState::Debug => flags_opt = Some(B3_VAL_ONE),
                 B3SampleState::Defer => {}
             }
         }
-        let stripe: &B3TelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
-        if tp_ready {
-            let tp_str: &str = unsafe {
+        let mut tp_opt: Option<&str> = if tp_ready {
+            Some(unsafe {
                 from_utf8_unchecked(from_raw_parts(
                     tp_buf.as_ptr().cast::<u8>(),
                     TRACEPARENT_LEN,
                 ))
-            };
-            set_header_fast(resp_headers, HEADER_TRACEPARENT, tp_str, skip_probe);
+            })
+        } else {
+            None
+        };
+        let mut scanned_small: bool = false;
+        if !skip_probe && resp_headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            scanned_small = true;
+            for (k, vals) in resp_headers.iter_mut() {
+                let matched: Option<&str> = match k.len() {
+                    2 if k.as_str() == B3_WIRE_SINGLE => single_opt.take(),
+                    10 if k.as_str() == B3_WIRE_FLAGS => flags_opt.take(),
+                    11 if k.as_str() == B3_WIRE_SPAN_ID => span_opt.take(),
+                    11 if k.as_str() == HEADER_TRACEPARENT => tp_opt.take(),
+                    12 if k.as_str() == B3_WIRE_TRACE_ID => trace_opt.take(),
+                    12 if k.as_str() == B3_WIRE_SAMPLED => sampled_opt.take(),
+                    17 if k.as_str() == B3_WIRE_PARENT_SPAN_ID => parent_opt.take(),
+                    _ => None,
+                };
+                if let Some(val) = matched {
+                    overwrite_deque_reuse(vals, val);
+                }
+            }
+        }
+        let insert_only: bool = skip_probe || scanned_small;
+        if let Some(single_str) = single_opt {
+            set_header_fast(resp_headers, B3_WIRE_SINGLE, single_str, insert_only);
+        }
+        if let Some(trace_str) = trace_opt {
+            set_header_fast(resp_headers, B3_WIRE_TRACE_ID, trace_str, insert_only);
+        }
+        if let Some(span_str) = span_opt {
+            set_header_fast(resp_headers, B3_WIRE_SPAN_ID, span_str, insert_only);
+        }
+        if let Some(parent_str) = parent_opt {
+            set_header_fast(
+                resp_headers,
+                B3_WIRE_PARENT_SPAN_ID,
+                parent_str,
+                insert_only,
+            );
+        }
+        if let Some(sampled_str) = sampled_opt {
+            set_header_fast(resp_headers, B3_WIRE_SAMPLED, sampled_str, insert_only);
+        }
+        if let Some(flags_str) = flags_opt {
+            set_header_fast(resp_headers, B3_WIRE_FLAGS, flags_str, insert_only);
+        }
+        let stripe: &B3TelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
+        if let Some(tp_str) = tp_opt {
+            set_header_fast(resp_headers, HEADER_TRACEPARENT, tp_str, insert_only);
+        }
+        if tp_ready {
             stripe.w3c_bridged_out.fetch_add(1, Ordering::Relaxed);
         }
         stripe
@@ -1197,7 +1258,12 @@ impl ServerHook for B3PropagationRequestHook {
         if ctx.get_request().get_version().is_http1_1() {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::BadRequest.code());
-            let _: Result<(), ResponseError> = stream.try_send(engine.reject_wire()).await;
+            let wire: &[u8] = if ctx.get_request().get_method().is_head() {
+                &engine.inner.reject_head_wire
+            } else {
+                engine.reject_wire()
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return Status::Reject;
         }
         ctx.get_mut_response()

@@ -67,11 +67,33 @@ pub const DEFAULT_REJECT_BODY: &str = "Bandwidth Limit Exceeded";
 /// Default tenant header name used by the `StrictTenant` preset.
 pub const DEFAULT_TENANT_HEADER: &str = "x-tenant-id";
 
-/// Internal context attribute key storing pending async request action state.
-pub(crate) const PENDING_REQUEST_ATTR: &str = "hyperlane.bandwidth_limit.pending_req";
+/// Preformatted `Context` attribute map key matching [`BANDWIDTH_LIMIT_ATTR`].
+pub(crate) const BANDWIDTH_SUMMARY_MAP_KEY: &str =
+    "External(\"hyperlane.bandwidth_limit.summary\")";
 
-/// Internal context attribute key storing pending async response action state.
-pub(crate) const PENDING_RESPONSE_ATTR: &str = "hyperlane.bandwidth_limit.pending_resp";
+/// Preformatted `Context` attribute map key for keep-alive reusable pending request action slot.
+pub(crate) const PENDING_REQ_MAP_KEY: &str = "__hyperlane_bw_pending_req";
+
+/// Preformatted `Context` attribute map key for keep-alive reusable pending response action slot.
+pub(crate) const PENDING_RESP_MAP_KEY: &str = "__hyperlane_bw_pending_resp";
+
+/// Maximum map capacity eligible for linear-scan SipHash bypass.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Nanoseconds per second as `u64` for fast hardware 64-bit token-bucket arithmetic.
+pub(crate) const NANOS_PER_SEC_U64: u64 = 1_000_000_000;
+
+/// Maximum byte count whose product with `NANOS_PER_SEC_U64` fits inside `u64`.
+pub(crate) const U64_MAX_DIV_NANOS: u64 = u64::MAX / NANOS_PER_SEC_U64;
+
+/// Empty string slice constant.
+pub(crate) const EMPTY_STR: &str = "";
+
+/// ASCII dot separator byte (`.`).
+pub(crate) const BYTE_DOT: u8 = b'.';
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const BYTE_ZERO: u8 = b'0';
 
 /// Number of cache-line-aligned atomic telemetry and bucket stripes.
 pub(crate) const STRIPE_COUNT: usize = 32;

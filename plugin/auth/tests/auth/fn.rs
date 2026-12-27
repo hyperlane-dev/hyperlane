@@ -953,3 +953,47 @@ fn test_auth_wave15_simd_json_and_mask_large_map_edges() {
     let long_esc_json: &[u8] = br#""0123456789abcdef\n""#;
     assert!(parse_json_plain_ascii(long_esc_json, 0).is_none());
 }
+
+#[test]
+fn test_auth_r88_u64_padded_jwt_long_exempt_and_reject_slot() {
+    assert_eq!(
+        parse_json_u64(b"18446744073709551615,", 0),
+        Some((u64::MAX, 20))
+    );
+    assert_eq!(parse_json_u64(b"99999999999999999999,", 0), None);
+    let codec: JwtCodec = JwtCodec::new(b"r88-pad-secret-key-32-bytes-long");
+    let claims: JwtClaims = JwtClaims::new("u1", 3600);
+    let tok: String = codec.encode(&claims).unwrap();
+    let parts: Vec<&str> = tok.split('.').collect();
+    let padded_payload: String = format!("{}=", parts[1]);
+    let signing: String = format!("{}.{padded_payload}", parts[0]);
+    let sig: [u8; 32] =
+        JwtCodec::hmac_sha256(b"r88-pad-secret-key-32-bytes-long", signing.as_bytes());
+    let padded_tok: String = format!("{signing}.{}", JwtCodec::base64url_encode(&sig));
+    assert_eq!(codec.decode(&padded_tok).unwrap().get_sub(), "u1");
+    let long_exempt: String = format!("/{}", "p".repeat(66));
+    let long_other: String = format!("/{}", "q".repeat(66));
+    let plugin: AuthPlugin = AuthPlugin::new_plugin(
+        AuthConfig::default().with_exempt_paths(["/healthz", long_exempt.as_str()]),
+        Arc::new(ApiKeyAuthenticator::default()),
+    );
+    assert!(plugin.is_exempt_path(long_exempt.as_str()));
+    assert!(!plugin.is_exempt_path(long_other.as_str()));
+    assert!(!plugin.is_exempt_path("/healthx"));
+    assert!(!plugin.is_exempt_path("/1234567890"));
+    let mut ctx: Context = Context::default();
+    AuthPlugin::stash_reject(&mut ctx, AuthRejectKind::Unauthorized);
+    assert_eq!(
+        AuthPlugin::take_stashed_reject(&mut ctx),
+        Some(AuthRejectKind::Unauthorized)
+    );
+    assert_eq!(AuthPlugin::take_stashed_reject(&mut ctx), None);
+    ctx.get_mut_attributes()
+        .insert(ATTR_AUTH_REJECT_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert_eq!(AuthPlugin::take_stashed_reject(&mut ctx), None);
+    AuthPlugin::stash_reject(&mut ctx, AuthRejectKind::Forbidden);
+    assert_eq!(
+        AuthPlugin::take_stashed_reject(&mut ctx),
+        Some(AuthRejectKind::Forbidden)
+    );
+}

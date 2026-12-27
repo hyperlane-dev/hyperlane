@@ -50,10 +50,14 @@ pub(crate) fn compute_burst_ns(burst_bytes: u64, bytes_per_sec: u64) -> u64 {
 /// # Returns
 ///
 /// - `u64` - Required refill time in nanoseconds.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn compute_cost_ns(bytes: u64, bytes_per_sec: u64) -> u64 {
     if bytes == 0 {
         return 0;
+    }
+    if bytes <= U64_MAX_DIV_NANOS {
+        return (bytes * NANOS_PER_SEC_U64).div_ceil(bytes_per_sec).max(1);
     }
     let numerator: u128 = u128::from(bytes).saturating_mul(NANOS_PER_SEC);
     let denom: u128 = u128::from(bytes_per_sec);
@@ -71,8 +75,12 @@ pub(crate) fn compute_cost_ns(bytes: u64, bytes_per_sec: u64) -> u64 {
 /// # Returns
 ///
 /// - `u64` - Remaining burst budget in bytes.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn remaining_bytes_from_ns(credit_ns: u64, bytes_per_sec: u64) -> u64 {
+    if let Some(prod) = credit_ns.checked_mul(bytes_per_sec) {
+        return prod / NANOS_PER_SEC_U64;
+    }
     let prod: u128 = u128::from(credit_ns).saturating_mul(u128::from(bytes_per_sec));
     let bytes: u128 = prod / NANOS_PER_SEC;
     u64::try_from(bytes).unwrap_or(u64::MAX)
@@ -122,78 +130,44 @@ pub(crate) fn consume_bucket_atomic(
         let base_ns: u64 = current_tat.max(now_ns);
         let next_tat: u64 = base_ns.saturating_add(cost_ns);
         let allow_at: u64 = next_tat.saturating_sub(burst_ns);
-        if allow_at <= now_ns {
+        let result: BucketConsumeResult = if allow_at <= now_ns {
             let credit_ns: u64 = now_ns.saturating_add(burst_ns).saturating_sub(next_tat);
             let remaining_bytes: u64 = remaining_bytes_from_ns(credit_ns, bytes_per_sec);
-            if dry_run {
-                return BucketConsumeResult {
-                    allowed: true,
-                    wait_ns: 0,
-                    throttled: false,
-                    remaining_bytes,
-                    retry_after_secs: 0,
-                };
+            BucketConsumeResult {
+                allowed: true,
+                wait_ns: 0,
+                throttled: false,
+                remaining_bytes,
+                retry_after_secs: 0,
             }
-            match tat_cell.compare_exchange(
-                current_tat,
-                next_tat,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return BucketConsumeResult {
-                        allowed: true,
-                        wait_ns: 0,
-                        throttled: false,
-                        remaining_bytes,
-                        retry_after_secs: 0,
-                    };
-                }
-                Err(observed) => {
-                    current_tat = observed;
-                    continue;
-                }
-            }
-        }
-        let wait_ns: u64 = allow_at.saturating_sub(now_ns);
-        if allow_throttle && wait_ns <= max_throttle_ns {
-            if dry_run {
-                return BucketConsumeResult {
+        } else {
+            let wait_ns: u64 = allow_at.saturating_sub(now_ns);
+            if allow_throttle && wait_ns <= max_throttle_ns {
+                BucketConsumeResult {
                     allowed: false,
                     wait_ns,
                     throttled: true,
                     remaining_bytes: 0,
                     retry_after_secs: 0,
+                }
+            } else {
+                return BucketConsumeResult {
+                    allowed: false,
+                    wait_ns,
+                    throttled: false,
+                    remaining_bytes: 0,
+                    retry_after_secs: retry_after_secs_from_ns(wait_ns),
                 };
             }
-            match tat_cell.compare_exchange(
-                current_tat,
-                next_tat,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return BucketConsumeResult {
-                        allowed: false,
-                        wait_ns,
-                        throttled: true,
-                        remaining_bytes: 0,
-                        retry_after_secs: 0,
-                    };
-                }
-                Err(observed) => {
-                    current_tat = observed;
-                    continue;
-                }
-            }
-        }
-        return BucketConsumeResult {
-            allowed: false,
-            wait_ns,
-            throttled: false,
-            remaining_bytes: 0,
-            retry_after_secs: retry_after_secs_from_ns(wait_ns),
         };
+        if dry_run {
+            return result;
+        }
+        match tat_cell.compare_exchange(current_tat, next_tat, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return result,
+            Err(observed) => current_tat = observed,
+        }
     }
 }
 
@@ -575,17 +549,23 @@ pub(crate) fn validate_content_type_prefix(raw: &str) -> Result<String, Bandwidt
 /// # Returns
 ///
 /// - `Option<&'a str>` - First value for the matched header, if present.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_request_header<'a>(
     headers: &'a RequestHeaders,
     needle: &str,
 ) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
     if let Some(vals) = headers.get(needle) {
         return vals.front().map(String::as_str);
     }
     let needle_bytes: &[u8] = needle.as_bytes();
     for (name, vals) in headers {
-        if eq_ignore_ascii_case_fast(name.as_bytes(), needle_bytes) {
+        if name.len() == needle_bytes.len()
+            && eq_ignore_ascii_case_fast(name.as_bytes(), needle_bytes)
+        {
             return vals.front().map(String::as_str);
         }
     }
@@ -602,48 +582,80 @@ pub(crate) fn find_request_header<'a>(
 /// # Returns
 ///
 /// - `Option<&'a str>` - First value for the matched header, if present.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_response_header<'a>(
     headers: &'a ResponseHeaders,
     needle: &str,
 ) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
     if let Some(vals) = headers.get(needle) {
         return vals.front().map(String::as_str);
     }
     let needle_bytes: &[u8] = needle.as_bytes();
     for (name, vals) in headers {
-        if eq_ignore_ascii_case_fast(name.as_bytes(), needle_bytes) {
+        if name.len() == needle_bytes.len()
+            && eq_ignore_ascii_case_fast(name.as_bytes(), needle_bytes)
+        {
             return vals.front().map(String::as_str);
         }
     }
     None
 }
 
-/// Sets or updates a response header case-insensitively without duplicating existing casing variants.
+/// Sets or updates a response header case-insensitively without duplicating existing casing variants or reallocating existing slots.
 ///
 /// # Arguments
 ///
 /// - `&mut ResponseHeaders` - Destination response headers map.
 /// - `&str` - Lowercase canonical header key.
 /// - `&str` - Header value to assign.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_case_insensitive(
     headers: &mut ResponseHeaders,
     lower_key: &str,
     value: &str,
 ) {
-    if let Some(vals) = headers.get_mut(lower_key) {
-        vals.clear();
-        vals.push_back(value.to_owned());
-        return;
-    }
     let key_bytes: &[u8] = lower_key.as_bytes();
-    for (name, vals) in headers.iter_mut() {
-        if eq_ignore_ascii_case_fast(name.as_bytes(), key_bytes) {
-            vals.clear();
-            vals.push_back(value.to_owned());
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (name, vals) in headers.iter_mut() {
+            if name.len() == key_bytes.len()
+                && eq_ignore_ascii_case_fast(name.as_bytes(), key_bytes)
+            {
+                found = Some(vals);
+                break;
+            }
+        }
+        found
+    } else if headers.contains_key(lower_key) {
+        headers.get_mut(lower_key)
+    } else {
+        let mut found: Option<&mut VecDeque<String>> = None;
+        for (name, vals) in headers.iter_mut() {
+            if eq_ignore_ascii_case_fast(name.as_bytes(), key_bytes) {
+                found = Some(vals);
+                break;
+            }
+        }
+        found
+    };
+    if let Some(vals) = existing_opt {
+        if let Some(first) = vals.front_mut() {
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            vals.truncate(1);
             return;
         }
+        vals.push_back(value.to_owned());
+        return;
     }
     let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
     deque.push_back(value.to_owned());
@@ -673,29 +685,56 @@ pub(crate) fn extract_xff_leftmost(raw: &str) -> Option<&str> {
     }
 }
 
-/// Formats an IP address into a caller-provided stack buffer without heap allocation.
+/// Formats an IP address into a caller-provided stack buffer with zero heap allocation.
 ///
 /// # Arguments
 ///
 /// - `SocketAddr` - Remote socket address.
-/// - `&'a mut ClientKeyStackBuf` - Uninitialized stack buffer.
+/// - `&mut ClientKeyStackBuf` - Uninitialized stack buffer.
 ///
 /// # Returns
 ///
-/// - `&'a str` - Borrowed IP string slice.
+/// - `&str` - Borrowed IP string slice.
 #[inline]
-pub(crate) fn format_socket_ip_stack<'a>(
-    addr: SocketAddr,
-    buf: &'a mut ClientKeyStackBuf,
-) -> &'a str {
-    let ip_str: String = addr.ip().to_string();
-    let bytes: &[u8] = ip_str.as_bytes();
-    let copy_len: usize = bytes.len().min(CLIENT_KEY_STACK_CAP);
-    // SAFETY: `copy_len <= CLIENT_KEY_STACK_CAP == buf.len()` and slices do not overlap.
-    unsafe {
-        copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), copy_len);
-        let init_slice: &'a [u8] = from_raw_parts(buf.as_ptr().cast::<u8>(), copy_len);
-        from_utf8_unchecked(init_slice)
+pub(crate) fn format_socket_ip_stack(addr: SocketAddr, buf: &mut ClientKeyStackBuf) -> &str {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let octets: [u8; 4] = v4.octets();
+            let mut pos: usize = 0;
+            let mut idx: usize = 0;
+            while idx < 4 {
+                if idx > 0 {
+                    buf[pos].write(BYTE_DOT);
+                    pos += 1;
+                }
+                let val: u8 = octets[idx];
+                if val >= 100 {
+                    buf[pos].write(BYTE_ZERO + (val / 100));
+                    let rem: usize = usize::from(val % 100) * 2;
+                    buf[pos + 1].write(DIGITS_200[rem]);
+                    buf[pos + 2].write(DIGITS_200[rem + 1]);
+                    pos += 3;
+                } else if val >= 10 {
+                    let pair: usize = usize::from(val) * 2;
+                    buf[pos].write(DIGITS_200[pair]);
+                    buf[pos + 1].write(DIGITS_200[pair + 1]);
+                    pos += 2;
+                } else {
+                    buf[pos].write(BYTE_ZERO + val);
+                    pos += 1;
+                }
+                idx += 1;
+            }
+            // SAFETY: Every byte written to `buf[..pos]` is an ASCII digit or `'.'`.
+            unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), pos)) }
+        }
+        IpAddr::V6(v6) => {
+            let mut cursor: ClientIpStackCursor<'_> = ClientIpStackCursor { dst: buf, len: 0 };
+            let _: fmt::Result = write!(cursor, "{v6}");
+            let written: usize = cursor.len;
+            // SAFETY: `Ipv6Addr::fmt` writes only ASCII hex/colon/dot characters into `buf[..written]`.
+            unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), written)) }
+        }
     }
 }
 
@@ -875,6 +914,82 @@ pub(crate) fn build_reject_wire_frame(
     wire.into_boxed_slice()
 }
 
+/// Finds an immutable attribute reference on `attrs`, bypassing SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attributes map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Finds a mutable attribute slot on `attrs`, bypassing SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attributes map.
+/// - `&str` - Preformatted attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Borrows the per-request [`BandwidthLimitSummary`] stored on `ctx`, bypassing SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&BandwidthLimitSummary>` - Borrowed summary reference, if stored.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_summary_ref(ctx: &Context) -> Option<&BandwidthLimitSummary> {
+    find_attr_ref(ctx.get_attributes(), BANDWIDTH_SUMMARY_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<BandwidthLimitSummary>())
+}
+
 /// Reads the per-request [`BandwidthLimitSummary`] from `ctx`, if present.
 ///
 /// # Arguments
@@ -886,7 +1001,56 @@ pub(crate) fn build_reject_wire_frame(
 /// - `Option<BandwidthLimitSummary>` - Cloned summary if stored.
 #[inline]
 pub(crate) fn read_summary_attr(ctx: &Context) -> Option<BandwidthLimitSummary> {
-    ctx.try_get_attribute::<BandwidthLimitSummary, _>(BANDWIDTH_LIMIT_ATTR)
+    find_summary_ref(ctx).cloned()
+}
+
+/// Mutates or initializes the per-request [`BandwidthLimitSummary`] slot on `ctx` in place, reusing keep-alive `Arc` and `String` buffers.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&mut dyn FnMut(&mut BandwidthLimitSummary)` - Mutator updating the summary in place.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mutate_summary_slot(
+    ctx: &mut Context,
+    f: &mut dyn FnMut(&mut BandwidthLimitSummary),
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, BANDWIDTH_SUMMARY_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<BandwidthLimitSummary>()
+        {
+            f(existing);
+            return;
+        }
+        let mut next: BandwidthLimitSummary = slot
+            .downcast_ref::<BandwidthLimitSummary>()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut next);
+        *slot = Arc::new(next);
+        return;
+    }
+    let mut fresh: BandwidthLimitSummary = BandwidthLimitSummary::default();
+    f(&mut fresh);
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(BANDWIDTH_SUMMARY_MAP_KEY.to_owned(), Arc::new(fresh));
+}
+
+/// Copies `src` into `dst`, reusing `dst`'s existing heap buffer in place.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination string buffer.
+/// - `&str` - Source string slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn reuse_string_in_place(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
 }
 
 /// Stores `summary` into `ctx`, reusing the keep-alive attribute slot in place when uniquely owned.
@@ -896,8 +1060,70 @@ pub(crate) fn read_summary_attr(ctx: &Context) -> Option<BandwidthLimitSummary> 
 /// - `&mut Context` - Active Hyperlane request context.
 /// - `BandwidthLimitSummary` - Summary value to record.
 #[inline]
-pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, summary: BandwidthLimitSummary) {
-    let _: &mut Context = ctx.set_attribute(BANDWIDTH_LIMIT_ATTR, summary);
+pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, mut summary: BandwidthLimitSummary) {
+    mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+        swap(slot, &mut summary);
+    });
+}
+
+/// Writes a pending asynchronous action into a keep-alive reusable slot under `map_key`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Internal slot map key.
+/// - `PendingAsyncAction` - Deferred action to stage.
+#[inline]
+pub(crate) fn set_pending_action_slot(
+    ctx: &mut Context,
+    map_key: &str,
+    action: PendingAsyncAction,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, map_key) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<PendingActionSlot>()
+        {
+            existing.action = Some(action);
+            return;
+        }
+        *slot = Arc::new(PendingActionSlot {
+            action: Some(action),
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        map_key.to_owned(),
+        Arc::new(PendingActionSlot {
+            action: Some(action),
+        }),
+    );
+}
+
+/// Consumes any staged pending asynchronous action under `map_key`, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Internal slot map key.
+///
+/// # Returns
+///
+/// - `Option<PendingAsyncAction>` - Staged action, if present.
+#[inline]
+pub(crate) fn take_pending_action_slot(
+    ctx: &mut Context,
+    map_key: &str,
+) -> Option<PendingAsyncAction> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync = find_attr_slot_mut(attrs, map_key)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<PendingActionSlot>()
+    {
+        return existing.action.take();
+    }
+    slot.downcast_ref::<PendingActionSlot>()
+        .and_then(|existing: &PendingActionSlot| existing.action)
 }
 
 /// Records a pending asynchronous request action on `ctx`.
@@ -908,7 +1134,7 @@ pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, summary: Bandwidt
 /// - `PendingAsyncAction` - Deferred rejection or throttle delay action.
 #[inline]
 pub(crate) fn set_pending_request_action(ctx: &mut Context, action: PendingAsyncAction) {
-    let _: &mut Context = ctx.set_attribute(PENDING_REQUEST_ATTR, action);
+    set_pending_action_slot(ctx, PENDING_REQ_MAP_KEY, action);
 }
 
 /// Removes and returns any pending asynchronous request action stored on `ctx`.
@@ -922,12 +1148,7 @@ pub(crate) fn set_pending_request_action(ctx: &mut Context, action: PendingAsync
 /// - `Option<PendingAsyncAction>` - Pending action if present.
 #[inline]
 pub(crate) fn take_pending_request_action(ctx: &mut Context) -> Option<PendingAsyncAction> {
-    let pending: Option<PendingAsyncAction> =
-        ctx.try_get_attribute::<PendingAsyncAction, _>(PENDING_REQUEST_ATTR);
-    if pending.is_some() {
-        let _: &mut Context = ctx.remove_attribute(PENDING_REQUEST_ATTR);
-    }
-    pending
+    take_pending_action_slot(ctx, PENDING_REQ_MAP_KEY)
 }
 
 /// Records a pending asynchronous response action on `ctx`.
@@ -938,7 +1159,7 @@ pub(crate) fn take_pending_request_action(ctx: &mut Context) -> Option<PendingAs
 /// - `PendingAsyncAction` - Deferred throttle delay action.
 #[inline]
 pub(crate) fn set_pending_response_action(ctx: &mut Context, action: PendingAsyncAction) {
-    let _: &mut Context = ctx.set_attribute(PENDING_RESPONSE_ATTR, action);
+    set_pending_action_slot(ctx, PENDING_RESP_MAP_KEY, action);
 }
 
 /// Removes and returns any pending asynchronous response action stored on `ctx`.
@@ -952,10 +1173,5 @@ pub(crate) fn set_pending_response_action(ctx: &mut Context, action: PendingAsyn
 /// - `Option<PendingAsyncAction>` - Pending action if present.
 #[inline]
 pub(crate) fn take_pending_response_action(ctx: &mut Context) -> Option<PendingAsyncAction> {
-    let pending: Option<PendingAsyncAction> =
-        ctx.try_get_attribute::<PendingAsyncAction, _>(PENDING_RESPONSE_ATTR);
-    if pending.is_some() {
-        let _: &mut Context = ctx.remove_attribute(PENDING_RESPONSE_ATTR);
-    }
-    pending
+    take_pending_action_slot(ctx, PENDING_RESP_MAP_KEY)
 }

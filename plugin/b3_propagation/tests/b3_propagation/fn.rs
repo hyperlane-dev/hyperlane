@@ -773,6 +773,23 @@ async fn test_global_plugin_hooks_and_enforce_wire_responses() {
     );
     let n2: usize = client.read(&mut wire_buf).await.unwrap();
     assert!(n2 > 0);
+    let mut bad_head_ctx: Context = make_ctx("/bad-head", &[(B3_HEADER_SINGLE, "malformed")]);
+    bad_head_ctx.get_mut_request().set_method(Method::Head);
+    bad_head_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http1_1);
+    assert_eq!(
+        B3PropagationRequestHook::try_handle_sync(&mut stream, &mut bad_head_ctx),
+        None
+    );
+    let req_hook_head: B3PropagationRequestHook =
+        B3PropagationRequestHook::new(&mut stream, &mut bad_head_ctx).await;
+    assert_eq!(
+        req_hook_head.handle(&mut stream, &mut bad_head_ctx).await,
+        Status::Reject
+    );
+    let n_head: usize = client.read(&mut wire_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&wire_buf[..n_head]).starts_with("HTTP/1.1 400"));
     assert_eq!(bad_h2_ctx.get_response().get_status_code(), 400);
 }
 
@@ -952,4 +969,122 @@ fn test_b3_propagation_r80_coverage_edges() {
         let mut ctx_bad: Context = make_ctx("/api", &[(B3_HEADER_SINGLE, raw)]);
         let _: bool = fast_no_bridge_eng.apply_request(&mut ctx_bad);
     }
+}
+
+#[test]
+fn test_b3_r88_simd_full_large_multi_and_long_exempt() {
+    let parsed_51: ParsedB3Fields =
+        parse_b3_single_full("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1", true).unwrap();
+    assert_eq!(parsed_51.trace_len, B3_TRACE_ID_128_LEN);
+    assert!(
+        parse_b3_single_full("80f198ee56343ba864fe8b2a57d3eff7-0000000000000000-1", true,)
+            .is_none()
+    );
+    let mut big_multi: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            big_multi.insert(format!("x-pad-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> = big_multi.insert(
+        B3_HEADER_TRACE_ID.to_owned(),
+        VecDeque::from(["80f198ee56343ba864fe8b2a57d3eff7".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_multi.insert(
+        B3_HEADER_SPAN_ID.to_owned(),
+        VecDeque::from(["e457b5a2e4d86bd1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_multi.insert(
+        B3_HEADER_PARENT_SPAN_ID.to_owned(),
+        VecDeque::from(["05e3ac9a4f6e3b90".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_multi.insert(
+        B3_HEADER_SAMPLED.to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> =
+        big_multi.insert(B3_HEADER_FLAGS.to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = big_multi.insert(
+        HEADER_TRACEPARENT.to_owned(),
+        VecDeque::from(["00-80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-01".to_owned()]),
+    );
+    let ex_no: ExtractedB3Headers<'_> = extract_b3_headers(&big_multi, false);
+    assert!(ex_no.trace_id.is_some());
+    assert!(ex_no.traceparent.is_none());
+    let ex_yes: ExtractedB3Headers<'_> = extract_b3_headers(&big_multi, true);
+    assert!(ex_yes.traceparent.is_some());
+    let long_ex: String = format!("/{}", "a".repeat(66));
+    let long_miss: String = format!("/{}", "b".repeat(66));
+    let ex_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default().with_exempt_paths(["/ok", long_ex.as_str()]),
+    )
+    .unwrap();
+    assert!(ex_eng.is_path_exempt(long_ex.as_str()));
+    assert!(!ex_eng.is_path_exempt(long_miss.as_str()));
+    assert!(!ex_eng.is_path_exempt("/1234567"));
+
+    let child_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default()
+            .with_emit_format(B3HeaderFormat::Both)
+            .with_emit_response_headers(true)
+            .with_w3c_traceparent_bridge(true)
+            .with_create_child_span(true)
+            .with_honor_debug_flag(true),
+    )
+    .unwrap();
+    let mut ctx_child: Context = make_ctx(
+        "/api/child",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1",
+        )],
+    );
+    assert!(child_eng.apply_request(&mut ctx_child));
+    assert_eq!(
+        B3PropagationPlugin::get_b3_context(&ctx_child)
+            .unwrap()
+            .try_get_parent_span_id()
+            .as_deref(),
+        Some("e457b5a2e4d86bd1")
+    );
+    child_eng.apply_response(&mut ctx_child);
+    let resp_hdrs: &mut ResponseHeaders = ctx_child.get_mut_response().get_mut_headers();
+    let _: Option<VecDeque<String>> =
+        resp_hdrs.insert("xx".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        resp_hdrs.insert("x-ten-char".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        resp_hdrs.insert("x-eleven-ch".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        resp_hdrs.insert("x-twelve-chr".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = resp_hdrs.insert(
+        "x-seventeen-chars".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    child_eng.apply_response(&mut ctx_child);
+    let mut ctx_dbg: Context = make_ctx(
+        "/api/dbg",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-d",
+        )],
+    );
+    assert!(child_eng.apply_request(&mut ctx_dbg));
+    child_eng.apply_response(&mut ctx_dbg);
+    child_eng.apply_response(&mut ctx_dbg);
+
+    let mut ctx_big_resp: Context = make_ctx(
+        "/api/big",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1",
+        )],
+    );
+    assert!(child_eng.apply_request(&mut ctx_big_resp));
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = ctx_big_resp
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-resp-pad-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    child_eng.apply_response(&mut ctx_big_resp);
 }

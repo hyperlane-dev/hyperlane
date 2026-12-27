@@ -181,20 +181,6 @@ pub(crate) fn dfa_class_to_flag(code: u8) -> u32 {
     }
 }
 
-/// Reports whether the running `x86_64` CPU supports SSSE3 (`pshufb`) instructions via `CPUID`.
-///
-/// # Returns
-///
-/// - `bool` - `true` when SSSE3 (`ECX` bit 9) is available at runtime.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn has_x86_ssse3() -> bool {
-    // SAFETY: `CPUID` leaf 1 is universally supported on all `x86_64` CPUs.
-    let ecx: u32 = __cpuid(1).ecx;
-    (ecx & (1u32 << 9)) != 0
-}
-
 /// Maps printable ASCII bytes (`0x20..=0x7F`) into a case-folded 64-entry Teddy LUT index (`0..=63`).
 ///
 /// # Arguments
@@ -250,7 +236,7 @@ pub(crate) unsafe fn neon_fold_ascii(
 /// - `&mut [u8; 16]` - High-nibble table.
 /// - `u8` - Pattern byte.
 /// - `u8` - Single-bit bucket mask.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_teddy_nibble_ci(lo_tbl: &mut [u8; 16], hi_tbl: &mut [u8; 16], byte: u8, bit: u8) {
@@ -395,14 +381,30 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
             }
         }
     }
-    let mut use_teddy3: bool = true;
-    for (pat, _) in patterns {
-        let pb: &[u8] = pat.as_bytes();
-        if pb.len() < 3 || !pb[..3].iter().all(|b: &u8| (*b).wrapping_sub(0x20) < 0x60) {
-            use_teddy3 = false;
-            break;
+    #[cfg(target_arch = "aarch64")]
+    let use_teddy3: bool = {
+        let mut flag: bool = true;
+        for (pat, _) in patterns {
+            let pb: &[u8] = pat.as_bytes();
+            if pb.len() < 3 || !pb[..3].iter().all(|b: &u8| (*b).wrapping_sub(0x20) < 0x60) {
+                flag = false;
+                break;
+            }
         }
-    }
+        flag
+    };
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    let use_teddy3: bool = {
+        let mut flag: bool = true;
+        for (pat, _) in patterns {
+            let pb: &[u8] = pat.as_bytes();
+            if pb.len() < 3 || !pb[..3].iter().all(|b: &u8| (*b).wrapping_sub(0x20) < 0x60) {
+                flag = false;
+                break;
+            }
+        }
+        flag
+    };
     #[cfg(target_arch = "aarch64")]
     let (teddy_t0, teddy_t1, teddy_t2): ([u8; 64], [u8; 64], [u8; 64]) = {
         let mut t0: [u8; 64] = [0u8; 64];
@@ -428,7 +430,7 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         }
         (t0, t1, t2)
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     let [
         teddy_lo0,
         teddy_hi0,
@@ -468,6 +470,9 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         transitions: transitions.into_boxed_slice(),
         root_start_lo,
         root_start_hi,
+        #[cfg(target_arch = "aarch64")]
+        use_teddy3,
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         use_teddy3,
         #[cfg(target_arch = "aarch64")]
         teddy_t0,
@@ -475,17 +480,17 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         teddy_t1,
         #[cfg(target_arch = "aarch64")]
         teddy_t2,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         teddy_lo0,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         teddy_hi0,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         teddy_lo1,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         teddy_hi1,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         teddy_lo2,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         teddy_hi2,
     }
 }

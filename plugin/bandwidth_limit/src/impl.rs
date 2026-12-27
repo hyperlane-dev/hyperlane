@@ -36,6 +36,32 @@ impl Display for BandwidthLimitError {
 /// Implements [`Error`] for [`BandwidthLimitError`].
 impl Error for BandwidthLimitError {}
 
+/// Zero-allocation stack writer formatting IPv6 addresses into [`ClientKeyStackBuf`].
+impl Write for ClientIpStackCursor<'_> {
+    /// Copies `s` bytes into the remaining capacity of `self.dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Text fragment to write.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Always `Ok(())`.
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Self { dst, len } = self;
+        let bytes: &[u8] = s.as_bytes();
+        let avail: usize = CLIENT_KEY_STACK_CAP.saturating_sub(*len);
+        let copy_len: usize = bytes.len().min(avail);
+        let mut i: usize = 0;
+        while i < copy_len {
+            dst[*len + i].write(bytes[i]);
+            i += 1;
+        }
+        *len += copy_len;
+        Ok(())
+    }
+}
+
 /// Implements [`Default`] for [`BucketStripe`].
 impl Default for BucketStripe {
     /// Creates an empty 64-slot cache-line-aligned client token-bucket stripe.
@@ -670,13 +696,18 @@ impl BandwidthLimitEngineInner {
         let Self {
             emit_headers,
             emit_action_header,
+            bytes_per_sec,
+            default_limit_str,
             ..
         } = self;
         if *emit_headers && summary.get_limit_bytes_per_sec() > 0 {
             let mut limit_buf: DecimalStackBuf =
                 [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
-            let limit_str: &str =
-                format_u64_stack(summary.get_limit_bytes_per_sec(), &mut limit_buf);
+            let limit_str: &str = if summary.get_limit_bytes_per_sec() == *bytes_per_sec {
+                default_limit_str.as_ref()
+            } else {
+                format_u64_stack(summary.get_limit_bytes_per_sec(), &mut limit_buf)
+            };
             let mut rem_buf: DecimalStackBuf = [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
             let rem_str: &str = format_u64_stack(summary.get_remaining_bytes(), &mut rem_buf);
             let headers: &mut ResponseHeaders = response.get_mut_headers();
@@ -888,6 +919,7 @@ impl BandwidthLimitEngine {
                 reject_body: reject_body.into_boxed_str(),
                 prebuilt_reject_wire,
                 prebuilt_reject_head_wire,
+                default_limit_str: bytes_per_sec.to_string().into_boxed_str(),
                 global_buckets: global_buckets_vec.into_boxed_slice(),
                 client_stripes,
                 telemetry_stripes,
@@ -926,9 +958,8 @@ impl BandwidthLimitEngine {
         peer_addr: Option<SocketAddr>,
         now_ns: u64,
     ) -> BandwidthLimitSummary {
-        let (summary, _): (BandwidthLimitSummary, Option<PendingAsyncAction>) =
-            self.evaluate_request_internal(ctx, peer_addr, now_ns);
-        summary
+        let _: Option<PendingAsyncAction> = self.evaluate_request_in_place(ctx, peer_addr, now_ns);
+        read_summary_attr(ctx).unwrap_or_default()
     }
 
     /// Evaluates the request phase using the live monotonic clock.
@@ -966,9 +997,8 @@ impl BandwidthLimitEngine {
         peer_addr: Option<SocketAddr>,
         now_ns: u64,
     ) -> BandwidthLimitSummary {
-        let (summary, _): (BandwidthLimitSummary, Option<PendingAsyncAction>) =
-            self.evaluate_response_internal(ctx, peer_addr, now_ns);
-        summary
+        let _: Option<PendingAsyncAction> = self.evaluate_response_in_place(ctx, peer_addr, now_ns);
+        read_summary_attr(ctx).unwrap_or_default()
     }
 
     /// Evaluates the response phase using the live monotonic clock.
@@ -989,7 +1019,7 @@ impl BandwidthLimitEngine {
         self.evaluate_response_at(ctx, peer_addr, monotonic_now_ns())
     }
 
-    /// Core request-phase evaluator updating telemetry, summary slot, and returning any pending async action.
+    /// Zero-clone request-phase evaluator updating the keep-alive summary slot in place and returning any pending async action.
     ///
     /// # Arguments
     ///
@@ -999,244 +1029,242 @@ impl BandwidthLimitEngine {
     ///
     /// # Returns
     ///
-    /// - `(BandwidthLimitSummary, Option<PendingAsyncAction>)` - Recorded summary and optional async action.
-    pub(crate) fn evaluate_request_internal(
+    /// - `Option<PendingAsyncAction>` - Optional pending async throttle or rejection action.
+    pub(crate) fn evaluate_request_in_place(
         &self,
         ctx: &mut Context,
         peer_addr: Option<SocketAddr>,
         now_ns: u64,
-    ) -> (BandwidthLimitSummary, Option<PendingAsyncAction>) {
+    ) -> Option<PendingAsyncAction> {
         let Self { inner } = self;
         let stripe: &BandwidthLimitTelemetryStripe =
             &inner.telemetry_stripes[current_telemetry_stripe_index()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
             stripe.allowed_disabled.fetch_add(1, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::AllowDisabled,
-                ..BandwidthLimitSummary::default()
-            };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::AllowDisabled;
+                slot.limit_bytes_per_sec = 0;
+                slot.burst_bytes = 0;
+                slot.remaining_bytes = 0;
+                slot.request_bytes = 0;
+                slot.response_bytes = 0;
+                slot.throttled_ms = 0;
+                slot.retry_after_secs = 0;
+                slot.monitor_only = false;
+                slot.blocked = false;
+                slot.bypassed = false;
+                slot.client_key.clear();
+            });
+            return None;
         }
-        if let Some(existing) = read_summary_attr(ctx)
+        if let Some(existing) = find_summary_ref(ctx)
             && existing.get_bypassed()
         {
             stripe.allowed_excluded.fetch_add(1, Ordering::Relaxed);
-            return (existing, None);
+            return None;
         }
-        let path_norm: &str = normalize_request_path(ctx.get_request().get_path());
-        if inner.is_path_excluded(path_norm) {
+        let mut key_buf: ClientKeyStackBuf =
+            [const { MaybeUninit::uninit() }; CLIENT_KEY_STACK_CAP];
+        let mut key_copy: ClientKeyStackBuf =
+            [const { MaybeUninit::uninit() }; CLIENT_KEY_STACK_CAP];
+        let (path_excluded, policy, req_bytes, key_len): (bool, ActiveBandwidthPolicy, u64, usize) = {
+            let path_norm: &str = normalize_request_path(ctx.get_request().get_path());
+            if inner.is_path_excluded(path_norm) {
+                (true, (0, 0, 0, 0, None, BandwidthAction::Reject), 0, 0)
+            } else {
+                let pol: ActiveBandwidthPolicy = inner.resolve_policy(path_norm);
+                let rbytes: u64 = accounted_request_bytes(
+                    ctx.get_request().get_headers(),
+                    ctx.get_request().get_body().len(),
+                );
+                let kstr: &str = resolve_client_key(
+                    &inner.client_key_source,
+                    &inner.custom_header_lower,
+                    ctx.get_request().get_headers(),
+                    peer_addr,
+                    &mut key_buf,
+                );
+                let kbytes: &[u8] = kstr.as_bytes();
+                let copy_len: usize = kbytes.len().min(CLIENT_KEY_STACK_CAP);
+                let mut i: usize = 0;
+                while i < copy_len {
+                    key_copy[i].write(kbytes[i]);
+                    i += 1;
+                }
+                (false, pol, rbytes, copy_len)
+            }
+        };
+        if path_excluded {
             stripe.allowed_excluded.fetch_add(1, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::AllowExcludedPath,
-                ..BandwidthLimitSummary::default()
-            };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::AllowExcludedPath;
+                slot.limit_bytes_per_sec = 0;
+                slot.burst_bytes = 0;
+                slot.remaining_bytes = 0;
+                slot.request_bytes = 0;
+                slot.response_bytes = 0;
+                slot.throttled_ms = 0;
+                slot.retry_after_secs = 0;
+                slot.monitor_only = false;
+                slot.blocked = false;
+                slot.bypassed = false;
+                slot.client_key.clear();
+            });
+            return None;
         }
         let (scope_idx, limit_bps, burst_bytes, burst_ns, max_req_bytes, action): ActiveBandwidthPolicy =
-            inner.resolve_policy(path_norm);
-        let req_bytes: u64 = accounted_request_bytes(
-            ctx.get_request().get_headers(),
-            ctx.get_request().get_body().len(),
-        );
+            policy;
         if req_bytes > 0 {
             stripe
                 .total_request_bytes
                 .fetch_add(req_bytes, Ordering::Relaxed);
         }
-        let mut key_buf: ClientKeyStackBuf =
-            [const { MaybeUninit::uninit() }; CLIENT_KEY_STACK_CAP];
-        let client_key: String = resolve_client_key(
-            &inner.client_key_source,
-            &inner.custom_header_lower,
-            ctx.get_request().get_headers(),
-            peer_addr,
-            &mut key_buf,
-        )
-        .to_owned();
+        let client_key: &str =
+            unsafe { from_utf8_unchecked(from_raw_parts(key_copy.as_ptr().cast::<u8>(), key_len)) };
         if let Some(cap) = max_req_bytes
             && req_bytes > cap
         {
-            if inner.monitor_only {
+            let is_mon: bool = inner.monitor_only;
+            if is_mon {
                 stripe
                     .monitor_only_violations
                     .fetch_add(1, Ordering::Relaxed);
-                let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                    decision: BandwidthLimitDecision::RejectRequestTooLarge,
-                    limit_bytes_per_sec: limit_bps,
-                    burst_bytes,
-                    remaining_bytes: burst_bytes,
-                    request_bytes: req_bytes,
-                    response_bytes: 0,
-                    throttled_ms: 0,
-                    retry_after_secs: 1,
-                    monitor_only: true,
-                    blocked: false,
-                    bypassed: false,
-                    client_key,
-                };
-                set_summary_attr_reusing_slot(ctx, summary.clone());
-                return (summary, None);
+            } else {
+                stripe
+                    .rejected_request_too_large
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            stripe
-                .rejected_request_too_large
-                .fetch_add(1, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::RejectRequestTooLarge,
-                limit_bytes_per_sec: limit_bps,
-                burst_bytes,
-                remaining_bytes: 0,
-                request_bytes: req_bytes,
-                response_bytes: 0,
-                throttled_ms: 0,
-                retry_after_secs: 1,
-                monitor_only: false,
-                blocked: true,
-                bypassed: false,
-                client_key,
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::RejectRequestTooLarge;
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.remaining_bytes = if is_mon { burst_bytes } else { 0 };
+                slot.request_bytes = req_bytes;
+                slot.response_bytes = 0;
+                slot.throttled_ms = 0;
+                slot.retry_after_secs = 1;
+                slot.monitor_only = is_mon;
+                slot.blocked = !is_mon;
+                slot.bypassed = false;
+                reuse_string_in_place(&mut slot.client_key, client_key);
+            });
+            return if is_mon {
+                None
+            } else {
+                Some(PendingAsyncAction::Reject(1, limit_bps))
             };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, Some(PendingAsyncAction::Reject(1, limit_bps)));
         }
         if !inner.meter_request_body || req_bytes == 0 {
             stripe.allowed_within_limit.fetch_add(1, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::AllowWithinLimit,
-                limit_bytes_per_sec: limit_bps,
-                burst_bytes,
-                remaining_bytes: burst_bytes,
-                request_bytes: req_bytes,
-                response_bytes: 0,
-                throttled_ms: 0,
-                retry_after_secs: 0,
-                monitor_only: inner.monitor_only,
-                blocked: false,
-                bypassed: false,
-                client_key,
-            };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::AllowWithinLimit;
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.remaining_bytes = burst_bytes;
+                slot.request_bytes = req_bytes;
+                slot.response_bytes = 0;
+                slot.throttled_ms = 0;
+                slot.retry_after_secs = 0;
+                slot.monitor_only = inner.monitor_only;
+                slot.blocked = false;
+                slot.bypassed = false;
+                reuse_string_in_place(&mut slot.client_key, client_key);
+            });
+            return None;
         }
         let allow_throttle: bool = matches!(action, BandwidthAction::Throttle);
         let outcome: BucketConsumeResult = inner.consume_bytes(
             scope_idx,
-            &client_key,
+            client_key,
             now_ns,
             req_bytes,
             (limit_bps, burst_ns, allow_throttle, inner.monitor_only),
         );
         if outcome.allowed {
             stripe.allowed_within_limit.fetch_add(1, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::AllowWithinLimit,
-                limit_bytes_per_sec: limit_bps,
-                burst_bytes,
-                remaining_bytes: outcome.remaining_bytes,
-                request_bytes: req_bytes,
-                response_bytes: 0,
-                throttled_ms: 0,
-                retry_after_secs: 0,
-                monitor_only: inner.monitor_only,
-                blocked: false,
-                bypassed: false,
-                client_key,
-            };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::AllowWithinLimit;
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.remaining_bytes = outcome.remaining_bytes;
+                slot.request_bytes = req_bytes;
+                slot.response_bytes = 0;
+                slot.throttled_ms = 0;
+                slot.retry_after_secs = 0;
+                slot.monitor_only = inner.monitor_only;
+                slot.blocked = false;
+                slot.bypassed = false;
+                reuse_string_in_place(&mut slot.client_key, client_key);
+            });
+            return None;
         }
         if outcome.throttled {
             let delay_ms: u64 = outcome.wait_ns.div_ceil(NANOS_PER_MS);
-            if inner.monitor_only {
+            let is_mon: bool = inner.monitor_only;
+            if is_mon {
                 stripe
                     .monitor_only_violations
                     .fetch_add(1, Ordering::Relaxed);
-                let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                    decision: BandwidthLimitDecision::ThrottlePaced,
-                    limit_bytes_per_sec: limit_bps,
-                    burst_bytes,
-                    remaining_bytes: 0,
-                    request_bytes: req_bytes,
-                    response_bytes: 0,
-                    throttled_ms: delay_ms,
-                    retry_after_secs: 0,
-                    monitor_only: true,
-                    blocked: false,
-                    bypassed: false,
-                    client_key,
-                };
-                set_summary_attr_reusing_slot(ctx, summary.clone());
-                return (summary, None);
+            } else {
+                stripe.throttled_count.fetch_add(1, Ordering::Relaxed);
+                stripe
+                    .throttled_delay_ms_total
+                    .fetch_add(delay_ms, Ordering::Relaxed);
             }
-            stripe.throttled_count.fetch_add(1, Ordering::Relaxed);
-            stripe
-                .throttled_delay_ms_total
-                .fetch_add(delay_ms, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::ThrottlePaced,
-                limit_bytes_per_sec: limit_bps,
-                burst_bytes,
-                remaining_bytes: 0,
-                request_bytes: req_bytes,
-                response_bytes: 0,
-                throttled_ms: delay_ms,
-                retry_after_secs: 0,
-                monitor_only: false,
-                blocked: false,
-                bypassed: false,
-                client_key,
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::ThrottlePaced;
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.remaining_bytes = 0;
+                slot.request_bytes = req_bytes;
+                slot.response_bytes = 0;
+                slot.throttled_ms = delay_ms;
+                slot.retry_after_secs = 0;
+                slot.monitor_only = is_mon;
+                slot.blocked = false;
+                slot.bypassed = false;
+                reuse_string_in_place(&mut slot.client_key, client_key);
+            });
+            return if is_mon {
+                None
+            } else {
+                Some(PendingAsyncAction::Throttle(outcome.wait_ns))
             };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, Some(PendingAsyncAction::Throttle(outcome.wait_ns)));
         }
-        if inner.monitor_only {
+        let is_mon: bool = inner.monitor_only;
+        if is_mon {
             stripe
                 .monitor_only_violations
                 .fetch_add(1, Ordering::Relaxed);
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::RejectRequestRateExceeded,
-                limit_bytes_per_sec: limit_bps,
-                burst_bytes,
-                remaining_bytes: 0,
-                request_bytes: req_bytes,
-                response_bytes: 0,
-                throttled_ms: 0,
-                retry_after_secs: outcome.retry_after_secs,
-                monitor_only: true,
-                blocked: false,
-                bypassed: false,
-                client_key,
-            };
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+        } else {
+            stripe.rejected_request_rate.fetch_add(1, Ordering::Relaxed);
         }
-        stripe.rejected_request_rate.fetch_add(1, Ordering::Relaxed);
-        let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-            decision: BandwidthLimitDecision::RejectRequestRateExceeded,
-            limit_bytes_per_sec: limit_bps,
-            burst_bytes,
-            remaining_bytes: 0,
-            request_bytes: req_bytes,
-            response_bytes: 0,
-            throttled_ms: 0,
-            retry_after_secs: outcome.retry_after_secs,
-            monitor_only: false,
-            blocked: true,
-            bypassed: false,
-            client_key,
-        };
-        set_summary_attr_reusing_slot(ctx, summary.clone());
-        (
-            summary,
+        mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+            slot.decision = BandwidthLimitDecision::RejectRequestRateExceeded;
+            slot.limit_bytes_per_sec = limit_bps;
+            slot.burst_bytes = burst_bytes;
+            slot.remaining_bytes = 0;
+            slot.request_bytes = req_bytes;
+            slot.response_bytes = 0;
+            slot.throttled_ms = 0;
+            slot.retry_after_secs = outcome.retry_after_secs;
+            slot.monitor_only = is_mon;
+            slot.blocked = !is_mon;
+            slot.bypassed = false;
+            reuse_string_in_place(&mut slot.client_key, client_key);
+        });
+        if is_mon {
+            None
+        } else {
             Some(PendingAsyncAction::Reject(
                 outcome.retry_after_secs,
                 limit_bps,
-            )),
-        )
+            ))
+        }
     }
 
-    /// Core response-phase evaluator metering response bytes, stamping headers, and returning optional async throttle delay.
+    /// Zero-clone response-phase evaluator metering response bytes, stamping headers, and returning optional async throttle delay.
     ///
     /// # Arguments
     ///
@@ -1246,158 +1274,284 @@ impl BandwidthLimitEngine {
     ///
     /// # Returns
     ///
-    /// - `(BandwidthLimitSummary, Option<PendingAsyncAction>)` - Updated summary and optional async throttle delay.
-    pub(crate) fn evaluate_response_internal(
+    /// - `Option<PendingAsyncAction>` - Optional async throttle delay action.
+    pub(crate) fn evaluate_response_in_place(
         &self,
         ctx: &mut Context,
         peer_addr: Option<SocketAddr>,
         now_ns: u64,
-    ) -> (BandwidthLimitSummary, Option<PendingAsyncAction>) {
+    ) -> Option<PendingAsyncAction> {
         let Self { inner } = self;
         let stripe: &BandwidthLimitTelemetryStripe =
             &inner.telemetry_stripes[current_telemetry_stripe_index()];
         stripe.total_responses.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
-            let summary: BandwidthLimitSummary = BandwidthLimitSummary {
-                decision: BandwidthLimitDecision::AllowDisabled,
-                ..BandwidthLimitSummary::default()
-            };
-            return (summary, None);
+            return None;
         }
-        let mut summary: BandwidthLimitSummary = read_summary_attr(ctx).unwrap_or_default();
-        if summary.get_bypassed()
-            || matches!(
-                summary.get_decision(),
-                BandwidthLimitDecision::AllowExcludedPath
-            )
+        if let Some(existing) = find_summary_ref(ctx)
+            && (existing.get_bypassed()
+                || matches!(
+                    existing.get_decision(),
+                    BandwidthLimitDecision::AllowExcludedPath
+                ))
         {
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            return (summary, None);
+            let snap: BandwidthLimitSummary = existing.clone();
+            inner.stamp_response_headers(ctx.get_mut_response(), &snap, stripe);
+            return None;
         }
-        let path_norm: &str = normalize_request_path(ctx.get_request().get_path());
-        if inner.is_path_excluded(path_norm) {
-            let _: &mut BandwidthLimitSummary =
-                summary.set_decision(BandwidthLimitDecision::AllowExcludedPath);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            return (summary, None);
+        let mut key_buf: ClientKeyStackBuf =
+            [const { MaybeUninit::uninit() }; CLIENT_KEY_STACK_CAP];
+        let mut key_copy: ClientKeyStackBuf =
+            [const { MaybeUninit::uninit() }; CLIENT_KEY_STACK_CAP];
+        let (path_excluded, policy, resp_bytes, meter_mime, need_key_len): (
+            bool,
+            ActiveBandwidthPolicy,
+            u64,
+            bool,
+            usize,
+        ) = {
+            let path_norm: &str = normalize_request_path(ctx.get_request().get_path());
+            if inner.is_path_excluded(path_norm) {
+                (
+                    true,
+                    (0, 0, 0, 0, None, BandwidthAction::Reject),
+                    0,
+                    false,
+                    0,
+                )
+            } else {
+                let pol: ActiveBandwidthPolicy = inner.resolve_policy(path_norm);
+                let rbytes: u64 = accounted_response_bytes(
+                    ctx.get_response().get_headers(),
+                    ctx.get_response().get_body().len(),
+                );
+                let mime_ok: bool = if inner.meter_response_body {
+                    let resp_ct: Option<&str> =
+                        find_response_header(ctx.get_response().get_headers(), CONTENT_TYPE);
+                    inner.should_meter_mime(resp_ct)
+                } else {
+                    false
+                };
+                let existing_key: &str = find_summary_ref(ctx)
+                    .map(|s: &BandwidthLimitSummary| s.get_client_key().as_str())
+                    .unwrap_or(EMPTY_STR);
+                let kstr: &str = if !existing_key.is_empty() {
+                    existing_key
+                } else {
+                    resolve_client_key(
+                        &inner.client_key_source,
+                        &inner.custom_header_lower,
+                        ctx.get_request().get_headers(),
+                        peer_addr,
+                        &mut key_buf,
+                    )
+                };
+                let kbytes: &[u8] = kstr.as_bytes();
+                let copy_len: usize = kbytes.len().min(CLIENT_KEY_STACK_CAP);
+                let mut i: usize = 0;
+                while i < copy_len {
+                    key_copy[i].write(kbytes[i]);
+                    i += 1;
+                }
+                (false, pol, rbytes, mime_ok, copy_len)
+            }
+        };
+        if path_excluded {
+            let mut snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.decision = BandwidthLimitDecision::AllowExcludedPath;
+                snap.decision = slot.decision;
+                snap.limit_bytes_per_sec = slot.limit_bytes_per_sec;
+                snap.remaining_bytes = slot.remaining_bytes;
+                snap.monitor_only = slot.monitor_only;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &snap, stripe);
+            return None;
         }
         let (scope_idx, limit_bps, burst_bytes, burst_ns, _, action): ActiveBandwidthPolicy =
-            inner.resolve_policy(path_norm);
-        let _: &mut BandwidthLimitSummary = summary.set_limit_bytes_per_sec(limit_bps);
-        let _: &mut BandwidthLimitSummary = summary.set_burst_bytes(burst_bytes);
-        if summary.get_client_key().is_empty() {
-            let mut key_buf: ClientKeyStackBuf =
-                [const { MaybeUninit::uninit() }; CLIENT_KEY_STACK_CAP];
-            let resolved: String = resolve_client_key(
-                &inner.client_key_source,
-                &inner.custom_header_lower,
-                ctx.get_request().get_headers(),
-                peer_addr,
-                &mut key_buf,
-            )
-            .to_owned();
-            let _: &mut BandwidthLimitSummary = summary.set_client_key(resolved);
-        }
-        let resp_bytes: u64 = accounted_response_bytes(
-            ctx.get_response().get_headers(),
-            ctx.get_response().get_body().len(),
-        );
-        let _: &mut BandwidthLimitSummary = summary.set_response_bytes(resp_bytes);
+            policy;
+        let client_key: &str = unsafe {
+            from_utf8_unchecked(from_raw_parts(key_copy.as_ptr().cast::<u8>(), need_key_len))
+        };
         if resp_bytes > 0 {
             stripe
                 .total_response_bytes
                 .fetch_add(resp_bytes, Ordering::Relaxed);
         }
         if !inner.meter_response_body {
-            if summary.get_remaining_bytes() == 0 && !summary.get_blocked() {
-                let _: &mut BandwidthLimitSummary = summary.set_remaining_bytes(burst_bytes);
-            }
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.response_bytes = resp_bytes;
+                if slot.client_key.is_empty() {
+                    reuse_string_in_place(&mut slot.client_key, client_key);
+                }
+                if slot.remaining_bytes == 0 && !slot.blocked {
+                    slot.remaining_bytes = burst_bytes;
+                }
+                hdr_snap.decision = slot.decision;
+                hdr_snap.limit_bytes_per_sec = slot.limit_bytes_per_sec;
+                hdr_snap.remaining_bytes = slot.remaining_bytes;
+                hdr_snap.monitor_only = slot.monitor_only;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &hdr_snap, stripe);
+            return None;
         }
-        let resp_ct: Option<&str> =
-            find_response_header(ctx.get_response().get_headers(), CONTENT_TYPE);
-        if !inner.should_meter_mime(resp_ct) {
+        if !meter_mime {
             stripe.allowed_excluded_mime.fetch_add(1, Ordering::Relaxed);
-            let _: &mut BandwidthLimitSummary =
-                summary.set_decision(BandwidthLimitDecision::AllowExcludedMime);
-            let _: &mut BandwidthLimitSummary = summary.set_remaining_bytes(burst_bytes);
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.response_bytes = resp_bytes;
+                if slot.client_key.is_empty() {
+                    reuse_string_in_place(&mut slot.client_key, client_key);
+                }
+                slot.decision = BandwidthLimitDecision::AllowExcludedMime;
+                slot.remaining_bytes = burst_bytes;
+                hdr_snap.decision = slot.decision;
+                hdr_snap.limit_bytes_per_sec = limit_bps;
+                hdr_snap.remaining_bytes = burst_bytes;
+                hdr_snap.monitor_only = slot.monitor_only;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &hdr_snap, stripe);
+            return None;
         }
         if resp_bytes == 0 || resp_bytes < inner.min_response_bytes {
             stripe
                 .allowed_below_min_bytes
                 .fetch_add(1, Ordering::Relaxed);
-            let _: &mut BandwidthLimitSummary =
-                summary.set_decision(BandwidthLimitDecision::AllowBelowMinBytes);
-            let _: &mut BandwidthLimitSummary = summary.set_remaining_bytes(burst_bytes);
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.response_bytes = resp_bytes;
+                if slot.client_key.is_empty() {
+                    reuse_string_in_place(&mut slot.client_key, client_key);
+                }
+                slot.decision = BandwidthLimitDecision::AllowBelowMinBytes;
+                slot.remaining_bytes = burst_bytes;
+                hdr_snap.decision = slot.decision;
+                hdr_snap.limit_bytes_per_sec = limit_bps;
+                hdr_snap.remaining_bytes = burst_bytes;
+                hdr_snap.monitor_only = slot.monitor_only;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &hdr_snap, stripe);
+            return None;
         }
         let allow_throttle: bool = matches!(action, BandwidthAction::Throttle);
         let outcome: BucketConsumeResult = inner.consume_bytes(
             scope_idx,
-            summary.get_client_key(),
+            client_key,
             now_ns,
             resp_bytes,
             (limit_bps, burst_ns, allow_throttle, inner.monitor_only),
         );
         if outcome.allowed {
             stripe.allowed_within_limit.fetch_add(1, Ordering::Relaxed);
-            let _: &mut BandwidthLimitSummary =
-                summary.set_decision(BandwidthLimitDecision::AllowWithinLimit);
-            let _: &mut BandwidthLimitSummary =
-                summary.set_remaining_bytes(outcome.remaining_bytes);
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.response_bytes = resp_bytes;
+                if slot.client_key.is_empty() {
+                    reuse_string_in_place(&mut slot.client_key, client_key);
+                }
+                slot.decision = BandwidthLimitDecision::AllowWithinLimit;
+                slot.remaining_bytes = outcome.remaining_bytes;
+                hdr_snap.decision = slot.decision;
+                hdr_snap.limit_bytes_per_sec = limit_bps;
+                hdr_snap.remaining_bytes = outcome.remaining_bytes;
+                hdr_snap.monitor_only = slot.monitor_only;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &hdr_snap, stripe);
+            return None;
         }
         if outcome.throttled {
             let delay_ms: u64 = outcome.wait_ns.div_ceil(NANOS_PER_MS);
-            let _: &mut BandwidthLimitSummary =
-                summary.set_decision(BandwidthLimitDecision::ThrottlePaced);
-            let _: &mut BandwidthLimitSummary = summary.set_remaining_bytes(0);
-            let _: &mut BandwidthLimitSummary =
-                summary.set_throttled_ms(summary.get_throttled_ms().saturating_add(delay_ms));
-            if inner.monitor_only {
+            let is_mon: bool = inner.monitor_only;
+            if is_mon {
                 stripe
                     .monitor_only_violations
                     .fetch_add(1, Ordering::Relaxed);
-                let _: &mut BandwidthLimitSummary = summary.set_monitor_only(true);
-                inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-                set_summary_attr_reusing_slot(ctx, summary.clone());
-                return (summary, None);
+            } else {
+                stripe.throttled_count.fetch_add(1, Ordering::Relaxed);
+                stripe
+                    .throttled_delay_ms_total
+                    .fetch_add(delay_ms, Ordering::Relaxed);
             }
-            stripe.throttled_count.fetch_add(1, Ordering::Relaxed);
-            stripe
-                .throttled_delay_ms_total
-                .fetch_add(delay_ms, Ordering::Relaxed);
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, Some(PendingAsyncAction::Throttle(outcome.wait_ns)));
+            let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.response_bytes = resp_bytes;
+                if slot.client_key.is_empty() {
+                    reuse_string_in_place(&mut slot.client_key, client_key);
+                }
+                slot.decision = BandwidthLimitDecision::ThrottlePaced;
+                slot.remaining_bytes = 0;
+                slot.throttled_ms = slot.throttled_ms.saturating_add(delay_ms);
+                if is_mon {
+                    slot.monitor_only = true;
+                }
+                hdr_snap.decision = slot.decision;
+                hdr_snap.limit_bytes_per_sec = limit_bps;
+                hdr_snap.remaining_bytes = 0;
+                hdr_snap.monitor_only = slot.monitor_only;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &hdr_snap, stripe);
+            return if is_mon {
+                None
+            } else {
+                Some(PendingAsyncAction::Throttle(outcome.wait_ns))
+            };
         }
-        let _: &mut BandwidthLimitSummary =
-            summary.set_decision(BandwidthLimitDecision::RejectResponseRateExceeded);
-        let _: &mut BandwidthLimitSummary = summary.set_remaining_bytes(0);
-        let _: &mut BandwidthLimitSummary = summary.set_retry_after_secs(outcome.retry_after_secs);
-        if inner.monitor_only {
+        let is_mon: bool = inner.monitor_only;
+        if is_mon {
             stripe
                 .monitor_only_violations
                 .fetch_add(1, Ordering::Relaxed);
-            let _: &mut BandwidthLimitSummary = summary.set_monitor_only(true);
-            inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, None);
+            let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+            mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+                slot.limit_bytes_per_sec = limit_bps;
+                slot.burst_bytes = burst_bytes;
+                slot.response_bytes = resp_bytes;
+                if slot.client_key.is_empty() {
+                    reuse_string_in_place(&mut slot.client_key, client_key);
+                }
+                slot.decision = BandwidthLimitDecision::RejectResponseRateExceeded;
+                slot.remaining_bytes = 0;
+                slot.retry_after_secs = outcome.retry_after_secs;
+                slot.monitor_only = true;
+                hdr_snap.decision = slot.decision;
+                hdr_snap.limit_bytes_per_sec = limit_bps;
+                hdr_snap.remaining_bytes = 0;
+                hdr_snap.monitor_only = true;
+            });
+            inner.stamp_response_headers(ctx.get_mut_response(), &hdr_snap, stripe);
+            return None;
         }
         stripe
             .rejected_response_rate
             .fetch_add(1, Ordering::Relaxed);
-        let _: &mut BandwidthLimitSummary = summary.set_blocked(true);
+        let mut hdr_snap: BandwidthLimitSummary = BandwidthLimitSummary::default();
+        mutate_summary_slot(ctx, &mut |slot: &mut BandwidthLimitSummary| {
+            slot.limit_bytes_per_sec = limit_bps;
+            slot.burst_bytes = burst_bytes;
+            slot.response_bytes = resp_bytes;
+            if slot.client_key.is_empty() {
+                reuse_string_in_place(&mut slot.client_key, client_key);
+            }
+            slot.decision = BandwidthLimitDecision::RejectResponseRateExceeded;
+            slot.remaining_bytes = 0;
+            slot.retry_after_secs = outcome.retry_after_secs;
+            slot.blocked = true;
+            hdr_snap.decision = slot.decision;
+            hdr_snap.limit_bytes_per_sec = limit_bps;
+            hdr_snap.remaining_bytes = 0;
+            hdr_snap.monitor_only = slot.monitor_only;
+        });
         let response: &mut Response = ctx.get_mut_response();
         let _: &mut Response = response
             .set_status_code(inner.reject_status)
@@ -1410,9 +1564,8 @@ impl BandwidthLimitEngine {
             RESP_HDR_RETRY_AFTER_LOWER,
             retry_str,
         );
-        inner.stamp_response_headers(response, &summary, stripe);
-        set_summary_attr_reusing_slot(ctx, summary.clone());
-        (summary, None)
+        inner.stamp_response_headers(response, &hdr_snap, stripe);
+        None
     }
 
     /// Zero-future synchronous request fast path invoked by [`BandwidthLimitRequestHook::try_handle_sync`].
@@ -1431,10 +1584,14 @@ impl BandwidthLimitEngine {
         stream: &Stream,
         ctx: &mut Context,
     ) -> Option<Status> {
-        let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
-        let (_, pending): (BandwidthLimitSummary, Option<PendingAsyncAction>) =
-            self.evaluate_request_internal(ctx, peer_addr, monotonic_now_ns());
-        if let Some(action) = pending {
+        let Self { inner } = self;
+        let peer_addr: Option<SocketAddr> = match inner.client_key_source {
+            ClientKeySource::RemoteIp | ClientKeySource::XForwardedFor => {
+                stream.get_peer_addr().ok()
+            }
+            ClientKeySource::Global | ClientKeySource::Header(_) => None,
+        };
+        if let Some(action) = self.evaluate_request_in_place(ctx, peer_addr, monotonic_now_ns()) {
             set_pending_request_action(ctx, action);
             return None;
         }
@@ -1459,10 +1616,14 @@ impl BandwidthLimitEngine {
         let action: Option<PendingAsyncAction> = match take_pending_request_action(ctx) {
             Some(staged) => Some(staged),
             None => {
-                let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
-                let (_, pending): (BandwidthLimitSummary, Option<PendingAsyncAction>) =
-                    self.evaluate_request_internal(ctx, peer_addr, monotonic_now_ns());
-                pending
+                let Self { inner } = self;
+                let peer_addr: Option<SocketAddr> = match inner.client_key_source {
+                    ClientKeySource::RemoteIp | ClientKeySource::XForwardedFor => {
+                        stream.get_peer_addr().ok()
+                    }
+                    ClientKeySource::Global | ClientKeySource::Header(_) => None,
+                };
+                self.evaluate_request_in_place(ctx, peer_addr, monotonic_now_ns())
             }
         };
         match action {
@@ -1569,10 +1730,20 @@ impl BandwidthLimitEngine {
         stream: &Stream,
         ctx: &mut Context,
     ) -> Option<Status> {
-        let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
-        let (_, pending): (BandwidthLimitSummary, Option<PendingAsyncAction>) =
-            self.evaluate_response_internal(ctx, peer_addr, monotonic_now_ns());
-        if let Some(action) = pending {
+        let Self { inner } = self;
+        let peer_addr: Option<SocketAddr> = match inner.client_key_source {
+            ClientKeySource::RemoteIp | ClientKeySource::XForwardedFor => {
+                if find_summary_ref(ctx)
+                    .is_some_and(|s: &BandwidthLimitSummary| !s.get_client_key().is_empty())
+                {
+                    None
+                } else {
+                    stream.get_peer_addr().ok()
+                }
+            }
+            ClientKeySource::Global | ClientKeySource::Header(_) => None,
+        };
+        if let Some(action) = self.evaluate_response_in_place(ctx, peer_addr, monotonic_now_ns()) {
             set_pending_response_action(ctx, action);
             return None;
         }
@@ -1597,10 +1768,14 @@ impl BandwidthLimitEngine {
         let action: Option<PendingAsyncAction> = match take_pending_response_action(ctx) {
             Some(staged) => Some(staged),
             None => {
-                let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
-                let (_, pending): (BandwidthLimitSummary, Option<PendingAsyncAction>) =
-                    self.evaluate_response_internal(ctx, peer_addr, monotonic_now_ns());
-                pending
+                let Self { inner } = self;
+                let peer_addr: Option<SocketAddr> = match inner.client_key_source {
+                    ClientKeySource::RemoteIp | ClientKeySource::XForwardedFor => {
+                        stream.get_peer_addr().ok()
+                    }
+                    ClientKeySource::Global | ClientKeySource::Header(_) => None,
+                };
+                self.evaluate_response_in_place(ctx, peer_addr, monotonic_now_ns())
             }
         };
         if let Some(PendingAsyncAction::Throttle(delay_ns)) = action {

@@ -162,6 +162,10 @@ pub(crate) struct UaDfa {
     /// High-nibble 16-byte SIMD mask table for 1-byte root-state skip prefiltering.
     pub(crate) root_start_hi: [u8; 16],
     /// Whether all compiled patterns are ASCII `>= 3` bytes enabling 3-byte 8-bucket Teddy SIMD skipping.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) use_teddy3: bool,
+    /// Whether all compiled patterns are ASCII `>= 3` bytes enabling 3-byte 8-bucket Teddy SIMD skipping.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) use_teddy3: bool,
     /// 64-byte folded ASCII bucket mask for pattern byte 0 (`aarch64` `vqtbl4q_u8`).
     #[cfg(target_arch = "aarch64")]
@@ -173,22 +177,22 @@ pub(crate) struct UaDfa {
     #[cfg(target_arch = "aarch64")]
     pub(crate) teddy_t2: [u8; 64],
     /// Low-nibble bucket mask for pattern byte 0 (`x86_64` SSSE3 `pshufb`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) teddy_lo0: [u8; 16],
     /// High-nibble bucket mask for pattern byte 0 (`x86_64` SSSE3 `pshufb`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) teddy_hi0: [u8; 16],
     /// Low-nibble bucket mask for pattern byte 1 (`x86_64` SSSE3 `pshufb`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) teddy_lo1: [u8; 16],
     /// High-nibble bucket mask for pattern byte 1 (`x86_64` SSSE3 `pshufb`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) teddy_hi1: [u8; 16],
     /// Low-nibble bucket mask for pattern byte 2 (`x86_64` SSSE3 `pshufb`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) teddy_lo2: [u8; 16],
     /// High-nibble bucket mask for pattern byte 2 (`x86_64` SSSE3 `pshufb`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     pub(crate) teddy_hi2: [u8; 16],
 }
 
@@ -203,10 +207,14 @@ pub(crate) struct BotRateEntry {
     pub(crate) count: u32,
 }
 
-/// Cache-line-aligned behavioral rate shard protecting a bounded client table.
+/// Cache-line-aligned behavioral rate shard protecting a lock-free hot slot and bounded overflow table.
 #[repr(align(128))]
 pub(crate) struct BotRateShard {
-    /// Bounded ring/table of active client windows protected by an uncontended shard lock.
+    /// Lock-free hot client `key_hash` (`0` = empty, `1` = claiming, `>= 2` = pinned client hash).
+    pub(crate) fast_key: AtomicU64,
+    /// Packed `(window_start_ms << 24) | count` for `fast_key`.
+    pub(crate) fast_state: AtomicU64,
+    /// Bounded ring/table of overflow client windows protected by an uncontended shard lock.
     pub(crate) entries: Mutex<Vec<BotRateEntry>>,
 }
 

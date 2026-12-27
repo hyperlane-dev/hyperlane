@@ -566,3 +566,103 @@ fn test_audit_large_attr_and_header_maps_and_edge_branches() {
     let rec_br: AuditRecord = scoped_audit.record_context(&ctx_big_redact);
     assert_eq!(rec_br.get_headers()[0].1, REDACTED_VALUE);
 }
+
+#[test]
+fn test_audit_r88_slot_reuse_and_long_header_edges() {
+    let mut ctx: Context = Context::default();
+    AuditPlugin::set_audit_actor(&mut ctx, "alice");
+    AuditPlugin::set_audit_actor(&mut ctx, "alice");
+    AuditPlugin::set_audit_actor(&mut ctx, "bob");
+    assert_eq!(
+        ctx.try_get_attribute::<String, _>(ATTR_AUDIT_ACTOR)
+            .as_deref(),
+        Some("bob")
+    );
+    let shared_clone: ArcAnySendSync = ctx
+        .get_attributes()
+        .get(ATTR_AUDIT_ACTOR_MAP_KEY)
+        .unwrap()
+        .clone();
+    AuditPlugin::set_audit_actor(&mut ctx, "carol");
+    drop(shared_clone);
+    assert_eq!(
+        ctx.try_get_attribute::<String, _>(ATTR_AUDIT_ACTOR)
+            .as_deref(),
+        Some("carol")
+    );
+    ctx.get_mut_attributes()
+        .insert(ATTR_AUDIT_ACTION_MAP_KEY.to_owned(), Arc::new(7u8));
+    AuditPlugin::set_audit_action(&mut ctx, "create");
+    assert_eq!(
+        ctx.try_get_attribute::<String, _>(ATTR_AUDIT_ACTION)
+            .as_deref(),
+        Some("create")
+    );
+    let mut big_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("k-{i}"), i);
+    }
+    AuditPlugin::set_audit_actor(&mut big_ctx, "big-a");
+    AuditPlugin::set_audit_actor(&mut big_ctx, "big-b");
+    assert_eq!(
+        big_ctx
+            .try_get_attribute::<String, _>(ATTR_AUDIT_ACTOR)
+            .as_deref(),
+        Some("big-b")
+    );
+    let long_hdr: String = format!("x-{}", "a".repeat(66));
+    let mut cfg_long: AuditConfig = AuditConfig::default()
+        .with_mutations_only(false)
+        .with_capture_headers([long_hdr.as_str(), "x-ok"]);
+    cfg_long.set_request_id_header(String::new());
+    let plugin_long: AuditPlugin = AuditPlugin::new(cfg_long);
+    let mut ctx_long_sm: Context = Context::default();
+    ctx_long_sm.get_mut_request().set_path("/ok".to_owned());
+    ctx_long_sm
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(long_hdr.clone(), VecDeque::from(["vlong".to_owned()]));
+    let rec_sm: AuditRecord = plugin_long.record_context(&ctx_long_sm);
+    assert_eq!(rec_sm.get_headers().len(), 1);
+    let mut ctx_long_big: Context = Context::default();
+    ctx_long_big.get_mut_request().set_path("/ok".to_owned());
+    for i in 0..20usize {
+        ctx_long_big
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-pad-{i}"), VecDeque::from(["p".to_owned()]));
+    }
+    ctx_long_big
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-ok".to_owned(), VecDeque::from(["plain".to_owned()]));
+    let rec_lb: AuditRecord = plugin_long.record_context(&ctx_long_big);
+    assert_eq!(rec_lb.get_headers()[0].1, "plain");
+    let mut cfg_nocap: AuditConfig = AuditConfig::default().with_mutations_only(false);
+    cfg_nocap.set_request_id_header(String::new());
+    let plugin_nocap: AuditPlugin = AuditPlugin::new(cfg_nocap);
+    let rec_nc: AuditRecord = plugin_nocap.record_context(&ctx_long_big);
+    assert!(rec_nc.get_headers().is_empty());
+    let cfg_nine: AuditConfig = AuditConfig::default()
+        .with_mutations_only(false)
+        .with_capture_headers([
+            "authorization",
+            "x-c1",
+            "x-c2",
+            "x-c3",
+            "x-c4",
+            "x-c5",
+            "x-c6",
+            "x-c7",
+            "x-c8",
+        ]);
+    let plugin_nine: AuditPlugin = AuditPlugin::new(cfg_nine);
+    let mut ctx_nine: Context = Context::default();
+    ctx_nine.get_mut_request().set_path("/ok".to_owned());
+    ctx_nine.get_mut_request().get_mut_headers().insert(
+        "authorization".to_owned(),
+        VecDeque::from(["tok".to_owned()]),
+    );
+    let rec_nine: AuditRecord = plugin_nine.record_context(&ctx_nine);
+    assert_eq!(rec_nine.get_headers()[0].1, REDACTED_VALUE);
+}

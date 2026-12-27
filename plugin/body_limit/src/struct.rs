@@ -69,6 +69,8 @@ pub struct BodyLimitPlugin {
     pub(crate) mime_first_mask: u64,
     /// Minimum byte length among configured MIME rules (`usize::MAX` when empty).
     pub(crate) min_mime_len: usize,
+    /// Minimum non-zero limit across default, prefix, and MIME rules (`usize::MAX` if all unlimited).
+    pub(crate) min_nonzero_limit: usize,
     /// Normalized prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[(Box<[u8]>, usize)]>,
     /// Lowercased MIME prefix rules sorted longest-prefix first.
