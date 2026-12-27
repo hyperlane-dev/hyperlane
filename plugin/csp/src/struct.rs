@@ -226,12 +226,34 @@ pub(crate) struct CspEngineInner {
     pub(crate) on_violation: Option<ViolationHandler>,
     /// Precompiled route override rules sorted by descending `path_prefix.len()`.
     pub(crate) route_rules: Box<[CompiledRouteOverride]>,
+    /// 256-bit second-byte prefilter mask for non-root `route_rules`.
+    pub(crate) route_rule_mask: [u64; 4],
+    /// Minimum normalized length among non-root `route_rules`.
+    pub(crate) route_rule_min_len: usize,
+    /// Whether `route_rules` contains a root `"/"` rule.
+    pub(crate) route_rule_has_root: bool,
+    /// Whether `"/"` is an exact exempt path.
+    pub(crate) exempt_root_exact: bool,
+    /// 256-bit second-byte prefilter mask for non-root exact exempt paths.
+    pub(crate) exempt_exact_mask: [u64; 4],
+    /// 64-bit length mask for non-root exact exempt paths (`len < 64`).
+    pub(crate) exempt_exact_len_mask: u64,
+    /// Whether any exact exempt path has length `>= 64`.
+    pub(crate) exempt_exact_has_long: bool,
     /// Linear table of exempt exact paths when count `<= EXACT_SET_THRESHOLD`.
     pub(crate) exempt_small: Box<[String]>,
     /// Optional `XxHash3_64` set of exempt exact paths when count `> EXACT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Whether `"/"` is an exempt prefix.
+    pub(crate) exempt_root_prefix: bool,
+    /// 256-bit second-byte prefilter mask for non-root exempt prefixes.
+    pub(crate) exempt_prefix_mask: [u64; 4],
+    /// Minimum normalized length among non-root exempt prefixes.
+    pub(crate) exempt_prefix_min_len: usize,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// Fast flag skipping all exemption checks when no exempt paths or prefixes exist.
+    pub(crate) has_exemptions: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[CspTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }

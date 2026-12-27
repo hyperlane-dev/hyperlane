@@ -500,17 +500,40 @@ impl DeprecationEngine {
         let mut exact_small_vec: Vec<(Box<str>, Box<[usize]>)> = Vec::new();
         let mut exact_map: HashMapXxHash3_64<Box<str>, Box<[usize]>> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
-        if exact_staging.len() <= EXACT_LINEAR_THRESHOLD {
+        let mut exact_root_indices: Option<Box<[usize]>> = None;
+        let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_has_long: bool = false;
+        let use_exact_small: bool = exact_staging.len() <= EXACT_LINEAR_THRESHOLD;
+        if use_exact_small {
             exact_small_vec.reserve(exact_staging.len());
-            for (path, indices) in exact_staging {
-                exact_small_vec.push((path.into_boxed_str(), indices.into_boxed_slice()));
-            }
         } else {
             exact_map.reserve(exact_staging.len());
-            for (path, indices) in exact_staging {
-                let _: Option<Box<[usize]>> =
-                    exact_map.insert(path.into_boxed_str(), indices.into_boxed_slice());
+        }
+        for (path, indices) in exact_staging {
+            let boxed_indices: Box<[usize]> = indices.into_boxed_slice();
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() <= 1 {
+                exact_root_indices = Some(boxed_indices);
+                continue;
             }
+            let b: usize = usize::from(pb[1]);
+            exact_mask[b >> 6] |= 1u64 << (b & 63);
+            if pb.len() < 64 {
+                exact_len_mask |= 1u64 << pb.len();
+            } else {
+                exact_has_long = true;
+            }
+            if use_exact_small {
+                exact_small_vec.push((path.into_boxed_str(), boxed_indices));
+            } else {
+                let _: Option<Box<[usize]>> =
+                    exact_map.insert(path.into_boxed_str(), boxed_indices);
+            }
+        }
+        let mut any_methods_mask: u16 = 0;
+        for rule in &compiled_rules {
+            any_methods_mask |= rule.methods;
         }
         let mut prefix_vec: Vec<CompiledPrefixBucket> = Vec::with_capacity(prefix_staging.len());
         for (prefix, indices) in prefix_staging {
@@ -540,15 +563,21 @@ impl DeprecationEngine {
                 prefix_min_len = bytes.len();
             }
         }
-        let has_exact: bool = !exact_small_vec.is_empty() || !exact_map.is_empty();
+        let has_exact: bool =
+            exact_root_indices.is_some() || !exact_small_vec.is_empty() || !exact_map.is_empty();
         let has_prefixes: bool = !prefix_vec.is_empty();
         let telemetry: Box<[DeprecationTelemetryStripe; TELEMETRY_STRIPES]> =
             Box::new(from_fn(|_: usize| DeprecationTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(DeprecationEngineInner {
                 rules: compiled_rules.into_boxed_slice(),
+                any_methods_mask,
                 exact_small: exact_small_vec.into_boxed_slice(),
                 exact_map,
+                exact_root_indices,
+                exact_mask,
+                exact_len_mask,
+                exact_has_long,
                 prefix_buckets: prefix_vec.into_boxed_slice(),
                 prefix_mask,
                 prefix_min_len,
@@ -594,24 +623,47 @@ impl DeprecationEngine {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn match_rule_idx(&self, path: &str, method: &Method) -> Option<usize> {
         let Self { inner } = self;
-        let norm_path: &str = normalize_request_path(path);
         let method_bit: u16 = method_to_bit(method);
+        if (inner.any_methods_mask & method_bit) == 0 {
+            return None;
+        }
+        let norm_path: &str = normalize_request_path(path);
+        let bytes: &[u8] = norm_path.as_bytes();
         if inner.has_exact {
-            if !inner.exact_small.is_empty() {
-                for (pattern, indices) in inner.exact_small.iter() {
-                    if pattern.as_ref() == norm_path {
+            if bytes.len() <= 1 {
+                if let Some(ref indices) = inner.exact_root_indices {
+                    for &idx in indices.iter() {
+                        if (inner.rules[idx].methods & method_bit) != 0 {
+                            return Some(idx);
+                        }
+                    }
+                }
+            } else {
+                let b: usize = usize::from(bytes[1]);
+                let byte_hit: bool = (inner.exact_mask[b >> 6] & (1u64 << (b & 63))) != 0;
+                let len_ok: bool = if bytes.len() < 64 {
+                    ((inner.exact_len_mask >> bytes.len()) & 1) != 0
+                } else {
+                    inner.exact_has_long
+                };
+                if byte_hit && len_ok {
+                    if !inner.exact_small.is_empty() {
+                        for (pattern, indices) in inner.exact_small.iter() {
+                            if pattern.as_ref() == norm_path {
+                                for &idx in indices.iter() {
+                                    if (inner.rules[idx].methods & method_bit) != 0 {
+                                        return Some(idx);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    } else if let Some(indices) = inner.exact_map.get(norm_path) {
                         for &idx in indices.iter() {
                             if (inner.rules[idx].methods & method_bit) != 0 {
                                 return Some(idx);
                             }
                         }
-                        break;
-                    }
-                }
-            } else if let Some(indices) = inner.exact_map.get(norm_path) {
-                for &idx in indices.iter() {
-                    if (inner.rules[idx].methods & method_bit) != 0 {
-                        return Some(idx);
                     }
                 }
             }
@@ -619,14 +671,11 @@ impl DeprecationEngine {
         if inner.has_prefixes {
             let may_match: bool = if inner.prefix_has_root {
                 true
+            } else if bytes.len() < inner.prefix_min_len {
+                false
             } else {
-                let bytes: &[u8] = norm_path.as_bytes();
-                if bytes.len() < inner.prefix_min_len {
-                    false
-                } else {
-                    let b: usize = usize::from(bytes[1]);
-                    (inner.prefix_mask[b >> 6] & (1u64 << (b & 63))) != 0
-                }
+                let b: usize = usize::from(bytes[1]);
+                (inner.prefix_mask[b >> 6] & (1u64 << (b & 63))) != 0
             };
             if may_match {
                 for bucket in inner.prefix_buckets.iter() {
@@ -710,9 +759,7 @@ impl DeprecationEngine {
         let request: &Request = ctx.get_request();
         let Some(rule_idx) = self.match_rule_idx(request.get_path().as_str(), request.get_method())
         else {
-            if !ctx.get_attributes().is_empty() {
-                let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().remove(ATTR_MAP_KEY_MATCH);
-            }
+            remove_context_attr_if_present(ctx, ATTR_MAP_KEY_MATCH);
             return None;
         };
         let _: u64 = stripe.rules_matched.fetch_add(1, Ordering::Relaxed);
@@ -720,12 +767,12 @@ impl DeprecationEngine {
         let is_sunset: bool = rule
             .sunset_at
             .is_some_and(|sun_ts: i64| self.now_unix_secs() >= sun_ts);
-        let slot: ArcAnySendSync = if is_sunset {
-            Arc::clone(&rule.slot_sunset)
+        let slot_ref: &ArcAnySendSync = if is_sunset {
+            &rule.slot_sunset
         } else {
-            Arc::clone(&rule.slot_active)
+            &rule.slot_active
         };
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_MATCH, slot);
+        set_context_attr_reusing_slot_ref(ctx, ATTR_MAP_KEY_MATCH, slot_ref);
         if is_sunset && rule.enforce_sunset {
             let _: u64 = stripe.sunset_enforced_410.fetch_add(1, Ordering::Relaxed);
             return Some(rule_idx);

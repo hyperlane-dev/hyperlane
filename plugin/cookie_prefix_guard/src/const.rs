@@ -95,24 +95,6 @@ pub(crate) const SCHEME_HTTPS: &str = "https";
 /// Lowercase `proto=` parameter prefix inside RFC 7239 `Forwarded` headers.
 pub(crate) const FORWARDED_PROTO_PREFIX: &str = "proto=";
 
-/// Lowercase `secure` attribute key for case-insensitive matching.
-pub(crate) const KEY_SECURE: &str = "secure";
-
-/// Lowercase `httponly` attribute key for case-insensitive matching.
-pub(crate) const KEY_HTTP_ONLY: &str = "httponly";
-
-/// Lowercase `path` attribute key for case-insensitive matching.
-pub(crate) const KEY_PATH: &str = "path";
-
-/// Lowercase `domain` attribute key for case-insensitive matching.
-pub(crate) const KEY_DOMAIN: &str = "domain";
-
-/// Lowercase `samesite` attribute key for case-insensitive matching.
-pub(crate) const KEY_SAME_SITE: &str = "samesite";
-
-/// Lowercase `none` value for `SameSite=None` detection.
-pub(crate) const VAL_NONE: &str = "none";
-
 /// Semicolon-space attribute separator (`"; "`).
 pub(crate) const ATTR_SEP: &str = "; ";
 
@@ -124,6 +106,57 @@ pub(crate) const SET_COOKIE_STACK_CAP: usize = 1024;
 
 /// Maximum stack buffer capacity for rebuilding a stripped inbound `Cookie` header (`512`).
 pub(crate) const COOKIE_STRIP_STACK_CAP: usize = 512;
+
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Packed 4-byte ASCII case-folding mask (`0x2020_2020`).
+pub(crate) const CASE_FOLD_U32: u32 = 0x2020_2020;
+
+/// Packed 8-byte ASCII case-folding mask (`0x2020_2020_2020_2020`).
+pub(crate) const CASE_FOLD_U64: u64 = 0x2020_2020_2020_2020;
+
+/// Packed little-endian lowercase `"path"` attribute key (`b"path"`).
+pub(crate) const PACKED_PATH_U32: u32 = u32::from_le_bytes(*b"path");
+
+/// Packed little-endian lowercase `"none"` value (`b"none"`).
+pub(crate) const PACKED_NONE_U32: u32 = u32::from_le_bytes(*b"none");
+
+/// Packed little-endian lowercase `"httponly"` attribute key (`b"httponly"`).
+pub(crate) const PACKED_HTTPONLY_U64: u64 = u64::from_le_bytes(*b"httponly");
+
+/// Packed little-endian lowercase `"samesite"` attribute key (`b"samesite"`).
+pub(crate) const PACKED_SAMESITE_U64: u64 = u64::from_le_bytes(*b"samesite");
+
+/// Packed little-endian lowercase `"secu"` head of `"secure"`.
+pub(crate) const PACKED_SECU_U32: u32 = u32::from_le_bytes(*b"secu");
+
+/// Packed little-endian lowercase `"re"` tail of `"secure"`.
+pub(crate) const PACKED_RE_U16: u16 = u16::from_le_bytes(*b"re");
+
+/// Packed little-endian lowercase `"doma"` head of `"domain"`.
+pub(crate) const PACKED_DOMA_U32: u32 = u32::from_le_bytes(*b"doma");
+
+/// Packed little-endian lowercase `"in"` tail of `"domain"`.
+pub(crate) const PACKED_IN_U16: u16 = u16::from_le_bytes(*b"in");
+
+/// Case-folding mask for 2-byte packed ASCII comparison.
+pub(crate) const CASE_FOLD_U16: u16 = 0x2020;
+
+/// Hardening flag bit: strip forbidden `Domain=` attribute.
+pub(crate) const HARDEN_STRIP_DOMAIN: u8 = 1 << 0;
+
+/// Hardening flag bit: fix `Path=/` attribute.
+pub(crate) const HARDEN_FIX_PATH: u8 = 1 << 1;
+
+/// Hardening flag bit: append `Secure` attribute.
+pub(crate) const HARDEN_ADD_SECURE: u8 = 1 << 2;
+
+/// Hardening flag bit: append `HttpOnly` attribute.
+pub(crate) const HARDEN_ADD_HTTP_ONLY: u8 = 1 << 3;
+
+/// Hardening flag bit: prefix violation occurred.
+pub(crate) const HARDEN_PREFIX_VIOLATED: u8 = 1 << 4;
 
 /// Number of cache-line-aligned atomic telemetry stripes (power of two).
 pub(crate) const TELEMETRY_STRIPES: usize = 32;

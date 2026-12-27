@@ -26,8 +26,11 @@ pub(crate) const CSP_VIOLATION_STATUS_MAP_KEY: &str =
 /// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
-/// Stack buffer capacity in bytes for zero-allocation nonce-spliced CSP header formatting.
-pub(crate) const CSP_RENDER_STACK_CAP: usize = 512;
+/// Packed 8-byte ASCII case-folding mask (`0x2020_2020_2020_2020`).
+pub(crate) const CASE_FOLD_U64: u64 = 0x2020_2020_2020_2020;
+
+/// Packed little-endian lowercase `"text/htm"` prefix (`b"text/htm"`).
+pub(crate) const PACKED_TEXT_HTM: u64 = u64::from_le_bytes(*b"text/htm");
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

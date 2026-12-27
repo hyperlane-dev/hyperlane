@@ -528,6 +528,7 @@ jobs:
             "hyperlane-plugin-fetch-metadata"
             "hyperlane-plugin-forwarded"
             "hyperlane-plugin-gateway"
+            "hyperlane-plugin-geo-fence"
             "hyperlane-plugin-geoip"
             "hyperlane-plugin-graceful-drain"
             "hyperlane-plugin-graphql"

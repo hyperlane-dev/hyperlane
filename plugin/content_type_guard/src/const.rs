@@ -61,6 +61,21 @@ pub const METHOD_MASK_BODY_BEARING: u16 = METHOD_BIT_POST + METHOD_BIT_PUT + MET
 /// Number of cache-line-aligned atomic telemetry stripes (`32`).
 pub(crate) const TELEMETRY_STRIPES: usize = 32;
 
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Bit flag indicating `x-content-type-options` was visited in single-pass response mutation.
+pub(crate) const RESP_BIT_NOSNIFF: u8 = 1 << 0;
+
+/// Bit flag indicating `content-type` was visited in single-pass response mutation.
+pub(crate) const RESP_BIT_CONTENT_TYPE: u8 = 1 << 1;
+
+/// Bit flag indicating `accept-post` was visited in single-pass response mutation.
+pub(crate) const RESP_BIT_ACCEPT_POST: u8 = 1 << 2;
+
+/// Bit flag indicating `accept-patch` was visited in single-pass response mutation.
+pub(crate) const RESP_BIT_ACCEPT_PATCH: u8 = 1 << 3;
+
 /// Bitmask mapping a monotonic thread counter into `0..TELEMETRY_STRIPES`.
 pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPES - 1;
 

@@ -887,4 +887,303 @@ fn client_hints_w15_simd_prefilter_and_large_map_edges() {
     let mut ctx_miss: Context = Context::default();
     ctx_miss.get_mut_request().set_path("/zzz/item".to_owned());
     non_root_eng.apply_response(&mut ctx_miss);
+
+    let mut small_r: Response = Response::default();
+    small_r.set_header("x-other", "v");
+    assert!(!response_contains_key_compact(
+        small_r.get_headers(),
+        HEADER_ACCEPT_CH
+    ));
+    set_response_header_in_place(&mut small_r, HEADER_ACCEPT_CH, "DPR");
+    assert!(response_contains_key_compact(
+        small_r.get_headers(),
+        HEADER_ACCEPT_CH
+    ));
+    assert!(vary_contains_token_simd(b"*", b"DPR"));
+    assert!(vary_contains_token_simd(b"Accept-Encoding, DPR", b"DPR"));
+    assert!(!vary_contains_token_simd(b"Accept-Encoding, Host,", b"DPR"));
+
+    let mut opt_s: Option<String> = None;
+    assign_opt_str_reuse(&mut opt_s, "one");
+    assign_opt_str_reuse(&mut opt_s, "one");
+    assign_opt_str_reuse(&mut opt_s, "two");
+    assert_eq!(opt_s.as_deref(), Some("two"));
+
+    let mut dq_h: VecDeque<String> = VecDeque::new();
+    write_deque_in_place(&mut dq_h, "v1");
+    write_deque_in_place(&mut dq_h, "v1");
+    write_deque_in_place(&mut dq_h, "v2");
+    dq_h.push_back("extra".to_owned());
+    write_deque_in_place(&mut dq_h, "v3");
+    assert_eq!(dq_h.len(), 1);
+
+    let tokens_64: Vec<Box<str>> = (0..64usize)
+        .map(|i: usize| format!("X-Tok-{i}").into_boxed_str())
+        .collect();
+    let mut dq_v64: VecDeque<String> = VecDeque::new();
+    dq_v64.push_back("Accept-Encoding".to_owned());
+    assert!(merge_vary_values_single_pass(&mut dq_v64, "J", &tokens_64));
+    assert!(!merge_vary_values_single_pass(&mut dq_v64, "J", &tokens_64));
+
+    let tokens_65: Vec<Box<str>> = (0..65usize)
+        .map(|i: usize| format!("X-Tok-{i}").into_boxed_str())
+        .collect();
+    let mut dq_v65: VecDeque<String> = VecDeque::new();
+    dq_v65.push_back("X-Tok-0".to_owned());
+    assert!(merge_vary_values_single_pass(&mut dq_v65, "J", &tokens_65));
+    assert!(!merge_vary_values_single_pass(&mut dq_v65, "J", &tokens_65));
+
+    let mut all_miss_req: Request = Request::default();
+    let long_hdr: String = format!("s{}", "x".repeat(70));
+    for (k, v) in [
+        (long_hdr.as_str(), "v"),
+        ("123", "v"),
+        ("abc", "v"),
+        ("e12", "v"),
+        ("w1234", "v"),
+        ("d1234567", "v"),
+        ("s12345678", "v"),
+        ("save-data", "off"),
+        ("d123456789012", "v"),
+        ("s12345678901234", "v"),
+        ("s123456789012345", "v"),
+        ("s1234567890123456", "v"),
+        ("s12345678901234567", "v"),
+        ("s1234567890123456789012345", "v"),
+        ("s12345678901234567890123456", "v"),
+        ("s123456789012345678901234567", "v"),
+        ("s1234567890123456789012345678", "v"),
+    ] {
+        let mut dq_item: VecDeque<String> = VecDeque::new();
+        dq_item.push_back(v.to_owned());
+        let _: Option<VecDeque<String>> =
+            all_miss_req.get_mut_headers().insert(k.to_owned(), dq_item);
+    }
+    assert!(parse_eng.parse_request(&all_miss_req).is_empty());
+
+    let mut req_ctx_reuse: Context = Context::default();
+    req_ctx_reuse.set_attribute("other", 1u8);
+    let mut dq_sd: VecDeque<String> = VecDeque::new();
+    dq_sd.push_back("on".to_owned());
+    let _: Option<VecDeque<String>> = req_ctx_reuse
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(REQ_SAVE_DATA.to_owned(), dq_sd);
+    parse_eng.apply_request(&mut req_ctx_reuse);
+    parse_eng.apply_request(&mut req_ctx_reuse);
+    req_ctx_reuse.get_mut_request().get_mut_headers().clear();
+    let mut dq_non_hint: VecDeque<String> = VecDeque::new();
+    dq_non_hint.push_back("off".to_owned());
+    let _: Option<VecDeque<String>> = req_ctx_reuse
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(REQ_SAVE_DATA.to_owned(), dq_non_hint);
+    parse_eng.apply_request(&mut req_ctx_reuse);
+    let shared_snap: ArcAnySendSync = Arc::clone(
+        req_ctx_reuse
+            .get_attributes()
+            .get(ATTR_SNAPSHOT_MAP_KEY)
+            .unwrap(),
+    );
+    let mut dq_dpr: VecDeque<String> = VecDeque::new();
+    dq_dpr.push_back("2.0".to_owned());
+    let _: Option<VecDeque<String>> = req_ctx_reuse
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(REQ_DPR.to_owned(), dq_dpr.clone());
+    parse_eng.apply_request(&mut req_ctx_reuse);
+    let _keep_snap: ArcAnySendSync = shared_snap;
+
+    let mut wrong_snap_ctx: Context = Context::default();
+    let _: Option<ArcAnySendSync> = wrong_snap_ctx
+        .get_mut_attributes()
+        .insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: Option<VecDeque<String>> = wrong_snap_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(REQ_DPR.to_owned(), dq_dpr.clone());
+    parse_eng.apply_request(&mut wrong_snap_ctx);
+
+    let mut empty_after_parse_ctx: Context = Context::default();
+    let mut dq_sd_off: VecDeque<String> = VecDeque::new();
+    dq_sd_off.push_back("off".to_owned());
+    let _: Option<VecDeque<String>> = empty_after_parse_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(REQ_SAVE_DATA.to_owned(), dq_sd_off);
+    parse_eng.apply_request(&mut empty_after_parse_ctx);
+    let mut fresh_arc_ctx: Context = Context::default();
+    put_snapshot_attr_arc(&mut fresh_arc_ctx, Arc::new(ClientHintsSnapshot::default()));
+    let mut fresh_lg_arc_ctx: Context = Context::default();
+    fresh_lg_arc_ctx.get_mut_attributes().reserve(32);
+    put_snapshot_attr_arc(
+        &mut fresh_lg_arc_ctx,
+        Arc::new(ClientHintsSnapshot::default()),
+    );
+
+    let mut large_attr_ch: Context = Context::default();
+    large_attr_ch.get_mut_attributes().reserve(32);
+    large_attr_ch.set_attribute("other", 1u8);
+    let _: Option<VecDeque<String>> = large_attr_ch
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(REQ_DPR.to_owned(), dq_dpr.clone());
+    parse_eng.apply_request(&mut large_attr_ch);
+    parse_eng.apply_request(&mut large_attr_ch);
+
+    let mut miss_req_ctx: Context = Context::default();
+    let mut dq_x: VecDeque<String> = VecDeque::new();
+    dq_x.push_back("1".to_owned());
+    let _: Option<VecDeque<String>> = miss_req_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(long_hdr, dq_x.clone());
+    let _: Option<VecDeque<String>> = miss_req_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("123".to_owned(), dq_x.clone());
+    let _: Option<VecDeque<String>> = miss_req_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("abc".to_owned(), dq_x);
+    parse_eng.apply_request(&mut miss_req_ctx);
+
+    let full_ch_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::responsive_media()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_merge_vary(true)
+            .with_critical_ch([ClientHint::Dpr])
+            .with_lifetime_secs(Some(3600)),
+    )
+    .unwrap();
+    let mut sm_resp_ctx: Context = Context::default();
+    sm_resp_ctx
+        .get_mut_response()
+        .set_header("host", "example.com")
+        .set_header("x-len9-xx", "v")
+        .set_header("x-len11-xxx", "v")
+        .set_header("x-len18-xxxxxxxxxx", "v")
+        .set_header(VARY, "Accept-Encoding")
+        .set_header(HEADER_ACCEPT_CH, "old")
+        .set_header(HEADER_CRITICAL_CH, "old")
+        .set_header(HEADER_ACCEPT_CH_LIFETIME, "10");
+    full_ch_eng.apply_response(&mut sm_resp_ctx);
+
+    let no_extras_ch: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_merge_vary(false)
+            .with_accept_ch([ClientHint::Dpr])
+            .with_critical_ch([])
+            .with_lifetime_secs(None),
+    )
+    .unwrap();
+    let mut ne_resp_ctx: Context = Context::default();
+    ne_resp_ctx
+        .get_mut_response()
+        .set_header(VARY, "Accept-Encoding")
+        .set_header(HEADER_ACCEPT_CH, "old")
+        .set_header(HEADER_CRITICAL_CH, "old")
+        .set_header(HEADER_ACCEPT_CH_LIFETIME, "10");
+    no_extras_ch.apply_response(&mut ne_resp_ctx);
+
+    let mut lg_resp_ctx: Context = Context::default();
+    lg_resp_ctx.get_mut_response().get_mut_headers().reserve(32);
+    lg_resp_ctx
+        .get_mut_response()
+        .set_header(VARY, "Accept-Encoding");
+    full_ch_eng.apply_response(&mut lg_resp_ctx);
+    full_ch_eng.apply_response(&mut lg_resp_ctx);
+
+    let skip_lg_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(true)
+            .with_merge_vary(false)
+            .with_accept_ch([ClientHint::Dpr])
+            .with_critical_ch([])
+            .with_lifetime_secs(None),
+    )
+    .unwrap();
+    let mut lg_skip_ctx: Context = Context::default();
+    lg_skip_ctx.get_mut_response().get_mut_headers().reserve(32);
+    lg_skip_ctx.get_mut_response().set_header("x-keep", "1");
+    skip_lg_eng.apply_response(&mut lg_skip_ctx);
+    skip_lg_eng.apply_response(&mut lg_skip_ctx);
+
+    let no_vary_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_merge_vary(true)
+            .with_accept_ch([ClientHint::Dpr])
+            .with_vary_hints([]),
+    )
+    .unwrap();
+    let mut nv_sm: Context = Context::default();
+    nv_sm.get_mut_response().set_header(VARY, "Host");
+    no_vary_eng.apply_response(&mut nv_sm);
+    let mut nv_lg: Context = Context::default();
+    nv_lg.get_mut_response().get_mut_headers().reserve(32);
+    nv_lg.get_mut_response().set_header("x-keep", "1");
+    no_vary_eng.apply_response(&mut nv_lg);
+
+    let no_accept_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_merge_vary(true)
+            .with_accept_ch([])
+            .with_critical_ch([])
+            .with_lifetime_secs(None)
+            .with_vary_hints([ClientHint::Dpr]),
+    )
+    .unwrap();
+    let mut na_sm: Context = Context::default();
+    na_sm
+        .get_mut_response()
+        .set_header(HEADER_ACCEPT_CH, "old")
+        .set_header(VARY, "Host");
+    no_accept_eng.apply_response(&mut na_sm);
+    let mut na_lg: Context = Context::default();
+    na_lg.get_mut_response().get_mut_headers().reserve(32);
+    na_lg.get_mut_response().set_header("x-keep", "1");
+    no_accept_eng.apply_response(&mut na_lg);
+
+    let all_empty_eng: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_merge_vary(true)
+            .with_accept_ch([])
+            .with_critical_ch([])
+            .with_lifetime_secs(None)
+            .with_vary_hints([]),
+    )
+    .unwrap();
+    let mut ae_sm: Context = Context::default();
+    ae_sm.get_mut_response().set_header(VARY, "Host");
+    all_empty_eng.apply_response(&mut ae_sm);
+    let mut ae_lg: Context = Context::default();
+    ae_lg.get_mut_response().get_mut_headers().reserve(32);
+    ae_lg.get_mut_response().set_header("x-keep", "1");
+    all_empty_eng.apply_response(&mut ae_lg);
+
+    assert!(
+        ClientHintsEngine::compile(
+            ClientHintsConfig::default()
+                .with_critical_ch([ClientHint::Custom(Arc::from("bad name"))])
+        )
+        .is_err()
+    );
+
+    assert!(
+        ClientHintsPlugin::init(
+            ClientHintsConfig::default()
+                .with_path_rule(ClientHintsPathRule::new("bad", [ClientHint::Dpr]))
+        )
+        .is_err()
+    );
 }

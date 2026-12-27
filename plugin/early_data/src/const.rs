@@ -68,8 +68,8 @@ pub(crate) const JSON_425_SUFFIX: &[u8] = br#""}"#;
 /// Comma-space separator appended before `Early-Data` when merging an existing `Vary` header.
 pub(crate) const VARY_APPEND_SUFFIX: &str = ", Early-Data";
 
-/// Wildcard `Vary` token suppressing redundant header merges.
-pub(crate) const VARY_WILDCARD: &str = "*";
+/// Wildcard `Vary` token byte (`'*'`) suppressing redundant header merges.
+pub(crate) const BYTE_WILDCARD: u8 = b'*';
 
 /// Root path constant `"/"`.
 pub(crate) const ROOT_PATH: &str = "/";
@@ -113,3 +113,16 @@ pub(crate) const ESC_QUOTE: &[u8] = b"\\\"";
 
 /// JSON escaped backslash sequence.
 pub(crate) const ESC_BACKSLASH: &[u8] = b"\\\\";
+
+/// Packed little-endian lowercase `u64` for the 8-byte prefix `"early-da"`.
+pub(crate) const PACKED_EARLY_DA_LOWER: u64 = u64::from_le_bytes(*b"early-da");
+
+/// Bitmask toggling ASCII case bits on letters inside `"early-da"` while preserving `'-'`.
+pub(crate) const PACKED_EARLY_DA_CASE_MASK: u64 =
+    u64::from_le_bytes([0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x20, 0x20]);
+
+/// Packed little-endian lowercase `u16` for the trailing 2-byte suffix `"ta"`.
+pub(crate) const PACKED_TA_LOWER: u16 = u16::from_le_bytes(*b"ta");
+
+/// Bitmask toggling ASCII case bits on `"ta"`.
+pub(crate) const PACKED_TA_CASE_MASK: u16 = u16::from_le_bytes([0x20, 0x20]);

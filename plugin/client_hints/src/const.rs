@@ -70,6 +70,61 @@ pub const DEFAULT_ACCEPT_CH_LIFETIME_SECS: u64 = 86_400;
 /// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
+/// 64-bit length bitmask covering every recognized RFC 8942 incoming client hint header length (`3..=29`).
+pub(crate) const HINT_LEN_MASK: u64 = {
+    let lens: [usize; 18] = [
+        REQ_SEC_CH_UA.len(),
+        REQ_SEC_CH_UA_MOBILE.len(),
+        REQ_SEC_CH_UA_PLATFORM.len(),
+        REQ_SEC_CH_UA_PLATFORM_VERSION.len(),
+        REQ_SEC_CH_UA_ARCH.len(),
+        REQ_SEC_CH_UA_BITNESS.len(),
+        REQ_SEC_CH_UA_MODEL.len(),
+        REQ_SEC_CH_UA_FULL_VERSION_LIST.len(),
+        REQ_SEC_CH_PREFERS_COLOR_SCHEME.len(),
+        REQ_SEC_CH_PREFERS_REDUCED_MOTION.len(),
+        REQ_DPR.len(),
+        REQ_WIDTH.len(),
+        REQ_VIEWPORT_WIDTH.len(),
+        REQ_DEVICE_MEMORY.len(),
+        REQ_SAVE_DATA.len(),
+        REQ_RTT.len(),
+        REQ_DOWNLINK.len(),
+        REQ_ECT.len(),
+    ];
+    let mut mask: u64 = 0;
+    let mut i: usize = 0;
+    while i < lens.len() {
+        mask |= 1u64 << lens[i];
+        i += 1;
+    }
+    mask
+};
+
+/// 32-bit first-byte mask over lowercase `'a'..='z'` for recognized client hint headers (`d`, `e`, `r`, `s`, `v`, `w`).
+pub(crate) const HINT_FIRST_BYTE_MASK: u32 = {
+    let bytes: [u8; 6] = *b"dersvw";
+    let mut mask: u32 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        mask |= 1u32 << (bytes[i] - b'a');
+        i += 1;
+    }
+    mask
+};
+
+/// Bit flag indicating `Accept-CH` was visited during single-pass response header mutation.
+pub(crate) const HDR_BIT_ACCEPT_CH: u8 = 1 << 0;
+
+/// Bit flag indicating `Critical-CH` was visited during single-pass response header mutation.
+pub(crate) const HDR_BIT_CRITICAL_CH: u8 = 1 << 1;
+
+/// Bit flag indicating `Accept-CH-Lifetime` was visited during single-pass response header mutation.
+pub(crate) const HDR_BIT_LIFETIME: u8 = 1 << 2;
+
+/// Bit flag indicating `Vary` was visited during single-pass response header mutation.
+pub(crate) const HDR_BIT_VARY: u8 = 1 << 3;
+
 /// Lowercase request header name for `Sec-CH-UA`.
 pub(crate) const REQ_SEC_CH_UA: &str = "sec-ch-ua";
 

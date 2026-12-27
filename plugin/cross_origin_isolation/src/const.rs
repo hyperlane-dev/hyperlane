@@ -28,6 +28,27 @@ pub const MAX_REPORT_TO_ENDPOINT_LEN: usize = 128;
 /// Number of cache-line-aligned atomic telemetry stripes (`32`).
 pub(crate) const TELEMETRY_STRIPES: usize = 32;
 
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Bit flag indicating `cross-origin-resource-policy` was visited in single-pass response mutation.
+pub(crate) const COI_BIT_CORP: u8 = 1 << 0;
+
+/// Bit flag indicating `cross-origin-opener-policy` was visited in single-pass response mutation.
+pub(crate) const COI_BIT_COOP: u8 = 1 << 1;
+
+/// Bit flag indicating `cross-origin-embedder-policy` was visited in single-pass response mutation.
+pub(crate) const COI_BIT_COEP: u8 = 1 << 2;
+
+/// Bit flag indicating `origin-agent-cluster` was visited in single-pass response mutation.
+pub(crate) const COI_BIT_OAC: u8 = 1 << 3;
+
+/// Bit flag indicating `cross-origin-opener-policy-report-only` was visited in single-pass response mutation.
+pub(crate) const COI_BIT_COOP_RO: u8 = 1 << 4;
+
+/// Bit flag indicating `cross-origin-embedder-policy-report-only` was visited in single-pass response mutation.
+pub(crate) const COI_BIT_COEP_RO: u8 = 1 << 5;
+
 /// Bitmask mapping a monotonic thread counter into `0..TELEMETRY_STRIPES`.
 pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPES - 1;
 

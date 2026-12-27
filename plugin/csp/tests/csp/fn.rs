@@ -988,6 +988,211 @@ fn large_maps_and_heap_nonce_policy_coverage() {
             .try_get_header_back(CSP_HEADER)
             .unwrap()
             .len()
-            > CSP_RENDER_STACK_CAP
+            > 512
     );
+
+    let mut nonce_ctx: Context = Context::default();
+    nonce_ctx.set_attribute("other", 1u8);
+    stash_nonce_in_place(&mut nonce_ctx, CspNonce::generate());
+    stash_nonce_in_place(&mut nonce_ctx, CspNonce::generate());
+    let shared_n: ArcAnySendSync = Arc::clone(
+        nonce_ctx
+            .get_attributes()
+            .get(CSP_NONCE_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    stash_nonce_in_place(&mut nonce_ctx, CspNonce::generate());
+    let _keep_n: ArcAnySendSync = shared_n;
+    let mut wrong_n: Context = Context::default();
+    let _: Option<ArcAnySendSync> = wrong_n
+        .get_mut_attributes()
+        .insert(CSP_NONCE_ATTR_MAP_KEY.to_owned(), Arc::new(1u8));
+    stash_nonce_in_place(&mut wrong_n, CspNonce::generate());
+    let mut large_n: Context = Context::default();
+    large_n.get_mut_attributes().reserve(32);
+    large_n.set_attribute("k", 1u8);
+    stash_nonce_in_place(&mut large_n, CspNonce::generate());
+    stash_nonce_in_place(&mut large_n, CspNonce::generate());
+
+    let mut dq_static: VecDeque<String> = VecDeque::new();
+    dq_static.push_back("old".to_owned());
+    let static_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_skip_if_present(false)
+            .with_policy(CspPolicy::strict_api()),
+    )
+    .unwrap();
+    let mut s_ctx: Context = Context::default();
+    set_req_path(&mut s_ctx, "/a");
+    s_ctx.get_mut_response().set_header(CSP_HEADER, "old");
+    assert!(static_eng.apply_response(&mut s_ctx));
+    assert!(static_eng.apply_response(&mut s_ctx));
+    let mut empty_dq_ctx: Context = Context::default();
+    set_req_path(&mut empty_dq_ctx, "/a");
+    let _: Option<VecDeque<String>> = empty_dq_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(CSP_HEADER.to_owned(), VecDeque::new());
+    assert!(static_eng.apply_response(&mut empty_dq_ctx));
+
+    let mut nonce_overwrite_ctx: Context = Context::default();
+    set_req_path(&mut nonce_overwrite_ctx, "/big");
+    nonce_overwrite_ctx
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML)
+        .set_header(CSP_HEADER, "x");
+    let nonce_overwrite_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_skip_if_present(false)
+            .with_policy(CspPolicy::strict_dynamic_nonce()),
+    )
+    .unwrap();
+    let _: CspDecision = nonce_overwrite_eng.evaluate_request(&mut nonce_overwrite_ctx);
+    assert!(nonce_overwrite_eng.apply_response(&mut nonce_overwrite_ctx));
+    assert!(nonce_overwrite_eng.apply_response(&mut nonce_overwrite_ctx));
+
+    let mut large_resp_csp: Context = Context::default();
+    set_req_path(&mut large_resp_csp, "/big");
+    large_resp_csp
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    large_resp_csp
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "text/html ")
+        .set_header(CSP_HEADER, "x");
+    assert!(nonce_overwrite_eng.apply_response(&mut large_resp_csp));
+
+    let mut ct_tab_headers: ResponseHeaders = ResponseHeaders::default();
+    let mut dq_tab: VecDeque<String> = VecDeque::new();
+    dq_tab.push_back("text/html\tcharset=utf-8".to_owned());
+    let _: Option<VecDeque<String>> = ct_tab_headers.insert(CONTENT_TYPE.to_owned(), dq_tab);
+    assert!(matches_content_type(
+        &ct_tab_headers,
+        CspContentTypeFilter::HtmlOnly
+    ));
+    let mut ct_short_headers: ResponseHeaders = ResponseHeaders::default();
+    let mut dq_short: VecDeque<String> = VecDeque::new();
+    dq_short.push_back("text/css".to_owned());
+    let _: Option<VecDeque<String>> = ct_short_headers.insert(CONTENT_TYPE.to_owned(), dq_short);
+    assert!(!matches_content_type(
+        &ct_short_headers,
+        CspContentTypeFilter::HtmlOnly
+    ));
+    let mut ct_sp_headers: ResponseHeaders = ResponseHeaders::default();
+    let mut dq_sp: VecDeque<String> = VecDeque::new();
+    dq_sp.push_back("text/html ".to_owned());
+    let _: Option<VecDeque<String>> = ct_sp_headers.insert(CONTENT_TYPE.to_owned(), dq_sp);
+    assert!(matches_content_type(
+        &ct_sp_headers,
+        CspContentTypeFilter::HtmlOnly
+    ));
+    let mut ct_bad_sep: ResponseHeaders = ResponseHeaders::default();
+    let mut dq_sep: VecDeque<String> = VecDeque::new();
+    dq_sep.push_back("text/htmlx".to_owned());
+    let _: Option<VecDeque<String>> = ct_bad_sep.insert(CONTENT_TYPE.to_owned(), dq_sep);
+    assert!(!matches_content_type(
+        &ct_bad_sep,
+        CspContentTypeFilter::HtmlOnly
+    ));
+
+    let skip_ci_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_skip_if_present(true)
+            .with_content_type_filter(CspContentTypeFilter::HtmlOnly),
+    )
+    .unwrap();
+    let mut ci_ctx: Context = Context::default();
+    set_req_path(&mut ci_ctx, "/p");
+    ci_ctx
+        .get_mut_response()
+        .set_header("x-len12-xxxx", "v")
+        .set_header("x-len23-xxxxxxxxxxxxxxx", "v")
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML);
+    let mut dq_ci: VecDeque<String> = VecDeque::new();
+    dq_ci.push_back("default-src 'none'".to_owned());
+    let _: Option<VecDeque<String>> = ci_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("Content-Security-Policy".to_owned(), dq_ci.clone());
+    assert!(!skip_ci_eng.apply_response(&mut ci_ctx));
+    let mut exact_skip_ctx: Context = Context::default();
+    set_req_path(&mut exact_skip_ctx, "/p");
+    exact_skip_ctx
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, MIME_TEXT_HTML)
+        .set_header(CSP_HEADER, "default-src 'none'");
+    assert!(!skip_ci_eng.apply_response(&mut exact_skip_ctx));
+    let mut ci_noskip_ctx: Context = Context::default();
+    set_req_path(&mut ci_noskip_ctx, "/p");
+    let _: Option<VecDeque<String>> = ci_noskip_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("Content-Security-Policy".to_owned(), dq_ci);
+    assert!(static_eng.apply_response(&mut ci_noskip_ctx));
+
+    let long_exempt: String = format!("/{}", "e".repeat(70));
+    let mut ex_cfg: CspConfig = CspConfig::default()
+        .with_exempt_path("/")
+        .with_exempt_path(long_exempt.clone())
+        .with_exempt_prefix("/ex")
+        .with_exempt_prefix("/ex-longer")
+        .with_route_rule(CspRouteRule::new("/rr"))
+        .with_route_rule(CspRouteRule::new("/r2"))
+        .with_route_rule(CspRouteRule::new("/rr-longer"))
+        .with_route_rule(CspRouteRule::new("/"));
+    for idx in 0..10usize {
+        ex_cfg = ex_cfg.with_exempt_path(format!("/ex-item-{idx}"));
+    }
+    let ex_eng: CspEngine = CspEngine::compile(ex_cfg).unwrap();
+    let mut root_ex: Context = Context::default();
+    set_req_path(&mut root_ex, "/");
+    assert_eq!(ex_eng.evaluate_request(&mut root_ex), CspDecision::Skipped);
+    let mut long_ex_ctx: Context = Context::default();
+    set_req_path(&mut long_ex_ctx, &long_exempt);
+    assert_eq!(
+        ex_eng.evaluate_request(&mut long_ex_ctx),
+        CspDecision::Skipped
+    );
+    let mut miss_ex_ctx: Context = Context::default();
+    set_req_path(&mut miss_ex_ctx, "/ex-item-z");
+    assert_eq!(
+        ex_eng.evaluate_request(&mut miss_ex_ctx),
+        CspDecision::Continue
+    );
+
+    let root_pref_ex: CspEngine =
+        CspEngine::compile(CspConfig::default().with_exempt_prefix("/")).unwrap();
+    let mut rp_ctx: Context = Context::default();
+    set_req_path(&mut rp_ctx, "/any");
+    assert_eq!(
+        root_pref_ex.evaluate_request(&mut rp_ctx),
+        CspDecision::Skipped
+    );
+
+    let small_ex_eng: CspEngine = CspEngine::compile(
+        CspConfig::default()
+            .with_exempt_path("/ex1")
+            .with_route_rule(CspRouteRule::new("/long-route")),
+    )
+    .unwrap();
+    let mut sm_miss: Context = Context::default();
+    set_req_path(&mut sm_miss, "/ex2");
+    assert_eq!(
+        small_ex_eng.evaluate_request(&mut sm_miss),
+        CspDecision::Continue
+    );
+    let mut sm_len_miss: Context = Context::default();
+    set_req_path(&mut sm_len_miss, "/ex123456");
+    assert_eq!(
+        small_ex_eng.evaluate_request(&mut sm_len_miss),
+        CspDecision::Continue
+    );
+    let mut sm_short: Context = Context::default();
+    set_req_path(&mut sm_short, "/a");
+    assert_eq!(
+        small_ex_eng.evaluate_request(&mut sm_short),
+        CspDecision::Continue
+    );
+    assert!(CspPlugin::init(CspConfig::default().with_exempt_path("bad")).is_err());
 }

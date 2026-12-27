@@ -892,6 +892,32 @@ pub(crate) fn compile_policy(
     })
 }
 
+/// Sets the bit for `byte` in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Destination 256-bit bitset.
+/// - `u8` - Byte value to insert.
+#[inline(always)]
+pub(crate) fn bitset256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << u32::from(byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prefilter bitset.
+/// - `u8` - Byte value to query.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit is set.
+#[inline(always)]
+pub(crate) fn bitset256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[usize::from(byte >> 6)] >> u32::from(byte & 63)) & 1) != 0
+}
+
 /// Reports whether `request` carries an empty body and an absent or zero `Content-Length` header.
 ///
 /// # Arguments
@@ -908,7 +934,22 @@ pub(crate) fn request_has_empty_body(request: &Request) -> bool {
         return false;
     }
     let headers: &RequestHeaders = request.get_headers();
-    let Some(values) = headers.get(CONTENT_LENGTH) else {
+    if headers.is_empty() {
+        return true;
+    }
+    let values_opt: Option<&VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&VecDeque<String>> = None;
+        for (k, v) in headers.iter() {
+            if k.len() == CONTENT_LENGTH.len() && k.as_str() == CONTENT_LENGTH {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get(CONTENT_LENGTH)
+    };
+    let Some(values) = values_opt else {
         return true;
     };
     let Some(raw) = values.back() else {
@@ -918,7 +959,7 @@ pub(crate) fn request_has_empty_body(request: &Request) -> bool {
     !trimmed.is_empty() && trimmed.iter().all(|&b: &u8| b == BYTE_ZERO)
 }
 
-/// Borrows the last `Content-Type` header value on `request` without allocating.
+/// Borrows the last `Content-Type` header value on `request` without allocating or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -930,11 +971,55 @@ pub(crate) fn request_has_empty_body(request: &Request) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_content_type(request: &Request) -> Option<&str> {
-    request
-        .get_headers()
+    let headers: &RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.len() == CONTENT_TYPE.len() && k.as_str() == CONTENT_TYPE {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(CONTENT_TYPE)
         .and_then(|vals: &VecDeque<String>| vals.back())
         .map(String::as_str)
+}
+
+/// Overwrites an existing `VecDeque<String>` response header slot while respecting `skip_if_present`.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing response header value queue.
+/// - `&str` - Header value to write.
+/// - `bool` - When `true`, preserves any non-empty existing value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header was updated.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn update_response_deque(
+    existing: &mut VecDeque<String>,
+    value: &str,
+    skip_if_present: bool,
+) -> bool {
+    if skip_if_present && !existing.is_empty() {
+        return false;
+    }
+    if let Some(slot) = existing.front_mut() {
+        if slot.as_str() != value {
+            slot.clear();
+            slot.push_str(value);
+        }
+        existing.truncate(1);
+    } else {
+        existing.push_back(value.to_owned());
+    }
+    true
 }
 
 /// Writes or updates a single response header while respecting `skip_if_present` and reusing slot capacity.
@@ -958,17 +1043,7 @@ pub(crate) fn write_response_header(
     skip_if_present: bool,
 ) -> bool {
     if let Some(existing) = headers.get_mut(name) {
-        if skip_if_present && !existing.is_empty() {
-            return false;
-        }
-        if let Some(slot) = existing.front_mut() {
-            slot.clear();
-            slot.push_str(value);
-            existing.truncate(1);
-        } else {
-            existing.push_back(value.to_owned());
-        }
-        return true;
+        return update_response_deque(existing, value, skip_if_present);
     }
     let mut values: VecDeque<String> = VecDeque::with_capacity(1);
     values.push_back(value.to_owned());
@@ -976,7 +1051,71 @@ pub(crate) fn write_response_header(
     true
 }
 
-/// Stores an [`ArcAnySendSync`] attribute inside `ctx`, reusing the existing keep-alive key slot when present.
+/// Borrows the stored [`GuardContextSlot`] from `ctx` avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active Hyperlane context.
+///
+/// # Returns
+///
+/// - `Option<&'a GuardContextSlot>` - Stored guard decision slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_guard_slot_ref<'a>(ctx: &'a Context) -> Option<&'a GuardContextSlot> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == ATTR_MAP_KEY_DECISION {
+                return v.downcast_ref::<GuardContextSlot>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_MAP_KEY_DECISION)
+        .and_then(|any: &ArcAnySendSync| any.downcast_ref::<GuardContextSlot>())
+}
+
+/// Stores an [`ArcAnySendSync`] attribute inside `ctx`, reusing an existing slot and skipping
+/// atomic refcount churn when `Arc::ptr_eq` matches on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `&ArcAnySendSync` - Attribute value handle reference.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_reusing_slot_ref(
+    ctx: &mut Context,
+    map_key: &str,
+    value: &ArcAnySendSync,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
+}
+
+/// Stores an owned [`ArcAnySendSync`] attribute inside `ctx`, reusing the existing keep-alive key slot when present.
 ///
 /// # Arguments
 ///
@@ -991,7 +1130,17 @@ pub(crate) fn set_context_attr_reusing_slot(
     value: ArcAnySendSync,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);

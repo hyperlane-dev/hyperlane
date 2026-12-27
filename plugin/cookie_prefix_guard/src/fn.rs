@@ -61,14 +61,12 @@ pub(crate) fn scan_cookie_delim_or_ctl(bytes: &[u8]) -> Option<(usize, u8)> {
                 let ctl: uint8x16_t = vorrq_u8(ctl_lo, eq_del);
                 let hit: uint8x16_t = vorrq_u8(delim, ctl);
                 if vmaxvq_u8(hit) != 0 {
-                    let mut idx: usize = off;
-                    loop {
-                        let b: u8 = bytes[idx];
-                        if b == BYTE_SEMICOLON || b == BYTE_EQUALS || is_cookie_ctl_byte(b) {
-                            return Some((idx, b));
-                        }
-                        idx += 1;
-                    }
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    let hit_idx: usize = off + ((nibbles.trailing_zeros() as usize) >> 2);
+                    return Some((hit_idx, bytes[hit_idx]));
                 }
                 off += 16;
             }
@@ -323,66 +321,217 @@ pub(crate) fn is_valid_cookie_name(name: &[u8]) -> bool {
     true
 }
 
-/// Detects whether a request arrived over HTTPS based on configuration, HTTP/3, or forwarded headers.
+/// Sets the bit for `byte` in a 256-bit prefilter mask.
 ///
 /// # Arguments
 ///
-/// - `&Context` - Active request context.
-/// - `bool` - Whether all requests on this server are assumed to use direct TLS termination.
-/// - `bool` - Whether `X-Forwarded-Proto` and RFC 7239 `Forwarded` headers are trusted.
+/// - `&mut [u64; 4]` - Target 256-bit prefilter bitset.
+/// - `u8` - Byte value to insert.
+#[inline(always)]
+pub(crate) fn bitset256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << u32::from(byte & 63);
+}
+
+/// Tests whether `byte` is set in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prefilter bitset to test.
+/// - `u8` - Byte value to query.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when the transport is classified as secure HTTPS.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn detect_secure_transport(
-    ctx: &Context,
-    assume_secure_transport: bool,
-    trust_forwarded_proto: bool,
-) -> bool {
-    if assume_secure_transport {
-        return true;
-    }
-    if *ctx.get_request().get_version() == HttpVersion::Http3 {
-        return true;
-    }
-    if !trust_forwarded_proto {
-        return false;
-    }
-    let headers: &RequestHeaders = ctx.get_request().get_headers();
-    if let Some(vals) = headers.get(X_FORWARDED_PROTO_HEADER) {
-        for raw in vals {
-            let first_proto: &str = match raw.find(BYTE_COMMA as char) {
-                Some(pos) => raw[..pos].trim(),
-                None => raw.trim(),
-            };
-            if first_proto.eq_ignore_ascii_case(SCHEME_HTTPS) {
-                return true;
-            }
+/// - `bool` - `true` when the bit is set.
+#[inline(always)]
+pub(crate) fn bitset256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[usize::from(byte >> 6)] >> u32::from(byte & 63)) & 1) != 0
+}
+
+/// Checks whether a `X-Forwarded-Proto` header queue asserts HTTPS on its first hop.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Raw `X-Forwarded-Proto` header values.
+///
+/// # Returns
+///
+/// - `bool` - `true` when HTTPS is indicated.
+#[inline]
+pub(crate) fn forwarded_proto_vals_are_https(vals: &VecDeque<String>) -> bool {
+    for raw in vals {
+        let first_proto: &str = match raw.find(BYTE_COMMA as char) {
+            Some(pos) => raw[..pos].trim(),
+            None => raw.trim(),
+        };
+        if first_proto.eq_ignore_ascii_case(SCHEME_HTTPS) {
+            return true;
         }
     }
-    if let Some(vals) = headers.get(FORWARDED_HEADER) {
-        for raw in vals {
-            for element in raw.split(BYTE_COMMA as char) {
-                for param in element.split(BYTE_SEMICOLON as char) {
-                    let trimmed: &str = param.trim();
-                    if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
-                        && trimmed[..FORWARDED_PROTO_PREFIX.len()]
-                            .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX)
-                    {
-                        let val: &str = trimmed[FORWARDED_PROTO_PREFIX.len()..]
-                            .trim()
-                            .trim_matches(BYTE_QUOTE as char);
-                        if val.eq_ignore_ascii_case(SCHEME_HTTPS) {
-                            return true;
-                        }
+    false
+}
+
+/// Checks whether an RFC 7239 `Forwarded` header queue asserts `proto=https`.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Raw `Forwarded` header values.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `proto=https` is present.
+#[inline]
+pub(crate) fn forwarded_header_vals_are_https(vals: &VecDeque<String>) -> bool {
+    for raw in vals {
+        for element in raw.split(BYTE_COMMA as char) {
+            for param in element.split(BYTE_SEMICOLON as char) {
+                let trimmed: &str = param.trim();
+                if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
+                    && trimmed[..FORWARDED_PROTO_PREFIX.len()]
+                        .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX)
+                {
+                    let val: &str = trimmed[FORWARDED_PROTO_PREFIX.len()..]
+                        .trim()
+                        .trim_matches(BYTE_QUOTE as char);
+                    if val.eq_ignore_ascii_case(SCHEME_HTTPS) {
+                        return true;
                     }
                 }
             }
         }
     }
     false
+}
+
+/// Scans `RequestHeaders` once on compact maps to simultaneously resolve HTTPS status and `Cookie` values.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active request context.
+/// - `bool` - Whether direct TLS termination is assumed for all requests.
+/// - `bool` - Whether `X-Forwarded-Proto` and RFC 7239 `Forwarded` headers are trusted.
+///
+/// # Returns
+///
+/// - `(bool, Option<&'a VecDeque<String>>)` - `(is_secure_transport, non_empty_cookie_values)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_secure_and_cookie<'a>(
+    ctx: &'a Context,
+    assume_secure_transport: bool,
+    trust_forwarded_proto: bool,
+) -> (bool, Option<&'a VecDeque<String>>) {
+    let mut is_secure: bool =
+        assume_secure_transport || *ctx.get_request().get_version() == HttpVersion::Http3;
+    let headers: &'a RequestHeaders = ctx.get_request().get_headers();
+    if headers.is_empty() {
+        return (is_secure, None);
+    }
+    let mut check_proto: bool = !is_secure && trust_forwarded_proto;
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut cookie_vals: Option<&'a VecDeque<String>> = None;
+        for (k, vals) in headers.iter() {
+            let klen: usize = k.len();
+            let ks: &str = k.as_str();
+            if klen == COOKIE_HEADER.len() && ks == COOKIE_HEADER {
+                if !vals.is_empty() {
+                    cookie_vals = Some(vals);
+                }
+            } else if check_proto {
+                if klen == X_FORWARDED_PROTO_HEADER.len() && ks == X_FORWARDED_PROTO_HEADER {
+                    if forwarded_proto_vals_are_https(vals) {
+                        is_secure = true;
+                        check_proto = false;
+                    }
+                } else if klen == FORWARDED_HEADER.len()
+                    && ks == FORWARDED_HEADER
+                    && forwarded_header_vals_are_https(vals)
+                {
+                    is_secure = true;
+                    check_proto = false;
+                }
+            }
+        }
+        return (is_secure, cookie_vals);
+    }
+    if check_proto {
+        if let Some(vals) = headers.get(X_FORWARDED_PROTO_HEADER)
+            && forwarded_proto_vals_are_https(vals)
+        {
+            is_secure = true;
+        }
+        if !is_secure
+            && let Some(vals) = headers.get(FORWARDED_HEADER)
+            && forwarded_header_vals_are_https(vals)
+        {
+            is_secure = true;
+        }
+    }
+    let cookie_vals: Option<&'a VecDeque<String>> = headers
+        .get(COOKIE_HEADER)
+        .filter(|vals: &&VecDeque<String>| !vals.is_empty());
+    (is_secure, cookie_vals)
+}
+
+/// Borrows the stored [`CookiePrefixState`] from `ctx` avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active Hyperlane context.
+///
+/// # Returns
+///
+/// - `Option<&'a CookiePrefixState>` - Stored state reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_state_ref<'a>(ctx: &'a Context) -> Option<&'a CookiePrefixState> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k.as_str() == ATTR_MAP_KEY_STATE {
+                return v.downcast_ref::<CookiePrefixState>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_MAP_KEY_STATE)
+        .and_then(|any: &ArcAnySendSync| any.downcast_ref::<CookiePrefixState>())
+}
+
+/// Stores [`CookiePrefixState`] inside `ctx`, overwriting any existing unique `Arc` slot in place with zero allocation.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `CookiePrefixState` - Updated per-request cookie prefix state.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_state_in_place(ctx: &mut Context, state: CookiePrefixState) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_MAP_KEY_STATE)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_MAP_KEY_STATE)
+    };
+    if let Some(slot) = existing {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(dst) = any_mut.downcast_mut::<CookiePrefixState>()
+        {
+            *dst = state;
+            return;
+        }
+        *slot = Arc::new(state);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_MAP_KEY_STATE.to_owned(), Arc::new(state));
 }
 
 /// Inserts or overwrites a typed value inside `ctx`'s attribute map while reusing an existing key slot.
@@ -399,11 +548,91 @@ pub(crate) fn set_context_attr_reusing_slot(
     map_key: &str,
     value: ArcAnySendSync,
 ) {
-    let attrs: &mut HashMap<String, ArcAnySendSync, _> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+    }
+}
+
+/// Rebuilds a stripped inbound `Cookie` header from kept `(start, len)` spans using an uninitialized 512-byte stack buffer.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Original raw `Cookie` header bytes.
+/// - `&[(usize, usize)]` - Inline kept spans.
+/// - `&[(usize, usize)]` - Overflow kept spans.
+///
+/// # Returns
+///
+/// - `String` - Rebuilt `Cookie` header value.
+#[cold]
+#[inline(never)]
+fn rebuild_stripped_cookie(
+    bytes: &[u8],
+    inline_kept: &[(usize, usize)],
+    extra_kept: &[(usize, usize)],
+) -> String {
+    let mut stack_buf: [MaybeUninit<u8>; COOKIE_STRIP_STACK_CAP] =
+        [const { MaybeUninit::uninit() }; COOKIE_STRIP_STACK_CAP];
+    let mut stack_len: usize = 0;
+    let mut heap_buf: Option<Vec<u8>> = None;
+    let mut first: bool = true;
+    let sep_bytes: &[u8] = ATTR_SEP.as_bytes();
+    for &(start, slice_len) in inline_kept.iter().chain(extra_kept.iter()) {
+        let part: &[u8] = &bytes[start..start + slice_len];
+        let sep_len: usize = if first { 0 } else { sep_bytes.len() };
+        if let Some(vec) = heap_buf.as_mut() {
+            vec.extend_from_slice(sep_bytes);
+            vec.extend_from_slice(part);
+        } else if stack_len + sep_len + part.len() <= COOKIE_STRIP_STACK_CAP {
+            let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `stack_len + sep_len + part.len() <= COOKIE_STRIP_STACK_CAP`.
+            unsafe {
+                if !first {
+                    copy_nonoverlapping(sep_bytes.as_ptr(), dst.add(stack_len), sep_bytes.len());
+                    stack_len += sep_bytes.len();
+                }
+                copy_nonoverlapping(part.as_ptr(), dst.add(stack_len), part.len());
+                stack_len += part.len();
+            }
+        } else {
+            let mut vec: Vec<u8> = Vec::with_capacity(stack_len + sep_len + part.len() + 64);
+            // SAFETY: `0..stack_len` bytes of `stack_buf` were initialized above.
+            let prefix_slice: &[u8] =
+                unsafe { from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len) };
+            vec.extend_from_slice(prefix_slice);
+            if !first {
+                vec.extend_from_slice(sep_bytes);
+            }
+            vec.extend_from_slice(part);
+            heap_buf = Some(vec);
+        }
+        first = false;
+    }
+    match heap_buf {
+        Some(vec) => {
+            // SAFETY: Every slice copied into `vec` came from valid UTF-8 `raw` and ASCII `ATTR_SEP`.
+            unsafe { String::from_utf8_unchecked(vec) }
+        }
+        None => {
+            // SAFETY: Every byte in `0..stack_len` came from valid UTF-8 `raw` and ASCII `ATTR_SEP`.
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len))
+            }
+            .to_owned()
+        }
     }
 }
 
@@ -434,10 +663,7 @@ pub(crate) fn scan_inbound_cookie_header(
     let mut malformed_violations: u32 = 0;
     let mut last_violation: Option<CookiePrefixViolationKind> = None;
     let mut any_stripped: bool = false;
-    let mut stack_buf: [u8; COOKIE_STRIP_STACK_CAP] = [0u8; COOKIE_STRIP_STACK_CAP];
-    let mut stack_len: usize = 0;
-    let mut heap_buf: Option<Vec<u8>> = None;
-    let mut kept_pairs: [(usize, usize); 32] = [(0, 0); 32];
+    let mut kept_pairs: [MaybeUninit<(usize, usize)>; 32] = [const { MaybeUninit::uninit() }; 32];
     let mut kept_count: usize = 0;
     let mut overflow_kept: Option<Vec<(usize, usize)>> = None;
     let need_strip_prefix: bool = !is_secure && prefix_action == InboundPrefixAction::Strip;
@@ -547,7 +773,7 @@ pub(crate) fn scan_inbound_cookie_header(
                 pair_slice.len(),
             );
             if kept_count < kept_pairs.len() {
-                kept_pairs[kept_count] = span;
+                kept_pairs[kept_count].write(span);
                 kept_count += 1;
             } else {
                 overflow_kept.get_or_insert_with(Vec::new).push(span);
@@ -555,47 +781,14 @@ pub(crate) fn scan_inbound_cookie_header(
         }
     }
     let rebuilt: Option<String> = if any_stripped {
-        let mut first: bool = true;
-        let sep_bytes: &[u8] = ATTR_SEP.as_bytes();
+        // SAFETY: `kept_pairs[0..kept_count]` were all initialized above.
+        let inline_slice: &[(usize, usize)] =
+            unsafe { from_raw_parts(kept_pairs.as_ptr().cast::<(usize, usize)>(), kept_count) };
         let extra_slice: &[(usize, usize)] = match overflow_kept.as_deref() {
             Some(slice) => slice,
             None => &[],
         };
-        for &(start, slice_len) in kept_pairs[..kept_count].iter().chain(extra_slice.iter()) {
-            let part: &[u8] = &bytes[start..start + slice_len];
-            let sep_len: usize = if first { 0 } else { sep_bytes.len() };
-            if let Some(vec) = heap_buf.as_mut() {
-                vec.extend_from_slice(sep_bytes);
-                vec.extend_from_slice(part);
-            } else if stack_len + sep_len + part.len() <= COOKIE_STRIP_STACK_CAP {
-                if !first {
-                    stack_buf[stack_len..stack_len + sep_bytes.len()].copy_from_slice(sep_bytes);
-                    stack_len += sep_bytes.len();
-                }
-                stack_buf[stack_len..stack_len + part.len()].copy_from_slice(part);
-                stack_len += part.len();
-            } else {
-                let mut vec: Vec<u8> = Vec::with_capacity(stack_len + sep_len + part.len() + 64);
-                vec.extend_from_slice(&stack_buf[..stack_len]);
-                if !first {
-                    vec.extend_from_slice(sep_bytes);
-                }
-                vec.extend_from_slice(part);
-                heap_buf = Some(vec);
-            }
-            first = false;
-        }
-        let out: String = match heap_buf {
-            Some(vec) => {
-                // SAFETY: Every slice copied into `vec` came from valid UTF-8 `raw` and ASCII `ATTR_SEP`.
-                unsafe { String::from_utf8_unchecked(vec) }
-            }
-            None => {
-                // SAFETY: Every slice copied into `stack_buf` came from valid UTF-8 `raw` and ASCII `ATTR_SEP`.
-                unsafe { from_utf8_unchecked(&stack_buf[..stack_len]) }.to_owned()
-            }
-        };
-        Some(out)
+        Some(rebuild_stripped_cookie(bytes, inline_slice, extra_slice))
     } else {
         None
     };
@@ -610,18 +803,18 @@ pub(crate) fn scan_inbound_cookie_header(
     )
 }
 
-/// Appends `bytes` into a stack buffer, spilling to `heap` only if capacity would be exceeded.
+/// Appends `bytes` into an uninitialized stack buffer, spilling to `heap` only if capacity would be exceeded.
 ///
 /// # Arguments
 ///
-/// - `&mut [u8; SET_COOKIE_STACK_CAP]` - Stack destination buffer.
+/// - `&mut [MaybeUninit<u8>; SET_COOKIE_STACK_CAP]` - Stack destination buffer.
 /// - `&mut usize` - Active byte count in `stack`.
 /// - `&mut Option<Vec<u8>>` - Lazy heap spillover buffer.
 /// - `&[u8]` - Bytes to append.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 fn append_set_cookie_bytes(
-    stack: &mut [u8; SET_COOKIE_STACK_CAP],
+    stack: &mut [MaybeUninit<u8>; SET_COOKIE_STACK_CAP],
     stack_len: &mut usize,
     heap: &mut Option<Vec<u8>>,
     src: &[u8],
@@ -631,134 +824,104 @@ fn append_set_cookie_bytes(
         return;
     }
     if *stack_len + src.len() <= SET_COOKIE_STACK_CAP {
-        stack[*stack_len..*stack_len + src.len()].copy_from_slice(src);
+        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        // SAFETY: `*stack_len + src.len() <= SET_COOKIE_STACK_CAP`.
+        unsafe {
+            copy_nonoverlapping(src.as_ptr(), dst.add(*stack_len), src.len());
+        }
         *stack_len += src.len();
         return;
     }
     let mut vec: Vec<u8> = Vec::with_capacity(*stack_len + src.len() + 128);
-    vec.extend_from_slice(&stack[..*stack_len]);
+    // SAFETY: `0..*stack_len` bytes of `stack` were initialized previously.
+    let existing: &[u8] = unsafe { from_raw_parts(stack.as_ptr().cast::<u8>(), *stack_len) };
+    vec.extend_from_slice(existing);
     vec.extend_from_slice(src);
     *heap = Some(vec);
 }
 
-/// Evaluates and optionally hardens a single outbound `Set-Cookie` header value per RFC 6265bis.
+/// Compares a 4-byte ASCII slice against a packed lowercase `u32` constant case-insensitively.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw outbound `Set-Cookie` header value.
-/// - `ResponsePrefixMode` - Effective enforcement mode for `__Host-` / `__Secure-` cookies.
-/// - `bool` - Whether global `HttpOnly` hardening is enabled.
-/// - `bool` - Whether global `Secure` hardening is enabled.
-/// - `Option<CookieSameSite>` - Optional default `SameSite` attribute to inject when absent.
+/// - `&[u8]` - 4-byte slice.
+/// - `u32` - Packed lowercase 4-byte constant.
 ///
 /// # Returns
 ///
-/// - `SetCookieEvalResult` - `(decision, prefix_violated, hardening_counts)`.
-pub(crate) fn evaluate_set_cookie_header(
-    raw: &str,
-    prefix_mode: ResponsePrefixMode,
-    enforce_http_only: bool,
-    enforce_secure: bool,
-    default_same_site: Option<CookieSameSite>,
+/// - `bool` - `true` when equal ASCII case-insensitively.
+#[inline(always)]
+fn eq_ci_4(bytes: &[u8], expected: u32) -> bool {
+    // SAFETY: Caller guarantees `bytes.len() == 4`.
+    let w: u32 = unsafe { read_unaligned(bytes.as_ptr().cast::<u32>()) };
+    (w | CASE_FOLD_U32) == expected
+}
+
+/// Compares a 6-byte ASCII slice against packed `(head4, tail2)` lowercase constants case-insensitively.
+///
+/// # Arguments
+///
+/// - `&[u8]` - 6-byte slice.
+/// - `u32` - Packed lowercase first 4 bytes.
+/// - `u16` - Packed lowercase last 2 bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when equal ASCII case-insensitively.
+#[inline(always)]
+fn eq_ci_6(bytes: &[u8], head: u32, tail: u16) -> bool {
+    // SAFETY: Caller guarantees `bytes.len() == 6`.
+    unsafe {
+        let p: *const u8 = bytes.as_ptr();
+        let w0: u32 = read_unaligned(p.cast::<u32>()) | CASE_FOLD_U32;
+        let w1: u16 = read_unaligned(p.add(4).cast::<u16>()) | CASE_FOLD_U16;
+        w0 == head && w1 == tail
+    }
+}
+
+/// Compares an 8-byte ASCII slice against a packed lowercase `u64` constant case-insensitively.
+///
+/// # Arguments
+///
+/// - `&[u8]` - 8-byte slice.
+/// - `u64` - Packed lowercase 8-byte constant.
+///
+/// # Returns
+///
+/// - `bool` - `true` when equal ASCII case-insensitively.
+#[inline(always)]
+fn eq_ci_8(bytes: &[u8], expected: u64) -> bool {
+    // SAFETY: Caller guarantees `bytes.len() == 8`.
+    let w: u64 = unsafe { read_unaligned(bytes.as_ptr().cast::<u64>()) };
+    (w | CASE_FOLD_U64) == expected
+}
+
+/// Rebuilds a hardened `Set-Cookie` header value using an uninitialized 1024-byte stack buffer.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed `name=value` cookie prefix.
+/// - `&str` - Remaining raw attribute string after first `;`.
+/// - `u8` - Bitmask of `HARDEN_*` flags controlling transformations.
+/// - `Option<CookieSameSite>` - Optional `SameSite` attribute to append.
+///
+/// # Returns
+///
+/// - `SetCookieEvalResult` - Replacement header and hardening counters.
+#[inline(never)]
+fn rebuild_hardened_set_cookie(
+    first_part: &str,
+    rest_attrs: &str,
+    harden_flags: u8,
+    inject_same_site: Option<CookieSameSite>,
 ) -> SetCookieEvalResult {
-    let (first_part, rest_attrs): (&str, &str) = match raw.find(BYTE_SEMICOLON as char) {
-        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
-        None => (raw, ""),
-    };
-    let name_part: &str = match first_part.find(BYTE_EQUALS as char) {
-        Some(eq) => first_part[..eq].trim(),
-        None => first_part.trim(),
-    };
-    let prefix: CookiePrefixKind = classify_cookie_prefix(name_part.as_bytes());
-    let mut has_secure: bool = false;
-    let mut has_http_only: bool = false;
-    let mut has_domain: bool = false;
-    let mut has_path_root: bool = false;
-    let mut has_non_root_path: bool = false;
-    let mut has_same_site: bool = false;
-    let mut has_same_site_none: bool = false;
-    if !rest_attrs.is_empty() {
-        for attr in rest_attrs.split(BYTE_SEMICOLON as char) {
-            let trimmed: &str = attr.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (attr_name, attr_val): (&str, Option<&str>) =
-                match trimmed.find(BYTE_EQUALS as char) {
-                    Some(eq) => (trimmed[..eq].trim(), Some(trimmed[eq + 1..].trim())),
-                    None => (trimmed, None),
-                };
-            if attr_name.eq_ignore_ascii_case(KEY_SECURE) {
-                has_secure = true;
-            } else if attr_name.eq_ignore_ascii_case(KEY_HTTP_ONLY) {
-                has_http_only = true;
-            } else if attr_name.eq_ignore_ascii_case(KEY_DOMAIN) {
-                has_domain = true;
-            } else if attr_name.eq_ignore_ascii_case(KEY_PATH) {
-                if attr_val == Some(ROOT_PATH) {
-                    has_path_root = true;
-                } else {
-                    has_non_root_path = true;
-                }
-            } else if attr_name.eq_ignore_ascii_case(KEY_SAME_SITE) {
-                has_same_site = true;
-                if let Some(val) = attr_val
-                    && val.eq_ignore_ascii_case(VAL_NONE)
-                {
-                    has_same_site_none = true;
-                }
-            }
-        }
-    }
-    let host_violated: bool = if prefix == CookiePrefixKind::Host {
-        let missing_req: bool = !has_secure || !has_path_root;
-        let bad_attr: bool = has_non_root_path || has_domain;
-        missing_req || bad_attr
-    } else {
-        false
-    };
-    let secure_violated: bool = prefix == CookiePrefixKind::Secure && !has_secure;
-    let prefix_violated: bool = host_violated || secure_violated;
-    if prefix_violated {
-        match prefix_mode {
-            ResponsePrefixMode::RejectStrip => {
-                return (SetCookieDecision::DropHeader, true, (0, 0, 0, 0, 0));
-            }
-            ResponsePrefixMode::AuditOnly => {
-                return (SetCookieDecision::KeepUnchanged, true, (0, 0, 0, 0, 0));
-            }
-            ResponsePrefixMode::AutoHarden | ResponsePrefixMode::Disabled => {}
-        }
-    }
-    let harden_prefix: bool = prefix_violated && prefix_mode == ResponsePrefixMode::AutoHarden;
-    let is_audit_only_global: bool = prefix_mode == ResponsePrefixMode::AuditOnly;
-    let need_strip_domain: bool = harden_prefix && prefix == CookiePrefixKind::Host && has_domain;
-    let need_fix_path: bool =
-        harden_prefix && prefix == CookiePrefixKind::Host && (!has_path_root || has_non_root_path);
-    let inject_same_site: Option<CookieSameSite> = if !is_audit_only_global && !has_same_site {
-        default_same_site
-    } else {
-        None
-    };
-    let same_site_requires_secure: bool =
-        has_same_site_none || inject_same_site == Some(CookieSameSite::None);
-    let need_secure: bool = !has_secure
-        && (harden_prefix
-            || (!is_audit_only_global && (enforce_secure || same_site_requires_secure)));
-    let need_http_only: bool = !is_audit_only_global && enforce_http_only && !has_http_only;
-    if !need_strip_domain
-        && !need_fix_path
-        && !need_secure
-        && !need_http_only
-        && inject_same_site.is_none()
-    {
-        return (
-            SetCookieDecision::KeepUnchanged,
-            prefix_violated,
-            (0, 0, 0, 0, 0),
-        );
-    }
-    let mut stack: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
+    let need_strip_domain: bool = (harden_flags & HARDEN_STRIP_DOMAIN) != 0;
+    let need_fix_path: bool = (harden_flags & HARDEN_FIX_PATH) != 0;
+    let need_secure: bool = (harden_flags & HARDEN_ADD_SECURE) != 0;
+    let need_http_only: bool = (harden_flags & HARDEN_ADD_HTTP_ONLY) != 0;
+    let prefix_violated: bool = (harden_flags & HARDEN_PREFIX_VIOLATED) != 0;
+    let mut stack: [MaybeUninit<u8>; SET_COOKIE_STACK_CAP] =
+        [const { MaybeUninit::uninit() }; SET_COOKIE_STACK_CAP];
     let mut stack_len: usize = 0;
     let mut heap: Option<Vec<u8>> = None;
     let sep_bytes: &[u8] = ATTR_SEP.as_bytes();
@@ -781,11 +944,15 @@ pub(crate) fn evaluate_set_cookie_header(
                 Some(eq) => trimmed[..eq].trim(),
                 None => trimmed,
             };
-            if need_strip_domain && attr_name.eq_ignore_ascii_case(KEY_DOMAIN) {
+            let an_bytes: &[u8] = attr_name.as_bytes();
+            if need_strip_domain
+                && an_bytes.len() == 6
+                && eq_ci_6(an_bytes, PACKED_DOMA_U32, PACKED_IN_U16)
+            {
                 domain_stripped_count += 1;
                 continue;
             }
-            if need_fix_path && attr_name.eq_ignore_ascii_case(KEY_PATH) {
+            if need_fix_path && an_bytes.len() == 4 && eq_ci_4(an_bytes, PACKED_PATH_U32) {
                 if !emitted_root_path {
                     append_set_cookie_bytes(&mut stack, &mut stack_len, &mut heap, sep_bytes);
                     append_set_cookie_bytes(
@@ -855,8 +1022,9 @@ pub(crate) fn evaluate_set_cookie_header(
             unsafe { String::from_utf8_unchecked(vec) }
         }
         None => {
-            // SAFETY: Every appended slice came from valid UTF-8 `raw` and ASCII constants.
-            unsafe { from_utf8_unchecked(&stack[..stack_len]) }.to_owned()
+            // SAFETY: Every byte in `0..stack_len` came from valid UTF-8 `raw` and ASCII constants.
+            unsafe { from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), stack_len)) }
+                .to_owned()
         }
     };
     (
@@ -872,6 +1040,153 @@ pub(crate) fn evaluate_set_cookie_header(
     )
 }
 
+/// Evaluates and optionally hardens a single outbound `Set-Cookie` header value per RFC 6265bis.
+///
+/// # Arguments
+///
+/// - `&str` - Raw outbound `Set-Cookie` header value.
+/// - `ResponsePrefixMode` - Effective enforcement mode for `__Host-` / `__Secure-` cookies.
+/// - `bool` - Whether global `HttpOnly` hardening is enabled.
+/// - `bool` - Whether global `Secure` hardening is enabled.
+/// - `Option<CookieSameSite>` - Optional default `SameSite` attribute to inject when absent.
+///
+/// # Returns
+///
+/// - `SetCookieEvalResult` - `(decision, prefix_violated, hardening_counts)`.
+pub(crate) fn evaluate_set_cookie_header(
+    raw: &str,
+    prefix_mode: ResponsePrefixMode,
+    enforce_http_only: bool,
+    enforce_secure: bool,
+    default_same_site: Option<CookieSameSite>,
+) -> SetCookieEvalResult {
+    let (first_part, rest_attrs): (&str, &str) = match raw.find(BYTE_SEMICOLON as char) {
+        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+        None => (raw, ""),
+    };
+    let name_part: &str = match first_part.find(BYTE_EQUALS as char) {
+        Some(eq) => first_part[..eq].trim(),
+        None => first_part.trim(),
+    };
+    let prefix: CookiePrefixKind = classify_cookie_prefix(name_part.as_bytes());
+    let mut has_secure: bool = false;
+    let mut has_http_only: bool = false;
+    let mut has_domain: bool = false;
+    let mut has_path_root: bool = false;
+    let mut has_non_root_path: bool = false;
+    let mut has_same_site: bool = false;
+    let mut has_same_site_none: bool = false;
+    if !rest_attrs.is_empty() {
+        for attr in rest_attrs.split(BYTE_SEMICOLON as char) {
+            let trimmed: &str = attr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (attr_name, attr_val): (&str, Option<&str>) =
+                match trimmed.find(BYTE_EQUALS as char) {
+                    Some(eq) => (trimmed[..eq].trim(), Some(trimmed[eq + 1..].trim())),
+                    None => (trimmed, None),
+                };
+            let an: &[u8] = attr_name.as_bytes();
+            match an.len() {
+                4 if eq_ci_4(an, PACKED_PATH_U32) => {
+                    if attr_val == Some(ROOT_PATH) {
+                        has_path_root = true;
+                    } else {
+                        has_non_root_path = true;
+                    }
+                }
+                6 => {
+                    if eq_ci_6(an, PACKED_SECU_U32, PACKED_RE_U16) {
+                        has_secure = true;
+                    } else if eq_ci_6(an, PACKED_DOMA_U32, PACKED_IN_U16) {
+                        has_domain = true;
+                    }
+                }
+                8 => {
+                    if eq_ci_8(an, PACKED_HTTPONLY_U64) {
+                        has_http_only = true;
+                    } else if eq_ci_8(an, PACKED_SAMESITE_U64) {
+                        has_same_site = true;
+                        if let Some(val) = attr_val
+                            && val.len() == 4
+                            && eq_ci_4(val.as_bytes(), PACKED_NONE_U32)
+                        {
+                            has_same_site_none = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let host_violated: bool = if prefix == CookiePrefixKind::Host {
+        let missing_req: bool = !has_secure || !has_path_root;
+        let bad_attr: bool = has_non_root_path || has_domain;
+        missing_req || bad_attr
+    } else {
+        false
+    };
+    let secure_violated: bool = prefix == CookiePrefixKind::Secure && !has_secure;
+    let prefix_violated: bool = host_violated || secure_violated;
+    if prefix_violated {
+        match prefix_mode {
+            ResponsePrefixMode::RejectStrip => {
+                return (SetCookieDecision::DropHeader, true, (0, 0, 0, 0, 0));
+            }
+            ResponsePrefixMode::AuditOnly => {
+                return (SetCookieDecision::KeepUnchanged, true, (0, 0, 0, 0, 0));
+            }
+            ResponsePrefixMode::AutoHarden | ResponsePrefixMode::Disabled => {}
+        }
+    }
+    let harden_prefix: bool = prefix_violated && prefix_mode == ResponsePrefixMode::AutoHarden;
+    let is_audit_only_global: bool = prefix_mode == ResponsePrefixMode::AuditOnly;
+    let need_strip_domain: bool = harden_prefix && prefix == CookiePrefixKind::Host && has_domain;
+    let need_fix_path: bool =
+        harden_prefix && prefix == CookiePrefixKind::Host && (!has_path_root || has_non_root_path);
+    let inject_same_site: Option<CookieSameSite> = if !is_audit_only_global && !has_same_site {
+        default_same_site
+    } else {
+        None
+    };
+    let same_site_requires_secure: bool =
+        has_same_site_none || inject_same_site == Some(CookieSameSite::None);
+    let need_secure: bool = !has_secure
+        && (harden_prefix
+            || (!is_audit_only_global && (enforce_secure || same_site_requires_secure)));
+    let need_http_only: bool = !is_audit_only_global && enforce_http_only && !has_http_only;
+    if !need_strip_domain
+        && !need_fix_path
+        && !need_secure
+        && !need_http_only
+        && inject_same_site.is_none()
+    {
+        return (
+            SetCookieDecision::KeepUnchanged,
+            prefix_violated,
+            (0, 0, 0, 0, 0),
+        );
+    }
+    let mut harden_flags: u8 = 0;
+    if need_strip_domain {
+        harden_flags |= HARDEN_STRIP_DOMAIN;
+    }
+    if need_fix_path {
+        harden_flags |= HARDEN_FIX_PATH;
+    }
+    if need_secure {
+        harden_flags |= HARDEN_ADD_SECURE;
+    }
+    if need_http_only {
+        harden_flags |= HARDEN_ADD_HTTP_ONLY;
+    }
+    if prefix_violated {
+        harden_flags |= HARDEN_PREFIX_VIOLATED;
+    }
+    rebuild_hardened_set_cookie(first_part, rest_attrs, harden_flags, inject_same_site)
+}
+
 /// Populates a structured `400 Bad Request` response directly on `ctx` for HTTP/2, HTTP/3, or `HEAD`.
 ///
 /// # Arguments
@@ -879,6 +1194,8 @@ pub(crate) fn evaluate_set_cookie_header(
 /// - `&mut Context` - Active Hyperlane context.
 /// - `&[u8]` - JSON rejection body bytes.
 /// - `bool` - Whether the incoming request method is `HEAD` (suppresses response body).
+#[cold]
+#[inline(never)]
 pub(crate) fn populate_400_response(ctx: &mut Context, body: &[u8], is_head: bool) {
     let resp: &mut Response = ctx.get_mut_response();
     resp.set_status_code(STATUS_BAD_REQUEST);

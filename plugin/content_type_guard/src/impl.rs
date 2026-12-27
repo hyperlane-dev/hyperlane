@@ -467,6 +467,10 @@ impl ContentTypeGuardEngine {
         policies.push(compile_policy(config.get_default_policy(), 0, false)?);
         let mut exact_map: HashMapXxHash3_64<Box<str>, usize> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut exact_root_idx: Option<usize> = None;
+        let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_len_mask: u64 = 0;
+        let mut exact_has_long: bool = false;
         let mut prefix_rules: Vec<CompiledPrefixRule> = Vec::new();
         for rule in config.get_rules() {
             let norm: Box<str> = normalize_rule_path(rule.get_pattern().as_str())?;
@@ -477,6 +481,17 @@ impl ContentTypeGuardEngine {
                         return Err(ContentTypeGuardError::DuplicateRule(norm.into_string()));
                     }
                     policies.push(compile_policy(rule.get_policy(), policy_idx, true)?);
+                    let nb: &[u8] = norm.as_bytes();
+                    if nb.len() <= 1 {
+                        exact_root_idx = Some(policy_idx);
+                    } else {
+                        bitset256_set(&mut exact_mask, nb[1]);
+                        if nb.len() < 64 {
+                            exact_len_mask |= 1u64 << nb.len();
+                        } else {
+                            exact_has_long = true;
+                        }
+                    }
                     let _: Option<usize> = exact_map.insert(norm, policy_idx);
                 }
                 ContentTypeGuardPathMatch::Prefix => {
@@ -497,6 +512,20 @@ impl ContentTypeGuardEngine {
         prefix_rules.sort_by(|a: &CompiledPrefixRule, b: &CompiledPrefixRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
+        let mut prefix_has_root: bool = false;
+        let mut prefix_mask: [u64; 4] = [0u64; 4];
+        let mut prefix_min_len: usize = usize::MAX;
+        for rule in &prefix_rules {
+            let rb: &[u8] = rule.prefix.as_bytes();
+            if rb.len() <= 1 {
+                prefix_has_root = true;
+            } else {
+                bitset256_set(&mut prefix_mask, rb[1]);
+                if rb.len() < prefix_min_len {
+                    prefix_min_len = rb.len();
+                }
+            }
+        }
         let has_exact: bool = !exact_map.is_empty();
         let has_prefixes: bool = !prefix_rules.is_empty();
         let telemetry: Box<[ContentTypeGuardTelemetryStripe; TELEMETRY_STRIPES]> =
@@ -507,7 +536,14 @@ impl ContentTypeGuardEngine {
             inner: Arc::new(ContentTypeGuardEngineInner {
                 policies: policies.into_boxed_slice(),
                 exact_map,
+                exact_root_idx,
+                exact_mask,
+                exact_len_mask,
+                exact_has_long,
                 prefix_rules: prefix_rules.into_boxed_slice(),
+                prefix_has_root,
+                prefix_mask,
+                prefix_min_len,
                 has_exact,
                 has_prefixes,
                 skip_if_present: config.get_skip_if_present(),
@@ -555,15 +591,35 @@ impl ContentTypeGuardEngine {
             return (0, false);
         }
         let norm: &str = normalize_request_path(path);
-        if inner.has_exact
-            && let Some(&idx) = inner.exact_map.get(norm)
-        {
-            return (idx, true);
+        let bytes: &[u8] = norm.as_bytes();
+        if inner.has_exact {
+            if bytes.len() <= 1 {
+                if let Some(idx) = inner.exact_root_idx {
+                    return (idx, true);
+                }
+            } else if bitset256_contains(&inner.exact_mask, bytes[1]) {
+                let len_ok: bool = if bytes.len() < 64 {
+                    ((inner.exact_len_mask >> bytes.len()) & 1) != 0
+                } else {
+                    inner.exact_has_long
+                };
+                if len_ok && let Some(&idx) = inner.exact_map.get(norm) {
+                    return (idx, true);
+                }
+            }
         }
         if inner.has_prefixes {
-            for rule in inner.prefix_rules.iter() {
-                if matches_segment_prefix(norm, rule.prefix.as_ref()) {
-                    return (rule.policy_idx, true);
+            let may_match: bool = if inner.prefix_has_root {
+                true
+            } else {
+                bytes.len() >= inner.prefix_min_len
+                    && bitset256_contains(&inner.prefix_mask, bytes[1])
+            };
+            if may_match {
+                for rule in inner.prefix_rules.iter() {
+                    if matches_segment_prefix(norm, rule.prefix.as_ref()) {
+                        return (rule.policy_idx, true);
+                    }
                 }
             }
         }
@@ -623,28 +679,48 @@ impl ContentTypeGuardEngine {
         let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
         if (policy.enforced_methods & method_bit) == 0 {
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
-            set_context_attr_reusing_slot(
+            set_context_attr_reusing_slot_ref(
                 ctx,
                 ATTR_MAP_KEY_DECISION,
-                Arc::clone(&policy.bypassed_slot_attr),
+                &policy.bypassed_slot_attr,
             );
             return Ok(Status::Continue);
         }
+        if policy.denied_types.is_empty()
+            && policy.required_charset.is_none()
+            && !policy.allowed_types.is_empty()
+            && let Some(raw_ct) = request_content_type(ctx.get_request())
+        {
+            for (idx, pat) in policy.allowed_types.iter().enumerate() {
+                if pat.subtype.is_some() && raw_ct == pat.full.as_ref() {
+                    set_context_attr_reusing_slot_ref(
+                        ctx,
+                        ATTR_MAP_KEY_DECISION,
+                        &policy.allowed_slot_attrs[idx],
+                    );
+                    stripe.requests_allowed.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Status::Continue);
+                }
+            }
+        }
         let mut scratch: [MaybeUninit<u8>; MAX_CONTENT_TYPE_HEADER_LEN] =
             [const { MaybeUninit::uninit() }; MAX_CONTENT_TYPE_HEADER_LEN];
-        let (outcome, slot_arc): (ContentTypeGuardOutcome, ArcAnySendSync) = {
+        let (outcome, slot_ref_or_owned): (
+            ContentTypeGuardOutcome,
+            Result<&ArcAnySendSync, ArcAnySendSync>,
+        ) = {
             let request: &Request = ctx.get_request();
             match request_content_type(request) {
                 None => {
                     if policy.allow_empty_body && request_has_empty_body(request) {
                         (
                             ContentTypeGuardOutcome::Bypassed,
-                            Arc::clone(&policy.bypassed_slot_attr),
+                            Ok(&policy.bypassed_slot_attr),
                         )
                     } else {
                         (
                             ContentTypeGuardOutcome::RejectedMissing,
-                            Arc::clone(&policy.missing_slot_attr),
+                            Ok(&policy.missing_slot_attr),
                         )
                     }
                 }
@@ -653,19 +729,19 @@ impl ContentTypeGuardEngine {
                         if policy.reject_malformed {
                             (
                                 ContentTypeGuardOutcome::RejectedMalformed,
-                                Arc::clone(&policy.malformed_slot_attr),
+                                Ok(&policy.malformed_slot_attr),
                             )
                         } else {
                             (
                                 ContentTypeGuardOutcome::Bypassed,
-                                Arc::clone(&policy.bypassed_slot_attr),
+                                Ok(&policy.bypassed_slot_attr),
                             )
                         }
                     }
                     Some(parsed) => {
                         let mut res_outcome: ContentTypeGuardOutcome =
                             ContentTypeGuardOutcome::Allowed;
-                        let mut reused_slot: Option<ArcAnySendSync> = None;
+                        let mut reused_slot: Option<&ArcAnySendSync> = None;
                         let is_denied: bool = policy
                             .denied_types
                             .iter()
@@ -697,16 +773,15 @@ impl ContentTypeGuardEngine {
                                 && policy.allowed_types[idx].subtype.is_some()
                             {
                                 if policy.required_charset.is_some() {
-                                    reused_slot =
-                                        Some(Arc::clone(&policy.allowed_charset_slot_attrs[idx]));
+                                    reused_slot = Some(&policy.allowed_charset_slot_attrs[idx]);
                                 } else if parsed.charset.is_none() {
-                                    reused_slot = Some(Arc::clone(&policy.allowed_slot_attrs[idx]));
+                                    reused_slot = Some(&policy.allowed_slot_attrs[idx]);
                                 }
                             }
                         }
-                        let slot: ArcAnySendSync = match reused_slot {
-                            Some(arc) => arc,
-                            None => Arc::new(GuardContextSlot {
+                        let slot: Result<&ArcAnySendSync, ArcAnySendSync> = match reused_slot {
+                            Some(arc_ref) => Ok(arc_ref),
+                            None => Err(Arc::new(GuardContextSlot {
                                 policy_idx,
                                 matched_override,
                                 outcome: res_outcome,
@@ -714,14 +789,21 @@ impl ContentTypeGuardEngine {
                                 owned_media_type: Some(Box::from(parsed.media_type)),
                                 owned_charset: parsed.charset.map(Box::from),
                                 matched_required_charset: false,
-                            }),
+                            })),
                         };
                         (res_outcome, slot)
                     }
                 },
             }
         };
-        set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, slot_arc);
+        match slot_ref_or_owned {
+            Ok(arc_ref) => {
+                set_context_attr_reusing_slot_ref(ctx, ATTR_MAP_KEY_DECISION, arc_ref);
+            }
+            Err(arc_owned) => {
+                set_context_attr_reusing_slot(ctx, ATTR_MAP_KEY_DECISION, arc_owned);
+            }
+        }
         match outcome {
             ContentTypeGuardOutcome::Allowed => {
                 stripe.requests_allowed.fetch_add(1, Ordering::Relaxed);
@@ -765,6 +847,8 @@ impl ContentTypeGuardEngine {
     /// # Returns
     ///
     /// - `Option<Arc<[u8]>>` - Frozen HTTP/1.x `415` wire bytes, or `None` when structured `Response` was populated.
+    #[cold]
+    #[inline(never)]
     fn prepare_415_rejection(
         &self,
         ctx: &mut Context,
@@ -835,10 +919,7 @@ impl ContentTypeGuardEngine {
     /// - `usize` - Number of response headers written.
     pub fn apply_response(&self, ctx: &mut Context) -> usize {
         let Self { inner } = self;
-        let policy_idx: usize = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<GuardContextSlot>())
+        let policy_idx: usize = find_guard_slot_ref(ctx)
             .map(|slot: &GuardContextSlot| slot.policy_idx)
             .unwrap_or_else(|| {
                 self.resolve_policy_index(ctx.get_request().get_path().as_str())
@@ -851,6 +932,94 @@ impl ContentTypeGuardEngine {
         let skip_if_present: bool = inner.skip_if_present;
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let mut written: usize = 0;
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut found_mask: u8 = 0;
+            let mut post_written: bool = false;
+            let mut patch_written: bool = false;
+            for (k, existing) in headers.iter_mut() {
+                let klen: usize = k.len();
+                let ks: &str = k.as_str();
+                match klen {
+                    11 if is_415 && ks == HEADER_ACCEPT_POST => {
+                        found_mask |= RESP_BIT_ACCEPT_POST;
+                        if let Some(hint) = policy.accept_hint_value.as_deref()
+                            && update_response_deque(existing, hint, skip_if_present)
+                        {
+                            post_written = true;
+                        }
+                    }
+                    12 => {
+                        if ks == CONTENT_TYPE {
+                            found_mask |= RESP_BIT_CONTENT_TYPE;
+                            if let Some(default_ct) =
+                                policy.default_response_content_type.as_deref()
+                                && update_response_deque(existing, default_ct, skip_if_present)
+                            {
+                                written += 1;
+                                stripe.default_ct_injected.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if is_415 && policy.include_accept_patch && ks == HEADER_ACCEPT_PATCH
+                        {
+                            found_mask |= RESP_BIT_ACCEPT_PATCH;
+                            if let Some(hint) = policy.accept_hint_value.as_deref()
+                                && update_response_deque(existing, hint, skip_if_present)
+                            {
+                                patch_written = true;
+                            }
+                        }
+                    }
+                    22 if ks == HEADER_X_CONTENT_TYPE_OPTIONS => {
+                        found_mask |= RESP_BIT_NOSNIFF;
+                        if policy.emit_nosniff
+                            && update_response_deque(existing, VALUE_NOSNIFF, skip_if_present)
+                        {
+                            written += 1;
+                            stripe.nosniff_injected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if policy.emit_nosniff && (found_mask & RESP_BIT_NOSNIFF) == 0 {
+                let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                values.push_back(VALUE_NOSNIFF.to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(), values);
+                written += 1;
+                stripe.nosniff_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if (found_mask & RESP_BIT_CONTENT_TYPE) == 0
+                && let Some(default_ct) = policy.default_response_content_type.as_deref()
+            {
+                let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                values.push_back(default_ct.to_owned());
+                let _: Option<VecDeque<String>> = headers.insert(CONTENT_TYPE.to_owned(), values);
+                written += 1;
+                stripe.default_ct_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if is_415 && let Some(hint) = policy.accept_hint_value.as_deref() {
+                if (found_mask & RESP_BIT_ACCEPT_POST) == 0 {
+                    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                    values.push_back(hint.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        headers.insert(HEADER_ACCEPT_POST.to_owned(), values);
+                    post_written = true;
+                }
+                if policy.include_accept_patch && (found_mask & RESP_BIT_ACCEPT_PATCH) == 0 {
+                    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                    values.push_back(hint.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        headers.insert(HEADER_ACCEPT_PATCH.to_owned(), values);
+                    patch_written = true;
+                }
+                let added: usize = usize::from(post_written) + usize::from(patch_written);
+                if added > 0 {
+                    written += added;
+                    stripe.accept_post_injected.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return written;
+        }
         if policy.emit_nosniff
             && write_response_header(
                 headers,
@@ -1012,10 +1181,7 @@ impl ContentTypeGuardPlugin {
         ctx: &Context,
         engine: &ContentTypeGuardEngine,
     ) -> Option<ContentTypeGuardDecision> {
-        let slot: &GuardContextSlot = ctx
-            .get_attributes()
-            .get(ATTR_MAP_KEY_DECISION)
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<GuardContextSlot>())?;
+        let slot: &GuardContextSlot = find_guard_slot_ref(ctx)?;
         Some(engine.build_decision(slot))
     }
 }

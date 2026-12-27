@@ -1,5 +1,31 @@
 use super::*;
 
+/// Sets the bit for `byte` in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Destination 256-bit bitset.
+/// - `u8` - Byte value to insert.
+#[inline(always)]
+pub(crate) fn bitset256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << u32::from(byte & 63);
+}
+
+/// Tests whether `byte` is set in a 256-bit prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prefilter bitset.
+/// - `u8` - Byte value to query.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit is set.
+#[inline(always)]
+pub(crate) fn bitset256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[usize::from(byte >> 6)] >> u32::from(byte & 63)) & 1) != 0
+}
+
 /// Performs one RFC 8439 §2.1 ChaCha20 quarter round in place on `state`.
 ///
 /// # Arguments
@@ -9,6 +35,7 @@ use super::*;
 /// - `usize` - Second word index `b`.
 /// - `usize` - Third word index `c`.
 /// - `usize` - Fourth word index `d`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 pub(crate) fn chacha20_quarter_round(
     state: &mut [u32; 16],
@@ -31,7 +58,7 @@ pub(crate) fn chacha20_quarter_round(
     state[b] = state[b].rotate_left(7);
 }
 
-/// Computes one 64-byte RFC 8439 §2.3 ChaCha20 keystream block.
+/// Computes one 64-byte RFC 8439 §2.3 ChaCha20 keystream block using 4-lane NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -66,31 +93,161 @@ pub(crate) fn chacha20_block(
         nonce[1],
         nonce[2],
     ];
-    let mut working: [u32; 16] = initial;
-    let mut round: usize = 0;
-    while round < 10 {
-        chacha20_quarter_round(&mut working, 0, 4, 8, 12);
-        chacha20_quarter_round(&mut working, 1, 5, 9, 13);
-        chacha20_quarter_round(&mut working, 2, 6, 10, 14);
-        chacha20_quarter_round(&mut working, 3, 7, 11, 15);
-        chacha20_quarter_round(&mut working, 0, 5, 10, 15);
-        chacha20_quarter_round(&mut working, 1, 6, 11, 12);
-        chacha20_quarter_round(&mut working, 2, 7, 8, 13);
-        chacha20_quarter_round(&mut working, 3, 4, 9, 14);
-        round += 1;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut out_words: [u32; 16] = [0u32; 16];
+        // SAFETY: NEON is mandatory on `aarch64`; `initial` and `out_words` hold 16 `u32` elements.
+        unsafe {
+            let p: *const u32 = initial.as_ptr();
+            let orig0: uint32x4_t = vld1q_u32(p);
+            let orig1: uint32x4_t = vld1q_u32(p.add(4));
+            let orig2: uint32x4_t = vld1q_u32(p.add(8));
+            let orig3: uint32x4_t = vld1q_u32(p.add(12));
+            let mut r0: uint32x4_t = orig0;
+            let mut r1: uint32x4_t = orig1;
+            let mut r2: uint32x4_t = orig2;
+            let mut r3: uint32x4_t = orig3;
+            let mut round: usize = 0;
+            while round < 10 {
+                r0 = vaddq_u32(r0, r1);
+                r3 = veorq_u32(r3, r0);
+                r3 = vorrq_u32(vshlq_n_u32::<16>(r3), vshrq_n_u32::<16>(r3));
+                r2 = vaddq_u32(r2, r3);
+                r1 = veorq_u32(r1, r2);
+                r1 = vorrq_u32(vshlq_n_u32::<12>(r1), vshrq_n_u32::<20>(r1));
+                r0 = vaddq_u32(r0, r1);
+                r3 = veorq_u32(r3, r0);
+                r3 = vorrq_u32(vshlq_n_u32::<8>(r3), vshrq_n_u32::<24>(r3));
+                r2 = vaddq_u32(r2, r3);
+                r1 = veorq_u32(r1, r2);
+                r1 = vorrq_u32(vshlq_n_u32::<7>(r1), vshrq_n_u32::<25>(r1));
+
+                r1 = vextq_u32::<1>(r1, r1);
+                r2 = vextq_u32::<2>(r2, r2);
+                r3 = vextq_u32::<3>(r3, r3);
+
+                r0 = vaddq_u32(r0, r1);
+                r3 = veorq_u32(r3, r0);
+                r3 = vorrq_u32(vshlq_n_u32::<16>(r3), vshrq_n_u32::<16>(r3));
+                r2 = vaddq_u32(r2, r3);
+                r1 = veorq_u32(r1, r2);
+                r1 = vorrq_u32(vshlq_n_u32::<12>(r1), vshrq_n_u32::<20>(r1));
+                r0 = vaddq_u32(r0, r1);
+                r3 = veorq_u32(r3, r0);
+                r3 = vorrq_u32(vshlq_n_u32::<8>(r3), vshrq_n_u32::<24>(r3));
+                r2 = vaddq_u32(r2, r3);
+                r1 = veorq_u32(r1, r2);
+                r1 = vorrq_u32(vshlq_n_u32::<7>(r1), vshrq_n_u32::<25>(r1));
+
+                r1 = vextq_u32::<3>(r1, r1);
+                r2 = vextq_u32::<2>(r2, r2);
+                r3 = vextq_u32::<1>(r3, r3);
+                round += 1;
+            }
+            let dst: *mut u32 = out_words.as_mut_ptr();
+            vst1q_u32(dst, vaddq_u32(r0, orig0));
+            vst1q_u32(dst.add(4), vaddq_u32(r1, orig1));
+            vst1q_u32(dst.add(8), vaddq_u32(r2, orig2));
+            vst1q_u32(dst.add(12), vaddq_u32(r3, orig3));
+        }
+        let mut out: [u8; CHACHA_BLOCK_BYTES] = [0u8; CHACHA_BLOCK_BYTES];
+        // SAFETY: `aarch64` macOS/Linux is little-endian; copying 64 bytes from `[u32; 16]` produces LE bytes.
+        unsafe {
+            copy_nonoverlapping(
+                out_words.as_ptr().cast::<u8>(),
+                out.as_mut_ptr(),
+                CHACHA_BLOCK_BYTES,
+            );
+        }
+        out
     }
-    let mut out: [u8; CHACHA_BLOCK_BYTES] = [0u8; CHACHA_BLOCK_BYTES];
-    let mut idx: usize = 0;
-    while idx < 16 {
-        let word: [u8; 4] = working[idx].wrapping_add(initial[idx]).to_le_bytes();
-        let base: usize = idx * 4;
-        out[base] = word[0];
-        out[base + 1] = word[1];
-        out[base + 2] = word[2];
-        out[base + 3] = word[3];
-        idx += 1;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut out: [u8; CHACHA_BLOCK_BYTES] = [0u8; CHACHA_BLOCK_BYTES];
+        // SAFETY: SSE2 is mandatory on `x86_64`; `initial` and `out` hold 64 bytes.
+        unsafe {
+            let p: *const __m128i = initial.as_ptr().cast::<__m128i>();
+            let orig0: __m128i = _mm_loadu_si128(p);
+            let orig1: __m128i = _mm_loadu_si128(p.add(1));
+            let orig2: __m128i = _mm_loadu_si128(p.add(2));
+            let orig3: __m128i = _mm_loadu_si128(p.add(3));
+            let mut r0: __m128i = orig0;
+            let mut r1: __m128i = orig1;
+            let mut r2: __m128i = orig2;
+            let mut r3: __m128i = orig3;
+            let mut round: usize = 0;
+            while round < 10 {
+                r0 = _mm_add_epi32(r0, r1);
+                r3 = _mm_xor_si128(r3, r0);
+                r3 = _mm_or_si128(_mm_slli_epi32::<16>(r3), _mm_srli_epi32::<16>(r3));
+                r2 = _mm_add_epi32(r2, r3);
+                r1 = _mm_xor_si128(r1, r2);
+                r1 = _mm_or_si128(_mm_slli_epi32::<12>(r1), _mm_srli_epi32::<20>(r1));
+                r0 = _mm_add_epi32(r0, r1);
+                r3 = _mm_xor_si128(r3, r0);
+                r3 = _mm_or_si128(_mm_slli_epi32::<8>(r3), _mm_srli_epi32::<24>(r3));
+                r2 = _mm_add_epi32(r2, r3);
+                r1 = _mm_xor_si128(r1, r2);
+                r1 = _mm_or_si128(_mm_slli_epi32::<7>(r1), _mm_srli_epi32::<25>(r1));
+
+                r1 = _mm_shuffle_epi32::<0x39>(r1);
+                r2 = _mm_shuffle_epi32::<0x4E>(r2);
+                r3 = _mm_shuffle_epi32::<0x93>(r3);
+
+                r0 = _mm_add_epi32(r0, r1);
+                r3 = _mm_xor_si128(r3, r0);
+                r3 = _mm_or_si128(_mm_slli_epi32::<16>(r3), _mm_srli_epi32::<16>(r3));
+                r2 = _mm_add_epi32(r2, r3);
+                r1 = _mm_xor_si128(r1, r2);
+                r1 = _mm_or_si128(_mm_slli_epi32::<12>(r1), _mm_srli_epi32::<20>(r1));
+                r0 = _mm_add_epi32(r0, r1);
+                r3 = _mm_xor_si128(r3, r0);
+                r3 = _mm_or_si128(_mm_slli_epi32::<8>(r3), _mm_srli_epi32::<24>(r3));
+                r2 = _mm_add_epi32(r2, r3);
+                r1 = _mm_xor_si128(r1, r2);
+                r1 = _mm_or_si128(_mm_slli_epi32::<7>(r1), _mm_srli_epi32::<25>(r1));
+
+                r1 = _mm_shuffle_epi32::<0x93>(r1);
+                r2 = _mm_shuffle_epi32::<0x4E>(r2);
+                r3 = _mm_shuffle_epi32::<0x39>(r3);
+                round += 1;
+            }
+            let dst: *mut __m128i = out.as_mut_ptr().cast::<__m128i>();
+            _mm_storeu_si128(dst, _mm_add_epi32(r0, orig0));
+            _mm_storeu_si128(dst.add(1), _mm_add_epi32(r1, orig1));
+            _mm_storeu_si128(dst.add(2), _mm_add_epi32(r2, orig2));
+            _mm_storeu_si128(dst.add(3), _mm_add_epi32(r3, orig3));
+        }
+        out
     }
-    out
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut working: [u32; 16] = initial;
+        let mut round: usize = 0;
+        while round < 10 {
+            chacha20_quarter_round(&mut working, 0, 4, 8, 12);
+            chacha20_quarter_round(&mut working, 1, 5, 9, 13);
+            chacha20_quarter_round(&mut working, 2, 6, 10, 14);
+            chacha20_quarter_round(&mut working, 3, 7, 11, 15);
+            chacha20_quarter_round(&mut working, 0, 5, 10, 15);
+            chacha20_quarter_round(&mut working, 1, 6, 11, 12);
+            chacha20_quarter_round(&mut working, 2, 7, 8, 13);
+            chacha20_quarter_round(&mut working, 3, 4, 9, 14);
+            round += 1;
+        }
+        let mut out: [u8; CHACHA_BLOCK_BYTES] = [0u8; CHACHA_BLOCK_BYTES];
+        let mut idx: usize = 0;
+        while idx < 16 {
+            let word: [u8; 4] = working[idx].wrapping_add(initial[idx]).to_le_bytes();
+            let base: usize = idx * 4;
+            out[base] = word[0];
+            out[base + 1] = word[1];
+            out[base + 2] = word[2];
+            out[base + 3] = word[3];
+            idx += 1;
+        }
+        out
+    }
 }
 
 /// Seeds a fresh thread-local [`ChaCha20Rng`] from OS cryptographic entropy (`ring::rand::SystemRandom`)
@@ -483,6 +640,40 @@ pub(crate) fn find_attr_ref<'a>(
     attrs.get(map_key)
 }
 
+/// Stores `nonce` in `ctx` attributes, overwriting any existing unique `Arc<CspNonce>` slot in place with zero allocation.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `CspNonce` - Generated cryptographic nonce.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stash_nonce_in_place(ctx: &mut Context, nonce: CspNonce) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == CSP_NONCE_ATTR_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(CSP_NONCE_ATTR_MAP_KEY)
+    };
+    if let Some(slot) = existing {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(dst) = any_mut.downcast_mut::<CspNonce>()
+        {
+            *dst = nonce;
+            return;
+        }
+        *slot = Arc::new(nonce);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(CSP_NONCE_ATTR_MAP_KEY.to_owned(), Arc::new(nonce));
+}
+
 /// Inserts or updates a [`Context`] attribute in place, reusing the existing key on keep-alive connections.
 ///
 /// # Arguments
@@ -541,7 +732,98 @@ pub(crate) fn request_header_back<'a>(
         .map(String::as_str)
 }
 
-/// Stamps a [`CompiledCspPolicy`] onto `response` without intermediate heap allocation for static or stack-sized nonce policies.
+/// Writes a [`CompiledCspPolicy`] directly into `dst`, reusing its existing heap capacity.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination header value buffer.
+/// - `&CompiledCspPolicy` - Precompiled policy template.
+/// - `Option<CspNonce>` - Per-request nonce (generated on demand if absent).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_compiled_policy_into_string(
+    dst: &mut String,
+    compiled: &CompiledCspPolicy,
+    nonce: Option<CspNonce>,
+) {
+    if !compiled.requires_nonce {
+        let static_val: &str = compiled.segments[0].as_str();
+        if dst.as_str() != static_val {
+            dst.clear();
+            dst.push_str(static_val);
+        }
+        return;
+    }
+    let nonce_val: CspNonce = nonce.unwrap_or_else(CspNonce::generate);
+    let nonce_str: &str = nonce_val.as_str();
+    let last_idx: usize = compiled.segments.len() - 1;
+    dst.clear();
+    if dst.capacity() < compiled.exact_capacity {
+        dst.reserve(compiled.exact_capacity - dst.capacity());
+    }
+    for (idx, seg) in compiled.segments.iter().enumerate() {
+        dst.push_str(seg);
+        if idx < last_idx {
+            dst.push_str(nonce_str);
+        }
+    }
+}
+
+/// Allocates a new `String` containing the rendered [`CompiledCspPolicy`] header value.
+///
+/// # Arguments
+///
+/// - `&CompiledCspPolicy` - Precompiled policy template.
+/// - `Option<CspNonce>` - Per-request nonce (generated on demand if absent).
+///
+/// # Returns
+///
+/// - `String` - Rendered header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn build_compiled_policy_string(
+    compiled: &CompiledCspPolicy,
+    nonce: Option<CspNonce>,
+) -> String {
+    if !compiled.requires_nonce {
+        return compiled.segments[0].clone();
+    }
+    let nonce_val: CspNonce = nonce.unwrap_or_else(CspNonce::generate);
+    let nonce_str: &str = nonce_val.as_str();
+    let last_idx: usize = compiled.segments.len() - 1;
+    let mut out: String = String::with_capacity(compiled.exact_capacity);
+    for (idx, seg) in compiled.segments.iter().enumerate() {
+        out.push_str(seg);
+        if idx < last_idx {
+            out.push_str(nonce_str);
+        }
+    }
+    out
+}
+
+/// Writes a [`CompiledCspPolicy`] directly into an existing header value queue in place.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing header value queue.
+/// - `&CompiledCspPolicy` - Precompiled policy template.
+/// - `Option<CspNonce>` - Per-request nonce (generated on demand if absent).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn write_compiled_policy_into_deque(
+    vals: &mut VecDeque<String>,
+    compiled: &CompiledCspPolicy,
+    nonce: Option<CspNonce>,
+) {
+    if let Some(first) = vals.front_mut() {
+        write_compiled_policy_into_string(first, compiled, nonce);
+        vals.truncate(1);
+        return;
+    }
+    vals.push_back(build_compiled_policy_string(compiled, nonce));
+}
+
+/// Stamps a [`CompiledCspPolicy`] onto `response` directly into existing header buffers without stack-copy overhead.
 ///
 /// # Arguments
 ///
@@ -557,47 +839,70 @@ pub(crate) fn set_compiled_policy_header(
     compiled: &CompiledCspPolicy,
     nonce: Option<CspNonce>,
 ) {
-    if !compiled.requires_nonce {
-        response.set_header(header_name, compiled.segments[0].as_str());
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let existing: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == header_name.len() && k.as_str() == header_name
+            })
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(header_name)
+    };
+    if let Some(vals) = existing {
+        write_compiled_policy_into_deque(vals, compiled, nonce);
         return;
     }
-    let nonce_val: CspNonce = nonce.unwrap_or_else(CspNonce::generate);
-    let nonce_str: &str = nonce_val.as_str();
-    let last_idx: usize = compiled.segments.len() - 1;
-    if compiled.exact_capacity <= CSP_RENDER_STACK_CAP {
-        let nonce_bytes: &[u8] = nonce_str.as_bytes();
-        let mut stack_buf: [MaybeUninit<u8>; CSP_RENDER_STACK_CAP] =
-            [MaybeUninit::uninit(); CSP_RENDER_STACK_CAP];
-        let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
-        let mut pos: usize = 0;
-        for (idx, seg) in compiled.segments.iter().enumerate() {
-            let seg_bytes: &[u8] = seg.as_bytes();
-            unsafe {
-                copy_nonoverlapping(seg_bytes.as_ptr(), base.add(pos), seg_bytes.len());
-            }
-            pos += seg_bytes.len();
-            if idx < last_idx {
-                unsafe {
-                    copy_nonoverlapping(nonce_bytes.as_ptr(), base.add(pos), nonce_bytes.len());
-                }
-                pos += nonce_bytes.len();
-            }
-        }
-        let header_val: &str = unsafe { from_utf8_unchecked(from_raw_parts(base, pos)) };
-        response.set_header(header_name, header_val);
-        return;
-    }
-    let mut out: String = String::with_capacity(compiled.exact_capacity);
-    for (idx, seg) in compiled.segments.iter().enumerate() {
-        out.push_str(seg);
-        if idx < last_idx {
-            out.push_str(nonce_str);
-        }
-    }
-    response.set_header(header_name, out);
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(build_compiled_policy_string(compiled, nonce));
+    let _: Option<VecDeque<String>> = headers.insert(header_name.to_owned(), dq);
 }
 
-/// Checks whether a response's `Content-Type` header matches `filter`.
+/// Evaluates whether a single `Content-Type` header string satisfies `filter`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Content-Type` header value.
+/// - `CspContentTypeFilter` - Active `Content-Type` filter.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the media type qualifies.
+#[inline(always)]
+pub(crate) fn matches_content_type_str(first: &str, filter: CspContentTypeFilter) -> bool {
+    let bytes: &[u8] = first.as_bytes().trim_ascii_start();
+    let html_len: usize = MIME_TEXT_HTML.len();
+    if bytes.len() >= html_len {
+        // SAFETY: `bytes.len() >= 9 > 8`.
+        let head: u64 = unsafe { read_unaligned(bytes.as_ptr().cast::<u64>()) };
+        let mismatch: u64 = ((head | CASE_FOLD_U64) ^ PACKED_TEXT_HTM)
+            | u64::from(bytes[4] ^ b'/')
+            | u64::from((bytes[8] | 0x20) ^ b'l');
+        if mismatch == 0
+            && (bytes.len() == html_len
+                || bytes[html_len] == b';'
+                || bytes[html_len] == b' '
+                || bytes[html_len] == b'\t')
+        {
+            return true;
+        }
+    }
+    let media_type: &str = first.split(';').next().map_or(first, str::trim);
+    if filter == CspContentTypeFilter::HtmlOnly {
+        media_type.eq_ignore_ascii_case(MIME_XHTML)
+    } else {
+        media_type.eq_ignore_ascii_case(MIME_XHTML)
+            || media_type.eq_ignore_ascii_case(MIME_APP_JS)
+            || media_type.eq_ignore_ascii_case(MIME_TEXT_JS)
+            || media_type.eq_ignore_ascii_case(MIME_IMAGE_SVG)
+            || media_type.eq_ignore_ascii_case(MIME_APP_PDF)
+    }
+}
+
+/// Checks whether a response's `Content-Type` header matches `filter` using a packed `u64` fast path for `text/html`.
 ///
 /// # Arguments
 ///
@@ -621,18 +926,7 @@ pub(crate) fn matches_content_type(
     let Some(first) = values.front() else {
         return false;
     };
-    let media_type: &str = first.split(';').next().map_or(first.as_str(), str::trim);
-    if filter == CspContentTypeFilter::HtmlOnly {
-        media_type.eq_ignore_ascii_case(MIME_TEXT_HTML)
-            || media_type.eq_ignore_ascii_case(MIME_XHTML)
-    } else {
-        media_type.eq_ignore_ascii_case(MIME_TEXT_HTML)
-            || media_type.eq_ignore_ascii_case(MIME_XHTML)
-            || media_type.eq_ignore_ascii_case(MIME_APP_JS)
-            || media_type.eq_ignore_ascii_case(MIME_TEXT_JS)
-            || media_type.eq_ignore_ascii_case(MIME_IMAGE_SVG)
-            || media_type.eq_ignore_ascii_case(MIME_APP_PDF)
-    }
+    matches_content_type_str(first.as_str(), filter)
 }
 
 /// Looks up a response header case-insensitively without allocating a lowercase key.

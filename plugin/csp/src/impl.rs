@@ -107,7 +107,8 @@ impl CspNonce {
     #[inline(always)]
     pub fn as_str(&self) -> &str {
         let Self { bytes } = self;
-        from_utf8(bytes).unwrap_or_default()
+        // SAFETY: `encode_base64url_16` writes exclusively ASCII Base64URL and `=` padding bytes.
+        unsafe { from_utf8_unchecked(bytes) }
     }
 }
 
@@ -865,24 +866,55 @@ impl CspEngineInner {
     #[inline(always)]
     fn is_exempt(&self, path: &str) -> bool {
         let Self {
+            has_exemptions,
+            exempt_root_exact,
+            exempt_exact_mask,
+            exempt_exact_len_mask,
+            exempt_exact_has_long,
             exempt_small,
             exempt_set,
+            exempt_root_prefix,
+            exempt_prefix_mask,
+            exempt_prefix_min_len,
             exempt_prefixes,
             ..
         } = self;
-        if let Some(set) = exempt_set {
-            if set.contains(path) {
-                return true;
-            }
-        } else if exempt_small
-            .iter()
-            .any(|candidate: &String| candidate.as_str() == path)
-        {
+        if !*has_exemptions {
+            return false;
+        }
+        if *exempt_root_prefix {
             return true;
         }
-        exempt_prefixes
-            .iter()
-            .any(|prefix: &String| matches_segment_prefix(path, prefix))
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            return *exempt_root_exact;
+        }
+        let b1: u8 = bytes[1];
+        if bitset256_contains(exempt_exact_mask, b1) {
+            let len_ok: bool = if bytes.len() < 64 {
+                ((*exempt_exact_len_mask >> bytes.len()) & 1) != 0
+            } else {
+                *exempt_exact_has_long
+            };
+            if len_ok {
+                if let Some(set) = exempt_set {
+                    if set.contains(path) {
+                        return true;
+                    }
+                } else if exempt_small
+                    .iter()
+                    .any(|candidate: &String| candidate.as_str() == path)
+                {
+                    return true;
+                }
+            }
+        }
+        if bytes.len() >= *exempt_prefix_min_len && bitset256_contains(exempt_prefix_mask, b1) {
+            return exempt_prefixes
+                .iter()
+                .any(|prefix: &String| matches_segment_prefix(path, prefix));
+        }
+        false
     }
 
     /// Resolves the most specific (longest-prefix) [`CompiledRouteOverride`] matching `path`.
@@ -896,7 +928,25 @@ impl CspEngineInner {
     /// - `Option<&CompiledRouteOverride>` - Matching route override, if any.
     #[inline(always)]
     fn match_route_rule(&self, path: &str) -> Option<&CompiledRouteOverride> {
-        let Self { route_rules, .. } = self;
+        let Self {
+            route_rules,
+            route_rule_mask,
+            route_rule_min_len,
+            route_rule_has_root,
+            ..
+        } = self;
+        if route_rules.is_empty() {
+            return None;
+        }
+        let may_match: bool = if *route_rule_has_root {
+            true
+        } else {
+            let bytes: &[u8] = path.as_bytes();
+            bytes.len() >= *route_rule_min_len && bitset256_contains(route_rule_mask, bytes[1])
+        };
+        if !may_match {
+            return None;
+        }
         route_rules
             .iter()
             .find(|rule: &&CompiledRouteOverride| matches_segment_prefix(path, &rule.path_prefix))
@@ -1007,10 +1057,40 @@ impl CspEngine {
         compiled_rules.sort_by(|a: &CompiledRouteOverride, b: &CompiledRouteOverride| {
             b.path_prefix.len().cmp(&a.path_prefix.len())
         });
+        let mut route_rule_mask: [u64; 4] = [0u64; 4];
+        let mut route_rule_min_len: usize = usize::MAX;
+        let mut route_rule_has_root: bool = false;
+        for rule in &compiled_rules {
+            let rb: &[u8] = rule.path_prefix.as_bytes();
+            if rb.len() <= 1 {
+                route_rule_has_root = true;
+            } else {
+                bitset256_set(&mut route_rule_mask, rb[1]);
+                if rb.len() < route_rule_min_len {
+                    route_rule_min_len = rb.len();
+                }
+            }
+        }
+        let mut exempt_root_exact: bool = false;
+        let mut exempt_exact_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_exact_len_mask: u64 = 0;
+        let mut exempt_exact_has_long: bool = false;
         let mut norm_exempt_paths: Vec<String> =
             Vec::with_capacity(config.get_exempt_paths().len());
         for raw_path in config.get_exempt_paths() {
-            norm_exempt_paths.push(normalize_path(raw_path)?);
+            let norm: String = normalize_path(raw_path)?;
+            let nb: &[u8] = norm.as_bytes();
+            if nb.len() <= 1 {
+                exempt_root_exact = true;
+            } else {
+                bitset256_set(&mut exempt_exact_mask, nb[1]);
+                if nb.len() < 64 {
+                    exempt_exact_len_mask |= 1u64 << nb.len();
+                } else {
+                    exempt_exact_has_long = true;
+                }
+                norm_exempt_paths.push(norm);
+            }
         }
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if norm_exempt_paths.len() > EXACT_SET_THRESHOLD {
@@ -1023,11 +1103,29 @@ impl CspEngine {
             } else {
                 (norm_exempt_paths.into_boxed_slice(), None)
             };
+        let mut exempt_root_prefix: bool = false;
+        let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_prefix_min_len: usize = usize::MAX;
         let mut norm_exempt_prefixes: Vec<String> =
             Vec::with_capacity(config.get_exempt_prefixes().len());
         for raw_prefix in config.get_exempt_prefixes() {
-            norm_exempt_prefixes.push(normalize_path(raw_prefix)?);
+            let norm: String = normalize_path(raw_prefix)?;
+            let pb: &[u8] = norm.as_bytes();
+            if pb.len() <= 1 {
+                exempt_root_prefix = true;
+            } else {
+                bitset256_set(&mut exempt_prefix_mask, pb[1]);
+                if pb.len() < exempt_prefix_min_len {
+                    exempt_prefix_min_len = pb.len();
+                }
+                norm_exempt_prefixes.push(norm);
+            }
         }
+        let has_exemptions: bool = exempt_root_exact
+            || exempt_root_prefix
+            || !exempt_small.is_empty()
+            || exempt_set.is_some()
+            || !norm_exempt_prefixes.is_empty();
         let telemetry: Box<[CspTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| -> CspTelemetryStripe {
                 CspTelemetryStripe::default()
@@ -1044,9 +1142,20 @@ impl CspEngine {
                 max_report_bytes,
                 on_violation,
                 route_rules: compiled_rules.into_boxed_slice(),
+                route_rule_mask,
+                route_rule_min_len,
+                route_rule_has_root,
+                exempt_root_exact,
+                exempt_exact_mask,
+                exempt_exact_len_mask,
+                exempt_exact_has_long,
                 exempt_small,
                 exempt_set,
+                exempt_root_prefix,
+                exempt_prefix_mask,
+                exempt_prefix_min_len,
                 exempt_prefixes: norm_exempt_prefixes.into_boxed_slice(),
+                has_exemptions,
                 telemetry,
             }),
         })
@@ -1091,7 +1200,7 @@ impl CspEngine {
             .is_some_and(|ro: &CompiledCspPolicy| ro.requires_nonce);
         if effective_policy.requires_nonce || ro_needs_nonce {
             let nonce: CspNonce = CspNonce::generate();
-            set_attr_reuse(ctx, CSP_NONCE_ATTR_MAP_KEY, Arc::new(nonce));
+            stash_nonce_in_place(ctx, nonce);
             inner
                 .stripe()
                 .nonces_generated
@@ -1110,6 +1219,8 @@ impl CspEngine {
     /// # Returns
     ///
     /// - `CspViolationStatus` - Collector status (`Accepted`, `BadRequest`, `PayloadTooLarge`, or `UnsupportedMediaType`).
+    #[cold]
+    #[inline(never)]
     fn ingest_violation_request(&self, ctx: &Context) -> CspViolationStatus {
         let Self { inner } = self;
         let body: &[u8] = ctx.get_request().get_body().as_slice();
@@ -1164,13 +1275,6 @@ impl CspEngine {
                 return false;
             }
         }
-        let effective_filter: CspContentTypeFilter = matched_rule
-            .and_then(|rule: &CompiledRouteOverride| rule.content_type_filter)
-            .unwrap_or(inner.content_type_filter);
-        if !matches_content_type(ctx.get_response().get_headers(), effective_filter) {
-            stripe.skipped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
         let effective_mode: CspMode = matched_rule
             .and_then(|rule: &CompiledRouteOverride| rule.mode)
             .unwrap_or(inner.mode);
@@ -1178,12 +1282,77 @@ impl CspEngine {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let effective_filter: CspContentTypeFilter = matched_rule
+            .and_then(|rule: &CompiledRouteOverride| rule.content_type_filter)
+            .unwrap_or(inner.content_type_filter);
         let effective_policy: &CompiledCspPolicy = matched_rule
             .and_then(|rule: &CompiledRouteOverride| rule.policy.as_ref())
             .unwrap_or(&inner.policy);
-        let nonce: Option<CspNonce> = find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CspNonce>())
-            .copied();
+        let ro_needs_nonce: bool = inner
+            .report_only_policy
+            .as_ref()
+            .is_some_and(|ro: &CompiledCspPolicy| ro.requires_nonce);
+        if effective_mode == CspMode::Enforce
+            && inner.report_only_policy.is_none()
+            && inner.reporting_endpoints_header.is_none()
+            && ctx.get_response().get_headers().capacity() <= SMALL_MAP_CAP_LIMIT
+        {
+            let nonce: Option<CspNonce> = if effective_policy.requires_nonce {
+                find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY)
+                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CspNonce>())
+                    .copied()
+            } else {
+                None
+            };
+            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            let need_ct: bool = effective_filter != CspContentTypeFilter::All;
+            let mut ct_ok: bool = !need_ct;
+            let mut csp_slot: Option<&mut VecDeque<String>> = None;
+            let mut csp_ci_found: bool = false;
+            for (name, values) in headers.iter_mut() {
+                let nlen: usize = name.len();
+                if need_ct && nlen == CONTENT_TYPE.len() && name.eq_ignore_ascii_case(CONTENT_TYPE)
+                {
+                    ct_ok = values.front().is_some_and(|v: &String| {
+                        matches_content_type_str(v.as_str(), effective_filter)
+                    });
+                } else if nlen == CSP_HEADER.len() {
+                    if name.as_str() == CSP_HEADER {
+                        csp_slot = Some(values);
+                    } else if inner.skip_if_present && name.eq_ignore_ascii_case(CSP_HEADER) {
+                        csp_ci_found = true;
+                    }
+                }
+            }
+            if !ct_ok {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if inner.skip_if_present && (csp_slot.is_some() || csp_ci_found) {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if let Some(vals) = csp_slot {
+                write_compiled_policy_into_deque(vals, effective_policy, nonce);
+            } else {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(build_compiled_policy_string(effective_policy, nonce));
+                let _: Option<VecDeque<String>> = headers.insert(CSP_HEADER.to_owned(), dq);
+            }
+            stripe.applied.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if !matches_content_type(ctx.get_response().get_headers(), effective_filter) {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let nonce: Option<CspNonce> = if effective_policy.requires_nonce || ro_needs_nonce {
+            find_attr_ref(ctx.get_attributes(), CSP_NONCE_ATTR_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CspNonce>())
+                .copied()
+        } else {
+            None
+        };
         let mut emitted: bool = false;
         if effective_mode == CspMode::Enforce {
             let already_set: bool = inner.skip_if_present

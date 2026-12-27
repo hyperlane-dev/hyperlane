@@ -259,9 +259,23 @@ pub(crate) struct CookiePrefixGuardEngineInner {
     /// Frozen HTTP/1.1 `400 Bad Request` wire frame for malformed cookie rejections.
     pub(crate) wire_400_malformed: Arc<[u8]>,
     /// `O(1)` exact-path action override table.
-    pub(crate) exact_path_rules: HashMap<Box<str>, CookiePrefixPathAction>,
+    pub(crate) exact_path_rules: HashMapXxHash3_64<Box<str>, CookiePrefixPathAction>,
+    /// Optional exact-path action override for `"/"`.
+    pub(crate) exact_root_action: Option<CookiePrefixPathAction>,
+    /// 256-bit second-byte prefilter mask for non-root exact path rules.
+    pub(crate) exact_mask: [u64; 4],
+    /// 64-bit length bitmask for non-root exact path rules (`len < 64`).
+    pub(crate) exact_len_mask: u64,
+    /// Whether any non-root exact path rule has length `>= 64`.
+    pub(crate) exact_has_long: bool,
     /// Segment-bounded prefix overrides ordered longest-prefix first.
     pub(crate) prefix_path_rules: Box<[CompiledCookiePrefixRule]>,
+    /// Whether `prefix_path_rules` contains a root `"/"` rule.
+    pub(crate) prefix_has_root: bool,
+    /// 256-bit second-byte prefilter mask for non-root prefix path rules.
+    pub(crate) prefix_mask: [u64; 4],
+    /// Minimum byte length across non-root prefix path rules.
+    pub(crate) prefix_min_len: usize,
     /// Fast flag skipping path rule lookup when no rules are configured.
     pub(crate) has_path_rules: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

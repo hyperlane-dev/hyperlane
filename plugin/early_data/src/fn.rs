@@ -1,5 +1,45 @@
 use super::*;
 
+/// Sets a byte bit inside a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit bitset.
+/// - `u8` - Byte to mark present.
+#[inline(always)]
+pub(crate) fn bitset_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit prefilter bitset.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit prefilter bitset.
+/// - `u8` - Byte to test.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the byte's bit is set.
+#[inline(always)]
+pub(crate) fn bitset_contains(mask: &[u64; 4], byte: u8) -> bool {
+    ((mask[(byte >> 6) as usize] >> (byte & 63)) & 1) != 0
+}
+
+/// Computes the 64-bit length bitmask bit for `len` (saturating at bit 63).
+///
+/// # Arguments
+///
+/// - `usize` - Path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_mask_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
 /// Returns the calling thread's dedicated cache-line-isolated telemetry stripe index (`0..32`).
 ///
 /// # Returns
@@ -123,35 +163,79 @@ pub(crate) fn find_comma_offset_simd(bytes: &[u8]) -> usize {
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_comma: uint8x16_t = unsafe { vdupq_n_u8(BYTE_COMMA) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let eq: uint8x16_t = unsafe { vceqq_u8(chunk, v_comma) };
-            if unsafe { vmaxvq_u8(eq) } != 0 {
-                let nibbles: u64 = unsafe {
-                    vget_lane_u64(
-                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
-                        0,
-                    )
-                };
-                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let v_comma: uint8x16_t = unsafe { vdupq_n_u8(BYTE_COMMA) };
+            while i + 16 <= len {
+                let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+                let eq: uint8x16_t = unsafe { vceqq_u8(chunk, v_comma) };
+                if unsafe { vmaxvq_u8(eq) } != 0 {
+                    let nibbles: u64 = unsafe {
+                        vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        )
+                    };
+                    return i + ((nibbles.trailing_zeros() as usize) >> 2);
+                }
+                i += 16;
             }
-            i += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_comma: __m128i = unsafe { _mm_set1_epi8(BYTE_COMMA as i8) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_comma)) };
-            if mask != 0 {
-                return i + (mask.trailing_zeros() as usize);
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let v_comma: __m128i = unsafe { _mm_set1_epi8(BYTE_COMMA as i8) };
+            while i + 16 <= len {
+                let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+                let mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_comma)) };
+                if mask != 0 {
+                    return i + (mask.trailing_zeros() as usize);
+                }
+                i += 16;
             }
-            i += 16;
         }
+    }
+    if i + 8 <= len {
+        let word: u64 = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let xored: u64 = word ^ 0x2C2C_2C2C_2C2C_2C2C;
+        let has_zero: u64 =
+            xored.wrapping_sub(0x0101_0101_0101_0101) & !xored & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            return i + ((has_zero.trailing_zeros() as usize) >> 3);
+        }
+        i += 8;
+        if i < len {
+            let tail_start: usize = len - 8;
+            let tail_word: u64 = u64::from_le_bytes([
+                bytes[tail_start],
+                bytes[tail_start + 1],
+                bytes[tail_start + 2],
+                bytes[tail_start + 3],
+                bytes[tail_start + 4],
+                bytes[tail_start + 5],
+                bytes[tail_start + 6],
+                bytes[tail_start + 7],
+            ]);
+            let tail_xored: u64 = tail_word ^ 0x2C2C_2C2C_2C2C_2C2C;
+            let tail_zero: u64 = tail_xored.wrapping_sub(0x0101_0101_0101_0101)
+                & !tail_xored
+                & 0x8080_8080_8080_8080;
+            if tail_zero != 0 {
+                return tail_start + ((tail_zero.trailing_zeros() as usize) >> 3);
+            }
+        }
+        return len;
     }
     while i < len {
         if bytes[i] == BYTE_COMMA {
@@ -173,8 +257,11 @@ pub(crate) fn find_comma_offset_simd(bytes: &[u8]) -> usize {
 /// - `&[u8]` - Slice with leading and trailing OWS removed.
 #[inline(always)]
 pub(crate) fn trim_http_ows(bytes: &[u8]) -> &[u8] {
-    let mut start: usize = 0;
     let mut end: usize = bytes.len();
+    if end == 0 || (bytes[0] > BYTE_SPACE && bytes[end - 1] > BYTE_SPACE) {
+        return bytes;
+    }
+    let mut start: usize = 0;
     while start < end && (bytes[start] == BYTE_SPACE || bytes[start] == BYTE_TAB) {
         start += 1;
     }
@@ -226,7 +313,9 @@ pub(crate) fn inspect_early_data_headers(request: &Request) -> EarlyDataHeaderSt
     let values_opt: Option<&VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         headers
             .iter()
-            .find(|(k, _): &(&String, &VecDeque<String>)| k.as_str() == HEADER_EARLY_DATA)
+            .find(|(k, _): &(&String, &VecDeque<String>)| {
+                k.len() == HEADER_EARLY_DATA.len() && k.as_str() == HEADER_EARLY_DATA
+            })
             .map(|(_, v): (&String, &VecDeque<String>)| v)
     } else {
         headers.get(HEADER_EARLY_DATA)
@@ -254,7 +343,8 @@ pub(crate) fn inspect_early_data_headers(request: &Request) -> EarlyDataHeaderSt
 /// # Returns
 ///
 /// - `bool` - `true` when `Early-Data` (case-insensitive) or `*` is already listed.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn vary_contains_early_data_or_star(raw: &str) -> bool {
     let bytes: &[u8] = raw.as_bytes();
     let len: usize = bytes.len();
@@ -262,14 +352,96 @@ pub(crate) fn vary_contains_early_data_or_star(raw: &str) -> bool {
     while pos < len {
         let rel: usize = find_comma_offset_simd(&bytes[pos..]);
         let token: &[u8] = trim_http_ows(&bytes[pos..pos + rel]);
-        if token == VARY_WILDCARD.as_bytes()
-            || token.eq_ignore_ascii_case(HEADER_EARLY_DATA.as_bytes())
-        {
+        if token.len() == 1 && token[0] == BYTE_WILDCARD {
             return true;
+        }
+        if token.len() == HEADER_EARLY_DATA.len() {
+            let w0: u64 = u64::from_le_bytes([
+                token[0], token[1], token[2], token[3], token[4], token[5], token[6], token[7],
+            ]);
+            let w1: u16 = u16::from_le_bytes([token[8], token[9]]);
+            if (w0 | PACKED_EARLY_DA_CASE_MASK) == PACKED_EARLY_DA_LOWER
+                && (w1 | PACKED_TA_CASE_MASK) == PACKED_TA_LOWER
+            {
+                return true;
+            }
         }
         pos += rel + 1;
     }
     false
+}
+
+/// Merges `Early-Data` into an existing `Vary` value queue when neither `Early-Data` nor `*` is listed.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing `Vary` header value queue.
+///
+/// # Returns
+///
+/// - `Option<bool>` - `Some(false)` if already covered, `Some(true)` if updated in place, or `None` if queue is empty.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn merge_vary_deque(values: &mut VecDeque<String>) -> Option<bool> {
+    for val in values.iter() {
+        if vary_contains_early_data_or_star(val.as_str()) {
+            return Some(false);
+        }
+    }
+    let last: &mut String = values.back_mut()?;
+    let raw: &[u8] = last.as_bytes();
+    let trimmed: &[u8] = trim_http_ows(raw);
+    if !trimmed.is_empty() {
+        if trimmed.len() == raw.len() {
+            last.push_str(VARY_APPEND_SUFFIX);
+        } else {
+            let start: usize = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
+            let end: usize = start + trimmed.len();
+            last.truncate(end);
+            if start > 0 {
+                let _: String = last.drain(..start).collect();
+            }
+            last.push_str(VARY_APPEND_SUFFIX);
+        }
+        return Some(true);
+    }
+    last.clear();
+    last.push_str(HEADER_EARLY_DATA_VARY_TOKEN);
+    Some(true)
+}
+
+/// Replaces a single-value response header queue in place, reusing the `String` buffer when possible.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Target header value queue.
+/// - `&str` - Canonical static header value.
+#[inline(always)]
+pub(crate) fn set_header_deque_in_place(values: &mut VecDeque<String>, value: &str) {
+    if values.len() == 1 {
+        if values[0].as_str() == value {
+            return;
+        }
+        values[0].clear();
+        values[0].push_str(value);
+        return;
+    }
+    values.clear();
+    values.push_back(value.to_owned());
+}
+
+/// Inserts a fresh single-value response header entry into `headers`.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Destination response header map.
+/// - `&str` - Lowercase canonical header name.
+/// - `&str` - Header value.
+#[inline(always)]
+pub(crate) fn insert_response_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
 }
 
 /// Ensures `Vary: Early-Data` is present on `response` without duplicating existing entries or `*`.
@@ -287,41 +459,97 @@ pub(crate) fn inject_vary_early_data(response: &mut Response) -> bool {
     let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         headers
             .iter_mut()
-            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                k.len() == VARY.len() && k.as_str() == VARY
+            })
             .map(|(_, v): (&String, &mut VecDeque<String>)| v)
     } else {
         headers.get_mut(VARY)
     };
-    if let Some(values) = existing {
-        for val in values.iter() {
-            if vary_contains_early_data_or_star(val.as_str()) {
-                return false;
+    if let Some(values) = existing
+        && let Some(injected) = merge_vary_deque(values)
+    {
+        return injected;
+    }
+    insert_response_header(headers, VARY, HEADER_EARLY_DATA_VARY_TOKEN);
+    true
+}
+
+/// Applies `Vary: Early-Data` and optional `Early-Data-Status` in a single compact-map pass.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `bool` - Whether `Vary: Early-Data` must be ensured.
+/// - `Option<&str>` - Optional `Early-Data-Status` diagnostic value to write.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `Vary: Early-Data` was inserted or merged.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn apply_response_headers(
+    response: &mut Response,
+    should_vary: bool,
+    status_val: Option<&str>,
+) -> bool {
+    if !should_vary && status_val.is_none() {
+        return false;
+    }
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut vary_handled: bool = !should_vary;
+        let mut vary_injected: bool = false;
+        let mut pending_status: Option<&str> = status_val;
+        if !headers.is_empty() {
+            for (k, values) in headers.iter_mut() {
+                if !vary_handled && k.len() == VARY.len() && k.as_str() == VARY {
+                    if let Some(injected) = merge_vary_deque(values) {
+                        vary_handled = true;
+                        vary_injected = injected;
+                    } else {
+                        values.push_back(HEADER_EARLY_DATA_VARY_TOKEN.to_owned());
+                        vary_handled = true;
+                        vary_injected = true;
+                    }
+                    if pending_status.is_none() {
+                        break;
+                    }
+                } else if let Some(status) = pending_status
+                    && k.len() == HEADER_EARLY_DATA_STATUS.len()
+                    && k.as_str() == HEADER_EARLY_DATA_STATUS
+                {
+                    set_header_deque_in_place(values, status);
+                    pending_status = None;
+                    if vary_handled {
+                        break;
+                    }
+                }
             }
         }
-        if let Some(last) = values.back_mut() {
-            let raw: &[u8] = last.as_bytes();
-            let trimmed: &[u8] = trim_http_ows(raw);
-            if !trimmed.is_empty() {
-                if trimmed.len() == raw.len() {
-                    last.push_str(VARY_APPEND_SUFFIX);
-                } else {
-                    let start: usize = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
-                    let end: usize = start + trimmed.len();
-                    last.truncate(end);
-                    if start > 0 {
-                        let _: String = last.drain(..start).collect();
-                    }
-                    last.push_str(VARY_APPEND_SUFFIX);
-                }
-                return true;
-            }
-            last.clear();
-            last.push_str(HEADER_EARLY_DATA_VARY_TOKEN);
-            return true;
+        if !vary_handled {
+            insert_response_header(headers, VARY, HEADER_EARLY_DATA_VARY_TOKEN);
+            vary_injected = true;
+        }
+        if let Some(status) = pending_status {
+            insert_response_header(headers, HEADER_EARLY_DATA_STATUS, status);
+        }
+        return vary_injected;
+    }
+    let vary_injected: bool = if should_vary {
+        inject_vary_early_data(response)
+    } else {
+        false
+    };
+    if let Some(status) = status_val {
+        let large_headers: &mut ResponseHeaders = response.get_mut_headers();
+        if let Some(values) = large_headers.get_mut(HEADER_EARLY_DATA_STATUS) {
+            set_header_deque_in_place(values, status);
+        } else {
+            insert_response_header(large_headers, HEADER_EARLY_DATA_STATUS, status);
         }
     }
-    response.set_header(VARY, HEADER_EARLY_DATA_VARY_TOKEN);
-    true
+    vary_injected
 }
 
 /// Validates and normalizes an exact or prefix path rule string.
@@ -449,7 +677,7 @@ pub(crate) fn build_425_wire(
     resp.build().into_boxed_slice()
 }
 
-/// Returns a pre-allocated static [`ArcAnySendSync`] wrapper for `decision` with zero allocation.
+/// Returns a static reference to the pre-allocated [`ArcAnySendSync`] wrapper for `decision`.
 ///
 /// # Arguments
 ///
@@ -457,34 +685,30 @@ pub(crate) fn build_425_wire(
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Cloned static attribute value.
+/// - `&'static ArcAnySendSync` - Borrowed static attribute value.
 #[inline(always)]
-pub(crate) fn static_decision_arc(decision: EarlyDataDecision) -> ArcAnySendSync {
+pub(crate) fn static_decision_arc_ref(decision: EarlyDataDecision) -> &'static ArcAnySendSync {
     match decision {
         EarlyDataDecision::NotEarlyData => {
-            Arc::clone(DECISION_NOT_EARLY_DATA.get_or_init(|| Arc::new(decision)))
+            DECISION_NOT_EARLY_DATA.get_or_init(|| Arc::new(decision))
         }
-        EarlyDataDecision::AllowedSafe => {
-            Arc::clone(DECISION_ALLOWED_SAFE.get_or_init(|| Arc::new(decision)))
-        }
+        EarlyDataDecision::AllowedSafe => DECISION_ALLOWED_SAFE.get_or_init(|| Arc::new(decision)),
         EarlyDataDecision::AllowedByRule => {
-            Arc::clone(DECISION_ALLOWED_BY_RULE.get_or_init(|| Arc::new(decision)))
+            DECISION_ALLOWED_BY_RULE.get_or_init(|| Arc::new(decision))
         }
         EarlyDataDecision::RejectedTooEarly => {
-            Arc::clone(DECISION_REJECTED_TOO_EARLY.get_or_init(|| Arc::new(decision)))
+            DECISION_REJECTED_TOO_EARLY.get_or_init(|| Arc::new(decision))
         }
         EarlyDataDecision::RejectedMalformed => {
-            Arc::clone(DECISION_REJECTED_MALFORMED.get_or_init(|| Arc::new(decision)))
+            DECISION_REJECTED_MALFORMED.get_or_init(|| Arc::new(decision))
         }
         EarlyDataDecision::MonitoredUnsafe => {
-            Arc::clone(DECISION_MONITORED_UNSAFE.get_or_init(|| Arc::new(decision)))
+            DECISION_MONITORED_UNSAFE.get_or_init(|| Arc::new(decision))
         }
         EarlyDataDecision::MonitoredMalformed => {
-            Arc::clone(DECISION_MONITORED_MALFORMED.get_or_init(|| Arc::new(decision)))
+            DECISION_MONITORED_MALFORMED.get_or_init(|| Arc::new(decision))
         }
-        EarlyDataDecision::Bypassed => {
-            Arc::clone(DECISION_BYPASSED.get_or_init(|| Arc::new(decision)))
-        }
+        EarlyDataDecision::Bypassed => DECISION_BYPASSED.get_or_init(|| Arc::new(decision)),
     }
 }
 
@@ -497,20 +721,25 @@ pub(crate) fn static_decision_arc(decision: EarlyDataDecision) -> ArcAnySendSync
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_decision_attr(ctx: &mut Context, decision: EarlyDataDecision) {
-    let val: ArcAnySendSync = static_decision_arc(decision);
+    let val_ref: &'static ArcAnySendSync = static_decision_arc_ref(decision);
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, slot) in attrs.iter_mut() {
             if k == ATTR_DECISION_MAP_KEY {
-                *slot = val;
+                if !Arc::ptr_eq(slot, val_ref) {
+                    *slot = Arc::clone(val_ref);
+                }
                 return;
             }
         }
     } else if let Some(slot) = attrs.get_mut(ATTR_DECISION_MAP_KEY) {
-        *slot = val;
+        if !Arc::ptr_eq(slot, val_ref) {
+            *slot = Arc::clone(val_ref);
+        }
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_DECISION_MAP_KEY.to_owned(), val);
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_DECISION_MAP_KEY.to_owned(), Arc::clone(val_ref));
 }
 
 /// Reads the stored [`EarlyDataDecision`] from `ctx`, if present.
@@ -551,20 +780,21 @@ pub(crate) fn get_decision_attr(ctx: &Context) -> Option<EarlyDataDecision> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn mark_pending_reject(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true)));
+    let marker_ref: &'static ArcAnySendSync = PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true));
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-        for (k, slot) in attrs.iter_mut() {
+        for k in attrs.keys() {
             if k == ATTR_PENDING_REJECT_MAP_KEY {
-                *slot = marker;
                 return;
             }
         }
-    } else if let Some(slot) = attrs.get_mut(ATTR_PENDING_REJECT_MAP_KEY) {
-        *slot = marker;
+    } else if attrs.contains_key(ATTR_PENDING_REJECT_MAP_KEY) {
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_PENDING_REJECT_MAP_KEY.to_owned(), marker);
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_PENDING_REJECT_MAP_KEY.to_owned(),
+        Arc::clone(marker_ref),
+    );
 }
 
 /// Consumes any pending `425 Too Early` rejection marker on `ctx`.
