@@ -37,6 +37,12 @@ pub const RULE_LABEL_MONITOR_ONLY: &str = "monitor-only";
 /// Number of cache-line-aligned atomic telemetry stripes eliminating false sharing.
 pub(crate) const TELEMETRY_STRIPES: usize = 32;
 
+/// Small-map linear scan capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum exact-path entries kept in a flat linear array before switching to `XxHash3_64`.
+pub(crate) const EXACT_SMALL_LIMIT: usize = 8;
+
 /// Inclusive minimum valid HTTP status code.
 pub(crate) const STATUS_MIN: u16 = 100;
 

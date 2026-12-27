@@ -815,6 +815,7 @@ impl StaleWhileRevalidateEngineInner {
         let Self {
             excluded_paths,
             exclude_exact_mask,
+            exclude_exact_len_mask,
             exclude_exact_min_len,
             exclude_exact_has_root,
             excluded_prefixes,
@@ -828,6 +829,7 @@ impl StaleWhileRevalidateEngineInner {
             return false;
         }
         if !excluded_paths.is_empty()
+            && (*exclude_exact_len_mask & length_mask_bit(path.len())) != 0
             && matches_prefix_filter(
                 exclude_exact_mask,
                 *exclude_exact_min_len,
@@ -874,6 +876,7 @@ impl StaleWhileRevalidateEngineInner {
             exact_small,
             exact_map,
             exact_rule_mask,
+            exact_rule_len_mask,
             exact_rule_min_len,
             exact_rule_has_root,
             prefix_rules,
@@ -889,6 +892,7 @@ impl StaleWhileRevalidateEngineInner {
             ..
         } = self;
         if (!exact_small.is_empty() || !exact_map.is_empty())
+            && (*exact_rule_len_mask & length_mask_bit(path.len())) != 0
             && matches_prefix_filter(
                 exact_rule_mask,
                 *exact_rule_min_len,
@@ -1008,6 +1012,10 @@ impl StaleWhileRevalidateEngine {
                 excluded_prefixes_str.push(norm);
             }
         }
+        let mut exclude_exact_len_mask: u64 = 0;
+        for path in &excluded_paths_vec {
+            exclude_exact_len_mask |= length_mask_bit(path.len());
+        }
         let excluded_path_refs: Vec<&str> = excluded_paths_vec.iter().map(Box::as_ref).collect();
         let excluded_prefix_refs: Vec<&str> =
             excluded_prefixes_str.iter().map(Box::as_ref).collect();
@@ -1064,6 +1072,10 @@ impl StaleWhileRevalidateEngine {
                     prefix_entries.push((norm_pat, policy_idx));
                 }
             }
+        }
+        let mut exact_rule_len_mask: u64 = 0;
+        for (p, _) in &exact_entries {
+            exact_rule_len_mask |= length_mask_bit(p.len());
         }
         let exact_refs: Vec<&str> = exact_entries
             .iter()
@@ -1163,6 +1175,7 @@ impl StaleWhileRevalidateEngine {
                 exact_small,
                 exact_map,
                 exact_rule_mask,
+                exact_rule_len_mask,
                 exact_rule_min_len,
                 exact_rule_has_root,
                 prefix_rules,
@@ -1185,6 +1198,7 @@ impl StaleWhileRevalidateEngine {
                 emit_diagnostic_headers: config.get_emit_diagnostic_headers(),
                 excluded_paths: excluded_paths_vec.into_boxed_slice(),
                 exclude_exact_mask,
+                exclude_exact_len_mask,
                 exclude_exact_min_len,
                 exclude_exact_has_root,
                 excluded_prefixes,
@@ -1341,13 +1355,17 @@ impl StaleWhileRevalidateEngine {
                 false,
             );
         }
-        let (existing_cc_opt, has_set_cookie): (Option<String>, bool) = {
+        let (existing_flags_opt, has_set_cookie): (Option<CacheControlFlags>, bool) = {
             let (cc_ref, has_sc): ResponseHeaderInspection<'_> =
                 inspect_response_headers(ctx.get_response().get_headers());
             if inner.skip_on_set_cookie && has_sc {
                 (None, true)
             } else {
-                (cc_ref.map(str::to_owned), has_sc)
+                let flags_opt: Option<CacheControlFlags> = cc_ref
+                    .map(str::trim_ascii)
+                    .filter(|s: &&str| !s.is_empty())
+                    .map(inspect_cache_control_simd);
+                (flags_opt, has_sc)
             }
         };
         if inner.skip_on_set_cookie && has_set_cookie {
@@ -1360,11 +1378,7 @@ impl StaleWhileRevalidateEngine {
                 true,
             );
         }
-        let existing_trimmed: Option<&str> = existing_cc_opt
-            .as_deref()
-            .map(str::trim_ascii)
-            .filter(|s: &&str| !s.is_empty());
-        let Some(existing_cc) = existing_trimmed else {
+        let Some(flags) = existing_flags_opt else {
             if inner.audit_only {
                 return self.finish_response(
                     ctx,
@@ -1389,7 +1403,6 @@ impl StaleWhileRevalidateEngine {
                 has_set_cookie,
             );
         };
-        let flags: CacheControlFlags = inspect_cache_control_simd(existing_cc);
         if inner.respect_no_store && flags.has_no_store {
             return self.finish_response(
                 ctx,
@@ -1477,35 +1490,23 @@ impl StaleWhileRevalidateEngine {
                         has_set_cookie,
                     );
                 }
-                let mut stack_buf: [MaybeUninit<u8>; MERGE_STACK_CAP] =
-                    [const { MaybeUninit::uninit() }; MERGE_STACK_CAP];
-                if let Some(merged) = merge_cache_control_stack(existing_cc, suffix, &mut stack_buf)
-                {
-                    stamp_response_header_in_place(
-                        ctx.get_mut_response(),
-                        HEADER_CACHE_CONTROL,
-                        merged,
-                    );
-                } else {
-                    let mut heap_merged: String =
-                        String::with_capacity(existing_cc.len() + COMMA_SPACE.len() + suffix.len());
-                    heap_merged.push_str(existing_cc);
-                    heap_merged.push_str(COMMA_SPACE);
-                    heap_merged.push_str(suffix);
-                    stamp_response_header_in_place(
-                        ctx.get_mut_response(),
-                        HEADER_CACHE_CONTROL,
-                        heap_merged.as_str(),
-                    );
-                }
-                self.finish_response(
+                append_cc_and_diagnostics_in_place(
+                    ctx.get_mut_response(),
+                    suffix,
+                    inner.emit_diagnostic_headers,
+                    SwrOutcome::Merged.as_action_str(),
+                    rule_name,
+                );
+                inner.record_outcome(SwrOutcome::Merged);
+                put_summary_slot(
                     ctx,
                     SwrOutcome::Merged,
                     rule_name,
                     true,
                     false,
                     has_set_cookie,
-                )
+                );
+                SwrOutcome::Merged
             }
         }
     }
@@ -1538,11 +1539,11 @@ impl StaleWhileRevalidateEngine {
         let Self { inner } = self;
         inner.record_outcome(outcome);
         if inner.emit_diagnostic_headers {
-            let resp: &mut Response = ctx.get_mut_response();
-            stamp_response_header_in_place(resp, HEADER_X_SWR_ACTION, outcome.as_action_str());
-            if !rule_name.is_empty() {
-                stamp_response_header_in_place(resp, HEADER_X_SWR_RULE, rule_name);
-            }
+            stamp_diagnostic_headers_in_place(
+                ctx.get_mut_response(),
+                outcome.as_action_str(),
+                rule_name,
+            );
         }
         put_summary_slot(
             ctx,

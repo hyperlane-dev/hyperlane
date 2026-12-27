@@ -357,6 +357,29 @@ pub(crate) fn normalize_ingest_path(raw: &str) -> Result<Box<str>, ReportingApiE
     Ok(trimmed.into())
 }
 
+/// Computes a 0..256 mixed prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum length across non-root prefixes (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn prefix_filter_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
 /// Reports whether `path` matches `prefix` on a segment boundary (`prefix`, `prefix/...`, or `"/"`).
 ///
 /// # Arguments
@@ -369,15 +392,22 @@ pub(crate) fn normalize_ingest_path(raw: &str) -> Result<Box<str>, ReportingApiE
 /// - `bool` - `true` when matched.
 #[inline(always)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == ROOT_PATH {
+    let pref_b: &[u8] = prefix.as_bytes();
+    let plen: usize = pref_b.len();
+    if plen == 1 {
         return true;
     }
     let path_b: &[u8] = path.as_bytes();
-    let pref_b: &[u8] = prefix.as_bytes();
-    if path_b.len() < pref_b.len() || &path_b[..pref_b.len()] != pref_b {
+    if path_b.len() < plen {
         return false;
     }
-    path_b.len() == pref_b.len() || path_b[pref_b.len()] == BYTE_SLASH
+    if path_b.len() > plen && path_b[plen] != BYTE_SLASH {
+        return false;
+    }
+    if path_b[plen - 1] != pref_b[plen - 1] {
+        return false;
+    }
+    &path_b[..plen] == pref_b
 }
 
 /// Extracts both `Content-Length` and `Content-Type` from `headers` in a single pass on compact maps.
@@ -446,6 +476,26 @@ pub(crate) fn parse_usize_ascii(raw: &str) -> Option<usize> {
     Some(acc)
 }
 
+/// Overwrites the first entry of a response header deque in place without reallocating when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Target header value queue.
+/// - `&str` - Frozen header value to write.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn overwrite_header_deque(vals: &mut VecDeque<String>, value: &str) {
+    if let Some(first) = vals.front_mut() {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+    } else {
+        vals.push_back(value.to_owned());
+    }
+}
+
 /// Sets a lowercase response header in place (optionally skipping when already present) without SipHash on compact header maps.
 ///
 /// # Arguments
@@ -479,21 +529,100 @@ pub(crate) fn set_response_header_in_place(
         if skip_if_present {
             return false;
         }
-        if let Some(first) = vals.front_mut() {
-            if first.as_str() != value {
-                first.clear();
-                first.push_str(value);
-            }
-            vals.truncate(1);
-            return true;
-        }
-        vals.push_back(value.to_owned());
+        overwrite_header_deque(vals, value);
         return true;
     }
     let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
     deque.push_back(value.to_owned());
     let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
     true
+}
+
+/// Sets `Reporting-Endpoints` and `NEL` response headers in a single pass on compact maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `Option<&str>` - Optional frozen `Reporting-Endpoints` header value.
+/// - `Option<&str>` - Optional frozen `NEL` header value.
+/// - `bool` - When `true`, preserves existing header values instead of overwriting them.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - `(endpoints_written, nel_written)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_reporting_headers_in_place(
+    response: &mut Response,
+    endpoints_hdr: Option<&str>,
+    nel_hdr: Option<&str>,
+    skip_if_present: bool,
+) -> (bool, bool) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() > SMALL_MAP_SCAN_LIMIT {
+        let ep_written: bool = match endpoints_hdr {
+            Some(val) => set_response_header_in_place(
+                response,
+                HEADER_REPORTING_ENDPOINTS,
+                val,
+                skip_if_present,
+            ),
+            None => false,
+        };
+        let nel_written: bool = match nel_hdr {
+            Some(val) => set_response_header_in_place(response, HEADER_NEL, val, skip_if_present),
+            None => false,
+        };
+        return (ep_written, nel_written);
+    }
+    let mut ep_rem: Option<&str> = endpoints_hdr;
+    let mut nel_rem: Option<&str> = nel_hdr;
+    let mut ep_written: bool = false;
+    let mut nel_written: bool = false;
+    for (k, vals) in headers.iter_mut() {
+        let ks: &str = k.as_str();
+        match ks.len() {
+            19 if let Some(ep_val) = ep_rem
+                && ks == HEADER_REPORTING_ENDPOINTS =>
+            {
+                ep_rem = None;
+                if !skip_if_present {
+                    overwrite_header_deque(vals, ep_val);
+                    ep_written = true;
+                }
+                if nel_rem.is_none() {
+                    return (ep_written, nel_written);
+                }
+            }
+            3 if let Some(nel_val) = nel_rem
+                && ks == HEADER_NEL =>
+            {
+                nel_rem = None;
+                if !skip_if_present {
+                    overwrite_header_deque(vals, nel_val);
+                    nel_written = true;
+                }
+                if ep_rem.is_none() {
+                    return (ep_written, nel_written);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(ep_val) = ep_rem {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(ep_val.to_owned());
+        let _: Option<VecDeque<String>> =
+            headers.insert(HEADER_REPORTING_ENDPOINTS.to_owned(), deque);
+        ep_written = true;
+    }
+    if let Some(nel_val) = nel_rem {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(nel_val.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_NEL.to_owned(), deque);
+        nel_written = true;
+    }
+    (ep_written, nel_written)
 }
 
 /// Checks whether an RFC 7239 `Forwarded` header value advertises `proto=https`.
@@ -550,29 +679,42 @@ pub(crate) fn is_https_request(request: &Request, trust_forwarded_proto: bool) -
         return false;
     }
     for (key, vals) in headers.iter() {
-        let Some(val) = vals.back().map(String::as_str) else {
-            continue;
-        };
         let ks: &str = key.as_str();
-        if ks == HEADER_X_FORWARDED_PROTO {
-            let first: &str = match val.split_once(BYTE_COMMA as char) {
-                Some((head, _)) => head,
-                None => val,
+        match ks.len() {
+            17 if ks == HEADER_X_FORWARDED_PROTO => {
+                if let Some(val) = vals.back().map(String::as_str) {
+                    let first: &str = match val.split_once(BYTE_COMMA as char) {
+                        Some((head, _)) => head,
+                        None => val,
+                    }
+                    .trim();
+                    if first.eq_ignore_ascii_case(SCHEME_HTTPS) {
+                        return true;
+                    }
+                }
             }
-            .trim();
-            if first.eq_ignore_ascii_case(SCHEME_HTTPS) {
-                return true;
+            9 if ks == HEADER_FORWARDED => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && forwarded_header_is_https(val)
+                {
+                    return true;
+                }
             }
-        } else if ks == HEADER_FORWARDED {
-            if forwarded_header_is_https(val) {
-                return true;
+            15 if ks == HEADER_FRONT_END_HTTPS => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && val.trim().eq_ignore_ascii_case(VALUE_ON)
+                {
+                    return true;
+                }
             }
-        } else if ks == HEADER_FRONT_END_HTTPS {
-            if val.trim().eq_ignore_ascii_case(VALUE_ON) {
-                return true;
+            12 if ks == HEADER_X_URL_SCHEME => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && val.trim().eq_ignore_ascii_case(SCHEME_HTTPS)
+                {
+                    return true;
+                }
             }
-        } else if ks == HEADER_X_URL_SCHEME && val.trim().eq_ignore_ascii_case(SCHEME_HTTPS) {
-            return true;
+            _ => {}
         }
     }
     false
@@ -850,8 +992,8 @@ pub(crate) fn parse_legacy_csp_report(
 ///
 /// - `&mut Context` - Active request context.
 /// - `IngestResponseKind` - Response kind to emit in `ReportingApiRequestHook::handle`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cold]
+#[inline(never)]
 pub(crate) fn store_pending_ingest(ctx: &mut Context, kind: IngestResponseKind) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {

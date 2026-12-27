@@ -801,6 +801,7 @@ pub(crate) fn path_matches_segment_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when `token` is already present or `Vary` is `*`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
     let mut rest: &[u8] = vary_val;
@@ -820,7 +821,44 @@ pub(crate) fn vary_contains_token_simd(vary_val: &[u8], token: &[u8]) -> bool {
     }
 }
 
-/// Stamps or deduplicates `Vary: Origin, Sec-Fetch-Site` on `response` using a stack merge buffer.
+/// Checks in a single pass whether a comma-separated `Vary` value already contains `*`, `Origin`, or `Sec-Fetch-Site`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Existing `Vary` header value bytes.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - `(has_origin_or_star, has_sec_fetch_site_or_star)`.
+#[inline]
+pub(crate) fn vary_has_strict_tokens_single_pass(vary_val: &[u8]) -> (bool, bool) {
+    let mut has_origin: bool = false;
+    let mut has_sfs: bool = false;
+    let mut rest: &[u8] = vary_val;
+    loop {
+        let (part, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &[u8] = part.trim_ascii();
+        match trimmed.len() {
+            1 if trimmed[0] == b'*' => return (true, true),
+            6 if eq_ignore_ascii_case_simd(trimmed, HEADER_ORIGIN.as_bytes()) => {
+                has_origin = true;
+            }
+            14 if eq_ignore_ascii_case_simd(trimmed, HEADER_SEC_FETCH_SITE.as_bytes()) => {
+                has_sfs = true;
+            }
+            _ => {}
+        }
+        if (has_origin && has_sfs) || next.is_empty() {
+            return (has_origin, has_sfs);
+        }
+        rest = next;
+    }
+}
+
+/// Stamps or deduplicates `Vary: Origin, Sec-Fetch-Site` on `response` using a stack merge buffer and compact-map scan.
 ///
 /// # Arguments
 ///
@@ -838,8 +876,19 @@ pub(crate) fn merge_strict_origin_vary(response: &mut Response) -> bool {
         let _: Option<VecDeque<String>> = headers.insert(VARY.to_owned(), deque);
         return true;
     }
-    let Some(values) = headers.get_mut(VARY) else {
-        let _: &mut Response = response.set_header(VARY, DEFAULT_STRICT_ORIGIN_VARY);
+    let existing_slot: Option<&mut VecDeque<String>> =
+        if headers.capacity() <= HEADER_LINEAR_SCAN_LIMIT {
+            headers
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == VARY)
+                .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+        } else {
+            headers.get_mut(VARY)
+        };
+    let Some(values) = existing_slot else {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(DEFAULT_STRICT_ORIGIN_VARY.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(VARY.to_owned(), deque);
         return true;
     };
     let Some(last) = values.back_mut() else {
@@ -856,35 +905,42 @@ pub(crate) fn merge_strict_origin_vary(response: &mut Response) -> bool {
         last.push_str(DEFAULT_STRICT_ORIGIN_VARY);
         return true;
     }
-    let mut stack_buf: VaryMergeStack = [const { MaybeUninit::uninit() }; VARY_MERGE_STACK_CAP];
-    let mut stack_len: usize = 0;
-    let mut appended_any: bool = false;
-    for token in VARY_TOKENS {
-        let tok_bytes: &[u8] = token.as_bytes();
-        if vary_contains_token_simd(existing, tok_bytes) {
-            continue;
-        }
-        appended_any = true;
-        // SAFETY: Total appended bytes for `VARY_TOKENS` (`", Origin, Sec-Fetch-Site"`) is at most 24 bytes (`<= VARY_MERGE_STACK_CAP = 64`).
-        unsafe {
-            let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
-            copy_nonoverlapping(COMMA_SPACE.as_ptr(), dst.add(stack_len), COMMA_SPACE.len());
-            stack_len += COMMA_SPACE.len();
-            copy_nonoverlapping(tok_bytes.as_ptr(), dst.add(stack_len), tok_bytes.len());
-            stack_len += tok_bytes.len();
-        }
-    }
-    if !appended_any {
+    let (has_origin, has_sfs): (bool, bool) = vary_has_strict_tokens_single_pass(existing);
+    if has_origin && has_sfs {
         return false;
     }
-    // SAFETY: `0..stack_len` was initialized above with pure ASCII bytes.
-    let suffix: &str =
-        unsafe { from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len)) };
-    last.push_str(suffix);
+    let mut stack_buf: VaryMergeStack = [const { MaybeUninit::uninit() }; VARY_MERGE_STACK_CAP];
+    let mut stack_len: usize = 0;
+    let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: Total appended bytes for `", Origin, Sec-Fetch-Site"` is at most 24 bytes (`<= VARY_MERGE_STACK_CAP = 64`).
+    unsafe {
+        if !has_origin {
+            copy_nonoverlapping(COMMA_SPACE.as_ptr(), dst.add(stack_len), COMMA_SPACE.len());
+            stack_len += COMMA_SPACE.len();
+            copy_nonoverlapping(
+                HEADER_ORIGIN.as_ptr(),
+                dst.add(stack_len),
+                HEADER_ORIGIN.len(),
+            );
+            stack_len += HEADER_ORIGIN.len();
+        }
+        if !has_sfs {
+            copy_nonoverlapping(COMMA_SPACE.as_ptr(), dst.add(stack_len), COMMA_SPACE.len());
+            stack_len += COMMA_SPACE.len();
+            copy_nonoverlapping(
+                HEADER_SEC_FETCH_SITE.as_ptr(),
+                dst.add(stack_len),
+                HEADER_SEC_FETCH_SITE.len(),
+            );
+            stack_len += HEADER_SEC_FETCH_SITE.len();
+        }
+        let suffix: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), stack_len));
+        last.push_str(suffix);
+    }
     true
 }
 
-/// Replaces any existing case-variant of `lowercase_name` in `headers` with `value`.
+/// Replaces any existing case-variant of `lowercase_name` in `headers` with `value`, avoiding SipHash and `retain` on compact lowercase maps.
 ///
 /// # Arguments
 ///
@@ -898,14 +954,55 @@ pub(crate) fn set_response_header_case_insensitive(
     lowercase_name: &str,
     value: &str,
 ) {
+    if headers.is_empty() {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(lowercase_name.to_owned(), deque);
+        return;
+    }
+    let target_len: usize = lowercase_name.len();
+    if headers.capacity() <= HEADER_LINEAR_SCAN_LIMIT {
+        let mut exact_slot: Option<&mut VecDeque<String>> = None;
+        let mut has_mixed: bool = false;
+        for (k, v) in headers.iter_mut() {
+            if k.len() != target_len {
+                continue;
+            }
+            if k.as_str() == lowercase_name {
+                exact_slot = Some(v);
+            } else if eq_ignore_ascii_case_simd(k.as_bytes(), lowercase_name.as_bytes()) {
+                has_mixed = true;
+            }
+        }
+        if !has_mixed {
+            if let Some(vals) = exact_slot {
+                if vals.len() == 1 {
+                    if vals[0].as_str() != value {
+                        vals[0].clear();
+                        vals[0].push_str(value);
+                    }
+                } else {
+                    vals.clear();
+                    vals.push_back(value.to_owned());
+                }
+                return;
+            }
+            let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+            deque.push_back(value.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(lowercase_name.to_owned(), deque);
+            return;
+        }
+    }
     headers.retain(|name: &String, _: &mut VecDeque<String>| {
         name.as_str() == lowercase_name
             || !eq_ignore_ascii_case_simd(name.as_bytes(), lowercase_name.as_bytes())
     });
     if let Some(vals) = headers.get_mut(lowercase_name) {
         if vals.len() == 1 {
-            vals[0].clear();
-            vals[0].push_str(value);
+            if vals[0].as_str() != value {
+                vals[0].clear();
+                vals[0].push_str(value);
+            }
         } else {
             vals.clear();
             vals.push_back(value.to_owned());
@@ -980,7 +1077,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -1007,7 +1104,10 @@ pub(crate) fn find_attr_mut<'a>(
     attrs: &'a mut HashMap<String, ArcAnySendSync>,
     map_key: &str,
 ) -> Option<&'a mut ArcAnySendSync> {
-    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (key, slot) in attrs.iter_mut() {
             if key.as_str() == map_key {
                 return Some(slot);
@@ -1016,6 +1116,61 @@ pub(crate) fn find_attr_mut<'a>(
         return None;
     }
     attrs.get_mut(map_key)
+}
+
+/// Borrows [`StrictOriginCheckSummary`] from `ctx` without cloning any `String` fields.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&StrictOriginCheckSummary>` - Borrowed summary if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_summary_ref(ctx: &Context) -> Option<&StrictOriginCheckSummary> {
+    find_attr_ref(ctx.get_attributes(), ATTR_SUMMARY_MAP_KEY)
+        .and_then(|val: &ArcAnySendSync| val.downcast_ref::<StrictOriginCheckSummary>())
+}
+
+/// Reads decision metadata and optionally marks `vary_injected = true` in place without cloning `StrictOriginCheckSummary`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `bool` - Whether `Vary` was injected or modified on this response.
+///
+/// # Returns
+///
+/// - `Option<(StrictOriginCheckDecision, bool)>` - `(decision, monitor_only)` when a summary slot was present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn inspect_and_mark_vary_in_place(
+    ctx: &mut Context,
+    vary_changed: bool,
+) -> Option<(StrictOriginCheckDecision, bool)> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync = find_attr_mut(attrs, ATTR_SUMMARY_MAP_KEY)?;
+    if vary_changed {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<StrictOriginCheckSummary>()
+        {
+            let decision: StrictOriginCheckDecision = existing.get_decision();
+            let monitor_only: bool = existing.get_monitor_only();
+            let _: &mut StrictOriginCheckSummary = existing.set_vary_injected(true);
+            return Some((decision, monitor_only));
+        }
+        let mut cloned: StrictOriginCheckSummary =
+            slot.downcast_ref::<StrictOriginCheckSummary>()?.clone();
+        let decision: StrictOriginCheckDecision = cloned.get_decision();
+        let monitor_only: bool = cloned.get_monitor_only();
+        let _: &mut StrictOriginCheckSummary = cloned.set_vary_injected(true);
+        *slot = Arc::new(cloned);
+        return Some((decision, monitor_only));
+    }
+    let existing: &StrictOriginCheckSummary = slot.downcast_ref::<StrictOriginCheckSummary>()?;
+    Some((existing.get_decision(), existing.get_monitor_only()))
 }
 
 /// Stores [`StrictOriginCheckSummary`] in `ctx`, reusing an existing unique keep-alive `Arc` slot in place.

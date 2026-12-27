@@ -56,16 +56,22 @@ use std::arch::aarch64::{
 };
 
 #[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::{
-    __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8,
-    _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_xor_si128,
+use std::{
+    arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8,
+        _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi32,
+        _mm_set1_epi8, _mm_set1_epi32, _mm_slli_epi32, _mm_srli_epi32, _mm_storeu_si128,
+        _mm_xor_si128,
+    },
+    ptr::read_unaligned,
 };
 
 use {
     hyperlane::{
         ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, COOKIE, Context, HashMapXxHash3_64,
-        HashMapXxHash3_64Factory, HttpStatus, RequestHeaders, ResponseError, ResponseHeaders,
-        SET_COOKIE, ServerHook, Status, Stream, request_middleware, response_middleware,
+        HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus,
+        RequestHeaders, ResponseError, ResponseHeaders, SET_COOKIE, ServerHook, Status, Stream,
+        request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

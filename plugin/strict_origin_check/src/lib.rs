@@ -30,7 +30,7 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
@@ -58,9 +58,9 @@ use std::arch::x86_64::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Method, Request, RequestHeaders,
-        Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream, VARY,
-        request_middleware, response_middleware,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
+        HttpStatus, Method, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
+        ServerHook, Status, Stream, VARY, request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

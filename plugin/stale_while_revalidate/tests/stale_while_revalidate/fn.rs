@@ -1446,4 +1446,149 @@ fn test_hooks_singleton_and_end_to_end_tcp_wire() {
         control.shutdown().await;
         control.wait().await;
     });
+
+    assert_eq!(length_mask_bit(100), 1u64);
+    let mut r_swr: Response = Response::default();
+    r_swr.set_header("x-13-char-xxx", "1");
+    let _: Option<VecDeque<String>> = r_swr.get_mut_headers().insert(
+        HEADER_CACHE_CONTROL.to_owned(),
+        VecDeque::from(["old".to_owned(), "  public, max-age=10  ".to_owned()]),
+    );
+    append_cache_control_in_place(&mut r_swr, "stale-if-error=60");
+    let mut r_swr_ci: Response = Response::default();
+    let _ = r_swr_ci.set_header("x-other", "1");
+    let _ = r_swr_ci.set_header("Cache-Control", "public, max-age=10");
+    append_cache_control_in_place(&mut r_swr_ci, "stale-if-error=60");
+    let mut r_swr_miss: Response = Response::default();
+    let _ = r_swr_miss.set_header("x-13-char-xxx", "1");
+    append_cache_control_in_place(&mut r_swr_miss, "stale-if-error=60");
+
+    let mut r_big_swr: Response = Response::default();
+    for i in 0..24 {
+        let _ = r_big_swr.set_header(format!("x-pad-{i}"), "1");
+    }
+    let _ = r_big_swr.set_header(HEADER_CACHE_CONTROL, "public, max-age=5");
+    append_cc_and_diagnostics_in_place(
+        &mut r_big_swr,
+        "stale-if-error=30",
+        true,
+        "merged",
+        "default",
+    );
+    stamp_diagnostic_headers_in_place(&mut r_big_swr, "merged", "");
+
+    let mut r_big_ci: Response = Response::default();
+    for i in 0..24 {
+        let _ = r_big_ci.set_header(format!("x-pad-{i}"), "1");
+    }
+    let _ = r_big_ci.set_header("x-13-char-xxx", "1");
+    let _ = r_big_ci.set_header("Cache-Control", "public, max-age=5");
+    append_cache_control_in_place(&mut r_big_ci, "stale-if-error=30");
+    let mut r_big_none: Response = Response::default();
+    for i in 0..24 {
+        let _ = r_big_none.set_header(format!("x-pad-{i}"), "1");
+    }
+    append_cache_control_in_place(&mut r_big_none, "stale-if-error=30");
+
+    let mut r_fused: Response = Response::default();
+    let _ = r_fused.set_header("x-13-char-xxx", "1");
+    let _ = r_fused.set_header("Cache-Control", "public, max-age=10");
+    let _ = r_fused.set_header(HEADER_X_SWR_ACTION, "old");
+    let _ = r_fused.set_header(HEADER_X_SWR_RULE, "old");
+    append_cc_and_diagnostics_in_place(&mut r_fused, "stale-if-error=60", true, "merged", "r1");
+    let mut r_fused2: Response = Response::default();
+    let _ = r_fused2.set_header(HEADER_CACHE_CONTROL, "public, max-age=10");
+    let _ = r_fused2.set_header(HEADER_X_SWR_ACTION, "merged");
+    let _ = r_fused2.set_header(HEADER_X_SWR_RULE, "r1");
+    append_cc_and_diagnostics_in_place(&mut r_fused2, "stale-if-error=60", true, "merged", "r1");
+    let mut r_fused_empty: Response = Response::default();
+    let _: Option<VecDeque<String>> = r_fused_empty
+        .get_mut_headers()
+        .insert(HEADER_X_SWR_ACTION.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = r_fused_empty
+        .get_mut_headers()
+        .insert(HEADER_X_SWR_RULE.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = r_fused_empty
+        .get_mut_headers()
+        .insert(HEADER_CACHE_CONTROL.to_owned(), VecDeque::new());
+    append_cc_and_diagnostics_in_place(
+        &mut r_fused_empty,
+        "stale-if-error=60",
+        true,
+        "merged",
+        "r1",
+    );
+    stamp_diagnostic_headers_in_place(&mut r_fused_empty, "merged", "r1");
+    stamp_diagnostic_headers_in_place(&mut r_fused_empty, "other", "r2");
+
+    let mut cfg_swr_ex: StaleWhileRevalidateConfig =
+        StaleWhileRevalidateConfig::default().with_excluded_paths(["/admin"]);
+    for i in 0..10 {
+        cfg_swr_ex = cfg_swr_ex.with_path_rule(SwrPathRule::exact(
+            format!("r{i}"),
+            format!("/p{i:02}"),
+            SwrDirectiveSpec::default(),
+        ));
+    }
+    let eng_swr_ex: StaleWhileRevalidateEngine =
+        StaleWhileRevalidateEngine::compile(cfg_swr_ex).unwrap();
+    assert!(!eng_swr_ex.inner.is_excluded("/admix"));
+    assert_eq!(eng_swr_ex.inner.resolve_policy_index("/p0Z"), 0);
+    assert_eq!(eng_swr_ex.inner.resolve_policy_index("/z00"), 0);
+    assert!(eng_swr_ex.inner.resolve_policy_index("/p03") > 0);
+
+    let mut r_ci_empty: Response = Response::default();
+    let _: Option<VecDeque<String>> = r_ci_empty
+        .get_mut_headers()
+        .insert("Cache-Control".to_owned(), VecDeque::new());
+    append_cache_control_in_place(&mut r_ci_empty, "stale-if-error=60");
+    append_cc_and_diagnostics_in_place(&mut r_ci_empty, "stale-if-error=60", true, "merged", "");
+    for i in 0..24 {
+        let _ = r_ci_empty.set_header(format!("x-pad-{i}"), "1");
+    }
+    let _ = r_ci_empty.set_header("x-13-char-xxx", "1");
+    append_cache_control_in_place(&mut r_ci_empty, "stale-if-error=60");
+
+    let mut r_fused_edge: Response = Response::default();
+    let _ = r_fused_edge.set_header("x-swr-actioz", "1");
+    let _ = r_fused_edge.set_header("x-swr-rulz", "1");
+    let _ = r_fused_edge.set_header(HEADER_CACHE_CONTROL, "public, max-age=5");
+    let _ = r_fused_edge.set_header(HEADER_X_SWR_ACTION, "old");
+    append_cc_and_diagnostics_in_place(
+        &mut r_fused_edge,
+        "stale-if-error=60",
+        true,
+        "merged",
+        "r1",
+    );
+    let mut r_fused_norule: Response = Response::default();
+    let _ = r_fused_norule.set_header(HEADER_CACHE_CONTROL, "public, max-age=5");
+    let _ = r_fused_norule.set_header(HEADER_X_SWR_RULE, "r1");
+    append_cc_and_diagnostics_in_place(
+        &mut r_fused_norule,
+        "stale-if-error=60",
+        true,
+        "merged",
+        "",
+    );
+
+    let mut r_diag_edge: Response = Response::default();
+    let _ = r_diag_edge.set_header(HEADER_X_SWR_ACTION, "old");
+    stamp_diagnostic_headers_in_place(&mut r_diag_edge, "merged", "r1");
+    let mut r_diag_norule: Response = Response::default();
+    let _ = r_diag_norule.set_header(HEADER_X_SWR_ACTION, "old");
+    stamp_diagnostic_headers_in_place(&mut r_diag_norule, "merged", "");
+    let mut r_act_miss: Response = Response::default();
+    let _ = r_act_miss.set_header("x-swr-actioz", "1");
+    let _ = r_act_miss.set_header("x-other", "1");
+    append_cc_and_diagnostics_in_place(&mut r_act_miss, "stale-if-error=60", true, "merged", "r1");
+    let mut r_diag_extra: Response = Response::default();
+    let _ = r_diag_extra.set_header("x-a", "1");
+    let _ = r_diag_extra.set_header("x-b", "2");
+    let _ = r_diag_extra.set_header("x-c", "3");
+    let _ = r_diag_extra.set_header("x-d", "4");
+    let _ = r_diag_extra.set_header("x-e", "5");
+    let _ = r_diag_extra.set_header("x-f", "6");
+    let _ = r_diag_extra.set_header(HEADER_X_SWR_ACTION, "old");
+    stamp_diagnostic_headers_in_place(&mut r_diag_extra, "merged", "r1");
 }

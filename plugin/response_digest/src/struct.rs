@@ -312,16 +312,34 @@ pub(crate) struct ResponseDigestEngineInner {
     pub(crate) emit_rule_header: bool,
     /// Default policy.
     pub(crate) default_policy: CompiledDigestPolicy,
-    /// Exact excluded paths (`O(1)` lookup).
-    pub(crate) excluded_paths: HashSet<Box<str>>,
+    /// Fast flag skipping exclusion checks when no exclusions exist.
+    pub(crate) has_exclusions: bool,
+    /// Whether `"/"` is an exact excluded path.
+    pub(crate) excluded_root_exact: bool,
+    /// 256-bit second-byte prefilter mask for non-root exact excluded paths.
+    pub(crate) excluded_exact_mask: PrefixMask256,
+    /// 64-bit length mask for non-root exact excluded paths (`len < 64`, bit 0 for `>= 64`).
+    pub(crate) excluded_exact_len_mask: u64,
+    /// Small linear table of non-root exact excluded paths (`len <= EXACT_SMALL_LIMIT`).
+    pub(crate) excluded_exact_small: Box<[Box<str>]>,
+    /// `XxHash3_64` set for larger exact excluded path lists.
+    pub(crate) excluded_exact_set: Option<HashSetXxHash3_64<Box<str>>>,
     /// Segment-bounded excluded prefixes sorted longest-first.
     pub(crate) excluded_prefixes: Box<[Arc<str>]>,
     /// 256-bit first-byte prefilter mask over the first byte after `/` of `excluded_prefixes`.
     pub(crate) excluded_prefix_mask: PrefixMask256,
     /// Whether `"/"` is in `excluded_prefixes`.
     pub(crate) excluded_root_prefix: bool,
-    /// Exact path rules (`O(1)` lookup).
-    pub(crate) exact_rules: HashMap<Box<str>, CompiledExactRule>,
+    /// Optional exact rule for root `"/"`.
+    pub(crate) exact_root_rule: Option<CompiledExactRule>,
+    /// 256-bit second-byte prefilter mask for non-root exact path rules.
+    pub(crate) exact_rule_mask: PrefixMask256,
+    /// 64-bit length mask for non-root exact path rules.
+    pub(crate) exact_rule_len_mask: u64,
+    /// Small linear table of non-root exact path rules (`len <= EXACT_SMALL_LIMIT`).
+    pub(crate) exact_rules_small: Box<[(Box<str>, CompiledExactRule)]>,
+    /// `XxHash3_64` map for larger exact path rule sets.
+    pub(crate) exact_rules: Option<HashMapXxHash3_64<Box<str>, CompiledExactRule>>,
     /// Segment-bounded prefix path rules sorted longest-first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
     /// 256-bit first-byte prefilter mask over the first byte after `/` of `prefix_rules`.

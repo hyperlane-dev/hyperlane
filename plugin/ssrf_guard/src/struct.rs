@@ -266,16 +266,28 @@ pub(crate) struct CompiledPolicy {
     pub(crate) allowed_ports: Box<[u16]>,
     /// Exact lowercase allowed hostnames.
     pub(crate) allowed_exact_hosts: Box<[Box<str>]>,
+    /// 64-bit length mask prefiltering `allowed_exact_hosts`.
+    pub(crate) allowed_exact_len_mask: u64,
     /// Leading-dot lowercase allowed host suffixes (e.g., `".example.com"`).
     pub(crate) allowed_suffix_hosts: Box<[Box<str>]>,
     /// Exact lowercase blocked hostnames.
     pub(crate) blocked_exact_hosts: Box<[Box<str>]>,
+    /// 64-bit length mask prefiltering `blocked_exact_hosts`.
+    pub(crate) blocked_exact_len_mask: u64,
     /// Leading-dot lowercase blocked host suffixes.
     pub(crate) blocked_suffix_hosts: Box<[Box<str>]>,
     /// Query parameter names inspected for target URLs.
     pub(crate) query_params: Box<[Box<str>]>,
+    /// 256-bit first-byte prefilter mask over `query_params`.
+    pub(crate) query_param_first_mask: [u64; 4],
+    /// 64-bit length prefilter mask over `query_params`.
+    pub(crate) query_param_len_mask: u64,
     /// Lowercase request header names inspected for target URLs.
     pub(crate) header_names: Box<[Box<str>]>,
+    /// 256-bit first-byte prefilter mask over `header_names`.
+    pub(crate) header_name_first_mask: [u64; 4],
+    /// 64-bit length prefilter mask over `header_names`.
+    pub(crate) header_name_len_mask: u64,
     /// Whether `X-SSRF-Guard` diagnostic header is emitted on responses.
     pub(crate) emit_guard_header: bool,
     /// Frozen HTTP/1.1 `400`/`403` full wire frame with JSON body.
@@ -302,6 +314,12 @@ pub(crate) struct SsrfGuardEngineInner {
     pub(crate) policies: Box<[CompiledPolicy]>,
     /// `O(1)` exact-path lookup mapping normalized path -> policy index.
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, usize>,
+    /// Optional exact-path override policy index for root `"/"`.
+    pub(crate) exact_root_idx: Option<usize>,
+    /// 64-bit length mask prefiltering non-root exact path overrides.
+    pub(crate) exact_len_mask: u64,
+    /// 256-bit second-byte mask prefiltering non-root exact path overrides.
+    pub(crate) exact_byte1_mask: [u64; 4],
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
     /// Fast flag skipping exact-map lookup when no exact rules exist.
@@ -314,6 +332,14 @@ pub(crate) struct SsrfGuardEngineInner {
     pub(crate) prefix_rule_byte1_mask: [u64; 4],
     /// Whether any prefix rule equals `"/"`.
     pub(crate) has_root_prefix_rule: bool,
+    /// Fast flag skipping exclusion checks when no exclusions exist.
+    pub(crate) has_exclusions: bool,
+    /// Whether `"/"` is an exact excluded path.
+    pub(crate) has_root_excluded_exact: bool,
+    /// 64-bit length mask prefiltering non-root exact excluded paths.
+    pub(crate) excluded_exact_len_mask: u64,
+    /// 256-bit second-byte mask prefiltering non-root exact excluded paths.
+    pub(crate) excluded_exact_byte1_mask: [u64; 4],
     /// Exact excluded paths bypassed without inspection.
     pub(crate) excluded_exact: Box<[Box<str>]>,
     /// Segment-bounded excluded prefixes bypassed without inspection.

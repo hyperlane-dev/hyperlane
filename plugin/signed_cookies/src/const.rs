@@ -40,6 +40,9 @@ pub(crate) const KEY_MAP_THRESHOLD: usize = 8;
 /// Small-map capacity threshold avoiding SipHash on compact header and attribute maps.
 pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
 
+/// Maximum exact scope or excluded path entries scanned linearly before switching to `XxHash3_64`.
+pub(crate) const LINEAR_FILTER_LIMIT: usize = 8;
+
 /// Preformatted `Context` attributes map key for [`ATTR_SIGNED_COOKIES_REPORT`].
 pub(crate) const ATTR_REPORT_MAP_KEY: &str = "External(\"hyperlane.signed_cookies.report\")";
 

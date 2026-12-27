@@ -394,6 +394,21 @@ pub(crate) fn status_mask_contains(mask: &[u64; STATUS_MASK_WORDS], status: usiz
     (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
 }
 
+/// Computes the 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Normalized path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn length_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
+}
+
 /// Computes a 0..256 mixed prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
 ///
 /// # Arguments
@@ -732,6 +747,7 @@ pub(crate) fn inspect_cache_control_simd(raw: &str) -> CacheControlFlags {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed merged string when within [`MERGE_STACK_CAP`], or `None` when heap fallback is needed.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn merge_cache_control_stack<'a>(
@@ -842,6 +858,265 @@ pub(crate) fn inspect_response_headers(headers: &ResponseHeaders) -> ResponseHea
         }
     }
     (cc_val, has_sc)
+}
+
+/// Overwrites the first entry of a header value deque in place without reallocating when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Target header value queue.
+/// - `&str` - Canonical value to write.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn overwrite_header_deque(vals: &mut VecDeque<String>, value: &str) {
+    if let Some(first) = vals.front_mut() {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+    } else {
+        vals.push_back(value.to_owned());
+    }
+}
+
+/// Appends `, <suffix>` to the last `Cache-Control` entry in `vals` in place with single-allocation reservation.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Target `Cache-Control` header value queue.
+/// - `&str` - Precompiled directive suffix to append.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn append_suffix_to_deque(vals: &mut VecDeque<String>, suffix: &str) {
+    if let Some(last) = vals.back_mut() {
+        if last.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
+            let end_trimmed: usize = last.trim_ascii_end().len();
+            last.truncate(end_trimmed);
+        }
+        if last.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+            let lead_ws: usize = last.len() - last.trim_ascii_start().len();
+            let _: Drain<'_> = last.drain(..lead_ws);
+        }
+        last.reserve(COMMA_SPACE.len() + suffix.len());
+        last.push_str(COMMA_SPACE);
+        last.push_str(suffix);
+        if vals.len() > 1 {
+            let final_val: String = vals.pop_back().unwrap_or_default();
+            vals.clear();
+            vals.push_back(final_val);
+        }
+    }
+}
+
+/// Appends `, <suffix>` directly onto an existing `Cache-Control` response header in place without allocating an intermediate `String`.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response carrying an existing non-empty `Cache-Control` header.
+/// - `&str` - Precompiled RFC 5861 suffix to append (e.g. `"stale-while-revalidate=120"`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn append_cache_control_in_place(response: &mut Response, suffix: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let target_len: usize = HEADER_CACHE_CONTROL.len();
+    if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut exact_slot: Option<&mut VecDeque<String>> = None;
+        let mut ci_val: Option<String> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.len() != target_len {
+                continue;
+            }
+            if k.as_str() == HEADER_CACHE_CONTROL {
+                exact_slot = Some(v);
+                break;
+            }
+            if k.eq_ignore_ascii_case(HEADER_CACHE_CONTROL)
+                && let Some(last) = v.back()
+            {
+                let trimmed: &str = last.trim_ascii();
+                let mut merged: String =
+                    String::with_capacity(trimmed.len() + COMMA_SPACE.len() + suffix.len());
+                merged.push_str(trimmed);
+                merged.push_str(COMMA_SPACE);
+                merged.push_str(suffix);
+                ci_val = Some(merged);
+            }
+        }
+        if let Some(vals) = exact_slot {
+            append_suffix_to_deque(vals, suffix);
+            return;
+        }
+        if let Some(merged) = ci_val {
+            headers.retain(|k: &String, _: &mut VecDeque<String>| {
+                !(k.len() == target_len && k.eq_ignore_ascii_case(HEADER_CACHE_CONTROL))
+            });
+            let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+            deque.push_back(merged);
+            let _: Option<VecDeque<String>> =
+                headers.insert(HEADER_CACHE_CONTROL.to_owned(), deque);
+        }
+        return;
+    }
+    if let Some(vals) = headers.get_mut(HEADER_CACHE_CONTROL) {
+        append_suffix_to_deque(vals, suffix);
+        return;
+    }
+    let mut ci_val: Option<String> = None;
+    for (k, v) in headers.iter() {
+        if k.len() == target_len
+            && k.eq_ignore_ascii_case(HEADER_CACHE_CONTROL)
+            && let Some(last) = v.back()
+        {
+            let trimmed: &str = last.trim_ascii();
+            let mut merged: String =
+                String::with_capacity(trimmed.len() + COMMA_SPACE.len() + suffix.len());
+            merged.push_str(trimmed);
+            merged.push_str(COMMA_SPACE);
+            merged.push_str(suffix);
+            ci_val = Some(merged);
+            break;
+        }
+    }
+    if let Some(merged) = ci_val {
+        headers.retain(|k: &String, _: &mut VecDeque<String>| {
+            !(k.len() == target_len && k.eq_ignore_ascii_case(HEADER_CACHE_CONTROL))
+        });
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(merged);
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_CACHE_CONTROL.to_owned(), deque);
+    }
+}
+
+/// Appends `, <suffix>` to `Cache-Control` and optionally stamps `X-SWR-Action` / `X-SWR-Rule` in one compact-map pass.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Precompiled directive suffix to append.
+/// - `bool` - Whether to also stamp diagnostic headers.
+/// - `&str` - Action token (`"merged"`).
+/// - `&str` - Matched rule name.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn append_cc_and_diagnostics_in_place(
+    response: &mut Response,
+    suffix: &str,
+    emit_diag: bool,
+    action: &str,
+    rule_name: &str,
+) {
+    if !emit_diag || response.get_headers().capacity() > SMALL_MAP_SCAN_LIMIT {
+        append_cache_control_in_place(response, suffix);
+        if emit_diag {
+            stamp_diagnostic_headers_in_place(response, action, rule_name);
+        }
+        return;
+    }
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    let target_len: usize = HEADER_CACHE_CONTROL.len();
+    let want_rule: bool = !rule_name.is_empty();
+    let mut found_cc: bool = false;
+    let mut ci_val: Option<String> = None;
+    let mut found_action: bool = false;
+    let mut found_rule: bool = !want_rule;
+    for (k, vals) in headers.iter_mut() {
+        let ks: &str = k.as_str();
+        let klen: usize = ks.len();
+        if !found_cc && klen == target_len {
+            if ks == HEADER_CACHE_CONTROL {
+                append_suffix_to_deque(vals, suffix);
+                found_cc = true;
+            } else if k.eq_ignore_ascii_case(HEADER_CACHE_CONTROL)
+                && let Some(last) = vals.back()
+            {
+                let trimmed: &str = last.trim_ascii();
+                let mut merged: String =
+                    String::with_capacity(trimmed.len() + COMMA_SPACE.len() + suffix.len());
+                merged.push_str(trimmed);
+                merged.push_str(COMMA_SPACE);
+                merged.push_str(suffix);
+                ci_val = Some(merged);
+            }
+        } else if !found_action && klen == HEADER_X_SWR_ACTION.len() && ks == HEADER_X_SWR_ACTION {
+            overwrite_header_deque(vals, action);
+            found_action = true;
+        } else if !found_rule && klen == HEADER_X_SWR_RULE.len() && ks == HEADER_X_SWR_RULE {
+            overwrite_header_deque(vals, rule_name);
+            found_rule = true;
+        }
+        if found_cc && found_action && found_rule {
+            return;
+        }
+    }
+    if !found_cc && let Some(merged) = ci_val {
+        headers.retain(|k: &String, _: &mut VecDeque<String>| {
+            !(k.len() == target_len && k.eq_ignore_ascii_case(HEADER_CACHE_CONTROL))
+        });
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(merged);
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_CACHE_CONTROL.to_owned(), deque);
+    }
+    if !found_action {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(action.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_X_SWR_ACTION.to_owned(), deque);
+    }
+    if !found_rule {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(rule_name.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_X_SWR_RULE.to_owned(), deque);
+    }
+}
+
+/// Stamps `X-SWR-Action` and optional `X-SWR-Rule` response headers in a single pass on compact maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercase `X-SWR-Action` token.
+/// - `&str` - Matched rule name (omitted when empty).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn stamp_diagnostic_headers_in_place(
+    response: &mut Response,
+    action: &str,
+    rule_name: &str,
+) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() > SMALL_MAP_SCAN_LIMIT {
+        stamp_response_header_in_place(response, HEADER_X_SWR_ACTION, action);
+        if !rule_name.is_empty() {
+            stamp_response_header_in_place(response, HEADER_X_SWR_RULE, rule_name);
+        }
+        return;
+    }
+    let want_rule: bool = !rule_name.is_empty();
+    let mut found_action: bool = false;
+    let mut found_rule: bool = !want_rule;
+    for (k, vals) in headers.iter_mut() {
+        let ks: &str = k.as_str();
+        if !found_action && ks == HEADER_X_SWR_ACTION {
+            overwrite_header_deque(vals, action);
+            found_action = true;
+        } else if !found_rule && ks == HEADER_X_SWR_RULE {
+            overwrite_header_deque(vals, rule_name);
+            found_rule = true;
+        }
+        if found_action && found_rule {
+            return;
+        }
+    }
+    if !found_action {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(action.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_X_SWR_ACTION.to_owned(), deque);
+    }
+    if !found_rule {
+        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+        deque.push_back(rule_name.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_X_SWR_RULE.to_owned(), deque);
+    }
 }
 
 /// Sets or updates a lowercase response header in place without SipHash on compact response header maps.

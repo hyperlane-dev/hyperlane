@@ -30,7 +30,7 @@ pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Hashes a canonical [`IpAddr`] into a non-zero 64-bit fingerprint using `XxHash3_64`.
+/// Hashes a canonical [`IpAddr`] into a non-zero 64-bit fingerprint using fast SplitMix64 mixing.
 ///
 /// # Arguments
 ///
@@ -41,18 +41,32 @@ pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 /// - `u64` - Non-zero 64-bit fingerprint (`| 1` guarantees `0` remains reserved for empty slots).
 #[inline]
 pub(crate) fn hash_ip_key(ip: IpAddr) -> u64 {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    match ip {
-        IpAddr::V4(v4) => {
-            hasher.write(&[4u8]);
-            hasher.write(&v4.octets());
-        }
+    let mut x: u64 = match ip {
+        IpAddr::V4(v4) => u64::from(u32::from(v4)) ^ 0x4000_0000_0000_0000u64,
         IpAddr::V6(v6) => {
-            hasher.write(&[6u8]);
-            hasher.write(&v6.octets());
+            let bits: u128 = u128::from(v6);
+            let lo: u64 = bits as u64;
+            let hi: u64 = (bits >> 64) as u64;
+            lo ^ hi.rotate_left(29) ^ 0x6000_0000_0000_0000u64
         }
-    }
-    hasher.finish() | 1
+    };
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    (x ^ (x >> 31)) | 1
+}
+
+/// Computes the 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Normalized path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline]
+pub(crate) fn length_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
 }
 
 /// Computes an IPv4 network bitmask for `prefix_len` (`0..=32`).
@@ -636,24 +650,61 @@ pub(crate) fn parse_content_length_bytes(raw: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Measures header field count, cumulative header bytes, and optional `Content-Length` in a single pass.
+/// Measures header field count, cumulative header bytes, `Content-Length`, and optional proxy headers in a single pass.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming HTTP request headers map.
+/// - `&'a RequestHeaders` - Incoming HTTP request headers map.
+/// - `bool` - When `true`, also captures `X-Forwarded-For`, `Forwarded`, and `X-Real-IP` references.
 ///
 /// # Returns
 ///
-/// - `(usize, usize, Option<u64>)` - `(header_count, total_header_bytes, parsed_content_length)`.
+/// - `CombinedHeaderScan<'a>` - `(header_count, total_header_bytes, content_length, xff, forwarded, x_real_ip)`.
 #[inline]
-pub(crate) fn inspect_request_headers(headers: &RequestHeaders) -> (usize, usize, Option<u64>) {
+pub(crate) fn inspect_headers_and_proxy_single_pass<'a>(
+    headers: &'a RequestHeaders,
+    extract_proxy: bool,
+) -> CombinedHeaderScan<'a> {
     let mut count: usize = 0;
     let mut total_bytes: usize = 0;
     let mut content_length: Option<u64> = None;
+    let mut xff: Option<&'a VecDeque<String>> = None;
+    let mut fwd: Option<&'a VecDeque<String>> = None;
+    let mut real_ip: Option<&'a VecDeque<String>> = None;
+    if !extract_proxy {
+        for (name, values) in headers.iter() {
+            let name_len: usize = name.len();
+            let is_cl: bool =
+                name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH);
+            for val in values.iter() {
+                count += 1;
+                total_bytes = total_bytes.saturating_add(name_len + val.len() + 4);
+                if is_cl {
+                    content_length = parse_content_length_bytes(val.as_bytes());
+                }
+            }
+        }
+        return (count, total_bytes, content_length, xff, fwd, real_ip);
+    }
     for (name, values) in headers.iter() {
         let name_len: usize = name.len();
-        let is_cl: bool =
-            name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH);
+        let mut is_cl: bool = false;
+        match name_len {
+            9 => {
+                if name.eq_ignore_ascii_case(HEADER_FORWARDED) {
+                    fwd = Some(values);
+                } else if name.eq_ignore_ascii_case(HEADER_X_REAL_IP) {
+                    real_ip = Some(values);
+                }
+            }
+            14 if name.eq_ignore_ascii_case(CONTENT_LENGTH) => {
+                is_cl = true;
+            }
+            15 if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_FOR) => {
+                xff = Some(values);
+            }
+            _ => {}
+        }
         for val in values.iter() {
             count += 1;
             total_bytes = total_bytes.saturating_add(name_len + val.len() + 4);
@@ -662,7 +713,7 @@ pub(crate) fn inspect_request_headers(headers: &RequestHeaders) -> (usize, usize
             }
         }
     }
-    (count, total_bytes, content_length)
+    (count, total_bytes, content_length, xff, fwd, real_ip)
 }
 
 /// Validates a configured header value against control bytes and length bounds.
@@ -731,20 +782,19 @@ pub(crate) fn normalize_request_path(path: &str) -> &str {
     }
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask over byte 1 of excluded paths and prefixes.
+/// Builds a 256-bit first-segment byte prefilter mask over byte 1 of normalized paths.
 ///
 /// # Arguments
 ///
-/// - `&[Box<str>]` - Normalized exact excluded paths.
-/// - `&[Box<str>]` - Normalized excluded prefixes.
+/// - `&[Box<str>]` - Normalized path entries.
 ///
 /// # Returns
 ///
 /// - `PathMaskAndRoot` - `(first_byte_mask, has_root_slash)`.
-pub(crate) fn build_excluded_mask(exact: &[Box<str>], prefixes: &[Box<str>]) -> PathMaskAndRoot {
+pub(crate) fn build_path_mask(items: &[Box<str>]) -> PathMaskAndRoot {
     let mut mask: [u64; 4] = [0u64; 4];
     let mut has_root: bool = false;
-    for item in exact.iter().chain(prefixes.iter()) {
+    for item in items.iter() {
         let bytes: &[u8] = item.as_bytes();
         if bytes.len() <= 1 {
             has_root = true;
@@ -767,6 +817,7 @@ pub(crate) fn build_excluded_mask(exact: &[Box<str>], prefixes: &[Box<str>]) -> 
 /// # Returns
 ///
 /// - `bool` - `true` when `path` passes the prefilter.
+#[cfg(test)]
 #[inline]
 pub(crate) fn excluded_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
     if has_root {
@@ -901,6 +952,62 @@ pub(crate) fn read_summary_fast(ctx: &Context) -> Option<SlowlorisGuardSummary> 
         .and_then(|v: &ArcAnySendSync| v.downcast_ref::<SlowlorisGuardSummary>().copied())
 }
 
+/// Writes both [`SlowlorisGuardSummary`] and [`SlowlorisGuardSlot`] into `ctx` in a single compact-map pass.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `SlowlorisGuardSummary` - Evaluation summary to record.
+/// - `SlowlorisGuardSlot` - Slot state to record.
+#[inline]
+pub(crate) fn write_summary_and_slot_reusing(
+    ctx: &mut Context,
+    summary: SlowlorisGuardSummary,
+    next_slot: SlowlorisGuardSlot,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut updated_summary: bool = false;
+        let mut updated_slot: bool = false;
+        for (k, v) in attrs.iter_mut() {
+            let ks: &str = k.as_str();
+            if ks == ATTR_SUMMARY_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(v)
+                    && let Some(existing) = any_mut.downcast_mut::<SlowlorisGuardSummary>()
+                {
+                    *existing = summary;
+                } else {
+                    *v = Arc::new(summary);
+                }
+                updated_summary = true;
+            } else if ks == ATTR_SLOT_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(v)
+                    && let Some(existing) = any_mut.downcast_mut::<SlowlorisGuardSlot>()
+                {
+                    *existing = next_slot;
+                } else {
+                    *v = Arc::new(next_slot);
+                }
+                updated_slot = true;
+            }
+            if updated_summary && updated_slot {
+                return;
+            }
+        }
+        if !updated_summary {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(summary));
+        }
+        if !updated_slot {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ATTR_SLOT_MAP_KEY.to_owned(), Arc::new(next_slot));
+        }
+        return;
+    }
+    write_summary_reusing_slot(ctx, summary);
+    write_guard_slot(ctx, next_slot);
+}
+
 /// Writes or updates the reusable keep-alive [`SlowlorisGuardSlot`] in `ctx`.
 ///
 /// # Arguments
@@ -993,14 +1100,16 @@ pub(crate) fn take_response_guard_slot(ctx: &mut Context) -> Option<SlowlorisGua
 /// - `&mut ResponseHeaders` - Destination response headers map.
 /// - `&str` - Canonical lowercase header name.
 /// - `&str` - Pre-frozen header value string.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_resp_header_in_place(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    let nlen: usize = name.len();
     let existing: Option<&mut VecDeque<String>> = if headers.is_empty() {
         None
     } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         headers
             .iter_mut()
-            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.len() == nlen && k.as_str() == name)
             .map(|(_, v): (&String, &mut VecDeque<String>)| v)
     } else {
         headers.get_mut(name)

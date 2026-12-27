@@ -964,4 +964,183 @@ fn coverage_edge_branches_complete() {
     let ssn_only_engine: ResponseMaskEngine = ssn_only_cfg.build().unwrap();
     assert!(ssn_only_engine.inner.is_path_excluded("/healthz"));
     assert!(!ssn_only_engine.inner.is_path_excluded("/healthx"));
+
+    let mut hdr_t: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        hdr_t.insert("x-12-char-xx".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = hdr_t.insert(
+        "x-16-char-xxxxxx".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = hdr_t.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["; charset=utf-8".to_owned()]),
+    );
+    assert!(extract_response_media_type(&hdr_t).is_none());
+    let _: Option<VecDeque<String>> = hdr_t.insert(
+        CONTENT_ENCODING.to_owned(),
+        VecDeque::from(["identity, gzip".to_owned()]),
+    );
+    assert!(is_compressed_response(&hdr_t));
+    assert!(find_next_trigger_simd(b"0123456789abcdef0123456789abcdef", 0).is_none());
+    assert_eq!(
+        find_next_trigger_simd(b"abcd\"efgh", TRIGGER_QUOTE),
+        Some(4)
+    );
+
+    let mut dis_cfg: ResponseMaskConfig = ResponseMaskConfig::default();
+    dis_cfg
+        .set_mask_json_fields(false)
+        .set_mask_jwt(false)
+        .set_mask_emails(false)
+        .set_mask_ssn(false)
+        .set_mask_credit_cards(false);
+    let dis_eng: ResponseMaskEngine = dis_cfg.build().unwrap();
+    let mut ctx_dis: Context = make_ctx(
+        "/ok",
+        Some("text/plain"),
+        b"\"password\":\"secret\" eyJabcd.eyJabcd.sig a@b.com 123-45-6789 4532-0151-1283-0366",
+    );
+    assert_eq!(dis_eng.handle_response(&mut ctx_dis), Status::Continue);
+
+    let mut ctx_ph: Context = make_ctx("/ok", Some("application/json"), b"plain");
+    ctx_ph
+        .get_mut_response()
+        .set_header("x-16-char-xxxxxx", "1");
+    ctx_ph.get_mut_response().set_header("x-12-char-xx", "1");
+    ctx_ph
+        .get_mut_response()
+        .set_header(CONTENT_ENCODING, "identity");
+    let _: Option<VecDeque<String>> = ctx_ph
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("Content-Type".to_owned(), VecDeque::new());
+    assert_eq!(
+        ssn_only_engine.handle_response(&mut ctx_ph),
+        Status::Continue
+    );
+
+    let mut resp_empty: ResponseHeaders = ResponseHeaders::default();
+    set_response_header_in_place(&mut resp_empty, "x-m", "1");
+    set_response_header_in_place(&mut resp_empty, "x-m", "1");
+    set_response_header_in_place(&mut resp_empty, "x-m", "2");
+    resp_empty.insert("x-e".to_owned(), VecDeque::new());
+    set_response_header_in_place(&mut resp_empty, "x-e", "filled");
+    for i in 0..24 {
+        set_response_header_in_place(&mut resp_empty, &format!("x-b-{i}"), "1");
+    }
+    set_response_header_in_place(&mut resp_empty, "x-m", "3");
+
+    let mut ctx_big_a: Context = Context::default();
+    for i in 0..24 {
+        let _: Option<ArcAnySendSync> = ctx_big_a
+            .get_mut_attributes()
+            .insert(format!("k-{i}"), Arc::new(i as usize));
+    }
+    assert_eq!(read_context_flags(&ctx_big_a), (false, false));
+    store_summary(&mut ctx_big_a, ResponseMaskSummary::default());
+    assert_eq!(read_context_flags(&ctx_big_a), (false, false));
+    let shared_m: ArcAnySendSync = Arc::clone(
+        ctx_big_a
+            .get_attributes()
+            .get(ATTR_SUMMARY_MAP_KEY)
+            .unwrap(),
+    );
+    store_summary(&mut ctx_big_a, ResponseMaskSummary::default());
+    drop(shared_m);
+    let _: Option<ArcAnySendSync> = ctx_big_a
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(9usize));
+    store_summary(&mut ctx_big_a, ResponseMaskSummary::default());
+    let mut ctx_small_a: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_small_a
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    assert_eq!(read_context_flags(&ctx_small_a), (false, false));
+
+    let mut root_ex_cfg: ResponseMaskConfig = ResponseMaskConfig::default();
+    root_ex_cfg.add_excluded_path("/");
+    let root_ex_eng: ResponseMaskEngine = root_ex_cfg.build().unwrap();
+    assert!(root_ex_eng.inner.is_path_excluded("/"));
+    assert!(!root_ex_eng.inner.is_path_excluded("/other"));
+    assert!(!root_pref_engine.inner.is_path_excluded("x"));
+    assert!(!ssn_only_engine.inner.is_path_excluded("/zzzzzzz"));
+
+    let mut hdr_ok_mt: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        hdr_ok_mt.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = hdr_ok_mt.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["text/plain".to_owned()]),
+    );
+    assert_eq!(extract_response_media_type(&hdr_ok_mt), Some("text/plain"));
+
+    assert_eq!(
+        find_next_trigger_simd(b"aaaaaaaaaaaaaaaaaaaa1bbbbbbbbbbb", TRIGGER_DIGITS),
+        Some(20)
+    );
+    assert!(find_next_trigger_simd(b"aaaaaaaaaaaaaaaa", TRIGGER_DIGITS).is_none());
+    assert_eq!(
+        find_next_trigger_simd(b"abcdefgh1234", TRIGGER_DIGITS),
+        Some(8)
+    );
+
+    let mut cc_only_cfg: ResponseMaskConfig = ResponseMaskConfig::default();
+    cc_only_cfg
+        .set_mask_json_fields(false)
+        .set_mask_jwt(false)
+        .set_mask_emails(false)
+        .set_mask_ssn(false)
+        .set_mask_credit_cards(true);
+    let cc_only_eng: ResponseMaskEngine = cc_only_cfg.build().unwrap();
+    let mut ctx_cc_only: Context = make_ctx(
+        "/ok",
+        Some("text/plain"),
+        b"\"password\":\"secret\" eyJabcd.eyJabcd.sig a@b.com 123-45-6789",
+    );
+    assert_eq!(
+        cc_only_eng.handle_response(&mut ctx_cc_only),
+        Status::Continue
+    );
+
+    let mut email_only_cfg: ResponseMaskConfig = ResponseMaskConfig::default();
+    email_only_cfg
+        .set_mask_json_fields(false)
+        .set_mask_jwt(false)
+        .set_mask_emails(true)
+        .set_mask_ssn(false)
+        .set_mask_credit_cards(false);
+    let email_only_eng: ResponseMaskEngine = email_only_cfg.build().unwrap();
+    let mut ctx_em_only: Context = make_ctx("/ok", Some("text/plain"), b"4532-0151-1283-0366");
+    assert_eq!(
+        email_only_eng.handle_response(&mut ctx_em_only),
+        Status::Continue
+    );
+
+    let mut ctx_ce_empty: Context = make_ctx("/ok", None, b"plain");
+    ctx_ce_empty
+        .get_mut_response()
+        .set_header("x-12-char-xx", "1");
+    ctx_ce_empty
+        .get_mut_response()
+        .set_header(CONTENT_ENCODING, ", gzip");
+    let _: Option<VecDeque<String>> = ctx_ce_empty
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(CONTENT_TYPE.to_owned(), VecDeque::new());
+    assert_eq!(
+        email_only_eng.handle_response(&mut ctx_ce_empty),
+        Status::Continue
+    );
+
+    let _: Option<ArcAnySendSync> = ctx_big_a
+        .get_mut_attributes()
+        .insert(ATTR_BYPASS_MAP_KEY.to_owned(), Arc::new(true));
+    assert_eq!(read_context_flags(&ctx_big_a), (true, false));
+    assert!(extract_response_media_type(&ResponseHeaders::default()).is_none());
+    let mut ctx_ssn_digits: Context = make_ctx("/ok", Some("text/plain"), b"1234567890123456");
+    assert_eq!(
+        ssn_only_engine.handle_response(&mut ctx_ssn_digits),
+        Status::Continue
+    );
 }

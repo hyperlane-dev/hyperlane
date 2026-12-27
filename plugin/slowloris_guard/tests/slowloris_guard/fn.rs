@@ -890,7 +890,7 @@ fn test_concurrency_strikes_bans_eviction_monitor_and_slot_edges() {
     assert!(normalize_and_validate_path("/bad path").is_err());
     assert!(normalize_and_validate_path("/bad\x7fpath").is_err());
 
-    let (root_mask, has_root): PathMaskAndRoot = build_excluded_mask(&["/".into()], &[]);
+    let (root_mask, has_root): PathMaskAndRoot = build_path_mask(&["/".into()]);
     assert!(has_root);
     assert!(excluded_mask_may_match("/anything", &root_mask, true));
     assert!(!excluded_mask_may_match("/", &[0u64; 4], false));
@@ -1182,4 +1182,239 @@ async fn test_wire_408_429_h1_head_h2_and_global_hooks() {
             StagedRejectKind::TooManyRequests429,
         )
         .await;
+
+    assert_eq!(length_mask_bit(100), 1u64);
+    let mut ctx_proxy_all: Context = make_ctx("/api");
+    add_req_header(&mut ctx_proxy_all, "x-9-chars", "1");
+    add_req_header(&mut ctx_proxy_all, "x-15-char-xxxxx", "1");
+    add_req_header(&mut ctx_proxy_all, "x-14-char-xxxx", "1");
+    add_req_header(&mut ctx_proxy_all, "Content-Length", "5");
+    add_req_header(
+        &mut ctx_proxy_all,
+        "x-forwarded-for",
+        "203.0.113.9, 10.0.0.1",
+    );
+    let tp_all: SlowlorisGuardEngine = SlowlorisGuardConfig::default()
+        .with_trusted_proxy("10.0.0.0/8")
+        .with_excluded_paths([
+            "/", "/a1", "/a2", "/a3", "/a4", "/a5", "/a6", "/a7", "/a8", "/a9",
+        ])
+        .with_excluded_prefixes(["/pub", "/longprefix"])
+        .compile()
+        .unwrap();
+    assert!(tp_all.is_path_excluded("/"));
+    assert!(tp_all.is_path_excluded("/a3"));
+    assert!(!tp_all.is_path_excluded("/aZ"));
+    assert!(!tp_all.is_path_excluded("/x"));
+    assert!(!tp_all.is_path_excluded("/zzzz"));
+    assert!(tp_all.is_path_excluded("/pub/x"));
+    let p10: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    assert_eq!(
+        tp_all.evaluate_request_sync(p10, &mut ctx_proxy_all),
+        Some(Status::Continue)
+    );
+    tp_all.apply_response_sync(&mut ctx_proxy_all);
+
+    let mut ctx_fwd: Context = make_ctx("/api");
+    add_req_header(&mut ctx_fwd, "forwarded", "for=203.0.113.10");
+    assert_eq!(
+        tp_all.evaluate_request_sync(p10, &mut ctx_fwd),
+        Some(Status::Continue)
+    );
+    tp_all.apply_response_sync(&mut ctx_fwd);
+
+    let mut ctx_real: Context = make_ctx("/api");
+    add_req_header(&mut ctx_real, "x-real-ip", "203.0.113.11");
+    assert_eq!(
+        tp_all.evaluate_request_sync(p10, &mut ctx_real),
+        Some(Status::Continue)
+    );
+    tp_all.apply_response_sync(&mut ctx_real);
+
+    let mut ctx_fallback: Context = make_ctx("/api");
+    assert_eq!(
+        tp_all.evaluate_request_sync(p10, &mut ctx_fallback),
+        Some(Status::Continue)
+    );
+    tp_all.apply_response_sync(&mut ctx_fallback);
+
+    let mut ctx_small_attr: Context = make_ctx("/api");
+    let _: Option<ArcAnySendSync> = ctx_small_attr
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    let _: Option<ArcAnySendSync> = ctx_small_attr
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(1usize));
+    let _: Option<ArcAnySendSync> = ctx_small_attr
+        .get_mut_attributes()
+        .insert(ATTR_SLOT_MAP_KEY.to_owned(), Arc::new(1usize));
+    write_summary_and_slot_reusing(
+        &mut ctx_small_attr,
+        SlowlorisGuardSummary::default(),
+        SlowlorisGuardSlot::default(),
+    );
+    let s1: ArcAnySendSync = Arc::clone(
+        ctx_small_attr
+            .get_attributes()
+            .get(ATTR_SUMMARY_MAP_KEY)
+            .unwrap(),
+    );
+    let s2: ArcAnySendSync = Arc::clone(
+        ctx_small_attr
+            .get_attributes()
+            .get(ATTR_SLOT_MAP_KEY)
+            .unwrap(),
+    );
+    write_summary_and_slot_reusing(
+        &mut ctx_small_attr,
+        SlowlorisGuardSummary::default(),
+        SlowlorisGuardSlot::default(),
+    );
+    drop(s1);
+    drop(s2);
+    write_summary_and_slot_reusing(
+        &mut ctx_small_attr,
+        SlowlorisGuardSummary::default(),
+        SlowlorisGuardSlot::default(),
+    );
+
+    let small_ex_eng: SlowlorisGuardEngine = SlowlorisGuardConfig::default()
+        .with_excluded_paths(["/ping"])
+        .compile()
+        .unwrap();
+    assert!(small_ex_eng.is_path_excluded("/ping"));
+    assert!(!small_ex_eng.is_path_excluded("/pinx"));
+
+    let mut rh_sl: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        rh_sl.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = rh_sl.insert(
+        "x-same-len-hdr-xx".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    set_resp_header_in_place(&mut rh_sl, HEADER_X_SLOWLORIS_ACTION, "allowed");
+    set_resp_header_in_place(&mut rh_sl, HEADER_X_SLOWLORIS_ACTION, "allowed");
+    let shard0: &SlowlorisShard = &tp_all.inner.shards[0];
+    let key0: u64 = 12345;
+    let start0: usize = ((key0 >> 7) as usize) & SHARD_SLOT_MASK;
+    shard0.slots[start0].key.store(99999, Ordering::Release);
+    shard0.slots[(start0 + 1) & SHARD_SLOT_MASK]
+        .key
+        .store(key0, Ordering::Release);
+    assert_eq!(
+        tp_all.find_or_claim_slot(0, key0, 10),
+        Some((start0 + 1) & SHARD_SLOT_MASK)
+    );
+
+    let mut ctx_nontrust: Context = make_ctx("/api");
+    add_req_header(&mut ctx_nontrust, "x-14-char-xxxx", "1");
+    add_req_header(&mut ctx_nontrust, "Content-Length", "5");
+    let no_tp: SlowlorisGuardEngine = SlowlorisGuardConfig::default()
+        .with_excluded_prefixes(["/"])
+        .compile()
+        .unwrap();
+    assert!(no_tp.is_path_excluded("/"));
+    assert_eq!(
+        no_tp.resolve_client_ip(
+            Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
+            ctx_nontrust.get_request().get_headers()
+        ),
+        IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))
+    );
+    assert_eq!(
+        no_tp.evaluate_request_sync(
+            Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
+            &mut ctx_nontrust
+        ),
+        Some(Status::Continue)
+    );
+
+    let mut ctx_attr_edges: Context = make_ctx("/api");
+    let _: Option<ArcAnySendSync> = ctx_attr_edges
+        .get_mut_attributes()
+        .insert("x".repeat(ATTR_SUMMARY_MAP_KEY.len()), Arc::new(1usize));
+    let _: Option<ArcAnySendSync> = ctx_attr_edges
+        .get_mut_attributes()
+        .insert("y".repeat(ATTR_SLOT_MAP_KEY.len()), Arc::new(1usize));
+    write_summary_and_slot_reusing(
+        &mut ctx_attr_edges,
+        SlowlorisGuardSummary::default(),
+        SlowlorisGuardSlot::default(),
+    );
+    let mut ctx_sum_only: Context = make_ctx("/api");
+    write_summary_reusing_slot(&mut ctx_sum_only, SlowlorisGuardSummary::default());
+    write_summary_and_slot_reusing(
+        &mut ctx_sum_only,
+        SlowlorisGuardSummary::default(),
+        SlowlorisGuardSlot::default(),
+    );
+    for trial in 0..8usize {
+        let mut ctx_slot_only: Context = make_ctx("/api");
+        let _: Option<ArcAnySendSync> = ctx_slot_only
+            .get_mut_attributes()
+            .insert("x".repeat(ATTR_SUMMARY_MAP_KEY.len()), Arc::new(1usize));
+        let _: Option<ArcAnySendSync> = ctx_slot_only
+            .get_mut_attributes()
+            .insert("y".repeat(ATTR_SLOT_MAP_KEY.len()), Arc::new(1usize));
+        for i in 0..3usize {
+            let _: Option<ArcAnySendSync> = ctx_slot_only
+                .get_mut_attributes()
+                .insert(format!("z_pad_{trial}_{i}"), Arc::new(i));
+        }
+        write_guard_slot(&mut ctx_slot_only, SlowlorisGuardSlot::default());
+        write_summary_and_slot_reusing(
+            &mut ctx_slot_only,
+            SlowlorisGuardSummary::default(),
+            SlowlorisGuardSlot::default(),
+        );
+    }
+
+    let zero_lim_eng: SlowlorisGuardEngine = SlowlorisGuardConfig::default()
+        .with_max_concurrent_per_ip(0)
+        .compile()
+        .unwrap();
+    let z_slot: &SlowlorisIpSlot = &zero_lim_eng.inner.shards[0].slots[0];
+    let _: SlotAcquireResult = zero_lim_eng.try_acquire_slot(z_slot, 10, true);
+    let _: SlotAcquireResult = zero_lim_eng.try_acquire_slot(z_slot, 10, true);
+    let _: SlotAcquireResult = zero_lim_eng.try_acquire_slot(z_slot, 11, true);
+
+    let shard2: &SlowlorisShard = &tp_all.inner.shards[2];
+    let key2: u64 = 54321;
+    let st2: usize = ((key2 >> 7) as usize) & SHARD_SLOT_MASK;
+    shard2.slots[st2].key.store(0, Ordering::Release);
+    shard2.slots[(st2 + 1) & SHARD_SLOT_MASK]
+        .key
+        .store(88888, Ordering::Release);
+    shard2.slots[(st2 + 2) & SHARD_SLOT_MASK]
+        .key
+        .store(key2, Ordering::Release);
+    assert_eq!(
+        tp_all.find_or_claim_slot(2, key2, 10),
+        Some((st2 + 2) & SHARD_SLOT_MASK)
+    );
+    let slot_ref: &SlowlorisIpSlot = &shard2.slots[(st2 + 2) & SHARD_SLOT_MASK];
+    let _: SlotAcquireResult = tp_all.try_acquire_slot(slot_ref, 10, true);
+    let _: SlotAcquireResult = tp_all.try_acquire_slot(slot_ref, 11, true);
+    tp_all.release_slot(2, (st2 + 2) & SHARD_SLOT_MASK, key2);
+    tp_all.release_slot(2, (st2 + 2) & SHARD_SLOT_MASK, key2);
+
+    let mut ctx_bad_proxy: Context = make_ctx("/api");
+    add_req_header(&mut ctx_bad_proxy, "x-forwarded-for", "not-an-ip");
+    add_req_header(&mut ctx_bad_proxy, "forwarded", "broken");
+    add_req_header(&mut ctx_bad_proxy, "x-real-ip", "not-an-ip");
+    assert_eq!(
+        tp_all.evaluate_request_sync(p10, &mut ctx_bad_proxy),
+        Some(Status::Continue)
+    );
+    tp_all.apply_response_sync(&mut ctx_bad_proxy);
+    let mut ctx_empty_real: Context = make_ctx("/api");
+    ctx_empty_real
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-real-ip".to_owned(), VecDeque::new());
+    assert_eq!(
+        tp_all.evaluate_request_sync(p10, &mut ctx_empty_real),
+        Some(Status::Continue)
+    );
+    tp_all.apply_response_sync(&mut ctx_empty_real);
 }

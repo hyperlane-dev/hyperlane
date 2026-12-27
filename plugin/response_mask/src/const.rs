@@ -62,6 +62,16 @@ pub(crate) const STRIPE_MASK: usize = STRIPE_COUNT - 1;
 /// Maximum exact excluded path count kept in a flat linear array before switching to a `HashSet`.
 pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 16;
 
+/// Small-map linear scan capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Preformatted `Context::attributes` map key for [`RESPONSE_MASK_ATTR`].
+pub(crate) const ATTR_SUMMARY_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_response_mask_summary\")";
+
+/// Preformatted `Context::attributes` map key for [`RESPONSE_MASK_BYPASS_ATTR`].
+pub(crate) const ATTR_BYPASS_MAP_KEY: &str = "External(\"hyperlane_plugin_response_mask_bypass\")";
+
 /// Maximum decimal digits needed to format a `u32` or `u64` redaction count on the stack.
 pub(crate) const DECIMAL_STACK_CAP: usize = 20;
 
@@ -108,7 +118,7 @@ pub(crate) const TRIGGER_JWT_E: u8 = 0b0100;
 pub(crate) const TRIGGER_QUOTE: u8 = 0b1000;
 
 /// CPUID leaf 1 ECX bit 9 indicating x86_64 SSSE3 (`pshufb`) support.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) const CPUID_ECX_SSSE3_BIT: u32 = 1 << 9;
 
 /// Two-digit ASCII lookup table for branchless decimal integer formatting.

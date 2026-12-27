@@ -62,6 +62,7 @@ pub(crate) const SMALL_RULE_LINEAR_THRESHOLD: usize = 8;
 pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
 
 /// Stack buffer capacity in bytes for zero-allocation `Cache-Control` directive merging.
+#[cfg(test)]
 pub(crate) const MERGE_STACK_CAP: usize = 512;
 
 /// Stack buffer capacity in bytes for formatting `u64` directive durations.

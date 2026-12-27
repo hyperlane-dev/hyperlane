@@ -191,6 +191,8 @@ impl ResponseMaskEngineInner {
     pub(crate) fn is_path_excluded(&self, path: &str) -> bool {
         let Self {
             has_exclusions,
+            excluded_root_exact,
+            excluded_exact_mask,
             excluded_exact_len_mask,
             excluded_exact_small,
             excluded_exact_set,
@@ -208,28 +210,37 @@ impl ResponseMaskEngineInner {
         } else {
             path
         };
-        let norm_len: usize = normalized.len();
-        if (*excluded_exact_len_mask & length_mask_bit(norm_len)) != 0 {
-            if !excluded_exact_small.is_empty() {
+        let norm_bytes: &[u8] = normalized.as_bytes();
+        let norm_len: usize = norm_bytes.len();
+        if norm_len <= 1 {
+            if *excluded_root_exact || (*excluded_root_prefix && normalized.starts_with('/')) {
+                return true;
+            }
+            return false;
+        }
+        let first_after_slash: u8 = norm_bytes[1];
+        if (*excluded_exact_len_mask & length_mask_bit(norm_len)) != 0
+            && excluded_exact_mask.contains(first_after_slash)
+        {
+            if let Some(set) = excluded_exact_set {
+                if set.contains(normalized) {
+                    return true;
+                }
+            } else {
                 for candidate in excluded_exact_small.iter() {
                     if candidate.as_ref() == normalized {
                         return true;
                     }
                 }
-            } else if excluded_exact_set.contains(normalized) {
-                return true;
             }
         }
         if *excluded_root_prefix && normalized.starts_with('/') {
             return true;
         }
-        if !excluded_prefixes.is_empty() && norm_len > 1 {
-            let first_after_slash: u8 = normalized.as_bytes()[1];
-            if excluded_prefix_mask.contains(first_after_slash) {
-                for prefix in excluded_prefixes.iter() {
-                    if path_matches_segment_prefix(normalized, prefix.as_ref()) {
-                        return true;
-                    }
+        if !excluded_prefixes.is_empty() && excluded_prefix_mask.contains(first_after_slash) {
+            for prefix in excluded_prefixes.iter() {
+                if path_matches_segment_prefix(normalized, prefix.as_ref()) {
+                    return true;
                 }
             }
         }
@@ -273,26 +284,22 @@ impl ResponseMaskEngineInner {
         false
     }
 
-    /// Reports whether response headers qualify for body scanning based on `Content-Type` MIME gating.
+    /// Reports whether an extracted MIME media type qualifies for body scanning.
     ///
     /// # Arguments
     ///
-    /// - `&ResponseHeaders` - Outbound HTTP response header map.
+    /// - `&str` - Extracted trimmed MIME media type (before `;`).
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when body scanning is allowed for this MIME type.
     #[inline]
-    pub(crate) fn should_scan_mime(&self, headers: &ResponseHeaders) -> bool {
+    pub(crate) fn matches_media_type(&self, media_type: &str) -> bool {
         let Self {
             target_content_types,
             excluded_content_types,
             ..
         } = self;
-        let media_type: &str = match extract_response_media_type(headers) {
-            Some(ct) => ct,
-            None => return target_content_types.is_empty(),
-        };
         for excluded in excluded_content_types.iter() {
             if content_type_matches_rule(media_type, excluded.as_ref()) {
                 return false;
@@ -666,28 +673,38 @@ impl ResponseMaskEngine {
             excluded_mimes.push(normalize_content_type_rule(raw)?.into_boxed_str());
         }
         let mut exact_paths: Vec<String> = Vec::with_capacity(config.get_excluded_paths().len());
+        let mut excluded_root_exact: bool = false;
         for raw in config.get_excluded_paths() {
-            exact_paths.push(normalize_path_rule(raw)?);
+            let norm: String = normalize_path_rule(raw)?;
+            if norm == "/" {
+                excluded_root_exact = true;
+            } else {
+                exact_paths.push(norm);
+            }
         }
         exact_paths.sort_unstable();
         exact_paths.dedup();
+        let mut excluded_exact_mask: PrefixMask256 = PrefixMask256::default();
         let mut excluded_exact_len_mask: u64 = 0;
         for path in &exact_paths {
-            excluded_exact_len_mask |= length_mask_bit(path.len());
+            let pb: &[u8] = path.as_bytes();
+            excluded_exact_mask.insert(pb[1]);
+            excluded_exact_len_mask |= length_mask_bit(pb.len());
         }
-        let (excluded_exact_small, excluded_exact_set): (Box<[Box<str>]>, HashSet<Box<str>>) =
+        let (excluded_exact_small, excluded_exact_set): ExactPathPartition =
             if exact_paths.len() <= EXACT_LINEAR_THRESHOLD {
                 let small: Vec<Box<str>> = exact_paths
                     .into_iter()
                     .map(String::into_boxed_str)
                     .collect();
-                (small.into_boxed_slice(), HashSet::new())
+                (small.into_boxed_slice(), None)
             } else {
-                let set: HashSet<Box<str>> = exact_paths
-                    .into_iter()
-                    .map(String::into_boxed_str)
-                    .collect();
-                (Vec::new().into_boxed_slice(), set)
+                let mut set: HashSetXxHash3_64<Box<str>> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for item in exact_paths {
+                    let _: bool = set.insert(item.into_boxed_str());
+                }
+                (Vec::new().into_boxed_slice(), Some(set))
             };
         let mut prefix_list: Vec<String> = Vec::with_capacity(config.get_excluded_prefixes().len());
         let mut excluded_root_prefix: bool = false;
@@ -710,8 +727,9 @@ impl ResponseMaskEngine {
             excluded_prefix_mask.insert(prefix.as_bytes()[1]);
             excluded_prefixes_vec.push(prefix.into_boxed_str());
         }
-        let has_exclusions: bool = !excluded_exact_small.is_empty()
-            || !excluded_exact_set.is_empty()
+        let has_exclusions: bool = excluded_root_exact
+            || !excluded_exact_small.is_empty()
+            || excluded_exact_set.is_some()
             || excluded_root_prefix
             || !excluded_prefixes_vec.is_empty();
         let mask_credit_cards: bool = config.get_mask_credit_cards();
@@ -742,9 +760,6 @@ impl ResponseMaskEngine {
                 preserve_pan_last4: config.get_preserve_pan_last4(),
                 mask_ssn,
                 preserve_ssn_last4: config.get_preserve_ssn_last4(),
-                mask_emails,
-                mask_jwt,
-                mask_json_fields,
                 trigger_flags,
                 json_fields,
                 sensitive_headers: sensitive_headers_vec.into_boxed_slice(),
@@ -757,6 +772,8 @@ impl ResponseMaskEngine {
                 skip_compressed_responses: config.get_skip_compressed_responses(),
                 max_scan_bytes,
                 has_exclusions,
+                excluded_root_exact,
+                excluded_exact_mask,
                 excluded_exact_len_mask,
                 excluded_exact_small,
                 excluded_exact_set,
@@ -839,7 +856,8 @@ impl ResponseMaskEngine {
             store_summary(ctx, summary);
             return Status::Continue;
         }
-        if ResponseMaskPlugin::is_bypassed(ctx) {
+        let (is_bypassed, was_excluded): (bool, bool) = read_context_flags(ctx);
+        if is_bypassed {
             stripe.allowed_bypassed.fetch_add(1, Ordering::Relaxed);
             let mut summary: ResponseMaskSummary = ResponseMaskSummary::default();
             summary
@@ -849,14 +867,8 @@ impl ResponseMaskEngine {
             store_summary(ctx, summary);
             return Status::Continue;
         }
-        let path_excluded: bool = match ResponseMaskPlugin::summary_ref(ctx) {
-            Some(existing)
-                if existing.get_decision() == ResponseMaskDecision::AllowExcludedPath =>
-            {
-                true
-            }
-            _ => inner.is_path_excluded(ctx.get_request().get_path().as_str()),
-        };
+        let path_excluded: bool =
+            was_excluded || inner.is_path_excluded(ctx.get_request().get_path().as_str());
         if path_excluded {
             stripe.allowed_excluded_path.fetch_add(1, Ordering::Relaxed);
             let mut summary: ResponseMaskSummary = ResponseMaskSummary::default();
@@ -867,8 +879,8 @@ impl ResponseMaskEngine {
             return Status::Continue;
         }
         let mutate: bool = !inner.monitor_only;
-        let header_redactions: u32 =
-            process_response_headers(ctx.get_mut_response(), inner, mutate);
+        let (header_redactions, is_compressed, mime_eligible): (u32, bool, bool) =
+            process_response_headers_single_pass(ctx.get_mut_response(), inner, mutate);
         if header_redactions > 0 {
             stripe
                 .header_redactions
@@ -885,15 +897,13 @@ impl ResponseMaskEngine {
                 Some(ResponseMaskDecision::AllowEmptyBody),
                 0,
             )
-        } else if inner.skip_compressed_responses
-            && is_compressed_response(ctx.get_response().get_headers())
-        {
+        } else if is_compressed {
             (
                 BodyScanCounts::default(),
                 Some(ResponseMaskDecision::AllowCompressed),
                 0,
             )
-        } else if !inner.should_scan_mime(ctx.get_response().get_headers()) {
+        } else if !mime_eligible {
             (
                 BodyScanCounts::default(),
                 Some(ResponseMaskDecision::AllowExcludedMime),
@@ -953,8 +963,11 @@ impl ResponseMaskEngine {
                     let mut dec_buf: DecimalStackBuf =
                         [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
                     let count_str: &str = format_u32_decimal(total_redactions, &mut dec_buf);
-                    ctx.get_mut_response()
-                        .set_header(RESPONSE_MASK_REDACTIONS_HEADER, count_str);
+                    set_response_header_in_place(
+                        ctx.get_mut_response().get_mut_headers(),
+                        RESPONSE_MASK_REDACTIONS_HEADER,
+                        count_str,
+                    );
                 }
                 (ResponseMaskDecision::Redacted, true)
             }

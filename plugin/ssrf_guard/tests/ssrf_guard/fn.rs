@@ -1696,4 +1696,123 @@ fn ssrf_guard_wave14_full_branch_coverage() {
             .get_outcome(),
         SsrfGuardOutcome::Allowed
     );
+
+    assert!(
+        multi_rule_eng
+            .inspect_url(&build_url("https", "not-metadata-host.example/ok"))
+            .get_allowed()
+    );
+    let mut ctx_q_h: Context = make_ctx(Method::Post, "/hook", HttpVersion::Http2);
+    add_query(&mut ctx_q_h, "", "1");
+    add_query(&mut ctx_q_h, "u", "1");
+    add_query(&mut ctx_q_h, "urx", "1");
+    add_header(&mut ctx_q_h, "", "1");
+    add_header(&mut ctx_q_h, "z-hdr", "1");
+    add_header(&mut ctx_q_h, "x-webhook-urx", "1");
+    assert_eq!(
+        multi_rule_eng.evaluate_request(&mut ctx_q_h),
+        Ok(Status::Continue)
+    );
+
+    let val_arc: ArcAnySendSync = Arc::new(77usize);
+    set_context_attr_reusing_slot_ref(&mut ctx_q_h, "k-same", &val_arc);
+    set_context_attr_reusing_slot_ref(&mut ctx_q_h, "k-same", &val_arc);
+    for i in 0..24 {
+        set_context_attr_reusing_slot_ref(&mut ctx_q_h, &format!("k-pad-{i}"), &val_arc);
+    }
+    set_context_attr_reusing_slot_ref(&mut ctx_q_h, "k-same", &val_arc);
+    for i in 0..24 {
+        ctx_q_h
+            .get_mut_response()
+            .set_header(format!("x-r-{i}"), "1");
+    }
+    write_response_header(
+        ctx_q_h.get_mut_response().get_mut_headers(),
+        "x-ssrf-guard",
+        "allowed",
+        false,
+    );
+    write_response_header(
+        ctx_q_h.get_mut_response().get_mut_headers(),
+        "x-ssrf-guard",
+        "allowed",
+        true,
+    );
+
+    assert!(
+        SsrfGuardEngine::compile(
+            SsrfGuardConfig::default()
+                .with_rule(SsrfGuardPathRule::exact(
+                    "/",
+                    SsrfGuardPolicy::from_preset(SsrfGuardPreset::AuditOnly),
+                ))
+                .with_rule(SsrfGuardPathRule::exact(
+                    "/",
+                    SsrfGuardPolicy::from_preset(SsrfGuardPreset::AuditOnly),
+                )),
+        )
+        .is_err()
+    );
+    let root_ex_eng: SsrfGuardEngine = SsrfGuardEngine::compile(
+        SsrfGuardConfig::default()
+            .with_excluded_path("/")
+            .with_excluded_path("/ping")
+            .with_rule(SsrfGuardPathRule::exact(
+                "/",
+                SsrfGuardPolicy::from_preset(SsrfGuardPreset::AuditOnly),
+            ))
+            .with_rule(SsrfGuardPathRule::exact(
+                "/hook",
+                SsrfGuardPolicy::from_preset(SsrfGuardPreset::AuditOnly),
+            )),
+    )
+    .unwrap();
+    let mut ctx_re: Context = make_ctx(Method::Get, "/", HttpVersion::Http2);
+    assert_eq!(
+        root_ex_eng.evaluate_request(&mut ctx_re),
+        Ok(Status::Continue)
+    );
+    let mut ctx_re_miss: Context = make_ctx(Method::Get, "/pinx", HttpVersion::Http2);
+    assert_eq!(
+        root_ex_eng.evaluate_request(&mut ctx_re_miss),
+        Ok(Status::Continue)
+    );
+    let mut ctx_hook_miss: Context = make_ctx(Method::Get, "/hoox", HttpVersion::Http2);
+    assert_eq!(
+        root_ex_eng.evaluate_request(&mut ctx_hook_miss),
+        Ok(Status::Continue)
+    );
+    let root_rule_only: SsrfGuardEngine = SsrfGuardEngine::compile(
+        SsrfGuardConfig::default().with_rule(SsrfGuardPathRule::exact(
+            "/",
+            SsrfGuardPolicy::from_preset(SsrfGuardPreset::AuditOnly),
+        )),
+    )
+    .unwrap();
+    let mut ctx_rro: Context = make_ctx(Method::Get, "/", HttpVersion::Http2);
+    assert_eq!(
+        root_rule_only.evaluate_request(&mut ctx_rro),
+        Ok(Status::Continue)
+    );
+
+    assert!(
+        multi_rule_eng
+            .inspect_url(&build_url("https", "m.co/ok"))
+            .get_allowed()
+    );
+    assert!(
+        multi_rule_eng
+            .inspect_url(&build_url("https", "m1234567890123.com/ok"))
+            .get_allowed()
+    );
+    let mut ctx_z_hdr: Context = make_ctx(Method::Post, "/hook", HttpVersion::Http2);
+    add_header(&mut ctx_z_hdr, "z-webhook-url", "https://example.com");
+    assert_eq!(
+        multi_rule_eng.evaluate_request(&mut ctx_z_hdr),
+        Ok(Status::Continue)
+    );
+    let val_arc2: ArcAnySendSync = Arc::new(88usize);
+    set_context_attr_reusing_slot_ref(&mut ctx_q_h, "k-same", &val_arc2);
+    set_context_attr_reusing_slot(&mut ctx_q_h, "k-owned-big", Arc::new(123usize));
+    set_context_attr_reusing_slot(&mut ctx_q_h, "k-owned-big", Arc::new(456usize));
 }

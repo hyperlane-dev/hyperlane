@@ -11,3 +11,6 @@ pub(crate) type VaryMergeStack = [MaybeUninit<u8>; VARY_MERGE_STACK_CAP];
 
 /// Stack buffer holding a parsed origin slice reference paired with its normalized scheme, host, and optional non-default port.
 pub(crate) type ParsedOriginParts<'a> = (OriginScheme, &'a str, Option<u16>);
+
+/// Small-slice / hash-set partition for exact string sets.
+pub(crate) type ExactStrPartition = (Box<[Box<str>]>, Option<HashSetXxHash3_64<Box<str>>>);

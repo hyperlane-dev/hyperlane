@@ -286,18 +286,22 @@ pub(crate) struct StrictOriginCheckEngineInner {
     pub(crate) trusted_exact_len_mask: u64,
     /// Flat linear table of normalized exact trusted origins when count `<= EXACT_LINEAR_THRESHOLD`.
     pub(crate) trusted_exact_small: Box<[Box<str>]>,
-    /// HashSet fallback for large exact trusted origin lists.
-    pub(crate) trusted_exact_set: HashSet<Box<str>>,
+    /// `XxHash3_64` hash set fallback for large exact trusted origin lists.
+    pub(crate) trusted_exact_set: Option<HashSetXxHash3_64<Box<str>>>,
     /// Compiled wildcard subdomain origin rules.
     pub(crate) trusted_wildcards: Box<[CompiledWildcardOrigin]>,
     /// Whether any exact or prefix path exclusion is configured.
     pub(crate) has_exclusions: bool,
+    /// Whether `"/"` itself is in `excluded_paths`.
+    pub(crate) excluded_root_exact: bool,
+    /// 256-bit second-byte mask prefiltering non-root exact excluded paths.
+    pub(crate) excluded_exact_mask: PrefixMask256,
     /// 64-bit length mask prefiltering exact excluded path lengths in O(1).
     pub(crate) excluded_exact_len_mask: u64,
     /// Flat linear table of normalized exact excluded paths when count `<= EXACT_LINEAR_THRESHOLD`.
     pub(crate) excluded_exact_small: Box<[Box<str>]>,
-    /// HashSet fallback for large exact excluded path lists.
-    pub(crate) excluded_exact_set: HashSet<Box<str>>,
+    /// `XxHash3_64` hash set fallback for large exact excluded path lists.
+    pub(crate) excluded_exact_set: Option<HashSetXxHash3_64<Box<str>>>,
     /// 256-bit first-byte mask prefiltering prefix exclusions after the leading `/`.
     pub(crate) excluded_prefix_mask: PrefixMask256,
     /// Whether `"/"` itself is in `excluded_prefixes`.

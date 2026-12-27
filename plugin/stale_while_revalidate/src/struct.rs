@@ -279,6 +279,8 @@ pub(crate) struct StaleWhileRevalidateEngineInner {
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, usize>,
     /// 256-bit mixed prefilter mask for exact-path overrides.
     pub(crate) exact_rule_mask: [u64; 4],
+    /// 64-bit length mask prefiltering exact-path override lengths (`len < 64`, bit 0 for `>= 64`).
+    pub(crate) exact_rule_len_mask: u64,
     /// Minimum normalized length across non-root exact-path overrides.
     pub(crate) exact_rule_min_len: usize,
     /// Whether exact-path overrides contain root `"/"`.
@@ -323,6 +325,8 @@ pub(crate) struct StaleWhileRevalidateEngineInner {
     pub(crate) excluded_paths: Box<[Box<str>]>,
     /// 256-bit mixed prefilter mask for `excluded_paths`.
     pub(crate) exclude_exact_mask: [u64; 4],
+    /// 64-bit length mask prefiltering exact excluded path lengths.
+    pub(crate) exclude_exact_len_mask: u64,
     /// Minimum normalized length across non-root `excluded_paths`.
     pub(crate) exclude_exact_min_len: usize,
     /// Whether `excluded_paths` contains root `"/"`.

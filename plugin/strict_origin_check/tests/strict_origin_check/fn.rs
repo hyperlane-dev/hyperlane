@@ -1583,4 +1583,82 @@ async fn complete_branch_edge_cases() {
             .unwrap()
             .get_vary_injected()
     );
+
+    assert_eq!(vary_has_strict_tokens_single_pass(b"*"), (true, true));
+    assert_eq!(
+        vary_has_strict_tokens_single_pass(b"a, Accept, Content-Length"),
+        (false, false)
+    );
+    assert_eq!(vary_has_strict_tokens_single_pass(b"Origin"), (true, false));
+    assert_eq!(
+        vary_has_strict_tokens_single_pass(b"Sec-Fetch-Site"),
+        (false, true)
+    );
+
+    let mut resp_v1: Response = Response::default();
+    let _ = resp_v1.set_header(VARY, "Origin");
+    assert!(merge_strict_origin_vary(&mut resp_v1));
+    let mut resp_v2: Response = Response::default();
+    let _ = resp_v2.set_header(VARY, "Sec-Fetch-Site");
+    assert!(merge_strict_origin_vary(&mut resp_v2));
+    for i in 0..24 {
+        let _ = resp_v2.set_header(format!("x-pad-{i}"), "1");
+    }
+    assert!(!merge_strict_origin_vary(&mut resp_v2));
+
+    let mut resp_ci: Response = Response::default();
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "a");
+    let _ = resp_ci.set_header("x-alt", "1");
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "a");
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "b");
+    resp_ci
+        .get_mut_headers()
+        .get_mut("x-act")
+        .unwrap()
+        .push_back("dup".to_owned());
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "c");
+    for i in 0..24 {
+        let _ = resp_ci.set_header(format!("x-big-{i}"), "1");
+    }
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "c");
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "d");
+    resp_ci
+        .get_mut_headers()
+        .get_mut("x-act")
+        .unwrap()
+        .push_back("dup2".to_owned());
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-act", "e");
+    set_response_header_case_insensitive(resp_ci.get_mut_headers(), "x-new-big", "f");
+
+    let mut ctx_big_attr: Context = Context::default();
+    for i in 0..24 {
+        let _: Option<ArcAnySendSync> = ctx_big_attr
+            .get_mut_attributes()
+            .insert(format!("k-{i}"), Arc::new(i as usize));
+    }
+    assert!(find_summary_ref(&ctx_big_attr).is_none());
+    assert!(inspect_and_mark_vary_in_place(&mut ctx_big_attr, true).is_none());
+    set_summary_attr_reusing_slot(&mut ctx_big_attr, StrictOriginCheckSummary::default());
+    let shared_s: ArcAnySendSync = Arc::clone(
+        ctx_big_attr
+            .get_attributes()
+            .get(ATTR_SUMMARY_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(inspect_and_mark_vary_in_place(&mut ctx_big_attr, true).is_some());
+    drop(shared_s);
+    let _: Option<ArcAnySendSync> = ctx_big_attr
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(7usize));
+    assert!(inspect_and_mark_vary_in_place(&mut ctx_big_attr, true).is_none());
+
+    let mut cfg_ex_miss: StrictOriginCheckConfig = StrictOriginCheckConfig::default();
+    cfg_ex_miss.set_excluded_paths(vec!["/health".to_owned()]);
+    let eng_ex_miss: StrictOriginCheckEngine =
+        StrictOriginCheckEngine::compile(&cfg_ex_miss).unwrap();
+    let req_ex_miss: Request = build_request(Method::Post, "/healtx", "api.example.com", &[]);
+    assert_eq!(
+        eng_ex_miss.evaluate(&req_ex_miss).get_decision(),
+        StrictOriginCheckDecision::BlockMissingOrigin
+    );
 }
