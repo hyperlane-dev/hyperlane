@@ -353,7 +353,108 @@ impl RouteTrie {
 unsafe impl Send for InlineRequestFuture<'_> {}
 
 /// Inherent helpers for [`InlineRequestFuture`].
-impl InlineRequestFuture<'_> {
+impl<'a> InlineRequestFuture<'a> {
+    /// Constructs an idle pinned pipeline slot ready for repeated zero-copy in-place resets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a CompiledPipeline` - Compiled pipeline table bound to this connection slot.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Idle inline future whose 384-byte inline storage remains untouched across resets.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn idle(pipeline: &'a CompiledPipeline) -> Self {
+        Self {
+            pipeline,
+            stream: RawPtr::null(),
+            ctx: RawPtr::null(),
+            phase: InlinePipelinePhase::Done,
+            index: 0,
+            keep_alive: false,
+            check_keep_alive: false,
+            state: InlinePollState::Uninit,
+            storage: InlineStorage::uninit(),
+            _marker: PhantomData,
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Drops any suspended hook state inside this pinned slot without copying [`InlineStorage`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - A `Pin<&mut Self>` parameter.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn clear_active_state(self: Pin<&mut Self>) {
+        // SAFETY: `storage` is never moved; dropping any active hook leaves `state = Uninit`.
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let Self {
+            phase,
+            state,
+            storage,
+            ..
+        } = this;
+        *phase = InlinePipelinePhase::Done;
+        let previous: InlinePollState = mem::replace(state, InlinePollState::Uninit);
+        if let InlinePollState::Inline { drop_fn, .. } = previous {
+            let ptr: *mut u8 = storage.as_mut_bytes_ptr();
+            // SAFETY: `state` was `Inline`, so `storage` holds an initialized future dropped once.
+            unsafe {
+                drop_fn(ptr);
+            }
+        }
+    }
+
+    /// Prepares and resets this pinned slot in place for a multiplexed protocol request
+    /// without copying or initializing [`InlineStorage`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - Pinned request future slot to re-arm.
+    /// - `RawPtr<Stream>` - Stationary pointer to the bound protocol stream.
+    /// - `RawPtr<Context>` - Stationary pointer to the active request context.
+    /// - `String` - Complete original request target.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn reset_protocol(
+        self: Pin<&mut Self>,
+        new_stream: RawPtr<Stream>,
+        new_ctx: RawPtr<Context>,
+        target: String,
+    ) {
+        // SAFETY: Only header fields are updated; `storage` remains stationary and uninitialized.
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let Self {
+            pipeline,
+            stream,
+            ctx,
+            phase,
+            index,
+            keep_alive,
+            check_keep_alive,
+            ..
+        } = this;
+        // SAFETY: Caller guarantees `new_stream` and `new_ctx` remain exclusively borrowed and
+        // stationary until this slot completes or is cleared.
+        unsafe {
+            pipeline.prepare_protocol_request(new_stream.as_mut(), new_ctx.as_mut(), target);
+        }
+        let initial_phase: InlinePipelinePhase = if pipeline.request_middleware.is_empty() {
+            InlinePipelinePhase::Route
+        } else {
+            InlinePipelinePhase::RequestMiddleware
+        };
+        *stream = new_stream;
+        *ctx = new_ctx;
+        *phase = initial_phase;
+        *index = 0;
+        *keep_alive = false;
+        *check_keep_alive = false;
+    }
+
     /// Computes final connection keep-alive eligibility when a request finishes or rejects.
     ///
     /// # Arguments
@@ -1091,57 +1192,6 @@ impl CompiledPipeline {
             }
         }
         None
-    }
-
-    /// Prepares and starts a multiplexed protocol request directly in a single pinned inline future.
-    ///
-    /// Executes synchronous hooks directly inside `inline_start_hook` without constructing an async
-    /// hook future, while avoiding duplicate route lookups and extra `try_sync` indirect calls on
-    /// async handlers.
-    ///
-    /// # Arguments
-    ///
-    /// - `&'a self` - The compiled request pipeline.
-    /// - `RawPtr<Stream>` - Stationary pointer to the bound protocol stream.
-    /// - `RawPtr<Context>` - Stationary pointer to the active request context.
-    /// - `String` - The complete original request target.
-    ///
-    /// # Returns
-    ///
-    /// - `InlineRequestFuture<'a>` - Single-slot pinned pipeline future.
-    #[inline(always)]
-    pub(crate) fn run_protocol_request<'a>(
-        &'a self,
-        stream: RawPtr<Stream>,
-        ctx: RawPtr<Context>,
-        target: String,
-    ) -> InlineRequestFuture<'a> {
-        // SAFETY: Caller guarantees `stream` and `ctx` remain exclusively borrowed and stationary
-        // for the lifetime `'a` of the returned `InlineRequestFuture`.
-        unsafe {
-            self.prepare_protocol_request(stream.as_mut(), ctx.as_mut(), target);
-        }
-        let Self {
-            request_middleware, ..
-        } = self;
-        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
-            InlinePipelinePhase::Route
-        } else {
-            InlinePipelinePhase::RequestMiddleware
-        };
-        InlineRequestFuture {
-            pipeline: self,
-            stream,
-            ctx,
-            phase: initial_phase,
-            index: 0,
-            keep_alive: false,
-            check_keep_alive: false,
-            state: InlinePollState::Uninit,
-            storage: InlineStorage::uninit(),
-            _marker: PhantomData,
-            _pinned: PhantomPinned,
-        }
     }
 
     /// Executes the full request pipeline inline in a single pinned storage slot.

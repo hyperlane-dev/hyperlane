@@ -1077,6 +1077,7 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             recycled_headers: Vec::new(),
             read_timer: None,
             last_valid_authority: String::new(),
+            last_authority_raw: StackBuf::new(),
             wire_slab: BytesMut::new(),
         });
         oversized_slot =
@@ -1351,15 +1352,19 @@ async fn h3_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             direct_complete: false,
-            pending_chunks: [Bytes::new(), Bytes::new()],
-            pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+            pending_chunks: [Bytes::from_static(b"a"), Bytes::new()],
+            pending_chunks_start: 0,
             wire_slab: BytesMut::new(),
         };
         st.release();
         assert_eq!(st.pending_head.capacity(), 0);
+        assert_eq!(st.pending_chunks_start, H3_PENDING_CHUNKS_EMPTY);
         let (ss2, _cr2): (H3QuicSendStream, quinn::RecvStream) =
             open_pair(&cl_conn, &srv_conn).await;
+        st.pending_chunks = [Bytes::from_static(b"b"), Bytes::new()];
+        st.pending_chunks_start = 0;
         st.reinit(ss2, false);
+        assert_eq!(st.pending_chunks_start, H3_PENDING_CHUNKS_EMPTY);
         let mut tr: H3DirectTransport = H3DirectTransport::new(peers, st);
         assert!(!format!("{tr:?}").is_empty());
         assert_eq!(tr.peer_addr().unwrap(), peers.remote);
@@ -3889,6 +3894,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
         recycled_headers: Vec::new(),
         read_timer: None,
         last_valid_authority: String::new(),
+        last_authority_raw: StackBuf::new(),
         wire_slab: BytesMut::new(),
     });
     let cleaned_empty: Box<H3ReusableSlot> =
@@ -3929,6 +3935,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             recycled_headers: Vec::new(),
             read_timer: None,
             last_valid_authority: String::new(),
+            last_authority_raw: StackBuf::new(),
             wire_slab: BytesMut::new(),
         });
         let cleaned_sync: Box<H3ReusableSlot> =
@@ -3945,6 +3952,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             recycled_headers: Vec::new(),
             read_timer: None,
             last_valid_authority: String::new(),
+            last_authority_raw: StackBuf::new(),
             wire_slab: BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY),
         });
         oversized
@@ -3953,7 +3961,8 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             .set_method(Method::Get)
             .set_path("/sync-panic".to_owned());
         let mut slot_box: Option<Box<H3ReusableSlot>> = None;
-        let mut fast_slot: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+        let mut fast_slot: Pin<&mut InlineRequestFuture<'_>> =
+            pin!(InlineRequestFuture::idle(&env.shared.pipeline));
         let outcome: H3DirectPollOutcome = start_h3_direct_slot(
             (&env.shared, peers, &s_conn_closed),
             (StreamId::from(VarInt::from_u32(0)), false),
@@ -4055,6 +4064,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             recycled_headers: Vec::new(),
             read_timer: None,
             last_valid_authority: String::new(),
+            last_authority_raw: StackBuf::new(),
             wire_slab: BytesMut::new(),
         });
         let returned_err: Box<H3ReusableSlot> =

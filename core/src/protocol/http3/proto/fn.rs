@@ -173,41 +173,95 @@ pub(super) fn decode_macos_sockaddr(storage: &sockaddr_storage) -> Option<Socket
     }
 }
 
-/// Receives up to [`H3_UDP_BATCH_SIZE`] datagrams in one zero-`cmsg` XNU `recvmsg_x(2)` syscall.
-///
-/// Bypasses `quinn-udp`'s per-call `CMSG_LEN * 32` stack zeroing and kernel ancillary-data copyout
-/// whenever the socket is bound to a specific non-unspecified local IP without GRO.
+/// Builds a compact [`H3RawSockAddr`] directly into `slot` without 128-byte `sockaddr_storage` zeroing.
 ///
 /// # Arguments
 ///
-/// - `c_int` - Raw non-blocking UDP socket file descriptor.
-/// - `&mut [IoSliceMut<'_>; H3_UDP_BATCH_SIZE]` - Destination payload slices.
-/// - `IpAddr` - Known bound local IP address stamped as `dst_ip`.
-/// - `&mut [RecvMeta; H3_UDP_BATCH_SIZE]` - Output per-datagram metadata array.
+/// - `SocketAddr` - Target peer IPv4 or IPv6 socket address.
+/// - `&mut MaybeUninit<H3RawSockAddr>` - Destination storage pinned for the duration of the syscall.
 ///
 /// # Returns
 ///
-/// - `io::Result<usize>` - Number of datagrams received, or `WouldBlock` / OS error.
-#[cfg(target_os = "macos")]
+/// - `(*const c_void, socklen_t)` - Pointer to the encoded kernel `sockaddr_in`/`sockaddr_in6` and its byte length.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(super) fn try_recv_udp_batch_macos(
-    fd: c_int,
-    iovs: &mut [IoSliceMut<'_>; H3_UDP_BATCH_SIZE],
-    local_ip: IpAddr,
-    metas: &mut [RecvMeta; H3_UDP_BATCH_SIZE],
-) -> io::Result<usize> {
-    let mut addrs: [MaybeUninit<sockaddr_storage>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
-    let mut raw_iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
-    let mut hdrs: [MaybeUninit<H3MsghdrX>; H3_UDP_BATCH_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
+pub(super) fn encode_raw_sockaddr(
+    addr: SocketAddr,
+    slot: &mut MaybeUninit<H3RawSockAddr>,
+) -> (*const c_void, socklen_t) {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let raw: sockaddr_in = sockaddr_in {
+                #[cfg(target_os = "macos")]
+                sin_len: mem::size_of::<sockaddr_in>() as u8,
+                sin_family: AF_INET as sa_family_t,
+                sin_port: v4.port().to_be(),
+                sin_addr: in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            let dst: *mut sockaddr_in = slot.as_mut_ptr().cast::<sockaddr_in>();
+            // SAFETY: `H3RawSockAddr` is 4-byte aligned and sized to `size_of::<sockaddr_in6>() >= size_of::<sockaddr_in>()`.
+            unsafe {
+                dst.write(raw);
+            }
+            (
+                dst.cast::<c_void>().cast_const(),
+                mem::size_of::<sockaddr_in>() as socklen_t,
+            )
+        }
+        SocketAddr::V6(v6) => {
+            let raw: sockaddr_in6 = sockaddr_in6 {
+                #[cfg(target_os = "macos")]
+                sin6_len: mem::size_of::<sockaddr_in6>() as u8,
+                sin6_family: AF_INET6 as sa_family_t,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: in6_addr {
+                    s6_addr: v6.ip().octets(),
+                },
+                sin6_scope_id: v6.scope_id(),
+            };
+            let dst: *mut sockaddr_in6 = slot.as_mut_ptr().cast::<sockaddr_in6>();
+            // SAFETY: `H3RawSockAddr` is 4-byte aligned and sized to `size_of::<sockaddr_in6>()`.
+            unsafe {
+                dst.write(raw);
+            }
+            (
+                dst.cast::<c_void>().cast_const(),
+                mem::size_of::<sockaddr_in6>() as socklen_t,
+            )
+        }
+    }
+}
+
+/// Allocates and initializes a persistent [`H3MacosRecvScratch`] bound to `recv_buf` chunks.
+///
+/// # Arguments
+///
+/// - `&mut [u8]` - Stationary `Box<[u8]>` receive buffer sliced into `H3_UDP_BATCH_SIZE` slots.
+/// - `usize` - Byte length of each receive slot in `recv_buf`.
+///
+/// # Returns
+///
+/// - `H3MacosRecvScratch` - Pre-wired descriptor tables ready for zero-init `recvmsg_x(2)` loops.
+#[cfg(target_os = "macos")]
+pub(super) fn init_macos_recv_scratch(recv_buf: &mut [u8], slot_len: usize) -> H3MacosRecvScratch {
+    let mut addrs: Box<[MaybeUninit<sockaddr_storage>; H3_UDP_BATCH_SIZE]> =
+        Box::new([const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE]);
+    let mut raw_iovs: Box<[MaybeUninit<iovec>; H3_UDP_BATCH_SIZE]> =
+        Box::new([const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE]);
+    let mut hdrs: Box<[MaybeUninit<H3MsghdrX>; H3_UDP_BATCH_SIZE]> =
+        Box::new([const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE]);
+    let base_ptr: *mut u8 = recv_buf.as_mut_ptr();
     for idx in 0..H3_UDP_BATCH_SIZE {
-        let slice: &mut [u8] = &mut iovs[idx];
+        // SAFETY: `recv_buf` has length `slot_len * H3_UDP_BATCH_SIZE`.
+        let slot_ptr: *mut u8 = unsafe { base_ptr.add(idx * slot_len) };
         let iov_ref: &mut iovec = raw_iovs[idx].write(iovec {
-            iov_base: slice.as_mut_ptr().cast::<c_void>(),
-            iov_len: slice.len(),
+            iov_base: slot_ptr.cast::<c_void>(),
+            iov_len: slot_len,
         });
         hdrs[idx].write(H3MsghdrX {
             msg_name: addrs[idx].as_mut_ptr().cast::<c_void>(),
@@ -220,12 +274,50 @@ pub(super) fn try_recv_udp_batch_macos(
             msg_datalen: 0,
         });
     }
+    H3MacosRecvScratch {
+        addrs,
+        _raw_iovs: raw_iovs,
+        hdrs,
+        dirty_count: 0,
+    }
+}
+
+/// Receives up to [`H3_UDP_BATCH_SIZE`] datagrams in one zero-`cmsg` XNU `recvmsg_x(2)` syscall
+/// using persistent descriptor tables so only slots consumed by the prior call are reset.
+///
+/// # Arguments
+///
+/// - `c_int` - Raw non-blocking UDP socket file descriptor.
+/// - `&mut H3MacosRecvScratch` - Persistent pre-wired `msghdr_x` descriptor tables.
+/// - `IpAddr` - Known bound local IP address stamped as `dst_ip`.
+/// - `&mut [RecvMeta; H3_UDP_BATCH_SIZE]` - Output per-datagram metadata array.
+///
+/// # Returns
+///
+/// - `io::Result<usize>` - Number of datagrams received, or `WouldBlock` / OS error.
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn try_recv_udp_batch_macos(
+    fd: c_int,
+    scratch: &mut H3MacosRecvScratch,
+    local_ip: IpAddr,
+    metas: &mut [RecvMeta; H3_UDP_BATCH_SIZE],
+) -> io::Result<usize> {
+    let namelen: socklen_t = mem::size_of::<sockaddr_storage>() as socklen_t;
+    for idx in 0..scratch.dirty_count {
+        // SAFETY: All `H3_UDP_BATCH_SIZE` headers were initialized in `init_macos_recv_scratch`.
+        let hdr: &mut H3MsghdrX = unsafe { scratch.hdrs[idx].assume_init_mut() };
+        hdr.msg_namelen = namelen;
+        hdr.msg_flags = 0;
+    }
+    scratch.dirty_count = 0;
     // SAFETY: All `H3_UDP_BATCH_SIZE` entries of `hdrs`, `raw_iovs`, and `addrs` are initialized
-    // and remain pinned on the stack for the duration of the synchronous `recvmsg_x` call.
+    // and pinned on the heap for the duration of the synchronous `recvmsg_x` call.
     let n: isize = unsafe {
         recvmsg_x(
             fd,
-            hdrs.as_mut_ptr().cast::<H3MsghdrX>(),
+            scratch.hdrs.as_mut_ptr().cast::<H3MsghdrX>(),
             H3_UDP_BATCH_SIZE as c_uint,
             0,
         )
@@ -234,11 +326,12 @@ pub(super) fn try_recv_udp_batch_macos(
         return Err(io::Error::last_os_error());
     }
     let count: usize = n as usize;
+    scratch.dirty_count = count;
     for idx in 0..count {
         // SAFETY: Kernel populated entries `0..count` in `hdrs` and `addrs`.
-        let hdr: &H3MsghdrX = unsafe { hdrs[idx].assume_init_ref() };
+        let hdr: &H3MsghdrX = unsafe { scratch.hdrs[idx].assume_init_ref() };
         // SAFETY: Kernel wrote a valid socket address into `addrs[idx]`.
-        let addr_storage: &sockaddr_storage = unsafe { addrs[idx].assume_init_ref() };
+        let addr_storage: &sockaddr_storage = unsafe { scratch.addrs[idx].assume_init_ref() };
         let addr: SocketAddr =
             decode_macos_sockaddr(addr_storage).unwrap_or(SocketAddr::new(local_ip, 0));
         let len: usize = hdr.msg_datalen;
@@ -297,10 +390,34 @@ pub(super) fn try_send_udp(
     payload: &[u8],
 ) -> io::Result<()> {
     if is_zero_cmsg_fast_tx(udp, transmit) {
-        let sock_ref: SockRef<'_> = SockRef::from(&udp.socket);
-        return sock_ref
-            .send_to(payload, &transmit.destination.into())
-            .map(|_: usize| ());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut raw_addr: MaybeUninit<H3RawSockAddr> = MaybeUninit::uninit();
+            let (addr_ptr, addr_len): (*const c_void, socklen_t) =
+                encode_raw_sockaddr(transmit.destination, &mut raw_addr);
+            // SAFETY: `raw_addr` is initialized for the duration of `sendto`, and `payload` is valid.
+            let n: isize = unsafe {
+                sendto(
+                    udp.socket.as_raw_fd(),
+                    payload.as_ptr().cast::<c_void>(),
+                    payload.len(),
+                    0,
+                    addr_ptr.cast::<sockaddr>(),
+                    addr_len,
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let sock_ref: SockRef<'_> = SockRef::from(&udp.socket);
+            return sock_ref
+                .send_to(payload, &transmit.destination.into())
+                .map(|_: usize| ());
+        }
     }
     let udp_tx: quinn_udp::Transmit<'_> = build_udp_transmit(transmit, payload);
     udp.udp_state.send((&udp.socket).into(), &udp_tx)
@@ -332,7 +449,7 @@ pub(super) fn try_send_udp_batch(
         return try_send_udp(udp, &item.transmit, &payloads[item.offset..end]);
     }
     let fd: c_int = udp.socket.as_raw_fd();
-    let mut addrs: [MaybeUninit<SockAddr>; H3_UDP_BATCH_SIZE] =
+    let mut addrs: [MaybeUninit<H3RawSockAddr>; H3_UDP_BATCH_SIZE] =
         [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
     let mut iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
         [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
@@ -348,30 +465,31 @@ pub(super) fn try_send_udp_batch(
             continue;
         }
         let mut cnt: usize = 0;
-        let mut prev_dest: Option<(SocketAddr, usize)> = None;
+        let mut prev_dest: Option<(SocketAddr, *const c_void, socklen_t)> = None;
         while idx + cnt < items.len() && cnt < H3_UDP_BATCH_SIZE {
             let item: &H3TxQueued = &items[idx + cnt];
             if !is_zero_cmsg_fast_tx(udp, &item.transmit) {
                 break;
             }
-            let addr_idx: usize = match prev_dest {
-                Some((dest, cached_idx)) if dest == item.transmit.destination => cached_idx,
+            let (addr_ptr, addr_len): (*const c_void, socklen_t) = match prev_dest {
+                Some((dest, cached_ptr, cached_len)) if dest == item.transmit.destination => {
+                    (cached_ptr, cached_len)
+                }
                 _ => {
-                    addrs[cnt].write(SockAddr::from(item.transmit.destination));
-                    prev_dest = Some((item.transmit.destination, cnt));
-                    cnt
+                    let pair: (*const c_void, socklen_t) =
+                        encode_raw_sockaddr(item.transmit.destination, &mut addrs[cnt]);
+                    prev_dest = Some((item.transmit.destination, pair.0, pair.1));
+                    pair
                 }
             };
-            // SAFETY: `addrs[addr_idx]` was initialized in this or an earlier iteration of the loop.
-            let addr_ref: &SockAddr = unsafe { addrs[addr_idx].assume_init_ref() };
             let slice: &[u8] = &payloads[item.offset..item.offset + item.transmit.size];
             let iov_ref: &mut iovec = iovs[cnt].write(iovec {
                 iov_base: slice.as_ptr() as *mut c_void,
                 iov_len: slice.len(),
             });
             hdrs[cnt].write(H3MsghdrX {
-                msg_name: addr_ref.as_ptr() as *mut c_void,
-                msg_namelen: addr_ref.len(),
+                msg_name: addr_ptr as *mut c_void,
+                msg_namelen: addr_len,
                 msg_iov: ptr::from_mut(iov_ref),
                 msg_iovlen: 1,
                 msg_control: ptr::null_mut(),
@@ -429,7 +547,7 @@ pub(super) fn try_send_udp_batch(
         return try_send_udp(udp, &item.transmit, &payloads[item.offset..end]);
     }
     let fd: c_int = udp.socket.as_raw_fd();
-    let mut addrs: [MaybeUninit<SockAddr>; H3_UDP_BATCH_SIZE] =
+    let mut addrs: [MaybeUninit<H3RawSockAddr>; H3_UDP_BATCH_SIZE] =
         [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
     let mut iovs: [MaybeUninit<iovec>; H3_UDP_BATCH_SIZE] =
         [const { MaybeUninit::uninit() }; H3_UDP_BATCH_SIZE];
@@ -445,22 +563,23 @@ pub(super) fn try_send_udp_batch(
             continue;
         }
         let mut cnt: usize = 0;
-        let mut prev_dest: Option<(SocketAddr, usize)> = None;
+        let mut prev_dest: Option<(SocketAddr, *const c_void, socklen_t)> = None;
         while idx + cnt < items.len() && cnt < H3_UDP_BATCH_SIZE {
             let item: &H3TxQueued = &items[idx + cnt];
             if !is_zero_cmsg_fast_tx(udp, &item.transmit) {
                 break;
             }
-            let addr_idx: usize = match prev_dest {
-                Some((dest, cached_idx)) if dest == item.transmit.destination => cached_idx,
+            let (addr_ptr, addr_len): (*const c_void, socklen_t) = match prev_dest {
+                Some((dest, cached_ptr, cached_len)) if dest == item.transmit.destination => {
+                    (cached_ptr, cached_len)
+                }
                 _ => {
-                    addrs[cnt].write(SockAddr::from(item.transmit.destination));
-                    prev_dest = Some((item.transmit.destination, cnt));
-                    cnt
+                    let pair: (*const c_void, socklen_t) =
+                        encode_raw_sockaddr(item.transmit.destination, &mut addrs[cnt]);
+                    prev_dest = Some((item.transmit.destination, pair.0, pair.1));
+                    pair
                 }
             };
-            // SAFETY: `addrs[addr_idx]` was initialized in this or an earlier iteration of the loop.
-            let addr_ref: &SockAddr = unsafe { addrs[addr_idx].assume_init_ref() };
             let slice: &[u8] = &payloads[item.offset..item.offset + item.transmit.size];
             let iov_ref: &mut iovec = iovs[cnt].write(iovec {
                 iov_base: slice.as_ptr() as *mut c_void,
@@ -468,8 +587,8 @@ pub(super) fn try_send_udp_batch(
             });
             // SAFETY: Zeroed `msghdr` is valid on Linux before populating address and iov fields.
             let mut msg_hdr: msghdr = unsafe { mem::zeroed() };
-            msg_hdr.msg_name = addr_ref.as_ptr() as *mut c_void;
-            msg_hdr.msg_namelen = addr_ref.len();
+            msg_hdr.msg_name = addr_ptr as *mut c_void;
+            msg_hdr.msg_namelen = addr_len;
             msg_hdr.msg_iov = ptr::from_mut(iov_ref);
             msg_hdr.msg_iovlen = 1;
             hdrs[cnt].write(mmsghdr {
@@ -838,9 +957,14 @@ pub(super) fn wake_slot_if_external(slot: &mut Option<Waker>, current: &Waker) {
 ///
 /// - `&H3ConnInbox` - Target connection inbox.
 /// - `&mut Vec<ConnectionEvent>` - Endpoint-private staged batch to transfer.
+/// - `time::Instant` - Monotonic timestamp captured once per endpoint UDP receive batch.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(super) fn enqueue_conn_event_batch(inbox: &H3ConnInbox, staged: &mut Vec<ConnectionEvent>) {
+pub(super) fn enqueue_conn_event_batch(
+    inbox: &H3ConnInbox,
+    staged: &mut Vec<ConnectionEvent>,
+    now: time::Instant,
+) {
     let mut guard: MutexGuard<'_, H3ConnInboxState> =
         inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.events.is_empty() {
@@ -848,6 +972,7 @@ pub(super) fn enqueue_conn_event_batch(inbox: &H3ConnInbox, staged: &mut Vec<Con
     } else {
         guard.events.append(staged);
     }
+    guard.last_recv_time = Some(now);
     if !guard.notified {
         guard.notified = true;
         if let Some(waker) = guard.waker.as_ref() {
@@ -945,15 +1070,17 @@ pub(super) fn stage_conn_event(
 ///
 /// - `&mut [Option<H3EndpointConn>]` - Dense endpoint connection routing table.
 /// - `&mut Vec<usize>` - Indices of connections with staged events.
+/// - `time::Instant` - Monotonic timestamp captured once per endpoint UDP receive batch.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(super) fn flush_staged_conn_events(
     connections: &mut [Option<H3EndpointConn>],
     dirty: &mut Vec<usize>,
+    now: time::Instant,
 ) {
     for idx in dirty.drain(..) {
         if let Some(slot) = connections.get_mut(idx).and_then(Option::as_mut) {
-            enqueue_conn_event_batch(&slot.inbox, &mut slot.staged);
+            enqueue_conn_event_batch(&slot.inbox, &mut slot.staged, now);
         }
     }
 }
@@ -1201,25 +1328,30 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
         payloads: Vec::with_capacity(16 * 1024),
     };
     let handshake_timeout_ms: u64 = env.shared.request_config.get_read_timeout_ms();
+    let mut last_now: time::Instant = time::Instant::now();
     let mut handshake_deadline: Option<time::Instant> = if handshake_timeout_ms == NO_TIMEOUT_MS {
         None
     } else {
-        Some(time::Instant::now() + Duration::from_millis(handshake_timeout_ms))
+        Some(last_now + Duration::from_millis(handshake_timeout_ms))
     };
     let mut next_timeout: Option<time::Instant> = None;
     let mut armed_deadline: Option<time::Instant> = None;
     let mut timer: Option<Pin<Box<Sleep>>> = None;
     let mut driver: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
-        let now: time::Instant = time::Instant::now();
-        let close_requested: bool = {
+        let (close_requested, stamped_now): (bool, Option<time::Instant>) = {
             let mut guard: MutexGuard<'_, H3ConnInboxState> =
                 inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
             mem::swap(&mut local_events, &mut guard.events);
             guard.notified = false;
             store_waker(&mut guard.waker, cx.waker());
-            guard.force_close
+            (guard.force_close, guard.last_recv_time.take())
         };
+        let now: time::Instant = match stamped_now {
+            Some(ts) => ts.max(last_now),
+            None => time::Instant::now().max(last_now),
+        };
+        last_now = now;
         let mut owner: H3ConnOwnerGuard<'_> = cell.acquire_owner();
         {
             let inner: &mut H3ConnInner = owner.get_mut();
@@ -1381,6 +1513,9 @@ pub(crate) async fn drive_h3_proto_endpoint(
     #[cfg(target_os = "macos")]
     let fast_macos_recv_ip: Option<IpAddr> =
         (!udp.local_addr.ip().is_unspecified()).then_some(udp.local_addr.ip());
+    #[cfg(target_os = "macos")]
+    let mut macos_recv_scratch: Option<H3MacosRecvScratch> =
+        fast_macos_recv_ip.map(|_: IpAddr| init_macos_recv_scratch(&mut recv_buf, slot_len));
     let mut local_ep_events: Vec<(ConnectionHandle, EndpointEvent)> = Vec::with_capacity(16);
     let mut dirty_conns: Vec<usize> = Vec::with_capacity(H3_UDP_BATCH_SIZE);
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
@@ -1415,9 +1550,6 @@ pub(crate) async fn drive_h3_proto_endpoint(
         }
         let now: time::Instant = time::Instant::now();
         let mut total_msgs: usize = 0;
-        let mut chunks: slice::ChunksMut<'_, u8> = recv_buf.chunks_mut(slot_len);
-        let mut iovs: [IoSliceMut<'_>; H3_UDP_BATCH_SIZE] =
-            array::from_fn(|_: usize| IoSliceMut::new(chunks.next().unwrap_or(&mut [])));
         while total_msgs < H3_RECV_MAX_DATAGRAMS {
             if total_msgs > 0 {
                 match udp.socket.poll_recv_ready(cx) {
@@ -1427,14 +1559,19 @@ pub(crate) async fn drive_h3_proto_endpoint(
             }
             let recv_res: io::Result<usize> = udp.socket.try_io(Interest::READABLE, || {
                 #[cfg(target_os = "macos")]
-                if let Some(local_ip) = fast_macos_recv_ip {
+                if let (Some(local_ip), Some(scratch)) =
+                    (fast_macos_recv_ip, macos_recv_scratch.as_mut())
+                {
                     return try_recv_udp_batch_macos(
                         udp.socket.as_raw_fd(),
-                        &mut iovs,
+                        scratch,
                         local_ip,
                         &mut metas,
                     );
                 }
+                let mut chunks: slice::ChunksMut<'_, u8> = recv_buf.chunks_mut(slot_len);
+                let mut iovs: [IoSliceMut<'_>; H3_UDP_BATCH_SIZE] =
+                    array::from_fn(|_: usize| IoSliceMut::new(chunks.next().unwrap_or(&mut [])));
                 udp.udp_state
                     .recv((&udp.socket).into(), &mut iovs, &mut metas)
             });
@@ -1443,9 +1580,13 @@ pub(crate) async fn drive_h3_proto_endpoint(
                 continue;
             };
             total_msgs += msgs;
-            for (meta, iov) in metas.iter().zip(iovs.iter()).take(msgs) {
-                let mut data: BytesMut =
-                    copy_into_recv_slab_ring(&mut recv_slabs, &mut recv_slab_idx, &iov[..meta.len]);
+            for (slot_idx, meta) in metas.iter().take(msgs).enumerate() {
+                let start: usize = slot_idx * slot_len;
+                let mut data: BytesMut = copy_into_recv_slab_ring(
+                    &mut recv_slabs,
+                    &mut recv_slab_idx,
+                    &recv_buf[start..start + meta.len],
+                );
                 let stride: usize = meta.stride.max(1);
                 while !data.is_empty() {
                     let take: usize = stride.min(data.len());
@@ -1470,6 +1611,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                                             force_close: false,
                                             notified: false,
                                             waker: None,
+                                            last_recv_time: None,
                                         }),
                                     });
                                     insert_endpoint_conn(&mut connections, ch, Arc::clone(&inbox));
@@ -1503,7 +1645,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                     }
                 }
             }
-            flush_staged_conn_events(&mut connections, &mut dirty_conns);
+            flush_staged_conn_events(&mut connections, &mut dirty_conns, now);
         }
         if total_msgs >= H3_RECV_MAX_DATAGRAMS {
             cx.waker().wake_by_ref();

@@ -1611,6 +1611,56 @@ fn qpack_static_root_path_and_cached_authority_fast_paths() {
         )
         .is_ok()
     );
+    let mut raw_auth: StackBuf<u8, 64> = StackBuf::new();
+    assert!(
+        decode_qpack_request_cached_raw(
+            &blk_auth_then_root,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut raw_auth,
+        )
+        .is_ok()
+    );
+    assert!(
+        decode_qpack_request_cached_raw(
+            &blk_auth_then_root,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut raw_auth,
+        )
+        .is_ok()
+    );
+    let blk_auth_other: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0x50, 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0xC1,
+    ];
+    assert!(
+        decode_qpack_request_cached_raw(
+            &blk_auth_other,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut raw_auth,
+        )
+        .is_ok()
+    );
+    assert_eq!(cached_auth, "example");
+    assert!(
+        decode_qpack_request_cached_raw(
+            &blk_auth_then_root,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut raw_auth,
+        )
+        .is_ok()
+    );
+    assert_eq!(cached_auth, "localhost");
     let mut blk_host_only_cached: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
     blk_host_only_cached.extend_from_slice(&[
         0x24, b'h', b'o', b's', b't', 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',

@@ -92,6 +92,14 @@ pub(crate) struct H3ConnTxScratch {
     pub(crate) payloads: Vec<u8>,
 }
 
+/// Compact aligned storage (28 bytes vs 128-byte `sockaddr_storage`) holding `sockaddr_in` or `sockaddr_in6`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[repr(C, align(4))]
+pub(super) struct H3RawSockAddr {
+    /// Raw storage large enough for both `sockaddr_in` and `sockaddr_in6`.
+    pub(super) bytes: [u8; mem::size_of::<sockaddr_in6>()],
+}
+
 /// XNU `msghdr_x` layout matching Apple's `sendmsg_x(2)` kernel ABI.
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -112,6 +120,19 @@ pub(super) struct H3MsghdrX {
     pub(super) msg_flags: c_int,
     /// Total datagram byte length for this message.
     pub(super) msg_datalen: usize,
+}
+
+/// Persistent heap-pinned macOS `recvmsg_x(2)` descriptor tables avoiding per-call re-initialization.
+#[cfg(target_os = "macos")]
+pub(super) struct H3MacosRecvScratch {
+    /// Stationary peer address storage slots populated by `recvmsg_x`.
+    pub(super) addrs: Box<[MaybeUninit<sockaddr_storage>; H3_UDP_BATCH_SIZE]>,
+    /// Stationary I/O vector descriptors pointing into `recv_buf`.
+    pub(super) _raw_iovs: Box<[MaybeUninit<iovec>; H3_UDP_BATCH_SIZE]>,
+    /// Stationary `msghdr_x` headers pointing into `addrs` and `raw_iovs`.
+    pub(super) hdrs: Box<[MaybeUninit<H3MsghdrX>; H3_UDP_BATCH_SIZE]>,
+    /// Number of slots written by the previous `recvmsg_x` call that need `msg_namelen`/`msg_flags` reset.
+    pub(super) dirty_count: usize,
 }
 
 /// Flat-combining single-flusher TX batch state eliminating concurrent kernel UDP socket lock contention.
@@ -162,6 +183,8 @@ pub(crate) struct H3ConnInboxState {
     pub(crate) notified: bool,
     /// Persistent connection task waker notified via `wake_by_ref` without per-wakeup clones.
     pub(crate) waker: Option<Waker>,
+    /// Endpoint receive timestamp stamped when delivering batched events to skip redundant clock reads.
+    pub(crate) last_recv_time: Option<time::Instant>,
 }
 
 /// Thread-safe handle to a connection's reusable event inbox.

@@ -714,19 +714,20 @@ pub(crate) async fn h2_finish_slow_or_panic(
 /// - `(u32, bool)` - Active HTTP/2 stream identifier and whether the method was `HEAD`.
 /// - `Box<H2ReusableSlot>` - Reusable slot owning context, target, and stream.
 /// - `&mut Option<Box<H2ReusableSlot>>` - Stationary slot-box storage for index `idx`.
-/// - `&mut Pin<&mut Option<InlineRequestFuture<'a>>>` - Pinned inline pipeline future slot.
+/// - `&mut Pin<&mut InlineRequestFuture<'a>>` - Pinned inline pipeline future slot.
 /// - `&mut task::Context<'_>` - Current connection task context.
 ///
 /// # Returns
 ///
 /// - `H2DirectPollOutcome` - `None` if pending, `Some(Ok(slot))` if completed synchronously, or `Some(Err((slot, panic)))` if slow cleanup is needed.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn start_h2_direct_slot<'a>(
     conn_ctx: (&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>),
     stream_info: (u32, bool),
     slot: Box<H2ReusableSlot>,
     slot_box: &mut Option<Box<H2ReusableSlot>>,
-    fast_slot: &mut Pin<&mut Option<InlineRequestFuture<'a>>>,
+    fast_slot: &mut Pin<&mut InlineRequestFuture<'a>>,
     cx: &mut task::Context<'_>,
 ) -> H2DirectPollOutcome {
     let (shared, peers, conn_shared): (&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>) =
@@ -751,19 +752,13 @@ fn start_h2_direct_slot<'a>(
     let ctx_ptr: RawPtr<Context> = RawPtr::from_mut(ctx);
     let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
         catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
-            fast_slot.set(Some(
-                shared
-                    .pipeline
-                    .run_protocol_request(stream_ptr, ctx_ptr, target),
-            ));
-            fast_slot.as_mut().as_pin_mut().map_or(
-                Poll::Ready(false),
-                |fut: Pin<&mut InlineRequestFuture<'a>>| Future::poll(fut, cx),
-            )
+            fast_slot
+                .as_mut()
+                .reset_protocol(stream_ptr, ctx_ptr, target);
+            Future::poll(fast_slot.as_mut(), cx)
         }));
     match poll_res {
         Ok(Poll::Ready(_)) => {
-            fast_slot.set(None);
             let done_slot: Box<H2ReusableSlot> = slot_box.take()?;
             match finalize_h2_fast_slot_sync(done_slot) {
                 Ok(clean) => Some(Ok(clean)),
@@ -772,7 +767,7 @@ fn start_h2_direct_slot<'a>(
         }
         Ok(Poll::Pending) => None,
         Err(payload) => {
-            fast_slot.set(None);
+            fast_slot.as_mut().clear_active_state();
             let done_slot: Box<H2ReusableSlot> = slot_box.take()?;
             let panic_data: PanicData = panic_data_from_payload(payload);
             Some(Err((done_slot, Some(panic_data))))
@@ -851,24 +846,25 @@ pub(crate) async fn serve_h2_connection<T>(
         Err(_) => return,
     };
     let shared: &ConnectionShared = &env.shared;
+    let pipeline: &CompiledPipeline = &shared.pipeline;
     let mut slot_boxes: [Option<Box<H2ReusableSlot>>; 16] = [const { None }; 16];
-    let slot0: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot1: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot2: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot3: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot4: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot5: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot6: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot7: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot8: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot9: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot10: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot11: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot12: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot13: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot14: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let slot15: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<InlineRequestFuture<'_>>>; 16] = [
+    let slot0: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot1: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot2: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot3: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot4: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot5: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot6: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot7: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot8: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot9: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot10: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot11: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot12: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot13: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot14: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let slot15: Pin<&mut InlineRequestFuture<'_>> = pin!(InlineRequestFuture::idle(pipeline));
+    let mut inline_slots: [Pin<&mut InlineRequestFuture<'_>>; 16] = [
         slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
         slot12, slot13, slot14, slot15,
     ];
@@ -1463,17 +1459,13 @@ pub(crate) async fn serve_h2_connection<T>(
                 polled_tasks = true;
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
-                let slot: &mut Pin<&mut Option<InlineRequestFuture<'_>>> = &mut inline_slots[idx];
+                let slot: &mut Pin<&mut InlineRequestFuture<'_>> = &mut inline_slots[idx];
                 let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
                     catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
-                        slot.as_mut().as_pin_mut().map_or(
-                            Poll::Ready(false),
-                            |fut: Pin<&mut InlineRequestFuture<'_>>| Future::poll(fut, cx),
-                        )
+                        Future::poll(slot.as_mut(), cx)
                     }));
                 match poll_res {
                     Ok(Poll::Ready(_)) => {
-                        slot.set(None);
                         active_mask &= !(1u16 << idx);
                         let _: Option<()> =
                             slot_boxes[idx]
@@ -1500,7 +1492,7 @@ pub(crate) async fn serve_h2_connection<T>(
                     }
                     Ok(Poll::Pending) => {}
                     Err(payload) => {
-                        slot.set(None);
+                        slot.as_mut().clear_active_state();
                         active_mask &= !(1u16 << idx);
                         let _: Option<()> =
                             slot_boxes[idx]

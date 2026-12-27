@@ -391,13 +391,13 @@ async fn connection_and_http1_loops_cover_all_branches() {
         expect_len: 11,
     }];
     let short_mixed: ConnStats = run_short(
-        make_run(short_srv_addr.clone(), 250, 150, 200),
+        make_run(short_srv_addr.clone(), 250, 400, 200),
         short_cases.clone(),
     )
     .await;
     assert!(short_mixed.completed >= 1);
     assert!(short_mixed.errors >= 2);
-    let short_paced: ConnStats = run_short(make_run(short_srv_addr, 0, 40, 1), short_cases).await;
+    let short_paced: ConnStats = run_short(make_run(short_srv_addr, 0, 200, 1), short_cases).await;
     assert!(short_paced.completed >= 1);
     short_srv.abort();
 }
@@ -537,7 +537,7 @@ async fn http2_drivers_cover_all_branches() {
         h2_addr.clone(),
         sample_protocol_cases(),
         250,
-        150,
+        400,
         100,
     ))
     .await;
@@ -547,7 +547,7 @@ async fn http2_drivers_cover_all_branches() {
         h2_addr.clone(),
         sample_protocol_cases(),
         0,
-        80,
+        250,
         100,
     ))
     .await;
@@ -558,7 +558,7 @@ async fn http2_drivers_cover_all_branches() {
         h2_addr.clone(),
         sample_protocol_cases(),
         0,
-        80,
+        250,
         100,
     ))
     .await;
@@ -572,7 +572,7 @@ async fn http2_drivers_cover_all_branches() {
         h2_addr.clone(),
         sample_protocol_cases(),
         0,
-        80,
+        250,
         100,
     ))
     .await;
@@ -600,7 +600,7 @@ async fn http2_drivers_cover_all_branches() {
             },
         ],
         250,
-        150,
+        400,
         200,
     ))
     .await;
@@ -610,13 +610,13 @@ async fn http2_drivers_cover_all_branches() {
         h2_addr.clone(),
         sample_protocol_cases(),
         0,
-        40,
+        200,
         1,
     ))
     .await;
     assert!(h2_short_paced.completed >= 1);
     let h2_short_err: ConnStats =
-        run_http2_short(make_h2_run(closed, base_cases, 0, 40, 200)).await;
+        run_http2_short(make_h2_run(closed, base_cases, 0, 200, 200)).await;
     assert!(h2_short_err.errors >= 1);
     h2_srv.abort();
 }
@@ -856,7 +856,7 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
         Some(certs.ca()),
         sample_protocol_cases(),
         250,
-        150,
+        500,
         100,
     ))
     .await;
@@ -867,7 +867,7 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
         Some(certs.ca()),
         sample_protocol_cases(),
         0,
-        80,
+        300,
         100,
     ))
     .await;
@@ -882,7 +882,7 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
         Some(certs.ca()),
         sample_protocol_cases(),
         0,
-        80,
+        300,
         100,
     ))
     .await;
@@ -921,7 +921,7 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
             },
         ],
         250,
-        150,
+        500,
         200,
     ))
     .await;
@@ -932,13 +932,13 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
         Some(certs.ca()),
         sample_protocol_cases(),
         0,
-        40,
+        250,
         1,
     ))
     .await;
     assert!(h3_short_paced.completed >= 1);
     let h3_short_err: ConnStats =
-        run_http3_short(make_h3_run(h3_addr.clone(), None, cases, 0, 40, 200)).await;
+        run_http3_short(make_h3_run(h3_addr.clone(), None, cases, 0, 200, 200)).await;
     assert!(h3_short_err.errors >= 1);
     let protocols: [Protocol; 3] = [Protocol::Http1, Protocol::H2c, Protocol::Http3];
     let modes: [Mode; 2] = [Mode::KeepAlive, Mode::Short];

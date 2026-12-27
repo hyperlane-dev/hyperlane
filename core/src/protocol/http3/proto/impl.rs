@@ -102,6 +102,11 @@ unsafe impl Send for H3ConnCell {}
 // before any dereference of `borrowed` or `inner`.
 unsafe impl Sync for H3ConnCell {}
 
+// SAFETY: `H3MacosRecvScratch` is owned exclusively by one endpoint driver task; its internal pointers
+// reference only heap-pinned allocations (`addrs`, `raw_iovs`, and sibling `recv_buf`) owned by that task.
+#[cfg(target_os = "macos")]
+unsafe impl Send for H3MacosRecvScratch {}
+
 /// Inherent implementation of [`H3ConnOwnerGuard`].
 impl H3ConnOwnerGuard<'_> {
     /// Returns direct mutable access to [`H3ConnInner`] while no stream futures are being polled.

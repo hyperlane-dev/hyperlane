@@ -399,6 +399,45 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         src_ip: None,
     };
     let _: io::Result<()> = try_send_udp(&udp, &tx_ecn, &payload);
+    let std_v6_send: net::UdpSocket =
+        net::UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)).unwrap();
+    std_v6_send.set_nonblocking(true).unwrap();
+    let v6_send_addr: SocketAddr = std_v6_send.local_addr().unwrap();
+    let v6_send_state: UdpSocketState = UdpSocketState::new((&std_v6_send).into()).unwrap();
+    let v6_udp: H3SharedUdp = H3SharedUdp {
+        socket: UdpSocket::from_std(std_v6_send).unwrap(),
+        udp_state: v6_send_state,
+        local_addr: v6_send_addr,
+        max_gso: 1,
+        default_ecn: None,
+        tx_queue: new_h3_tx_queue(),
+    };
+    let tx_v6: Transmit = Transmit {
+        destination: v6_send_addr,
+        size: payload.len(),
+        ecn: None,
+        segment_size: None,
+        src_ip: None,
+    };
+    assert!(try_send_udp(&v6_udp, &tx_v6, &payload).is_ok());
+    let tx_v6_second: Transmit = Transmit {
+        destination: v6_send_addr,
+        size: payload.len(),
+        ecn: None,
+        segment_size: None,
+        src_ip: None,
+    };
+    let v6_batch: [H3TxQueued; 2] = [
+        H3TxQueued {
+            transmit: tx_v6,
+            offset: 0,
+        },
+        H3TxQueued {
+            transmit: tx_v6_second,
+            offset: 0,
+        },
+    ];
+    assert!(try_send_udp_batch(&v6_udp, &v6_batch, &payload).is_ok());
     send_optional_udp(&udp, None, &payload);
     send_optional_udp(&udp, Some(&tx_fast), &payload);
     let inbox: H3ConnInbox = H3ConnInbox {
@@ -407,6 +446,7 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
             force_close: false,
             notified: false,
             waker: None,
+            last_recv_time: None,
         }),
     };
     signal_conn_close(&inbox);
@@ -496,6 +536,7 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
             force_close: false,
             notified: false,
             waker: Some(w_other.clone()),
+            last_recv_time: None,
         }),
     });
     insert_endpoint_conn(&mut conns, ConnectionHandle(1), Arc::clone(&inbox_arc));
@@ -532,12 +573,12 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(99), make_conn_ev());
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
-    flush_staged_conn_events(&mut conns, &mut dirty);
+    flush_staged_conn_events(&mut conns, &mut dirty, time::Instant::now());
     assert_eq!(inbox_arc.state.lock().unwrap().events.len(), 2);
     assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 1);
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
     dirty.push(99);
-    flush_staged_conn_events(&mut conns, &mut dirty);
+    flush_staged_conn_events(&mut conns, &mut dirty, time::Instant::now());
     assert_eq!(inbox_arc.state.lock().unwrap().events.len(), 3);
     assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 1);
     inbox_arc.state.lock().unwrap().notified = false;
@@ -551,7 +592,7 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
     push_conn_event_by_handle(&conns, ConnectionHandle(0), make_conn_ev());
     stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
     inbox_arc.state.lock().unwrap().notified = false;
-    flush_staged_conn_events(&mut conns, &mut dirty);
+    flush_staged_conn_events(&mut conns, &mut dirty, time::Instant::now());
     remove_endpoint_conn(&mut conns, ConnectionHandle(99));
     remove_endpoint_conn(&mut conns, ConnectionHandle(1));
     assert!(conns[1].is_none());

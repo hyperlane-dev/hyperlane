@@ -92,6 +92,73 @@ fn build_huffman_tables() -> Vec<[u16; 256]> {
     tables
 }
 
+/// Returns the lazily initialized 12-bit 2-symbol RFC 7541 Huffman root lookup table.
+///
+/// # Arguments
+///
+/// - `&[[u16; 256]]` - Preloaded 8-bit Huffman decode tables.
+///
+/// # Returns
+///
+/// - `&'static [u32; 4096]` - Flat 12-bit root table decoding up to two symbols per lookup.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn huffman_root_12(tables: &[[u16; 256]]) -> &'static [u32; 4096] {
+    HUFFMAN_ROOT_12.get_or_init(|| build_huffman_root_12(tables))
+}
+
+/// Decodes one RFC 7541 Huffman symbol whose bit length fits within `12` lookahead bits.
+///
+/// # Arguments
+///
+/// - `usize` - 12-bit lookahead value in `0..4096`.
+/// - `&[[u16; 256]]` - Preloaded 8-bit Huffman decode tables.
+///
+/// # Returns
+///
+/// - `Option<(u8, u32)>` - `(symbol, bit_length)` when the code length is `<= 12` bits.
+fn decode_one_huffman_12(val: usize, tables: &[[u16; 256]]) -> Option<(u8, u32)> {
+    let e0: u16 = tables[0][(val >> 4) & 0xFF];
+    if (e0 & HUFFMAN_BRANCH_FLAG) == 0 {
+        return Some((e0 as u8, u32::from(e0 >> 8)));
+    }
+    let next_tbl: usize = ((e0 & 0x7F00) >> 8) as usize;
+    let e1: u16 = tables[next_tbl][(val & 0x0F) << 4];
+    let c1: u32 = u32::from(e1 >> 8);
+    if c1 <= 4 {
+        return Some((e1 as u8, 8 + c1));
+    }
+    None
+}
+
+/// Builds the 12-bit 2-symbol RFC 7541 Huffman root lookup table (`16 KiB` L1-resident).
+///
+/// # Arguments
+///
+/// - `&[[u16; 256]]` - Preloaded 8-bit Huffman decode tables.
+///
+/// # Returns
+///
+/// - `Box<[u32; 4096]>` - Packed lookup entries (`count << 24 | bits << 16 | sym1 << 8 | sym0`).
+fn build_huffman_root_12(tables: &[[u16; 256]]) -> Box<[u32; 4096]> {
+    let mut table: Box<[u32; 4096]> = Box::new([0u32; 4096]);
+    for (val, slot) in table.iter_mut().enumerate() {
+        let Some((sym0, c0)) = decode_one_huffman_12(val, tables) else {
+            continue;
+        };
+        let rem_bits: u32 = 12 - c0;
+        let val2: usize = (val << c0) & 0x0FFF;
+        let e1: u16 = tables[0][(val2 >> 4) & 0xFF];
+        let c1: u32 = u32::from(e1 >> 8);
+        if c1 <= rem_bits {
+            *slot = (2u32 << 24) | ((c0 + c1) << 16) | (u32::from(e1 as u8) << 8) | u32::from(sym0);
+        } else {
+            *slot = (1u32 << 24) | (c0 << 16) | u32::from(sym0);
+        }
+    }
+    table
+}
+
 /// Decodes an RFC 7541 Huffman-encoded byte slice into `out`.
 ///
 /// # Arguments
@@ -133,7 +200,7 @@ pub(crate) fn decode_huffman_with_tables(
     if out.capacity() < max_out {
         out.reserve(max_out);
     }
-    let root: &[u16; 256] = &tables[0];
+    let root12: &[u32; 4096] = huffman_root_12(tables);
     let dst: *mut u8 = out.as_mut_ptr();
     let mut out_len: usize = 0;
     let mut bits: u64 = 0;
@@ -168,47 +235,25 @@ pub(crate) fn decode_huffman_with_tables(
             }
         }
         if table_idx == 0 {
-            while avail >= 16 {
-                let e0: u16 = root[(bits >> 56) as usize];
-                if (e0 & HUFFMAN_BRANCH_FLAG) != 0 {
+            while avail >= 12 {
+                let entry12: u32 = root12[(bits >> 52) as usize];
+                let count: usize = (entry12 >> 24) as usize;
+                if count == 0 {
                     break;
                 }
-                let c0: u32 = (e0 >> 8) as u32;
-                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < max_out <= out.capacity()`.
+                let consumed: u32 = (entry12 >> 16) & 0xFF;
+                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len + count < max_out <= out.capacity()`.
                 unsafe {
-                    ptr::write(dst.add(out_len), e0 as u8);
+                    ptr::write(dst.add(out_len), entry12 as u8);
+                    if count == 2 {
+                        ptr::write(dst.add(out_len + 1), (entry12 >> 8) as u8);
+                    }
                 }
-                out_len += 1;
-                bits <<= c0;
-                avail -= c0;
-                let e1: u16 = root[(bits >> 56) as usize];
-                if (e1 & HUFFMAN_BRANCH_FLAG) != 0 {
-                    break;
-                }
-                let c1: u32 = (e1 >> 8) as u32;
-                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < max_out <= out.capacity()`.
-                unsafe {
-                    ptr::write(dst.add(out_len), e1 as u8);
-                }
-                out_len += 1;
-                bits <<= c1;
-                avail -= c1;
+                out_len += count;
+                bits <<= consumed;
+                avail -= consumed;
             }
-            while avail >= 8 {
-                let e0: u16 = root[(bits >> 56) as usize];
-                if (e0 & HUFFMAN_BRANCH_FLAG) != 0 {
-                    break;
-                }
-                let c0: u32 = (e0 >> 8) as u32;
-                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < max_out <= out.capacity()`.
-                unsafe {
-                    ptr::write(dst.add(out_len), e0 as u8);
-                }
-                out_len += 1;
-                bits <<= c0;
-                avail -= c0;
-            }
-            if avail < 16 && pos < input_len {
+            if avail < 12 && pos < input_len {
                 continue;
             }
         }
@@ -661,6 +706,40 @@ pub(crate) fn decode_qpack_request_cached(
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
     last_valid_authority: &mut String,
 ) -> Result<H3DecodedRequestMeta, RequestError> {
+    let mut raw_cache: StackBuf<u8, 64> = StackBuf::new();
+    decode_qpack_request_cached_raw(
+        payload,
+        config,
+        dest,
+        huffman_scratch,
+        last_valid_authority,
+        &mut raw_cache,
+    )
+}
+
+/// Decodes a QPACK request header block with connection-local raw `:authority` wire-bytes caching,
+/// bypassing Huffman decoding and authority validation on repeated keep-alive requests.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The `HEADERS` frame payload bytes.
+/// - `&RequestConfig` - Security limits for path, headers and body size.
+/// - `H3DecodeDest<'_>` - Destination request, target buffer, and connection-local header pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable Huffman name and value scratch buffers.
+/// - `&mut String` - Connection-local last validated `:authority` value.
+/// - `&mut StackBuf<u8, 64>` - Connection-local raw QPACK wire bytes of the last validated `:authority`.
+///
+/// # Returns
+///
+/// - `Result<H3DecodedRequestMeta, RequestError>` - Extracted framing metadata or protocol error.
+pub(crate) fn decode_qpack_request_cached_raw(
+    payload: &[u8],
+    config: &RequestConfig,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+    last_valid_authority: &mut String,
+    last_authority_raw: &mut StackBuf<u8, 64>,
+) -> Result<H3DecodedRequestMeta, RequestError> {
     let (request, target, local_pool): (
         &mut Request,
         &mut String,
@@ -713,6 +792,7 @@ pub(crate) fn decode_qpack_request_cached(
         }
     }
     let mut authority_buf: StackBuf<u8, 128> = StackBuf::new();
+    let mut authority_raw_span: Option<(usize, usize)> = None;
     let mut has_authority: bool = false;
     let mut authority_matches_cached: bool = false;
     let mut authority_owned: Option<String> = None;
@@ -757,30 +837,47 @@ pub(crate) fn decode_qpack_request_cached(
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
                     pos += 1;
-                    let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
-                    pos += val_consumed;
-                    let val_bytes: &[u8] = if used_scratch {
-                        val_scratch.as_slice()
-                    } else {
-                        raw_val
-                    };
                     if low_nibble == 0 {
                         if has_authority {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         has_authority = true;
+                        let raw_cached: &[u8] = last_authority_raw.as_slice();
+                        if !raw_cached.is_empty() && payload[pos..].starts_with(raw_cached) {
+                            pos += raw_cached.len();
+                            authority_matches_cached = true;
+                            continue;
+                        }
+                        let raw_start: usize = pos;
+                        let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
+                            decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
+                        pos += val_consumed;
+                        let val_bytes: &[u8] = if used_scratch {
+                            val_scratch.as_slice()
+                        } else {
+                            raw_val
+                        };
                         if !cached_authority.is_empty() && val_bytes == cached_authority.as_bytes()
                         {
                             authority_matches_cached = true;
+                            authority_raw_span = Some((raw_start, pos));
                         } else {
                             let val_str: &str = validate_h3_header_value(val_bytes)?;
                             let bytes: &[u8] = val_str.as_bytes();
                             if !authority_buf.try_extend_from_slice(bytes) {
                                 authority_owned = Some(val_str.to_owned());
                             }
+                            authority_raw_span = Some((raw_start, pos));
                         }
                     } else {
+                        let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
+                            decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
+                        pos += val_consumed;
+                        let val_bytes: &[u8] = if used_scratch {
+                            val_scratch.as_slice()
+                        } else {
+                            raw_val
+                        };
                         let val_str: &str = validate_h3_header_value(val_bytes)?;
                         if has_path || val_str.is_empty() {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
@@ -1145,6 +1242,13 @@ pub(crate) fn decode_qpack_request_cached(
         }
         last_valid_authority.clear();
         last_valid_authority.push_str(effective_candidate);
+        last_authority_raw.clear();
+        if let Some((raw_start, raw_end)) = authority_raw_span {
+            let _: bool = last_authority_raw.try_extend_from_slice(&payload[raw_start..raw_end]);
+        }
+    } else if let Some((raw_start, raw_end)) = authority_raw_span {
+        last_authority_raw.clear();
+        let _: bool = last_authority_raw.try_extend_from_slice(&payload[raw_start..raw_end]);
     }
     let effective_authority: &str = last_valid_authority.as_str();
     if has_authority && has_host && !host_matches_cached {
