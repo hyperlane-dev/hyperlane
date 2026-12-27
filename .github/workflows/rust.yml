@@ -492,6 +492,7 @@ jobs:
             "hyperlane-plugin-auth"
             "hyperlane-plugin-b3-propagation"
             "hyperlane-plugin-baggage"
+            "hyperlane-plugin-bandwidth-limit"
             "hyperlane-plugin-body-limit"
             "hyperlane-plugin-bot-guard"
             "hyperlane-plugin-bulkhead"

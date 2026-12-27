@@ -932,6 +932,72 @@ fn decode_qpack_name_3_cached<'a>(
     Ok((name_str, end))
 }
 
+/// Outlined parser for fallback QPACK `:method` pseudo-header values.
+///
+/// # Arguments
+///
+/// - `&str` - Decoded `:method` header value.
+/// - `bool` - Whether the entry came directly from the RFC 9204 static table.
+///
+/// # Returns
+///
+/// - `Result<Method, RequestError>` - Parsed [`Method`], or `400 Bad Request`.
+#[inline(never)]
+fn parse_qpack_method_value(
+    val_slice: &str,
+    is_static_indexed: bool,
+) -> Result<Method, RequestError> {
+    if !is_static_indexed
+        && !val_slice
+            .bytes()
+            .all(|byte: u8| H3_TOKEN_TABLE[byte as usize])
+    {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    Ok(match val_slice.as_bytes() {
+        WIRE_METHOD_GET => Method::Get,
+        WIRE_METHOD_POST => Method::Post,
+        WIRE_METHOD_PUT => Method::Put,
+        WIRE_METHOD_DELETE => Method::Delete,
+        WIRE_METHOD_HEAD => Method::Head,
+        WIRE_METHOD_OPTIONS => Method::Options,
+        WIRE_METHOD_PATCH => Method::Patch,
+        WIRE_METHOD_CONNECT => Method::Connect,
+        WIRE_METHOD_TRACE => Method::Trace,
+        _ => Method::Unknown(val_slice.to_owned()),
+    })
+}
+
+/// Outlined validator for QPACK `content-length` request headers.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `content-length` header value.
+/// - `usize` - Maximum permitted request body length.
+/// - `&mut Option<usize>` - Active declared content-length slot.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` when valid, or length/limit error.
+#[inline(never)]
+fn validate_qpack_content_length(
+    val_slice: &str,
+    max_body_size: usize,
+    declared_content_length: &mut Option<usize>,
+) -> Result<(), RequestError> {
+    if declared_content_length.is_some() {
+        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+    }
+    let parsed_len: usize = parse_ascii_length(val_slice)?;
+    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE && parsed_len > max_body_size {
+        return Err(RequestError::ContentLengthTooLarge(
+            HttpStatus::PayloadTooLarge,
+        ));
+    }
+    *declared_content_length = Some(parsed_len);
+    Ok(())
+}
+
 /// Decodes a QPACK request header block with connection-local raw `:authority` wire-bytes caching,
 /// bypassing Huffman decoding and authority validation on repeated keep-alive requests.
 ///
@@ -1235,25 +1301,7 @@ pub(crate) fn decode_qpack_request_cached_full(
                         if method.is_some() || val_slice.is_empty() {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
-                        if !is_static_indexed
-                            && !val_slice
-                                .bytes()
-                                .all(|byte: u8| H3_TOKEN_TABLE[byte as usize])
-                        {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                        }
-                        method = Some(match val_slice.as_bytes() {
-                            WIRE_METHOD_GET => Method::Get,
-                            WIRE_METHOD_POST => Method::Post,
-                            WIRE_METHOD_PUT => Method::Put,
-                            WIRE_METHOD_DELETE => Method::Delete,
-                            WIRE_METHOD_HEAD => Method::Head,
-                            WIRE_METHOD_OPTIONS => Method::Options,
-                            WIRE_METHOD_PATCH => Method::Patch,
-                            WIRE_METHOD_CONNECT => Method::Connect,
-                            WIRE_METHOD_TRACE => Method::Trace,
-                            _ => Method::Unknown(val_slice.to_owned()),
-                        });
+                        method = Some(parse_qpack_method_value(val_slice, is_static_indexed)?);
                     }
                     ":scheme" => {
                         if scheme.is_some() || scheme_owned.is_some() || val_slice.is_empty() {
@@ -1351,18 +1399,11 @@ pub(crate) fn decode_qpack_request_cached_full(
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
                     14 if name_slice == CONTENT_LENGTH => {
-                        if declared_content_length.is_some() {
-                            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-                        }
-                        let parsed_len: usize = parse_ascii_length(val_slice)?;
-                        if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                            && parsed_len > max_body_size
-                        {
-                            return Err(RequestError::ContentLengthTooLarge(
-                                HttpStatus::PayloadTooLarge,
-                            ));
-                        }
-                        declared_content_length = Some(parsed_len);
+                        validate_qpack_content_length(
+                            val_slice,
+                            max_body_size,
+                            &mut declared_content_length,
+                        )?;
                     }
                     16 if name_slice == PROXY_CONNECTION => {
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));

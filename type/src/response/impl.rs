@@ -1616,31 +1616,29 @@ impl Response {
                 if needs_default_insert {
                     let headers: &mut ResponseHeaders = self.get_mut_headers();
                     let default_ct: &str = default_content_type();
-                    let mut pending: [Option<(&str, &str)>; 3] = [None, None, None];
-                    let mut pending_len: usize = 0;
+                    let mut pending: StackBuf<(&str, &str), 3> = StackBuf::new();
                     if !has_connection {
-                        pending[pending_len] = Some((CONNECTION, KEEP_ALIVE));
-                        pending_len += 1;
+                        let _: Result<(), (&str, &str)> =
+                            pending.try_push((CONNECTION, KEEP_ALIVE));
                     }
                     if !has_content_type {
-                        pending[pending_len] = Some((CONTENT_TYPE, default_ct));
-                        pending_len += 1;
+                        let _: Result<(), (&str, &str)> =
+                            pending.try_push((CONTENT_TYPE, default_ct));
                     }
                     if emit_cl {
                         if let Some(existing) = headers.get_mut(CONTENT_LENGTH) {
                             Self::write_single_header_value(existing, rendered_cl_str);
                         } else {
-                            pending[pending_len] = Some((CONTENT_LENGTH, rendered_cl_str));
-                            pending_len += 1;
+                            let _: Result<(), (&str, &str)> =
+                                pending.try_push((CONTENT_LENGTH, rendered_cl_str));
                         }
                     }
-                    if pending_len > 0 {
+                    if !pending.is_empty() {
                         HEADER_ENTRY_POOL.with(
                             |pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
                                 let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> =
                                     pool.borrow_mut();
-                                for (key, value) in pending.into_iter().take(pending_len).flatten()
-                                {
+                                for &(key, value) in pending.as_slice() {
                                     let key_bytes: &[u8] = key.as_bytes();
                                     let mut matched_key: bool = false;
                                     let (mut name, mut values): (String, VecDeque<String>) =

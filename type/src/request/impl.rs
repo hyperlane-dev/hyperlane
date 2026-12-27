@@ -524,7 +524,9 @@ impl Request {
         local_pool: &mut Vec<(String, VecDeque<String>)>,
     ) {
         let all_mask: u32 = (1u32 << prev_len) - 1;
-        if touched_mask != all_mask {
+        if touched_mask == 0 {
+            Self::drain_map_into_pool(headers, local_pool);
+        } else if touched_mask != all_mask {
             let mut scan_idx: usize = 0;
             for stale in headers.extract_if(|_: &String, _: &mut VecDeque<String>| {
                 let keep: bool = (touched_mask & (1u32 << scan_idx)) != 0;
@@ -534,11 +536,20 @@ impl Request {
                 Self::push_entry_to_local_pool(local_pool, stale);
             }
         }
-        if !new_stack.is_empty() {
+        let new_len: usize = new_stack.len();
+        if new_len == 0 {
+            return;
+        }
+        if new_len == 1 {
             for slot in new_stack.as_mut_slice() {
                 let (name, values): (String, VecDeque<String>) = mem::take(slot);
-                Self::insert_staged_reused_header(headers, name, values, local_pool);
+                let _: Option<VecDeque<String>> = headers.insert(name, values);
             }
+            return;
+        }
+        for slot in new_stack.as_mut_slice() {
+            let (name, values): (String, VecDeque<String>) = mem::take(slot);
+            Self::insert_staged_reused_header(headers, name, values, local_pool);
         }
         if let Some(extra) = new_overflow {
             for (name, values) in extra {
