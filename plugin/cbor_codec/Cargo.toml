@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-cbor-codec"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-dependency RFC 8949 CBOR HTTP content-negotiation, streaming structural validator, depth/item/duplicate-key DoS guard, and lossless CBOR-to-JSON / JSON-to-CBOR transcoding middleware plugin for Hyperlane featuring NEON/SSE2/SWAR Content-Type (+cbor) and Accept negotiation scanners, deterministic canonical encoding verification, semantic tag allow/denylists, segment-bounded per-route overrides with 256-bit prefix masks, Vary: Accept merging, X-Cbor-Codec diagnostic headers, monitor_only mode, keep-alive summary slot reuse, frozen HTTP/1.1 400/413/415/406 full and HEAD wire frames, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "cbor", "rfc8949", "codec", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
