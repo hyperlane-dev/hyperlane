@@ -35,7 +35,141 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
     }
 }
 
-/// Validates that `bytes` is a non-empty RFC 9110 HTTP token within `max_len`.
+/// Maps a [`VersionSource`] variant to its compact array slot index (`0..VERSION_SOURCE_SLOTS`).
+///
+/// # Arguments
+///
+/// - `VersionSource` - Resolution source variant.
+///
+/// # Returns
+///
+/// - `usize` - Slot index in `0..VERSION_SOURCE_SLOTS`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn version_source_slot(source: VersionSource) -> usize {
+    match source {
+        VersionSource::PathPrefix => 0,
+        VersionSource::Header => 1,
+        VersionSource::AcceptMediaType => 2,
+        VersionSource::QueryParam => 3,
+        VersionSource::DefaultFallback => 4,
+    }
+}
+
+/// Builds the 5 pre-allocated canonical `Context` attribute slots for a compiled version policy.
+///
+/// # Arguments
+///
+/// - `&str` - Canonical version identifier.
+/// - `CompiledLifecycleKind` - Compiled lifecycle kind.
+/// - `usize` - Index into `ApiVersionEngineInner::policies`.
+///
+/// # Returns
+///
+/// - `[ArcAnySendSync; VERSION_SOURCE_SLOTS]` - Pre-allocated `Arc<ResolvedApiVersion>` slots.
+pub(crate) fn build_canonical_attr_slots(
+    canonical_version: &str,
+    kind: CompiledLifecycleKind,
+    policy_index: usize,
+) -> [ArcAnySendSync; VERSION_SOURCE_SLOTS] {
+    let sources: [VersionSource; VERSION_SOURCE_SLOTS] = [
+        VersionSource::PathPrefix,
+        VersionSource::Header,
+        VersionSource::AcceptMediaType,
+        VersionSource::QueryParam,
+        VersionSource::DefaultFallback,
+    ];
+    let is_deprecated: bool = kind == CompiledLifecycleKind::Deprecated;
+    let is_sunset: bool = kind == CompiledLifecycleKind::Sunset;
+    from_fn(|i: usize| {
+        let slot: ArcAnySendSync = Arc::new(ResolvedApiVersion {
+            canonical_version: canonical_version.to_owned(),
+            matched_token: canonical_version.to_owned(),
+            source: sources[i],
+            is_deprecated,
+            is_sunset,
+            policy_index,
+        });
+        slot
+    })
+}
+
+/// Stores an [`ArcAnySendSync`] attribute inside `ctx`, reusing the existing keep-alive key slot when present.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `ArcAnySendSync` - Attribute value handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_reusing_slot(
+    ctx: &mut Context,
+    map_key: &str,
+    value: ArcAnySendSync,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+    }
+}
+
+/// Inserts or replaces a single request header entry in `headers`, reusing existing slot capacity on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Target request headers map.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_request_header_reusing_slot(
+    headers: &mut RequestHeaders,
+    name: &str,
+    value: &str,
+) {
+    if let Some(existing) = headers.get_mut(name) {
+        if let Some(slot) = existing.front_mut() {
+            slot.clear();
+            slot.push_str(value);
+            existing.truncate(1);
+        } else {
+            existing.push_back(value.to_owned());
+        }
+        return;
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), vals);
+}
+
+/// Trims leading and trailing ASCII optional whitespace (`' '` and `'\t'`) from `input`.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate header slice.
+///
+/// # Returns
+///
+/// - `&str` - Trimmed ASCII slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn trim_ascii_ows(input: &str) -> &str {
+    let bytes: &[u8] = input.as_bytes();
+    let mut start: usize = 0;
+    let mut end: usize = bytes.len();
+    while start < end && (bytes[start] == BYTE_SPACE || bytes[start] == BYTE_TAB) {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == BYTE_SPACE || bytes[end - 1] == BYTE_TAB) {
+        end -= 1;
+    }
+    &input[start..end]
+}
+
+/// Validates that `bytes` is a non-empty RFC 9110 HTTP token within `max_len` using 16-byte SIMD fast validation.
 ///
 /// # Arguments
 ///
@@ -47,10 +181,105 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
 /// - `bool` - `true` when non-empty, within `max_len`, and every byte is a valid RFC 9110 token byte.
 #[inline(always)]
 pub(crate) fn is_valid_token(bytes: &[u8], max_len: usize) -> bool {
-    if bytes.is_empty() || bytes.len() > max_len {
+    let len: usize = bytes.len();
+    if len == 0 || len > max_len {
         return false;
     }
-    bytes.iter().all(|&b: &u8| HTTP_TOKEN_LUT[b as usize])
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_a: uint8x16_t = vdupq_n_u8(b'a');
+                let v_z: uint8x16_t = vdupq_n_u8(b'z');
+                let v_ca: uint8x16_t = vdupq_n_u8(b'A');
+                let v_cz: uint8x16_t = vdupq_n_u8(b'Z');
+                let v_0: uint8x16_t = vdupq_n_u8(b'0');
+                let v_9: uint8x16_t = vdupq_n_u8(b'9');
+                let v_dash: uint8x16_t = vdupq_n_u8(b'-');
+                let v_under: uint8x16_t = vdupq_n_u8(b'_');
+                let v_dot: uint8x16_t = vdupq_n_u8(b'.');
+                while i + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let ok_lo: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_a), vcleq_u8(chunk, v_z));
+                    let ok_hi: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_ca), vcleq_u8(chunk, v_cz));
+                    let ok_dg: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_0), vcleq_u8(chunk, v_9));
+                    let ok_pn: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_under)),
+                        vceqq_u8(chunk, v_dot),
+                    );
+                    let ok: uint8x16_t = vorrq_u8(vorrq_u8(ok_lo, ok_hi), vorrq_u8(ok_dg, ok_pn));
+                    if vminvq_u8(ok) == 0 {
+                        let mut k: usize = 0;
+                        while k < 16 {
+                            if !HTTP_TOKEN_LUT[bytes[i + k] as usize] {
+                                return false;
+                            }
+                            k += 1;
+                        }
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+                let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+                let v_ca_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+                let v_cz_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+                let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+                let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+                let v_dash: __m128i = _mm_set1_epi8(b'-' as i8);
+                let v_under: __m128i = _mm_set1_epi8(b'_' as i8);
+                let v_dot: __m128i = _mm_set1_epi8(b'.' as i8);
+                while i + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let ok_lo: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v_a_m1), _mm_cmplt_epi8(chunk, v_z_p1));
+                    let ok_hi: __m128i = _mm_and_si128(
+                        _mm_cmpgt_epi8(chunk, v_ca_m1),
+                        _mm_cmplt_epi8(chunk, v_cz_p1),
+                    );
+                    let ok_dg: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1));
+                    let ok_pn: __m128i = _mm_or_si128(
+                        _mm_or_si128(
+                            _mm_cmpeq_epi8(chunk, v_dash),
+                            _mm_cmpeq_epi8(chunk, v_under),
+                        ),
+                        _mm_cmpeq_epi8(chunk, v_dot),
+                    );
+                    let ok: __m128i =
+                        _mm_or_si128(_mm_or_si128(ok_lo, ok_hi), _mm_or_si128(ok_dg, ok_pn));
+                    if _mm_movemask_epi8(ok) != 0xFFFF {
+                        let mut k: usize = 0;
+                        while k < 16 {
+                            if !HTTP_TOKEN_LUT[bytes[i + k] as usize] {
+                                return false;
+                            }
+                            k += 1;
+                        }
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    while i < len {
+        if !HTTP_TOKEN_LUT[bytes[i] as usize] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Checks whether `bytes` contains forbidden HTTP header control bytes (`< 0x20` except HTAB, or `0x7F`)
@@ -139,7 +368,7 @@ pub(crate) fn has_invalid_header_bytes(bytes: &[u8]) -> bool {
     false
 }
 
-/// Scans `bytes` for the first occurrence of `;` or `,` using 16-byte NEON/SSE2 SIMD chunks.
+/// Scans `bytes` for the first `;`, `,`, or invalid control byte (`< 0x20` except HTAB, or `0x7F`) in one SIMD pass.
 ///
 /// # Arguments
 ///
@@ -147,60 +376,132 @@ pub(crate) fn has_invalid_header_bytes(bytes: &[u8]) -> bool {
 ///
 /// # Returns
 ///
-/// - `usize` - Byte offset of the first `;` or `,`, or `bytes.len()` if none is present.
-#[inline(always)]
-pub(crate) fn find_accept_delim(bytes: &[u8]) -> usize {
+/// - `Option<usize>` - `Some(offset)` of first `;` or `,` (or `bytes.len()`), or `None` if an invalid control byte appeared first.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_accept_delim_validated(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
         if len >= 16 {
-            // SAFETY: NEON is mandatory on `aarch64` and `i + 16 <= len` is verified on every iteration.
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
             unsafe {
                 let v_semi: uint8x16_t = vdupq_n_u8(b';');
                 let v_comma: uint8x16_t = vdupq_n_u8(b',');
-                while i + 16 <= len {
-                    let v: uint8x16_t = vld1q_u8(bytes.as_ptr().add(i));
-                    let m: uint8x16_t = vorrq_u8(vceqq_u8(v, v_semi), vceqq_u8(v, v_comma));
-                    let bits: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                        vreinterpretq_u16_u8(m),
-                    )));
-                    if bits != 0 {
-                        return i + (bits.trailing_zeros() as usize >> 2);
+                let v_space: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+                let v_tab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+                let v_del: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let delim: uint8x16_t = vorrq_u8(vceqq_u8(v, v_semi), vceqq_u8(v, v_comma));
+                    let ctl: uint8x16_t = vorrq_u8(
+                        vbicq_u8(vcltq_u8(v, v_space), vceqq_u8(v, v_tab)),
+                        vceqq_u8(v, v_del),
+                    );
+                    let hit: uint8x16_t = vorrq_u8(delim, ctl);
+                    if vmaxvq_u8(hit) != 0 {
+                        let bits: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                            vreinterpretq_u16_u8(hit),
+                        )));
+                        let pos: usize = i + ((bits.trailing_zeros() as usize) >> 2);
+                        let b: u8 = bytes[pos];
+                        if b == b';' || b == b',' {
+                            return Some(pos);
+                        }
+                        return None;
                     }
                     i += 16;
                 }
+                let tail_start: usize = len - 16;
+                let v: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let delim: uint8x16_t = vorrq_u8(vceqq_u8(v, v_semi), vceqq_u8(v, v_comma));
+                let ctl: uint8x16_t = vorrq_u8(
+                    vbicq_u8(vcltq_u8(v, v_space), vceqq_u8(v, v_tab)),
+                    vceqq_u8(v, v_del),
+                );
+                let hit: uint8x16_t = vorrq_u8(delim, ctl);
+                if vmaxvq_u8(hit) != 0 {
+                    let bits: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(hit),
+                    )));
+                    let pos: usize = tail_start + ((bits.trailing_zeros() as usize) >> 2);
+                    let b: u8 = bytes[pos];
+                    if b == b';' || b == b',' {
+                        return Some(pos);
+                    }
+                    return None;
+                }
+                return Some(len);
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 16 {
-            // SAFETY: SSE2 is mandatory on `x86_64` and `i + 16 <= len` is verified on every iteration.
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
             unsafe {
                 let v_semi: __m128i = _mm_set1_epi8(b';' as i8);
                 let v_comma: __m128i = _mm_set1_epi8(b',' as i8);
-                while i + 16 <= len {
-                    let v: __m128i = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
-                    let m: __m128i =
+                let v_neg1: __m128i = _mm_set1_epi8(-1);
+                let v_space: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+                let v_tab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+                let v_del: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let v: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let delim: __m128i =
                         _mm_or_si128(_mm_cmpeq_epi8(v, v_semi), _mm_cmpeq_epi8(v, v_comma));
-                    let mask: i32 = _mm_movemask_epi8(m);
+                    let non_neg: __m128i = _mm_cmplt_epi8(v_neg1, v);
+                    let lt_space: __m128i = _mm_and_si128(non_neg, _mm_cmplt_epi8(v, v_space));
+                    let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(v, v_tab), lt_space);
+                    let ctl: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(v, v_del));
+                    let mask: i32 = _mm_movemask_epi8(_mm_or_si128(delim, ctl));
                     if mask != 0 {
-                        return i + (mask.trailing_zeros() as usize);
+                        let pos: usize = i + (mask.trailing_zeros() as usize);
+                        let b: u8 = bytes[pos];
+                        if b == b';' || b == b',' {
+                            return Some(pos);
+                        }
+                        return None;
                     }
                     i += 16;
                 }
+                let tail_start: usize = len - 16;
+                let v: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let delim: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(v, v_semi), _mm_cmpeq_epi8(v, v_comma));
+                let non_neg: __m128i = _mm_cmplt_epi8(v_neg1, v);
+                let lt_space: __m128i = _mm_and_si128(non_neg, _mm_cmplt_epi8(v, v_space));
+                let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(v, v_tab), lt_space);
+                let ctl: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(v, v_del));
+                let mask: i32 = _mm_movemask_epi8(_mm_or_si128(delim, ctl));
+                if mask != 0 {
+                    let pos: usize = tail_start + (mask.trailing_zeros() as usize);
+                    let b: u8 = bytes[pos];
+                    if b == b';' || b == b',' {
+                        return Some(pos);
+                    }
+                    return None;
+                }
+                return Some(len);
             }
         }
     }
+    let mut i: usize = 0;
     while i < len {
         let b: u8 = bytes[i];
         if b == b';' || b == b',' {
-            return i;
+            return Some(i);
+        }
+        if (b < BYTE_SPACE && b != BYTE_TAB) || b == BYTE_DEL {
+            return None;
         }
         i += 1;
     }
-    len
+    Some(len)
 }
 
 /// Validates and normalizes a path or path prefix so it begins with `/` and drops trailing slashes
@@ -323,13 +624,10 @@ pub(crate) fn extract_accept_version<'a>(
     vendor_prefix: Option<&str>,
     param_name: &str,
 ) -> Option<&'a str> {
-    if has_invalid_header_bytes(accept.as_bytes()) {
-        return None;
-    }
     let mut rest: &'a str = accept;
     while !rest.is_empty() {
-        let delim_pos: usize = find_accept_delim(rest.as_bytes());
-        let media_part: &'a str = rest[..delim_pos].trim();
+        let delim_pos: usize = find_accept_delim_validated(rest.as_bytes())?;
+        let media_part: &'a str = trim_ascii_ows(&rest[..delim_pos]);
         let delim: Option<u8> = rest.as_bytes().get(delim_pos).copied();
         rest = if delim_pos < rest.len() {
             &rest[delim_pos + 1..]
@@ -346,13 +644,16 @@ pub(crate) fn extract_accept_version<'a>(
                 None => tail,
             };
             if is_valid_token(token.as_bytes(), MAX_VERSION_TOKEN_LEN) {
+                if !rest.is_empty() && has_invalid_header_bytes(rest.as_bytes()) {
+                    return None;
+                }
                 return Some(token);
             }
         }
         let mut next_delim: Option<u8> = delim;
         while next_delim == Some(b';') {
-            let p_delim: usize = find_accept_delim(rest.as_bytes());
-            let param: &'a str = rest[..p_delim].trim();
+            let p_delim: usize = find_accept_delim_validated(rest.as_bytes())?;
+            let param: &'a str = trim_ascii_ows(&rest[..p_delim]);
             next_delim = rest.as_bytes().get(p_delim).copied();
             rest = if p_delim < rest.len() {
                 &rest[p_delim + 1..]
@@ -360,15 +661,19 @@ pub(crate) fn extract_accept_version<'a>(
                 ""
             };
             if let Some((k, v)) = param.split_once('=') {
-                let key: &str = k.trim();
+                let key: &str = trim_ascii_ows(k);
                 if key.eq_ignore_ascii_case(param_name) {
-                    let raw_val: &'a str = v.trim();
-                    let unquoted: &'a str = raw_val
-                        .strip_prefix('"')
-                        .and_then(|s: &'a str| s.strip_suffix('"'))
-                        .unwrap_or(raw_val)
-                        .trim();
+                    let raw_val: &'a str = trim_ascii_ows(v);
+                    let unquoted: &'a str = trim_ascii_ows(
+                        raw_val
+                            .strip_prefix('"')
+                            .and_then(|s: &'a str| s.strip_suffix('"'))
+                            .unwrap_or(raw_val),
+                    );
                     if is_valid_token(unquoted.as_bytes(), MAX_VERSION_TOKEN_LEN) {
+                        if !rest.is_empty() && has_invalid_header_bytes(rest.as_bytes()) {
+                            return None;
+                        }
                         return Some(unquoted);
                     }
                 }

@@ -789,3 +789,68 @@ fn test_robots_remaining_policy_and_response_edges() {
         override_engine.evaluate_crawler("TestBot", "/ok", Some(&long_host));
     assert!(ev_long_host.get_allowed());
 }
+
+#[test]
+fn robots_teddy_short_agent_and_etag_branch_coverage() {
+    assert!(if_none_match_matches("W/\"abc\"", "\"abc\""));
+    assert!(!if_none_match_matches("W/\"xyz\"", "\"abc\""));
+    assert!(!if_none_match_matches("W_\"abc\"", "\"abc\""));
+    assert!(!if_none_match_matches("X/\"abc\"", "\"abc\""));
+    let short_only: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default()
+            .with_group(RobotsGroup::new(["x"]).with_disallow("/secret"))
+            .with_group(RobotsGroup::new(["x"]).with_allow("/secret/ok")),
+    )
+    .unwrap();
+    assert!(
+        !short_only
+            .evaluate_crawler("x", "/secret", None)
+            .get_allowed()
+    );
+    assert!(
+        short_only
+            .evaluate_crawler("x", "/secret/ok", None)
+            .get_allowed()
+    );
+    assert!(
+        short_only
+            .evaluate_crawler("z", "/secret", None)
+            .get_allowed()
+    );
+    let mut big_short_cfg: RobotsConfig = RobotsConfig::default();
+    for idx in 0..65 {
+        big_short_cfg = big_short_cfg
+            .with_group(RobotsGroup::new([format!("Bot{idx}")]).with_disallow(format!("/p{idx}")));
+    }
+    big_short_cfg = big_short_cfg
+        .with_group(RobotsGroup::new(["q"]).with_disallow("/q-only"))
+        .with_group(RobotsGroup::new(["q"]).with_allow("/q-only/ok"));
+    let big_short: RobotsEngine = RobotsEngine::compile(big_short_cfg).unwrap();
+    assert!(
+        big_short
+            .evaluate_crawler("q", "/q-only/ok", None)
+            .get_allowed()
+    );
+    let mut teddy_cfg: RobotsConfig =
+        RobotsConfig::default().with_group(RobotsGroup::new(["ab"]).with_disallow("/ab"));
+    for tok in ["cc", "ff", "gg", "hh", "ii", "jj", "kk"] {
+        teddy_cfg = teddy_cfg.with_group(RobotsGroup::new([tok]).with_disallow("/other"));
+    }
+    teddy_cfg = teddy_cfg.with_group(RobotsGroup::new(["tu"]).with_disallow("/tu"));
+    let teddy_eng: RobotsEngine = RobotsEngine::compile(teddy_cfg).unwrap();
+    assert!(
+        teddy_eng
+            .evaluate_crawler("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ", "/ab", None)
+            .get_allowed()
+    );
+    assert!(
+        teddy_eng
+            .evaluate_crawler("zzzzzzzzdezzzzzzzzzzzzzzzzzzzzzz", "/ab", None)
+            .get_allowed()
+    );
+    assert!(
+        teddy_eng
+            .evaluate_crawler("01234567890123456_a", "/ab", None)
+            .get_allowed()
+    );
+}

@@ -134,6 +134,8 @@ pub(crate) struct CompiledPolicy {
     pub(crate) sunset_body: Arc<[u8]>,
     /// Frozen HTTP/1.1 `410 Gone` response wire bytes (non-empty when `kind == Sunset`).
     pub(crate) sunset_wire: Arc<[u8]>,
+    /// Pre-allocated `Context` attribute slots for canonical matches across all 5 [`VersionSource`] variants.
+    pub(crate) canonical_attrs: [ArcAnySendSync; VERSION_SOURCE_SLOTS],
 }
 
 /// Immutable compiled engine state shared across worker threads via [`Arc`].

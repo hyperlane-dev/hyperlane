@@ -7,6 +7,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::{Command, ExitStatus},
+    str::from_utf8,
     sync::Barrier,
     thread::{self, JoinHandle},
 };

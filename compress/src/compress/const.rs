@@ -7,9 +7,6 @@ pub(crate) const EMPTY_STR: &str = "";
 /// The content encoding type for gzip.
 pub(crate) const CONTENT_ENCODING_GZIP: &str = "gzip";
 
-/// The legacy alias for the gzip content encoding.
-pub(crate) const CONTENT_ENCODING_X_GZIP: &str = "x-gzip";
-
 /// The content encoding type for deflate.
 pub(crate) const CONTENT_ENCODING_DEFLATE: &str = "deflate";
 
@@ -22,20 +19,38 @@ pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 1;
 /// The default brotli sliding window size, in bits.
 pub(crate) const BROTLI_DEFAULT_WINDOW_BITS: u32 = 22;
 
-/// The comma that separates two codings of an `Accept-Encoding` field value.
-pub(crate) const ACCEPT_ENCODING_SEPARATOR: char = ',';
+/// ASCII comma delimiter byte used when scanning `Accept-Encoding` lists.
+pub(crate) const BYTE_COMMA: u8 = b',';
 
-/// The semicolon that introduces a parameter of a coding.
-pub(crate) const PARAMETER_SEPARATOR: char = ';';
+/// ASCII semicolon parameter delimiter byte used when scanning `Accept-Encoding` lists.
+pub(crate) const BYTE_SEMICOLON: u8 = b';';
 
-/// The equal sign that joins a parameter name to its value.
-pub(crate) const PARAMETER_ASSIGN: char = '=';
+/// ASCII equals delimiter byte used when scanning `Accept-Encoding` parameters.
+pub(crate) const BYTE_EQUALS: u8 = b'=';
 
-/// The wildcard coding that stands for every coding a field does not name.
-pub(crate) const ACCEPT_ENCODING_WILDCARD: &str = "*";
+/// ASCII wildcard byte (`'*'`) matching any supported encoding.
+pub(crate) const BYTE_WILDCARD: u8 = b'*';
 
-/// The parameter name that carries the relative quality of a coding.
-pub(crate) const ACCEPT_ENCODING_QUALITY: &str = "q";
+/// ASCII lowercase `'q'` byte for quality parameter matching.
+pub(crate) const BYTE_Q_LOWER: u8 = b'q';
+
+/// ASCII case-folding bit (`0x20`).
+pub(crate) const BYTE_CASE_BIT: u8 = 0x20;
+
+/// Lowercase `'b'` byte for fast `br` matching.
+pub(crate) const BYTE_B_LOWER: u8 = b'b';
+
+/// Lowercase `'r'` byte for fast `br` matching.
+pub(crate) const BYTE_R_LOWER: u8 = b'r';
+
+/// Packed 4-byte lowercase native-endian key for `"gzip"`.
+pub(crate) const CODING_GZIP_U32: u32 = u32::from_ne_bytes(*b"gzip");
+
+/// Lowercase byte slice for `"x-gzip"`.
+pub(crate) const CODING_X_GZIP_BYTES: &[u8] = b"x-gzip";
+
+/// Lowercase byte slice for `"deflate"`.
+pub(crate) const CODING_DEFLATE_BYTES: &[u8] = b"deflate";
 
 /// The quality (scaled by 1000) a coding counts as when no `q` parameter is present.
 pub(crate) const DEFAULT_QUALITY_MILLI: u16 = 1000;

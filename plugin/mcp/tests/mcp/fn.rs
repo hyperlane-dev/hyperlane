@@ -1290,4 +1290,5 @@ fn test_mcp_fast_parser_edge_cases() {
         from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"arr":[1,2]}}"#)
             .unwrap();
     assert!(matches!(init_fallback.params, McpParsedParams::None));
+    assert!(parse_mcp_session_key("mcp-sess-0123456789abcdef0123456789abcdez").is_none());
 }

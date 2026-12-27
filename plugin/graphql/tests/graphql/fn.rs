@@ -836,3 +836,63 @@ fn test_graphql_fast_post_envelope_and_single_field_writer() {
     write_json_value_fast(&json!([1, 2]), &mut json_out);
     assert_eq!(json_out, b"nulltruefalse-421.25[1,2]");
 }
+
+#[test]
+fn graphql_simd_ident_and_json_str_branch_coverage() {
+    let long_ident_mid: &[u8] = b"veryLongIdentifierNameExceeding32Bytes123456 { id }";
+    let mut pos_mid: usize = 0;
+    assert_eq!(
+        parse_ident_bytes_at(long_ident_mid, &mut pos_mid),
+        Some(b"veryLongIdentifierNameExceeding32Bytes123456".as_slice())
+    );
+    let long_ident_eof: &[u8] = b"veryLongIdentifierNameExceeding32BytesExactEnd";
+    let mut pos_eof: usize = 0;
+    assert_eq!(
+        parse_ident_bytes_at(long_ident_eof, &mut pos_eof),
+        Some(long_ident_eof)
+    );
+    let mut out_long: Vec<u8> = Vec::new();
+    write_json_str_simd("0123456789abcdef\"quoted\\tail", &mut out_long);
+    assert_eq!(out_long, br#""0123456789abcdef\"quoted\\tail""#);
+    out_long.clear();
+    write_json_str_simd("abc\"0123456789abcdef", &mut out_long);
+    assert_eq!(out_long, br#""abc\"0123456789abcdef""#);
+    let utf8_simd: &[u8] = "\"ab_caf\u{00e9}_0123456789012345\"            ".as_bytes();
+    let mut p_utf8_simd: usize = 0;
+    assert_eq!(
+        parse_fast_json_str(utf8_simd, &mut p_utf8_simd),
+        Some("ab_caf\u{00e9}_0123456789012345")
+    );
+    let utf8_simd_tail: &[u8] = "\"ab_caf\u{00e9}_012345678901\"".as_bytes();
+    let mut p_utf8_tail: usize = 0;
+    assert_eq!(
+        parse_fast_json_str(utf8_simd_tail, &mut p_utf8_tail),
+        Some("ab_caf\u{00e9}_012345678901")
+    );
+    let bad_utf8_simd: &[u8] = b"\"0123456789abcdef\xff\xfe\"               ";
+    let mut p_bad_simd: usize = 0;
+    assert_eq!(parse_fast_json_str(bad_utf8_simd, &mut p_bad_simd), None);
+    let utf8_long: Vec<u8> = "\"0123456789abcdef_caf\u{00e9}_end\"".as_bytes().to_vec();
+    let mut p_utf8: usize = 0;
+    assert_eq!(
+        parse_fast_json_str(&utf8_long, &mut p_utf8),
+        Some("0123456789abcdef_caf\u{00e9}_end")
+    );
+    let mut bad_utf8_long: Vec<u8> = b"\"0123456789abcdef\xff\xfe\"".to_vec();
+    let mut p_bad: usize = 0;
+    assert_eq!(parse_fast_json_str(&bad_utf8_long, &mut p_bad), None);
+    bad_utf8_long.clear();
+    let mut p_esc_short: usize = 0;
+    assert_eq!(
+        parse_fast_json_str(b"\"abc\\ndef\"", &mut p_esc_short),
+        None
+    );
+    let mut p_ctl_short: usize = 0;
+    assert_eq!(parse_fast_json_str(b"\"abc\ndef\"", &mut p_ctl_short), None);
+    let utf8_short: &[u8] = "\"caf\u{00e9}\"".as_bytes();
+    let mut p_short_utf8: usize = 0;
+    assert_eq!(
+        parse_fast_json_str(utf8_short, &mut p_short_utf8),
+        Some("caf\u{00e9}")
+    );
+}

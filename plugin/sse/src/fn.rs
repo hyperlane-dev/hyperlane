@@ -17,7 +17,27 @@ pub(crate) fn sse_shard_index(topic: &str) -> usize {
     (((h >> 32) ^ h) as usize) & (SSE_SHARD_COUNT - 1)
 }
 
-/// Reports whether `bytes` contains any `\r`, `\n`, or NUL byte using 16-byte SIMD scanning.
+/// Checks whether an 8-byte native word contains `\0`, `\n`, or `\r` via SWAR bit arithmetic.
+///
+/// # Arguments
+///
+/// - `u64` - Eight packed input bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any byte lane is `\0`, `\n`, or `\r`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn swar_has_forbidden_sse_byte(word: u64) -> bool {
+    let z_nul: u64 = word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS;
+    let x_lf: u64 = word ^ SWAR_LF;
+    let z_lf: u64 = x_lf.wrapping_sub(SWAR_LO_ONES) & !x_lf & SWAR_HI_BITS;
+    let x_cr: u64 = word ^ SWAR_CR;
+    let z_cr: u64 = x_cr.wrapping_sub(SWAR_LO_ONES) & !x_cr & SWAR_HI_BITS;
+    ((z_nul | z_lf) | z_cr) != 0
+}
+
+/// Reports whether `bytes` contains any `\r`, `\n`, or NUL byte using overlapping-tail 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -29,47 +49,74 @@ pub(crate) fn sse_shard_index(topic: &str) -> usize {
 #[inline]
 pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_lf: uint8x16_t = unsafe { vdupq_n_u8(BYTE_LF) };
-        let v_cr: uint8x16_t = unsafe { vdupq_n_u8(BYTE_CR) };
-        let v_nul: uint8x16_t = unsafe { vdupq_n_u8(0) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let hit: uint8x16_t = unsafe {
-                vorrq_u8(
-                    vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)),
-                    vceqq_u8(chunk, v_nul),
-                )
-            };
-            if unsafe { vmaxvq_u8(hit) } != 0 {
-                return true;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_lf: uint8x16_t = vdupq_n_u8(BYTE_LF);
+                let v_cr: uint8x16_t = vdupq_n_u8(BYTE_CR);
+                let v_nul: uint8x16_t = vdupq_n_u8(0);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)),
+                        vceqq_u8(chunk, v_nul),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let hit_tail: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(tail, v_lf), vceqq_u8(tail, v_cr)),
+                    vceqq_u8(tail, v_nul),
+                );
+                return vmaxvq_u8(hit_tail) != 0;
             }
-            i += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_lf: __m128i = unsafe { _mm_set1_epi8(BYTE_LF as i8) };
-        let v_cr: __m128i = unsafe { _mm_set1_epi8(BYTE_CR as i8) };
-        let v_nul: __m128i = unsafe { _mm_set1_epi8(0) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let hit: __m128i = unsafe {
-                _mm_or_si128(
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)),
-                    _mm_cmpeq_epi8(chunk, v_nul),
-                )
-            };
-            if unsafe { _mm_movemask_epi8(hit) } != 0 {
-                return true;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_lf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
+                let v_cr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
+                let v_nul: __m128i = _mm_set1_epi8(0);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)),
+                        _mm_cmpeq_epi8(chunk, v_nul),
+                    );
+                    if _mm_movemask_epi8(hit) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let hit_tail: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(tail, v_lf), _mm_cmpeq_epi8(tail, v_cr)),
+                    _mm_cmpeq_epi8(tail, v_nul),
+                );
+                return _mm_movemask_epi8(hit_tail) != 0;
             }
-            i += 16;
         }
     }
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: `len >= 8` guarantees both overlapping 8-byte unaligned loads stay in bounds.
+        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
+        let w1: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() };
+        return swar_has_forbidden_sse_byte(w0) || swar_has_forbidden_sse_byte(w1);
+    }
+    let mut i: usize = 0;
     while i < len {
         let b: u8 = bytes[i];
         if b == BYTE_LF || b == BYTE_CR || b == 0 {
@@ -80,7 +127,7 @@ pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
     false
 }
 
-/// Finds the first `\r` or `\n` offset within `bytes` using 16-byte SIMD scanning.
+/// Finds the first `\r` or `\n` offset within `bytes` using overlapping-tail 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -92,43 +139,73 @@ pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
 #[inline]
 pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
     let len: usize = bytes.len();
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_lf: uint8x16_t = unsafe { vdupq_n_u8(BYTE_LF) };
-        let v_cr: uint8x16_t = unsafe { vdupq_n_u8(BYTE_CR) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let hit: uint8x16_t = unsafe { vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)) };
-            if unsafe { vmaxvq_u8(hit) } != 0 {
-                let nibbles: u64 = unsafe {
-                    vget_lane_u64(
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_lf: uint8x16_t = vdupq_n_u8(BYTE_LF);
+                let v_cr: uint8x16_t = vdupq_n_u8(BYTE_CR);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr));
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    i += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
                         vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
                         0,
-                    )
-                };
-                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
             }
-            i += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_lf: __m128i = unsafe { _mm_set1_epi8(BYTE_LF as i8) };
-        let v_cr: __m128i = unsafe { _mm_set1_epi8(BYTE_CR as i8) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let hit: __m128i =
-                unsafe { _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)) };
-            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
-            if mask != 0 {
-                return Some(i + (mask.trailing_zeros() as usize));
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+            unsafe {
+                let v_lf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
+                let v_cr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let hit: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr));
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        return Some(i + (mask.trailing_zeros() as usize));
+                    }
+                    i += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
             }
-            i += 16;
         }
     }
+    let mut i: usize = 0;
     while i < len {
         let b: u8 = bytes[i];
         if b == BYTE_LF || b == BYTE_CR {

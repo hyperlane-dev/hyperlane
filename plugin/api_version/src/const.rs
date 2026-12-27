@@ -67,6 +67,21 @@ pub const METHOD_MASK_ALL: u16 = (1 << 10) - 1;
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 
+/// Preformatted `Context` attributes map key for [`API_VERSION_CONTEXT_ATTR`].
+pub(crate) const ATTR_API_VERSION_MAP_KEY: &str = "External(\"hyperlane.api_version.resolved\")";
+
+/// Number of [`VersionSource`] variants pre-allocated as canonical attribute slots per policy.
+pub(crate) const VERSION_SOURCE_SLOTS: usize = 5;
+
+/// ASCII space byte.
+pub(crate) const BYTE_SPACE: u8 = b' ';
+
+/// ASCII horizontal tab byte.
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII DEL control byte (`0x7F`).
+pub(crate) const BYTE_DEL: u8 = 0x7F;
+
 /// Bitmask mapping a thread stripe index into `0..TELEMETRY_STRIPE_COUNT`.
 pub(crate) const TELEMETRY_STRIPE_MASK: usize = TELEMETRY_STRIPE_COUNT - 1;
 

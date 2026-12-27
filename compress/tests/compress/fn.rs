@@ -663,3 +663,52 @@ fn brotli_pool_reuse_and_multipass_encode() {
         noisy.as_slice()
     );
 }
+
+#[test]
+fn accept_encoding_simd_and_unweighted_full_branch_coverage() {
+    assert_eq!("bx".parse::<Compress>().unwrap(), Compress::Unknown);
+    assert_eq!(
+        Compress::from_accept_encoding("bx;q=0.5, br;q=0.8"),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("zstd;q=0.5, gzip;q=0.8"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("gzip;x=1;q=0.5"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("a, bx, zstd, x-gzip, deflate, unknown7"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("deflate, zstd"),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("x-gzip, zstd"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("a, bx, xx, zstd, foobar, unknown"),
+        None
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("identity, zstd, lz4, snappy, brotli-unknown-encoding-long"),
+        None
+    );
+    assert_eq!(
+        Compress::from_accept_encoding(
+            "customencodinglong01;q=0.1, customencodinglong02;q=0.2, br;q=0.9"
+        ),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding(
+            "customencoding01, customencoding02, customencoding03, deflate"
+        ),
+        Some(Compress::Deflate)
+    );
+}

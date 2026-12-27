@@ -369,7 +369,7 @@ pub(crate) fn compute_robots_etag(body: &[u8]) -> String {
     format_strong_etag(hasher.finish())
 }
 
-/// Evaluates an incoming `If-None-Match` header against `expected_etag` using SIMD comma scanning.
+/// Evaluates an incoming `If-None-Match` header against `expected_etag` using an exact fast path and SIMD comma scanning.
 ///
 /// # Arguments
 ///
@@ -382,7 +382,18 @@ pub(crate) fn compute_robots_etag(body: &[u8]) -> String {
 #[inline]
 pub(crate) fn if_none_match_matches(header_value: &str, expected_etag: &str) -> bool {
     let expected: &[u8] = expected_etag.as_bytes();
-    let mut rest: &[u8] = header_value.as_bytes();
+    let raw: &[u8] = header_value.as_bytes();
+    if raw == expected {
+        return true;
+    }
+    if raw.len() == expected.len() + 2
+        && raw[0] == b'W'
+        && raw[1] == BYTE_SLASH
+        && raw[2..] == *expected
+    {
+        return true;
+    }
+    let mut rest: &[u8] = raw;
     loop {
         let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
             Some(pos) => (&rest[..pos], &rest[pos + 1..]),
@@ -820,13 +831,16 @@ pub(crate) fn compile_policy_doc(
     let (wire_200_get, wire_200_head): (Box<[u8]>, Box<[u8]>) =
         build_200_wire(&body, cache_control, emit_etag.then_some(etag.as_str()));
     let wire_304: Box<[u8]> = build_304_wire(cache_control, emit_etag.then_some(etag.as_str()));
+    let groups_box: Box<[CompiledGroup]> = compiled_groups.into_boxed_slice();
+    let prefilter: CompiledAgentPrefilter = compile_agent_prefilter(&groups_box);
     Ok(CompiledPolicyDoc {
         body,
         etag,
         wire_200_get,
         wire_200_head,
         wire_304,
-        groups: compiled_groups.into_boxed_slice(),
+        groups: groups_box,
+        prefilter,
         has_disallow_rules,
     })
 }
@@ -924,7 +938,135 @@ pub(crate) fn build_403_wire(body: &[u8]) -> Box<[u8]> {
     out.into_boxed_slice()
 }
 
+/// Builds a 2-byte Teddy / LUT multi-pattern prefilter covering all non-wildcard agents in `groups`.
+///
+/// # Arguments
+///
+/// - `&[CompiledGroup]` - Compiled RFC 9309 rule groups for one host policy.
+///
+/// # Returns
+///
+/// - `CompiledAgentPrefilter` - Ready multi-pattern crawler prefilter.
+pub(crate) fn compile_agent_prefilter(groups: &[CompiledGroup]) -> CompiledAgentPrefilter {
+    let mut first_mask: [u8; 256] = [0u8; 256];
+    let mut second_mask: [u8; 256] = [0u8; 256];
+    #[cfg(target_arch = "aarch64")]
+    let mut b0_lo: [u8; 16] = [0u8; 16];
+    #[cfg(target_arch = "aarch64")]
+    let mut b0_hi: [u8; 16] = [0u8; 16];
+    #[cfg(target_arch = "aarch64")]
+    let mut b1_lo: [u8; 16] = [0u8; 16];
+    #[cfg(target_arch = "aarch64")]
+    let mut b1_hi: [u8; 16] = [0u8; 16];
+    let mut bucket_vecs: [Vec<CompiledAgentEntry>; TEDDY_BUCKETS] = from_fn(|_: usize| Vec::new());
+    let mut short_entries: Vec<CompiledAgentEntry> = Vec::new();
+    let mut bucket_cursor: usize = 0;
+    let mut has_named_agents: bool = false;
+    let mut has_two_byte_agents: bool = false;
+    for (group_idx, group) in groups.iter().enumerate() {
+        for (agent_idx, agent_bytes) in group.agents_lower.iter().enumerate() {
+            has_named_agents = true;
+            let len: usize = agent_bytes.len();
+            let entry: CompiledAgentEntry = CompiledAgentEntry {
+                group_idx,
+                agent_idx,
+                len,
+            };
+            if len < 2 {
+                short_entries.push(entry);
+                continue;
+            }
+            has_two_byte_agents = true;
+            let bucket_idx: usize = bucket_cursor & (TEDDY_BUCKETS - 1);
+            bucket_cursor += 1;
+            let bit: u8 = 1u8 << bucket_idx;
+            let c0: u8 = agent_bytes[0] | ASCII_CASE_BIT;
+            let c1: u8 = agent_bytes[1] | ASCII_CASE_BIT;
+            first_mask[c0 as usize] |= bit;
+            second_mask[c1 as usize] |= bit;
+            #[cfg(target_arch = "aarch64")]
+            {
+                b0_lo[(c0 & NIBBLE_LOW_MASK) as usize] |= bit;
+                b0_hi[(c0 >> 4) as usize] |= bit;
+                b1_lo[(c1 & NIBBLE_LOW_MASK) as usize] |= bit;
+                b1_hi[(c1 >> 4) as usize] |= bit;
+            }
+            bucket_vecs[bucket_idx].push(entry);
+        }
+    }
+    let buckets: [Box<[CompiledAgentEntry]>; TEDDY_BUCKETS] = from_fn(|i: usize| {
+        let mut list: Vec<CompiledAgentEntry> = take(&mut bucket_vecs[i]);
+        list.sort_by_key(|a: &CompiledAgentEntry| Reverse(a.len));
+        list.into_boxed_slice()
+    });
+    CompiledAgentPrefilter {
+        first_mask,
+        second_mask,
+        #[cfg(target_arch = "aarch64")]
+        b0_lo,
+        #[cfg(target_arch = "aarch64")]
+        b0_hi,
+        #[cfg(target_arch = "aarch64")]
+        b1_lo,
+        #[cfg(target_arch = "aarch64")]
+        b1_hi,
+        buckets,
+        short_entries: short_entries.into_boxed_slice(),
+        has_named_agents,
+        has_two_byte_agents,
+    }
+}
+
+/// Verifies candidate crawler tokens inside the bit-selected buckets at byte offset `pos` of `ua_bytes`.
+///
+/// # Arguments
+///
+/// - `&'a CompiledPolicyDoc` - Active compiled policy document.
+/// - `&[u8]` - Raw incoming `User-Agent` header bytes.
+/// - `usize` - Candidate match start offset inside `ua_bytes`.
+/// - `u8` - Non-zero 8-bit mask of candidate prefilter buckets.
+/// - `&mut AgentMatchState<'a>` - Mutable RFC 9309 longest-match accumulator.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn verify_agent_buckets<'a>(
+    policy: &'a CompiledPolicyDoc,
+    ua_bytes: &[u8],
+    pos: usize,
+    mut bucket_mask: u8,
+    state: &mut AgentMatchState<'a>,
+) {
+    let rem_len: usize = ua_bytes.len() - pos;
+    while bucket_mask != 0 {
+        let bucket_idx: usize = bucket_mask.trailing_zeros() as usize;
+        bucket_mask &= bucket_mask - 1;
+        for entry in policy.prefilter.buckets[bucket_idx].iter() {
+            let alen: usize = entry.len;
+            if alen < state.best_len {
+                break;
+            }
+            if alen > rem_len {
+                continue;
+            }
+            let group: &CompiledGroup = &policy.groups[entry.group_idx];
+            let agent_bytes: &[u8] = &group.agents_lower[entry.agent_idx];
+            if ua_bytes[pos..pos + alen].eq_ignore_ascii_case(agent_bytes) {
+                if alen > state.best_len {
+                    state.best_len = alen;
+                    state.best_name = Some(group.agents_str[entry.agent_idx].as_str());
+                    if state.use_mask {
+                        state.best_group_mask = 1u64 << entry.group_idx;
+                    }
+                } else if state.use_mask {
+                    state.best_group_mask |= 1u64 << entry.group_idx;
+                }
+            }
+        }
+    }
+}
+
 /// Evaluates `user_agent` and `path` against a compiled [`CompiledPolicyDoc`] following RFC 9309 precedence.
+///
+/// Uses a single-pass 2-byte SIMD Teddy / LUT prefilter to skip non-matching crawler tokens in one scan.
 ///
 /// # Arguments
 ///
@@ -942,28 +1084,100 @@ pub(crate) fn evaluate_policy_doc(
     path: &str,
 ) -> RobotsEvaluation {
     let ua_bytes: &[u8] = user_agent.as_bytes();
-    let mut best_agent_len: usize = 0;
-    let mut best_agent_name: Option<&str> = None;
     let use_mask: bool = policy.groups.len() <= 64;
-    let mut best_group_mask: u64 = 0;
-    if !ua_bytes.is_empty() {
-        for (group_idx, group) in policy.groups.iter().enumerate() {
-            for (agent_idx, agent_bytes) in group.agents_lower.iter().enumerate() {
-                let alen: usize = agent_bytes.len();
-                if alen >= best_agent_len && contains_ascii_icase_simd(ua_bytes, agent_bytes) {
-                    if alen > best_agent_len {
-                        best_agent_len = alen;
-                        best_agent_name = Some(group.agents_str[agent_idx].as_str());
-                        if use_mask {
-                            best_group_mask = 1u64 << group_idx;
+    let mut state: AgentMatchState<'_> = AgentMatchState {
+        best_len: 0,
+        best_name: None,
+        best_group_mask: 0,
+        use_mask,
+    };
+    let pre: &CompiledAgentPrefilter = &policy.prefilter;
+    if pre.has_named_agents && !ua_bytes.is_empty() {
+        if pre.has_two_byte_agents && ua_bytes.len() >= 2 {
+            let limit: usize = ua_bytes.len() - 1;
+            let mut idx: usize = 0;
+            #[cfg(target_arch = "aarch64")]
+            {
+                if limit >= 16 {
+                    let ptr: *const u8 = ua_bytes.as_ptr();
+                    // SAFETY: NEON is mandatory on aarch64 and `idx + 17 <= ua_bytes.len()` holds on every step.
+                    unsafe {
+                        let v_case: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+                        let v_0f: uint8x16_t = vdupq_n_u8(NIBBLE_LOW_MASK);
+                        let v_b0_lo: uint8x16_t = vld1q_u8(pre.b0_lo.as_ptr());
+                        let v_b0_hi: uint8x16_t = vld1q_u8(pre.b0_hi.as_ptr());
+                        let v_b1_lo: uint8x16_t = vld1q_u8(pre.b1_lo.as_ptr());
+                        let v_b1_hi: uint8x16_t = vld1q_u8(pre.b1_hi.as_ptr());
+                        while idx + 16 <= limit {
+                            let f0: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(idx)), v_case);
+                            let f1: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(idx + 1)), v_case);
+                            let m0: uint8x16_t = vandq_u8(
+                                vqtbl1q_u8(v_b0_lo, vandq_u8(f0, v_0f)),
+                                vqtbl1q_u8(v_b0_hi, vshrq_n_u8::<4>(f0)),
+                            );
+                            let m1: uint8x16_t = vandq_u8(
+                                vqtbl1q_u8(v_b1_lo, vandq_u8(f1, v_0f)),
+                                vqtbl1q_u8(v_b1_hi, vshrq_n_u8::<4>(f1)),
+                            );
+                            let hit: uint8x16_t = vandq_u8(m0, m1);
+                            if vmaxvq_u8(hit) != 0 {
+                                let mut lanes: [u8; 16] = [0u8; 16];
+                                vst1q_u8(lanes.as_mut_ptr(), hit);
+                                let mut k: usize = 0;
+                                while k < 16 {
+                                    if lanes[k] != 0 {
+                                        let pos: usize = idx + k;
+                                        let exact: u8 = pre.first_mask
+                                            [(ua_bytes[pos] | ASCII_CASE_BIT) as usize]
+                                            & pre.second_mask
+                                                [(ua_bytes[pos + 1] | ASCII_CASE_BIT) as usize];
+                                        if exact != 0 {
+                                            verify_agent_buckets(
+                                                policy, ua_bytes, pos, exact, &mut state,
+                                            );
+                                        }
+                                    }
+                                    k += 1;
+                                }
+                            }
+                            idx += 16;
                         }
-                    } else if use_mask {
-                        best_group_mask |= 1u64 << group_idx;
+                    }
+                }
+            }
+            while idx < limit {
+                let m0: u8 = pre.first_mask[(ua_bytes[idx] | ASCII_CASE_BIT) as usize];
+                if m0 != 0 {
+                    let exact: u8 =
+                        m0 & pre.second_mask[(ua_bytes[idx + 1] | ASCII_CASE_BIT) as usize];
+                    if exact != 0 {
+                        verify_agent_buckets(policy, ua_bytes, idx, exact, &mut state);
+                    }
+                }
+                idx += 1;
+            }
+        }
+        if state.best_len <= 1 && !pre.short_entries.is_empty() {
+            for entry in pre.short_entries.iter() {
+                let group: &CompiledGroup = &policy.groups[entry.group_idx];
+                let agent_bytes: &[u8] = &group.agents_lower[entry.agent_idx];
+                if contains_ascii_icase_simd(ua_bytes, agent_bytes) {
+                    if state.best_len == 0 {
+                        state.best_len = 1;
+                        state.best_name = Some(group.agents_str[entry.agent_idx].as_str());
+                        if state.use_mask {
+                            state.best_group_mask = 1u64 << entry.group_idx;
+                        }
+                    } else if state.use_mask {
+                        state.best_group_mask |= 1u64 << entry.group_idx;
                     }
                 }
             }
         }
     }
+    let best_agent_len: usize = state.best_len;
+    let best_agent_name: Option<&str> = state.best_name;
+    let best_group_mask: u64 = state.best_group_mask;
     let path_bytes: &[u8] = path.as_bytes();
     let mut matched_any_group: bool = false;
     let mut winning_rule: Option<&CompiledRulePattern> = None;
@@ -1047,6 +1261,49 @@ pub(crate) fn matches_tag_rule(rule: &CompiledTagRule, path: &str, normalized: &
     }
 }
 
+/// Stores an [`ArcAnySendSync`] attribute inside `ctx`, reusing the existing keep-alive key slot when present.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `ArcAnySendSync` - Attribute value handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_context_attr_reusing_slot(
+    ctx: &mut Context,
+    map_key: &str,
+    value: ArcAnySendSync,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+    }
+}
+
+/// Stores a [`RobotsDecision`] inside `ctx` using a pre-allocated static [`ArcAnySendSync`] slot.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `RobotsDecision` - Classification outcome to record.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_decision_attr_reusing_slot(ctx: &mut Context, decision: RobotsDecision) {
+    let cell: &'static OnceLock<ArcAnySendSync> = match decision {
+        RobotsDecision::Allowed => &DECISION_SLOT_ALLOWED,
+        RobotsDecision::Skipped => &DECISION_SLOT_SKIPPED,
+        RobotsDecision::Blocked => &DECISION_SLOT_BLOCKED,
+        RobotsDecision::Monitored => &DECISION_SLOT_MONITORED,
+        RobotsDecision::ServedRobotsTxt => &DECISION_SLOT_SERVED_TXT,
+        RobotsDecision::ServedNotModified => &DECISION_SLOT_SERVED_304,
+    };
+    let slot: ArcAnySendSync = Arc::clone(cell.get_or_init(|| Arc::new(decision)));
+    set_context_attr_reusing_slot(ctx, ROBOTS_DECISION_MAP_KEY, slot);
+}
+
 /// Stashes a pending HTTP/1.1 wire action inside `ctx` for async [`RobotsRequestHook::handle`].
 ///
 /// # Arguments
@@ -1055,7 +1312,7 @@ pub(crate) fn matches_tag_rule(rule: &CompiledTagRule, path: &str, normalized: &
 /// - `PendingWireAction` - Wire action to flush asynchronously.
 #[inline(always)]
 pub(crate) fn stash_pending_action(ctx: &mut Context, action: PendingWireAction) {
-    ctx.set_attribute(PENDING_ACTION_ATTR_KEY, action);
+    set_context_attr_reusing_slot(ctx, PENDING_ACTION_MAP_KEY, Arc::new(action));
 }
 
 /// Extracts and removes any pending HTTP/1.1 wire action stashed inside `ctx`.
