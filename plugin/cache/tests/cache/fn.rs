@@ -1581,3 +1581,24 @@ fn test_cache_wave19_shard_promotion_and_slots() {
     drop(removed_fut);
     assert!(rt_rem.is_empty());
 }
+
+#[test]
+fn test_cache_wave27_header_len_guards_and_swar() {
+    assert_eq!(find_comma_simd(b"abc,defgh"), Some(3));
+    assert_eq!(find_comma_simd(b"abcdefghij"), None);
+    let mut resp_lens: Response = Response::default();
+    resp_lens
+        .set_header("etag", "\"1\"")
+        .set_header("authorization", "Bearer tok")
+        .set_header("x-other", "ok");
+    assert_eq!(
+        scan_response_cache_headers(&resp_lens),
+        (None, false, false)
+    );
+    let mut req_lens: Request = Request::default();
+    set_req_header(&mut req_lens, "accept", "text/plain");
+    set_req_header(&mut req_lens, "x-thirteen-13", "v");
+    assert!(!should_bypass_request_cache(&req_lens, true));
+    set_req_header(&mut req_lens, COOKIE, "a=1");
+    assert!(!should_bypass_request_cache(&req_lens, false));
+}

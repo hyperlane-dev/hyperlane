@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-sse-backpressure"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead Server-Sent Events (SSE) stream admission, slow-consumer backpressure, and queue-watermark governor middleware plugin for Hyperlane combining a 64-shard cache-line-aligned stream table keyed by client IP (DIR-16 trusted-proxy XFF/Forwarded peeling), tenant header, or stream topic via XxHash3_64, SIMD/SWAR Accept text/event-stream and Last-Event-ID scanning, per-client and global concurrent SSE stream caps, bounded ring-buffer watermark policies (DropOldest, DropNewest, CoalesceLatest, DisconnectSlow), Last-Event-ID resume validation and replay-window clamping, heartbeat comment and retry directive framing, X-Accel-Buffering and Cache-Control response stamping, segment-bounded path rules with 256-bit prefilters, monitor_only audit mode, keep-alive summary slot reuse, frozen HTTP/1.1 429/503/400 full and HEAD wire frames, zero-future synchronous hooks (-173 / -81), five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "sse", "backpressure", "streaming", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }

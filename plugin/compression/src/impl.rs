@@ -239,9 +239,12 @@ impl CompressionPlugin {
         let req_headers: &mut RequestHeaders = request.get_mut_headers();
         let cl_slot: Option<&mut VecDeque<String>> =
             if req_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                let cl_len: usize = CONTENT_LENGTH.len();
                 req_headers
                     .iter_mut()
-                    .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == CONTENT_LENGTH)
+                    .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                        k.len() == cl_len && k.as_str() == CONTENT_LENGTH
+                    })
                     .map(|(_, v): (&String, &mut VecDeque<String>)| v)
             } else {
                 req_headers.get_mut(CONTENT_LENGTH)
@@ -300,12 +303,14 @@ impl CompressionPlugin {
         }
         let resp_headers: &ResponseHeaders = response.get_headers();
         let mut has_vary: bool = false;
+        let mut vary_already_has_ae: bool = false;
         if !resp_headers.is_empty() {
             if resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
                 for (key, vals) in resp_headers {
                     match key.len() {
                         4 if key.as_str() == VARY => {
                             has_vary = true;
+                            vary_already_has_ae = vary_vals_have_accept_encoding(vals);
                         }
                         12 if !skip_mime_lower.is_empty()
                             && key.as_str() == CONTENT_TYPE
@@ -361,7 +366,10 @@ impl CompressionPlugin {
                 {
                     return false;
                 }
-                has_vary = resp_headers.contains_key(VARY);
+                if let Some(vary_vals) = resp_headers.get(VARY) {
+                    has_vary = true;
+                    vary_already_has_ae = vary_vals_have_accept_encoding(vary_vals);
+                }
             }
         }
         let Some(coding) = negotiate_response_coding(
@@ -380,7 +388,9 @@ impl CompressionPlugin {
             ]);
         } else {
             response_mut.set_header(CONTENT_ENCODING, coding.as_str());
-            ensure_vary_accept_encoding(response_mut);
+            if !vary_already_has_ae {
+                ensure_vary_accept_encoding(response_mut);
+            }
         }
         true
     }

@@ -329,6 +329,7 @@ impl CompiledCors {
     /// - `Self` - Precompiled policy ready for hot-path request evaluation.
     pub fn compile(config: CorsConfig) -> Self {
         let mut exact_len_mask: u64 = 0;
+        let mut exact_last_mask: [u64; 4] = [0u64; 4];
         let mut exact_validated: bool = false;
         let exact_small: Option<Box<[String]>> = match config.get_allow_origin() {
             AllowOrigin::Exact(set) if set.len() <= CORS_SMALL_EXACT_LIMIT => {
@@ -336,6 +337,9 @@ impl CompiledCors {
                 exact_validated = true;
                 for item in &items {
                     exact_len_mask |= 1u64 << item.len().min(63);
+                    let last_b: u8 = item.as_bytes()[item.len() - 1];
+                    let lo: u8 = last_b.to_ascii_lowercase();
+                    exact_last_mask[(lo >> 6) as usize] |= 1u64 << (lo & 63);
                     if !is_valid_cors_header_value(item) {
                         exact_validated = false;
                     }
@@ -440,6 +444,7 @@ impl CompiledCors {
             vary_origin,
             exact_validated,
             exact_len_mask,
+            exact_last_mask,
             exact_small,
             expose_header,
             methods_header,
@@ -478,6 +483,7 @@ impl CompiledCors {
             config,
             exact_small,
             exact_len_mask,
+            exact_last_mask,
             is_any_wildcard,
             ..
         } = self;
@@ -489,12 +495,20 @@ impl CompiledCors {
             return Some(CORS_WILDCARD);
         }
         if let Some(small) = exact_small {
-            let t_len: usize = trimmed.len();
-            if (*exact_len_mask & (1u64 << t_len.min(63))) == 0 {
+            let t_bytes: &[u8] = trimmed.as_bytes();
+            let t_len: usize = t_bytes.len();
+            let last_lo: u8 = t_bytes[t_len - 1].to_ascii_lowercase();
+            if (*exact_len_mask & (1u64 << t_len.min(63))) == 0
+                || (exact_last_mask[(last_lo >> 6) as usize] & (1u64 << (last_lo & 63))) == 0
+            {
                 return None;
             }
             for allowed in small.iter() {
-                if allowed.len() == t_len && allowed.eq_ignore_ascii_case(trimmed) {
+                let ab: &[u8] = allowed.as_bytes();
+                if ab.len() == t_len
+                    && ab[t_len - 1].to_ascii_lowercase() == last_lo
+                    && ab.eq_ignore_ascii_case(t_bytes)
+                {
                     return Some(trimmed);
                 }
             }
@@ -519,6 +533,7 @@ impl CompiledCors {
             expose_header,
             exact_small,
             exact_len_mask,
+            exact_last_mask,
             exact_validated,
             ..
         } = self;
@@ -540,11 +555,19 @@ impl CompiledCors {
                         (ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str()),
                     ]);
                 } else {
-                    response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, CORS_WILDCARD);
-                    response.set_header(ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
+                    upsert_response_header_fast(
+                        response,
+                        ACCESS_CONTROL_ALLOW_ORIGIN,
+                        CORS_WILDCARD,
+                    );
+                    upsert_response_header_fast(
+                        response,
+                        ACCESS_CONTROL_EXPOSE_HEADERS,
+                        expose.as_str(),
+                    );
                 }
             } else {
-                response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, CORS_WILDCARD);
+                upsert_response_header_fast(response, ACCESS_CONTROL_ALLOW_ORIGIN, CORS_WILDCARD);
             }
             return;
         }
@@ -556,21 +579,26 @@ impl CompiledCors {
         let mut skip_ctl_check: bool = false;
         if let Some(small) = exact_small {
             let trimmed: &str = origin.trim_ascii();
-            let t_len: usize = trimmed.len();
+            let t_bytes: &[u8] = trimmed.as_bytes();
+            let t_len: usize = t_bytes.len();
             if t_len == 0 || (*exact_len_mask & (1u64 << t_len.min(63))) == 0 {
                 return;
             }
-            let t_bytes: &[u8] = trimmed.as_bytes();
+            let last_lo: u8 = t_bytes[t_len - 1].to_ascii_lowercase();
+            if (exact_last_mask[(last_lo >> 6) as usize] & (1u64 << (last_lo & 63))) == 0 {
+                return;
+            }
             let mut found: bool = false;
             for allowed in small.iter() {
-                if allowed.len() == t_len {
-                    if allowed.as_bytes() == t_bytes {
+                let ab: &[u8] = allowed.as_bytes();
+                if ab.len() == t_len && ab[t_len - 1].to_ascii_lowercase() == last_lo {
+                    if ab == t_bytes {
                         borrowed_exact = Some(allowed.as_str());
                         skip_ctl_check = *exact_validated;
                         found = true;
                         break;
                     }
-                    if allowed.eq_ignore_ascii_case(trimmed) {
+                    if ab.eq_ignore_ascii_case(t_bytes) {
                         if t_len <= ORIGIN_LOWER_STACK_CAP {
                             unsafe {
                                 copy_nonoverlapping(
@@ -643,13 +671,17 @@ impl CompiledCors {
             response.set_headers_batch(&batch[..batch_len]);
             return;
         }
-        response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+        upsert_response_header_fast(response, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
         if *allow_credentials {
-            response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+            upsert_response_header_fast(
+                response,
+                ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HEADER_VALUE_TRUE,
+            );
         }
         merge_vary_header(response, VARY_ORIGIN);
         if let Some(expose) = expose_header {
-            response.set_header(ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
+            upsert_response_header_fast(response, ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
         }
     }
 
@@ -685,15 +717,22 @@ impl CompiledCors {
         let mut acrp_opt: Option<&str> = None;
         if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
             for (key, values) in headers {
-                let k: &str = key.as_str();
-                if k == ORIGIN {
-                    origin_opt = values.back().map(String::as_str);
-                } else if k == ACCESS_CONTROL_REQUEST_METHOD {
-                    has_acrm = true;
-                } else if *mirror_headers && k == ACCESS_CONTROL_REQUEST_HEADERS {
-                    acrh_opt = values.back().map(String::as_str);
-                } else if *allow_private_network && k == ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK {
-                    acrp_opt = values.back().map(String::as_str);
+                match key.len() {
+                    6 if key.as_str() == ORIGIN => {
+                        origin_opt = values.back().map(String::as_str);
+                    }
+                    29 if key.as_str() == ACCESS_CONTROL_REQUEST_METHOD => {
+                        has_acrm = true;
+                    }
+                    30 if *mirror_headers && key.as_str() == ACCESS_CONTROL_REQUEST_HEADERS => {
+                        acrh_opt = values.back().map(String::as_str);
+                    }
+                    38 if *allow_private_network
+                        && key.as_str() == ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK =>
+                    {
+                        acrp_opt = values.back().map(String::as_str);
+                    }
+                    _ => {}
                 }
             }
         } else {
@@ -938,15 +977,22 @@ impl CompiledCors {
         let mut acrp_opt: Option<&str> = None;
         if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
             for (key, values) in headers {
-                let k: &str = key.as_str();
-                if k == ORIGIN {
-                    origin_opt = values.back().map(String::as_str);
-                } else if k == ACCESS_CONTROL_REQUEST_METHOD {
-                    has_acrm = true;
-                } else if *mirror_headers && k == ACCESS_CONTROL_REQUEST_HEADERS {
-                    acrh_opt = values.back().map(String::as_str);
-                } else if *allow_private_network && k == ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK {
-                    acrp_opt = values.back().map(String::as_str);
+                match key.len() {
+                    6 if key.as_str() == ORIGIN => {
+                        origin_opt = values.back().map(String::as_str);
+                    }
+                    29 if key.as_str() == ACCESS_CONTROL_REQUEST_METHOD => {
+                        has_acrm = true;
+                    }
+                    30 if *mirror_headers && key.as_str() == ACCESS_CONTROL_REQUEST_HEADERS => {
+                        acrh_opt = values.back().map(String::as_str);
+                    }
+                    38 if *allow_private_network
+                        && key.as_str() == ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK =>
+                    {
+                        acrp_opt = values.back().map(String::as_str);
+                    }
+                    _ => {}
                 }
             }
         } else {
@@ -1194,11 +1240,14 @@ impl ServerHook for CorsRequestHook {
                         let mut acrm: bool = false;
                         let mut orig: Option<&str> = None;
                         for (k, vals) in headers {
-                            let ks: &str = k.as_str();
-                            if ks == ACCESS_CONTROL_REQUEST_METHOD {
-                                acrm = true;
-                            } else if ks == ORIGIN {
-                                orig = vals.back().map(String::as_str);
+                            match k.len() {
+                                6 if k.as_str() == ORIGIN => {
+                                    orig = vals.back().map(String::as_str);
+                                }
+                                29 if k.as_str() == ACCESS_CONTROL_REQUEST_METHOD => {
+                                    acrm = true;
+                                }
+                                _ => {}
                             }
                         }
                         (acrm, orig)

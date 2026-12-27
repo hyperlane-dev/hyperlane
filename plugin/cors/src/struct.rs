@@ -39,6 +39,8 @@ pub struct CompiledCors {
     pub(crate) exact_validated: bool,
     /// 64-bit length bitmask over `exact_small` lengths (`1 << len.min(63)`) for `O(1)` reject prefiltering.
     pub(crate) exact_len_mask: u64,
+    /// 256-bit case-folded last-byte prefilter mask over `exact_small` origins.
+    pub(crate) exact_last_mask: [u64; 4],
     /// Small flat slice of lowercased exact origins scanned linearly when `AllowOrigin::Exact` has `<= 8` entries.
     pub(crate) exact_small: Option<Box<[String]>>,
     /// Pre-joined `Access-Control-Expose-Headers` value (pre-validated).

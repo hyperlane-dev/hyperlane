@@ -12,3 +12,10 @@ pub(crate) type TraceStackBuf = [super::MaybeUninit<u8>; super::TRACE_STACK_BUF_
 
 /// Uninitialized 48-byte stack buffer used for zero-allocation IP address formatting.
 pub(crate) type IpStackBuf = [super::MaybeUninit<u8>; super::IP_STACK_BUF_LEN];
+
+/// Tuple returned by single-pass canary request header scanning `(override_val, cookie_vals, key_val)`.
+pub(crate) type ScannedCanaryHeaders<'a> = (
+    Option<&'a str>,
+    Option<&'a super::VecDeque<String>>,
+    Option<&'a str>,
+);

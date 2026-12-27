@@ -39,12 +39,86 @@ pub(crate) const BYTE_SEMICOLON: u8 = b';';
 pub(crate) const BYTE_EQ: u8 = b'=';
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast constant with the highest bit set in every byte lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// Pre-XORed XXH3 secret constant for `1..=3` byte inputs (`secret[0..4] ^ secret[4..8]`).
+pub(crate) const XXH3_BITFLIP_1_3: u64 = (u32::from_le_bytes([
+    XXH3_DEFAULT_SECRET[0],
+    XXH3_DEFAULT_SECRET[1],
+    XXH3_DEFAULT_SECRET[2],
+    XXH3_DEFAULT_SECRET[3],
+]) ^ u32::from_le_bytes([
+    XXH3_DEFAULT_SECRET[4],
+    XXH3_DEFAULT_SECRET[5],
+    XXH3_DEFAULT_SECRET[6],
+    XXH3_DEFAULT_SECRET[7],
+])) as u64;
+
+/// Pre-XORed XXH3 secret constant for `4..=8` byte inputs (`secret[8..16] ^ secret[16..24]`).
+pub(crate) const XXH3_BITFLIP_4_8: u64 = u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[8],
+    XXH3_DEFAULT_SECRET[9],
+    XXH3_DEFAULT_SECRET[10],
+    XXH3_DEFAULT_SECRET[11],
+    XXH3_DEFAULT_SECRET[12],
+    XXH3_DEFAULT_SECRET[13],
+    XXH3_DEFAULT_SECRET[14],
+    XXH3_DEFAULT_SECRET[15],
+]) ^ u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[16],
+    XXH3_DEFAULT_SECRET[17],
+    XXH3_DEFAULT_SECRET[18],
+    XXH3_DEFAULT_SECRET[19],
+    XXH3_DEFAULT_SECRET[20],
+    XXH3_DEFAULT_SECRET[21],
+    XXH3_DEFAULT_SECRET[22],
+    XXH3_DEFAULT_SECRET[23],
+]);
+
+/// Pre-XORed XXH3 secret constant 1 for `9..=16` byte inputs (`secret[24..32] ^ secret[32..40]`).
+pub(crate) const XXH3_BITFLIP_9_16_LO: u64 = u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[24],
+    XXH3_DEFAULT_SECRET[25],
+    XXH3_DEFAULT_SECRET[26],
+    XXH3_DEFAULT_SECRET[27],
+    XXH3_DEFAULT_SECRET[28],
+    XXH3_DEFAULT_SECRET[29],
+    XXH3_DEFAULT_SECRET[30],
+    XXH3_DEFAULT_SECRET[31],
+]) ^ u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[32],
+    XXH3_DEFAULT_SECRET[33],
+    XXH3_DEFAULT_SECRET[34],
+    XXH3_DEFAULT_SECRET[35],
+    XXH3_DEFAULT_SECRET[36],
+    XXH3_DEFAULT_SECRET[37],
+    XXH3_DEFAULT_SECRET[38],
+    XXH3_DEFAULT_SECRET[39],
+]);
+
+/// Pre-XORed XXH3 secret constant 2 for `9..=16` byte inputs (`secret[40..48] ^ secret[48..56]`).
+pub(crate) const XXH3_BITFLIP_9_16_HI: u64 = u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[40],
+    XXH3_DEFAULT_SECRET[41],
+    XXH3_DEFAULT_SECRET[42],
+    XXH3_DEFAULT_SECRET[43],
+    XXH3_DEFAULT_SECRET[44],
+    XXH3_DEFAULT_SECRET[45],
+    XXH3_DEFAULT_SECRET[46],
+    XXH3_DEFAULT_SECRET[47],
+]) ^ u64::from_le_bytes([
+    XXH3_DEFAULT_SECRET[48],
+    XXH3_DEFAULT_SECRET[49],
+    XXH3_DEFAULT_SECRET[50],
+    XXH3_DEFAULT_SECRET[51],
+    XXH3_DEFAULT_SECRET[52],
+    XXH3_DEFAULT_SECRET[53],
+    XXH3_DEFAULT_SECRET[54],
+    XXH3_DEFAULT_SECRET[55],
+]);
 
 /// Domain separator byte written between experiment name and sticky subject when bucketing.
 pub(crate) const BUCKET_HASH_SEP: u8 = 0xffu8;

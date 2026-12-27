@@ -408,7 +408,8 @@ impl CompiledBreaker {
             WINDOW_MIN_STRIPES
         };
         let stripe_mask: usize = stripe_count - 1;
-        let total_buckets: usize = stripe_count * bucket_count;
+        let stripe_stride: usize = (bucket_count + 3) & !3;
+        let total_buckets: usize = stripe_count * stripe_stride;
         let bucket_ms: u64 = (rule.get_window_ms() / (bucket_count as u64)).max(1);
         let is_one_sec_bucket: bool = bucket_ms == MILLIS_PER_SECOND;
         let bucket_mask: usize = if bucket_count.is_power_of_two() {
@@ -441,6 +442,7 @@ impl CompiledBreaker {
             is_catch_all,
             is_one_sec_bucket,
             bucket_count,
+            stripe_stride,
             bucket_mask,
             stripe_mask,
             bucket_ms_div,
@@ -527,15 +529,17 @@ impl CompiledBreaker {
         let Self {
             buckets,
             bucket_count,
+            stripe_stride,
             counters,
             ..
         } = self;
         let mut mask: u64 = counters.active_window_stripes.swap(0, Ordering::AcqRel);
         let bcount: usize = *bucket_count;
+        let stride: usize = *stripe_stride;
         while mask != 0 {
             let stripe: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let base: usize = stripe * bcount;
+            let base: usize = stripe * stride;
             for bucket in &buckets[base..base + bcount] {
                 bucket.epoch_slot.store(0, Ordering::Release);
                 bucket.total.store(0, Ordering::Relaxed);
@@ -558,10 +562,12 @@ impl CompiledBreaker {
         let Self {
             buckets,
             bucket_count,
+            stripe_stride,
             counters,
             ..
         } = self;
         let bcount: usize = *bucket_count;
+        let stride: usize = *stripe_stride;
         let min_live_slot: u64 = current_slot.saturating_sub((bcount as u64) - 1);
         let mut mask: u64 = counters.active_window_stripes.load(Ordering::Acquire);
         let mut total: u64 = 0;
@@ -569,7 +575,7 @@ impl CompiledBreaker {
         while mask != 0 {
             let stripe: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let base: usize = stripe * bcount;
+            let base: usize = stripe * stride;
             for bucket in &buckets[base..base + bcount] {
                 let slot: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
                 if slot >= min_live_slot && slot <= current_slot {
@@ -579,6 +585,38 @@ impl CompiledBreaker {
             }
         }
         (total, failures)
+    }
+
+    /// Outlined cold path handling time-slice epoch rollover on a sliding-window bucket.
+    ///
+    /// # Arguments
+    ///
+    /// - `&WindowBucket` - Target sliding-window bucket.
+    /// - `u64` - Previously observed `epoch_slot` value.
+    /// - `u64` - Active monotonic bucket slot identifier.
+    /// - `bool` - `true` when the request failed.
+    #[cold]
+    #[inline(never)]
+    fn record_bucket_rollover(
+        bucket: &WindowBucket,
+        observed: u64,
+        current_slot: u64,
+        is_failure: bool,
+    ) {
+        let fail_inc: u64 = u64::from(is_failure);
+        if bucket
+            .epoch_slot
+            .compare_exchange(observed, current_slot, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            bucket.total.store(1, Ordering::Release);
+            bucket.failures.store(fail_inc, Ordering::Release);
+            return;
+        }
+        bucket.total.fetch_add(1, Ordering::Relaxed);
+        if is_failure {
+            bucket.failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Records one completed request outcome into `bucket` using a preloaded `observed` slot epoch.
@@ -603,20 +641,7 @@ impl CompiledBreaker {
             }
             return;
         }
-        let fail_inc: u64 = u64::from(is_failure);
-        if bucket
-            .epoch_slot
-            .compare_exchange(observed, current_slot, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            bucket.total.store(1, Ordering::Release);
-            bucket.failures.store(fail_inc, Ordering::Release);
-            return;
-        }
-        bucket.total.fetch_add(1, Ordering::Relaxed);
-        if is_failure {
-            bucket.failures.fetch_add(1, Ordering::Relaxed);
-        }
+        Self::record_bucket_rollover(bucket, observed, current_slot, is_failure);
     }
 
     /// Records one completed request outcome into this thread's cache-line-aligned window stripe.
@@ -629,7 +654,7 @@ impl CompiledBreaker {
     pub(crate) fn record_window_sample_slot(&self, current_slot: u64, is_failure: bool) {
         let Self {
             buckets,
-            bucket_count,
+            stripe_stride,
             bucket_mask,
             stripe_mask,
             bucket_len_div,
@@ -637,14 +662,16 @@ impl CompiledBreaker {
             ..
         } = self;
         let stripe: usize = current_thread_stripe() & *stripe_mask;
-        mark_stripe_active(&counters.active_window_stripes, stripe);
         let idx: usize = if *bucket_mask != usize::MAX {
             (current_slot as usize) & *bucket_mask
         } else {
             bucket_len_div.rem(current_slot)
         };
-        let bucket: &WindowBucket = &buckets[stripe * (*bucket_count) + idx];
+        let bucket: &WindowBucket = &buckets[stripe * (*stripe_stride) + idx];
         let observed: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
+        if observed != current_slot {
+            mark_stripe_active(&counters.active_window_stripes, stripe);
+        }
         Self::record_bucket_sample(bucket, observed, current_slot, is_failure);
     }
 
@@ -813,6 +840,25 @@ impl CompiledBreaker {
         Self::try_admit_half_open_loop(breakers, active_probes, slot_idx, inflight)
     }
 
+    /// Outlined cold path evaluating whether a closed circuit should trip open after a failure sample.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Active monotonic bucket slot identifier.
+    #[cold]
+    #[inline(never)]
+    fn check_trip_after_failure(&self, current_slot: u64) {
+        let Self { state, rule, .. } = self;
+        if state.load(Ordering::Relaxed) == STATE_CLOSED {
+            let (total, failures): (u64, u64) = self.read_window_totals_for_slot(current_slot);
+            if total >= rule.get_minimum_requests()
+                && (failures as f64) >= (total as f64) * rule.get_failure_rate_threshold()
+            {
+                self.trip_open(STATE_CLOSED, self.now_ms());
+            }
+        }
+    }
+
     /// Records a completed response outcome for a closed-circuit request without permit indirection.
     ///
     /// # Arguments
@@ -820,17 +866,11 @@ impl CompiledBreaker {
     /// - `usize` - Final HTTP response status code.
     #[inline]
     pub(crate) fn record_closed_outcome(&self, status_code: usize) {
-        let Self { state, rule, .. } = self;
         let is_failure: bool = self.is_failure_status(status_code);
         let current_slot: u64 = self.current_slot_fast();
         self.record_window_sample_slot(current_slot, is_failure);
-        if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
-            let (total, failures): (u64, u64) = self.read_window_totals_for_slot(current_slot);
-            if total >= rule.get_minimum_requests()
-                && (failures as f64) >= (total as f64) * rule.get_failure_rate_threshold()
-            {
-                self.trip_open(STATE_CLOSED, self.now_ms());
-            }
+        if is_failure {
+            self.check_trip_after_failure(current_slot);
         }
     }
 
@@ -1070,7 +1110,13 @@ impl CircuitBreakerEngine {
             return Some(0);
         }
         let path_bytes: &[u8] = path.as_bytes();
-        if *non_root_count > 0
+        if *non_root_count == 1 {
+            if path_matches_non_root_prefix(path_bytes, &prefix_entries[0].prefix) {
+                return Some(prefix_entries[0].slot_idx);
+            }
+            return *catch_all_slot;
+        }
+        if *non_root_count > 1
             && prefix_mask_may_match(path_bytes, prefix_first_mask, *prefix_min_len)
         {
             let slice: &[CompactPrefixEntry] = if let Some(offsets) = prefix_csr_offsets {
@@ -1256,8 +1302,8 @@ impl CircuitBreakerEngine {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn try_handle_response_sync(&self, ctx: &mut Context) {
         let status_code: usize = ctx.get_response().get_status_code();
-        if self.has_active_half_open_probes()
-            && !ctx.get_attributes().is_empty()
+        if !ctx.get_attributes().is_empty()
+            && self.has_active_half_open_probes()
             && let Some(raw_token) = ctx
                 .get_mut_attributes()
                 .remove(ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY)

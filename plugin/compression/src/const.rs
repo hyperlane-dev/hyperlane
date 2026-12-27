@@ -68,6 +68,21 @@ pub(crate) const AE_GZIP_DEFLATE_BR_ZSTD: &str = "gzip, deflate, br, zstd";
 /// Common browser `Accept-Encoding` fast-path value `"br, gzip, deflate"`.
 pub(crate) const AE_BR_GZIP_DEFLATE: &str = "br, gzip, deflate";
 
+/// Common modern browser `Accept-Encoding` fast-path value `"zstd, br, gzip, deflate"`.
+pub(crate) const AE_ZSTD_BR_GZIP_DEFLATE: &str = "zstd, br, gzip, deflate";
+
+/// Common modern browser `Accept-Encoding` fast-path value `"br, gzip, deflate, zstd"`.
+pub(crate) const AE_BR_GZIP_DEFLATE_ZSTD: &str = "br, gzip, deflate, zstd";
+
+/// Common modern browser `Accept-Encoding` fast-path value `"gzip, deflate, zstd"`.
+pub(crate) const AE_GZIP_DEFLATE_ZSTD: &str = "gzip, deflate, zstd";
+
+/// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
 /// Common `Accept-Encoding` fast-path value `"gzip, br"`.
 pub(crate) const AE_GZIP_BR: &str = "gzip, br";
 

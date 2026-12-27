@@ -765,3 +765,46 @@ fn test_concurrency_wave20_find_attr_ref_full_coverage() {
     assert!(find_attr_ref(&large_attrs, "target").is_some());
     assert!(find_attr_ref(&large_attrs, "missing").is_none());
 }
+
+#[test]
+fn test_concurrency_wave27_prefilter_and_rollback_coverage() {
+    let saturated: AtomicUsize = AtomicUsize::new(1);
+    assert!(!try_increment_bounded_from(&saturated, 1, 0));
+    assert_eq!(saturated.load(Ordering::Relaxed), 1);
+    assert_eq!(path_mix_byte(b"/a", 2), b'a');
+    let multi_pfx: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(4)
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/api/v1", 2))
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/v2/wrk", 2))
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/v2/work", 2))
+            .with_exempt_paths(["/", "/a", "/healthz"]),
+    );
+    assert_eq!(multi_pfx.match_prefix_slot("/"), NO_PREFIX_SLOT);
+    assert_eq!(multi_pfx.match_prefix_slot("/x"), NO_PREFIX_SLOT);
+    assert_eq!(multi_pfx.match_prefix_slot("/zzzzzzzz"), NO_PREFIX_SLOT);
+    assert_eq!(multi_pfx.match_prefix_slot("/apx/1"), NO_PREFIX_SLOT);
+    assert_eq!(multi_pfx.match_prefix_slot("/api-miss"), NO_PREFIX_SLOT);
+    assert_eq!(multi_pfx.match_prefix_slot("/v2/work/1"), 0u32);
+    assert_eq!(multi_pfx.match_prefix_slot("/api/v1/1"), 1u32);
+    assert!(multi_pfx.is_path_exempt("/"));
+    assert!(multi_pfx.is_path_exempt("/a"));
+    assert!(!multi_pfx.is_path_exempt("/foo"));
+    assert!(!multi_pfx.is_path_exempt("x"));
+    assert!(!multi_pfx.is_path_exempt("/zzzzzzzzzz"));
+    assert!(!multi_pfx.is_path_exempt("/healtxx"));
+    let root_and_sub: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(4)
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/", 2))
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/api/v1", 2)),
+    );
+    assert_eq!(root_and_sub.match_prefix_slot("/"), 1u32);
+    assert_eq!(root_and_sub.match_prefix_slot("/x"), 1u32);
+    assert_eq!(root_and_sub.match_prefix_slot("/api/v1/ok"), 0u32);
+    let non_root_exempt: ConcurrencyLimiter =
+        ConcurrencyLimiter::new(ConcurrencyConfig::new(4).with_exempt_paths(["/healthz"]));
+    assert!(!non_root_exempt.is_path_exempt("/"));
+    assert!(!non_root_exempt.is_path_exempt("/x"));
+    assert!(!non_root_exempt.is_path_exempt("/zzzzzzzzzz"));
+    assert!(!non_root_exempt.is_path_exempt("/healtxx"));
+    assert!(non_root_exempt.is_path_exempt("/healthz"));
+}

@@ -56,8 +56,8 @@ pub(crate) struct FastDiv64 {
     pub(crate) shift: u32,
 }
 
-/// One cache-line-aligned lock-free time-slice bucket inside a circuit breaker's sliding-window ring.
-#[repr(align(128))]
+/// One compact 32-byte-aligned lock-free time-slice bucket packed inside 128-byte-aligned stripes.
+#[repr(align(32))]
 pub(crate) struct WindowBucket {
     /// Monotonic time-slice identifier (`(now_ms / bucket_ms) + 1`, `0` = empty).
     pub(crate) epoch_slot: AtomicU64,
@@ -104,6 +104,8 @@ pub(crate) struct CompiledBreaker {
     pub(crate) is_one_sec_bucket: bool,
     /// Number of time-slice buckets per stripe (`>= 1`).
     pub(crate) bucket_count: usize,
+    /// Per-stripe stride in [`WindowBucket`] elements rounded up to a 128-byte cache-line boundary (`multiple of 4`).
+    pub(crate) stripe_stride: usize,
     /// Bitmask `bucket_count - 1` when `bucket_count` is a power of two, or `usize::MAX` otherwise.
     pub(crate) bucket_mask: usize,
     /// Power-of-two bitmask (`stripe_count - 1`) mapping thread IDs into sharded window stripes.

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Reads a little-endian `u32` from `slice` at `offset`.
+/// Reads a little-endian `u32` from `slice` at `offset` via unaligned load.
 ///
 /// # Arguments
 ///
@@ -12,12 +12,12 @@ use super::*;
 /// - `u32` - Decoded little-endian 32-bit word.
 #[inline(always)]
 fn read_le_u32(slice: &[u8], offset: usize) -> u32 {
-    let mut buf: [u8; 4] = [0u8; 4];
-    buf.copy_from_slice(&slice[offset..offset + 4]);
-    u32::from_le_bytes(buf)
+    debug_assert!(offset + 4 <= slice.len());
+    // SAFETY: Every call site guarantees `offset + 4 <= slice.len()`.
+    u32::from_le(unsafe { slice.as_ptr().add(offset).cast::<u32>().read_unaligned() })
 }
 
-/// Reads a little-endian `u64` from `slice` at `offset`.
+/// Reads a little-endian `u64` from `slice` at `offset` via unaligned load.
 ///
 /// # Arguments
 ///
@@ -29,9 +29,9 @@ fn read_le_u32(slice: &[u8], offset: usize) -> u32 {
 /// - `u64` - Decoded little-endian 64-bit word.
 #[inline(always)]
 fn read_le_u64(slice: &[u8], offset: usize) -> u64 {
-    let mut buf: [u8; 8] = [0u8; 8];
-    buf.copy_from_slice(&slice[offset..offset + 8]);
-    u64::from_le_bytes(buf)
+    debug_assert!(offset + 8 <= slice.len());
+    // SAFETY: Every call site guarantees `offset + 8 <= slice.len()`.
+    u64::from_le(unsafe { slice.as_ptr().add(offset).cast::<u64>().read_unaligned() })
 }
 
 /// Computes the 128-bit product of `lhs` and `rhs` folded by XOR into 64 bits.
@@ -117,12 +117,8 @@ pub(crate) fn xxh3_64_short_oneshot(data: &[u8]) -> u64 {
     let len: usize = data.len();
     if len <= 16 {
         if len > 8 {
-            let bitflip1: u64 =
-                read_le_u64(&XXH3_DEFAULT_SECRET, 24) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 32);
-            let bitflip2: u64 =
-                read_le_u64(&XXH3_DEFAULT_SECRET, 40) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 48);
-            let input_lo: u64 = read_le_u64(data, 0) ^ bitflip1;
-            let input_hi: u64 = read_le_u64(data, len - 8) ^ bitflip2;
+            let input_lo: u64 = read_le_u64(data, 0) ^ XXH3_BITFLIP_9_16_LO;
+            let input_hi: u64 = read_le_u64(data, len - 8) ^ XXH3_BITFLIP_9_16_HI;
             let acc: u64 = (len as u64)
                 .wrapping_add(input_lo.swap_bytes())
                 .wrapping_add(input_hi)
@@ -132,18 +128,14 @@ pub(crate) fn xxh3_64_short_oneshot(data: &[u8]) -> u64 {
         if len >= 4 {
             let input1: u32 = read_le_u32(data, 0);
             let input2: u32 = read_le_u32(data, len - 4);
-            let bitflip: u64 =
-                read_le_u64(&XXH3_DEFAULT_SECRET, 8) ^ read_le_u64(&XXH3_DEFAULT_SECRET, 16);
             let input64: u64 = u64::from(input2).wrapping_add(u64::from(input1) << 32);
-            return xxh3_rrmxmx(input64 ^ bitflip, len as u64);
+            return xxh3_rrmxmx(input64 ^ XXH3_BITFLIP_4_8, len as u64);
         }
         let c1: u32 = u32::from(data[0]);
         let c2: u32 = u32::from(data[len >> 1]);
         let c3: u32 = u32::from(data[len - 1]);
         let combined: u32 = (c1 << 16) | (c2 << 24) | c3 | ((len as u32) << 8);
-        let bitflip: u64 =
-            u64::from(read_le_u32(&XXH3_DEFAULT_SECRET, 0) ^ read_le_u32(&XXH3_DEFAULT_SECRET, 4));
-        let mut h: u64 = u64::from(combined) ^ bitflip;
+        let mut h: u64 = u64::from(combined) ^ XXH3_BITFLIP_1_3;
         h ^= h >> 33;
         h = h.wrapping_mul(XXH3_PRIME64_2);
         h ^= h >> 29;
@@ -249,19 +241,16 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             }
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
-        while idx + 8 <= len {
-            let mut block: [u8; 8] = [0u8; 8];
-            block.copy_from_slice(&bytes[idx..idx + 8]);
-            let xored: u64 = u64::from_le_bytes(block) ^ spread;
-            let hit: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
-            if hit != 0 {
-                return Some(idx + ((hit.trailing_zeros() as usize) >> 3));
-            }
-            idx += 8;
+    let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+    while idx + 8 <= len {
+        // SAFETY: `idx + 8 <= len` guarantees an 8-byte unaligned load stays inside `bytes`.
+        let word: u64 = unsafe { bytes.as_ptr().add(idx).cast::<u64>().read_unaligned() };
+        let xored: u64 = word ^ spread;
+        let hit: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+        if hit != 0 {
+            return Some(idx + ((hit.trailing_zeros() as usize) >> 3));
         }
+        idx += 8;
     }
     while idx < len {
         if bytes[idx] == needle {
@@ -303,6 +292,26 @@ pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> O
         rest = next_rest;
     }
     None
+}
+
+/// Computes a 256-bit mixed prefilter byte for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes starting with `'/'`.
+/// - `usize` - Minimum byte length across configured prefixes (`>= 2`).
+///
+/// # Returns
+///
+/// - `u8` - Mixed prefilter byte index in `0..=255`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn prefix_mix_byte(bytes: &[u8], min_len: usize) -> u8 {
+    if min_len >= 3 {
+        bytes[1].wrapping_mul(31).wrapping_add(bytes[2])
+    } else {
+        bytes[1]
+    }
 }
 
 /// Marks `byte` in a 256-bit four-word lookup mask.
@@ -418,6 +427,19 @@ pub(crate) fn resolve_canary_subject<'a>(
         return (path, false);
     }
     if headers.len() <= SMALL_HEADER_SCAN_LIMIT {
+        if override_header_lower.is_none() && sticky_cookie_name.is_none() {
+            if sticky_header_lower.is_empty() {
+                return (path, false);
+            }
+            for (key, vals) in headers.iter() {
+                if key.as_str() == sticky_header_lower
+                    && let Some(val) = vals.back()
+                {
+                    return (val.trim_ascii(), false);
+                }
+            }
+            return (path, false);
+        }
         let ov_len: usize = override_header_lower.map_or(usize::MAX, str::len);
         let sticky_len: usize = if sticky_header_lower.is_empty() {
             usize::MAX
@@ -559,10 +581,9 @@ pub(crate) fn set_response_header_reused(response: &mut Response, key: &str, val
     let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
         None
     } else if headers.len() <= SMALL_HEADER_SCAN_LIMIT {
-        let key_len: usize = key.len();
         let mut found: Option<&mut VecDeque<String>> = None;
         for (k, v) in headers.iter_mut() {
-            if k.len() == key_len && k.as_str() == key {
+            if k.as_str() == key {
                 found = Some(v);
                 break;
             }
@@ -587,6 +608,68 @@ pub(crate) fn set_response_header_reused(response: &mut Response, key: &str, val
     response.set_header(key, value);
 }
 
+/// Sets the variant header and merges `Vary` in a single pass on small non-empty response maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercased variant response header name.
+/// - `&str` - Selected variant value.
+/// - `&str` - Non-empty lowercased sticky header name to ensure in `Vary`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn apply_variant_and_vary_reused(
+    response: &mut Response,
+    variant_key: &str,
+    variant_val: &str,
+    sticky_key: &str,
+) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_HEADER_SCAN_LIMIT {
+        let mut updated_variant: bool = false;
+        let mut found_vary: bool = false;
+        for (k, v) in headers.iter_mut() {
+            if k.as_str() == variant_key {
+                if v.len() == 1 {
+                    let slot: &mut String = &mut v[0];
+                    if slot.as_str() != variant_val {
+                        slot.clear();
+                        slot.push_str(variant_val);
+                    }
+                } else {
+                    v.clear();
+                    v.push_back(variant_val.to_owned());
+                }
+                updated_variant = true;
+            } else if k.as_str() == VARY {
+                found_vary = true;
+                let already_exact: bool = v.len() == 1
+                    && (v[0].as_str() == sticky_key || v[0].eq_ignore_ascii_case(sticky_key));
+                if !already_exact {
+                    let present: bool = v.iter().any(|item: &String| {
+                        item.split(',').any(|tok: &str| {
+                            let t: &str = tok.trim_ascii();
+                            t == "*" || t.eq_ignore_ascii_case(sticky_key)
+                        })
+                    });
+                    if !present {
+                        v.push_back(sticky_key.to_owned());
+                    }
+                }
+            }
+        }
+        if !updated_variant {
+            response.set_header(variant_key, variant_val);
+        }
+        if !found_vary {
+            response.set_header(VARY, sticky_key);
+        }
+        return;
+    }
+    set_response_header_reused(response, variant_key, variant_val);
+    merge_vary_header(response, sticky_key);
+}
+
 /// Ensures `header_name` is listed in the `Vary` response header using the pooled header path.
 ///
 /// # Arguments
@@ -602,10 +685,9 @@ pub(crate) fn merge_vary_header(response: &mut Response, header_name: &str) {
     let slot_opt: Option<&VecDeque<String>> = if headers.is_empty() {
         None
     } else if headers.len() <= SMALL_HEADER_SCAN_LIMIT {
-        let vary_len: usize = VARY.len();
         let mut found: Option<&VecDeque<String>> = None;
         for (k, v) in headers.iter() {
-            if k.len() == vary_len && k.as_str() == VARY {
+            if k.as_str() == VARY {
                 found = Some(v);
                 break;
             }

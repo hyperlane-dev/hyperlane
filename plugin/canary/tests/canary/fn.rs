@@ -680,3 +680,84 @@ fn test_canary_single_and_multi_header_subject_resolution() {
     let no_sticky_canary: CanaryPlugin = CanaryPlugin::new(no_sticky_cfg);
     assert!(no_sticky_canary.evaluate(&req_large_ov).is_some());
 }
+
+#[test]
+fn test_canary_wave27_short_prefix_and_single_pass_edges() {
+    assert_eq!(prefix_mix_byte(b"/a", 2), b'a');
+    assert_eq!(
+        prefix_mix_byte(b"/api", 3),
+        b'a'.wrapping_mul(31).wrapping_add(b'p')
+    );
+    let short_rule_plugin: CanaryPlugin = CanaryPlugin::new(
+        CanaryConfig::default()
+            .with_experiment(ExperimentRule::new("short", "/a", "ctrl"))
+            .with_experiment(ExperimentRule::new("api", "/api/v1", "ctrl")),
+    );
+    let mut req_short_hit: Request = Request::default();
+    req_short_hit.set_path("/a/sub".to_owned());
+    assert!(short_rule_plugin.evaluate(&req_short_hit).is_some());
+    let mut req_mask_collision: Request = Request::default();
+    req_mask_collision.set_path("/apx/other".to_owned());
+    assert!(short_rule_plugin.evaluate(&req_mask_collision).is_none());
+    let api_only: CanaryPlugin = CanaryPlugin::new(
+        CanaryConfig::default().with_experiment(ExperimentRule::new("api", "/api/v1", "ctrl")),
+    );
+    let mut req_api_miss: Request = Request::default();
+    req_api_miss.set_path("/api-other".to_owned());
+    assert!(api_only.evaluate(&req_api_miss).is_none());
+    let mut req_sticky_hit: Request = Request::default();
+    req_sticky_hit
+        .get_mut_headers()
+        .insert("x-user-id".to_owned(), VecDeque::from([" u42 ".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(&req_sticky_hit, "/p", None, "x-user-id", None),
+        ("u42", false)
+    );
+    let mut req_sticky_empty: Request = Request::default();
+    req_sticky_empty
+        .get_mut_headers()
+        .insert("x-user-id".to_owned(), VecDeque::new());
+    assert_eq!(
+        resolve_canary_subject(&req_sticky_empty, "/p", None, "x-user-id", None),
+        ("/p", false)
+    );
+    let mut req_sticky_miss: Request = Request::default();
+    req_sticky_miss.get_mut_headers().insert(
+        "host".to_owned(),
+        VecDeque::from(["example.com".to_owned()]),
+    );
+    assert_eq!(
+        resolve_canary_subject(&req_sticky_miss, "/p", None, "x-user-id", None),
+        ("/p", false)
+    );
+    let mut resp_reuse: Response = Response::default();
+    resp_reuse.set_header("x-other", "1");
+    set_response_header_reused(&mut resp_reuse, "x-variant", "v1");
+    assert_eq!(
+        resp_reuse.try_get_header_back("x-variant").as_deref(),
+        Some("v1")
+    );
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    assert_eq!(
+        resp_reuse.try_get_header_back("x-variant").as_deref(),
+        Some("v2")
+    );
+    resp_reuse
+        .get_mut_headers()
+        .get_mut("x-variant")
+        .unwrap()
+        .push_back("dup".to_owned());
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    assert_eq!(resp_reuse.get_headers().get("x-variant").unwrap().len(), 1);
+    resp_reuse.set_header(VARY, "X-UID");
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    resp_reuse.set_header(VARY, "*");
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    resp_reuse.set_header(VARY, "accept-encoding, x-uid");
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    resp_reuse.set_header(VARY, "accept-encoding");
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    assert_eq!(resp_reuse.get_headers().get(VARY).unwrap().len(), 2);
+    apply_variant_and_vary_reused(&mut resp_reuse, "x-variant", "v2", "x-uid");
+    assert_eq!(resp_reuse.get_headers().get(VARY).unwrap().len(), 2);
+}

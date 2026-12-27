@@ -237,8 +237,8 @@ pub(crate) struct CompiledCanaryHeader {
     pub(crate) all_cohorts: Box<[CompiledCohort]>,
     /// Index of the fallback cohort inside `all_cohorts`.
     pub(crate) fallback_idx: usize,
-    /// Consistent-hash domain separation salt bytes.
-    pub(crate) hash_salt: Box<[u8]>,
+    /// Consistent-hash domain separation prefix (`salt || HASH_DOMAIN_SEP`).
+    pub(crate) hash_prefix: Box<[u8]>,
     /// Input key source for deterministic consistent hashing.
     pub(crate) hash_key_source: CanaryHashKeySource,
     /// Lowercased request header name carrying the bucketing key.

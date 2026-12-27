@@ -1088,3 +1088,117 @@ fn test_chaos_wave10_simd_xor_slot_reuse_and_headers() {
     ctx_small_attr.set_attribute("other", 1u8);
     assert!(ChaosPlugin::decision(&ctx_small_attr).is_none());
 }
+
+#[test]
+fn test_chaos_wave27_route_prefilter_and_large_response_coverage() {
+    assert_eq!(path_mix_byte(b"/a", 2), b'a');
+    let mut resp_large: Response = Response::default();
+    for i in 0..20usize {
+        resp_large.set_header(format!("x-rh-{i}"), "1");
+    }
+    set_response_header_in_place(&mut resp_large, "x-chaos-injected", "abort");
+    set_response_header_in_place(&mut resp_large, "x-chaos-injected", "delay");
+    let mut cfg_small_ex_only: ChaosConfig = ChaosConfig::default();
+    cfg_small_ex_only
+        .set_fault_bps(MAX_FAULT_BPS)
+        .set_exclude_paths(vec!["/healthz".to_owned(), "/readyz".to_owned()]);
+    let eng_small_ex: ChaosEngine = ChaosEngine::compile(cfg_small_ex_only).unwrap();
+    let mut c1: Context = make_ctx(Method::Get, "/healthz", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_small_ex.evaluate_request(&mut c1),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c2: Context = make_ctx(Method::Get, "/healtxx", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_small_ex.evaluate_request(&mut c2),
+        ChaosDecision::InjectedAbort(ChaosAbortStatus::ServiceUnavailable)
+    );
+    let mut cfg_large_ex_only: ChaosConfig = ChaosConfig::default();
+    cfg_large_ex_only
+        .set_fault_bps(MAX_FAULT_BPS)
+        .set_exclude_paths((0..12usize).map(|i: usize| format!("/ex-{i:02}")).collect());
+    let eng_large_ex_only: ChaosEngine = ChaosEngine::compile(cfg_large_ex_only).unwrap();
+    let mut c3: Context = make_ctx(Method::Get, "/ex-05", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_large_ex_only.evaluate_request(&mut c3),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c4: Context = make_ctx(Method::Get, "/ex-99", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_large_ex_only.evaluate_request(&mut c4),
+        ChaosDecision::InjectedAbort(ChaosAbortStatus::ServiceUnavailable)
+    );
+    let mut cfg_large_ex_pfx: ChaosConfig = ChaosConfig::default();
+    cfg_large_ex_pfx
+        .set_fault_bps(MAX_FAULT_BPS)
+        .set_exclude_paths((0..12usize).map(|i: usize| format!("/ex-{i:02}")).collect())
+        .set_exclude_prefixes(vec!["/internal".to_owned()])
+        .set_include_prefixes(vec!["/api/v1".to_owned(), "/v2/orders".to_owned()]);
+    let eng_multi: ChaosEngine = ChaosEngine::compile(cfg_large_ex_pfx).unwrap();
+    let mut c5: Context = make_ctx(Method::Get, "/ex-03", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_multi.evaluate_request(&mut c5),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c6: Context = make_ctx(Method::Get, "/ex-99", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_multi.evaluate_request(&mut c6),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c7: Context = make_ctx(Method::Get, "/x", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_multi.evaluate_request(&mut c7),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c8: Context = make_ctx(Method::Get, "/zzzzzzzz", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_multi.evaluate_request(&mut c8),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c9: Context = make_ctx(Method::Get, "/apx/orders", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_multi.evaluate_request(&mut c9),
+        ChaosDecision::SkippedRoute
+    );
+    let mut c10: Context = make_ctx(Method::Get, "/v2/orders/9", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_multi.evaluate_request(&mut c10),
+        ChaosDecision::InjectedAbort(ChaosAbortStatus::ServiceUnavailable)
+    );
+    let mut cfg_small_ex_pfx: ChaosConfig = ChaosConfig::default();
+    cfg_small_ex_pfx
+        .set_fault_bps(MAX_FAULT_BPS)
+        .set_exclude_paths(vec!["/ex-aa".to_owned(), "/ex-bb".to_owned()])
+        .set_exclude_prefixes(vec!["/internal".to_owned()]);
+    let eng_s_pfx: ChaosEngine = ChaosEngine::compile(cfg_small_ex_pfx).unwrap();
+    let mut c11: Context = make_ctx(Method::Get, "/ex-cc", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_s_pfx.evaluate_request(&mut c11),
+        ChaosDecision::InjectedAbort(ChaosAbortStatus::ServiceUnavailable)
+    );
+    let mut c12: Context = make_ctx(Method::Get, "/ex-aa", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        eng_s_pfx.evaluate_request(&mut c12),
+        ChaosDecision::SkippedRoute
+    );
+    let mut cfg_delay_full: ChaosConfig = ChaosConfig::default();
+    cfg_delay_full
+        .set_fault_bps(MAX_FAULT_BPS)
+        .set_fault(ChaosFault::Delay {
+            min_ms: 1,
+            max_ms: 5,
+        });
+    let eng_delay_full: ChaosEngine = ChaosEngine::compile(cfg_delay_full).unwrap();
+    let mut c13: Context = make_ctx(Method::Get, "/slow", &[], HttpVersion::Http1_1);
+    assert!(matches!(
+        eng_delay_full.evaluate_request(&mut c13),
+        ChaosDecision::InjectedDelay(_)
+    ));
+    let mut cfg_det_path: ChaosConfig = ChaosConfig::default();
+    cfg_det_path
+        .set_fault_bps(5_000)
+        .set_sampling_strategy(ChaosSamplingStrategy::DeterministicPath);
+    let eng_det_path: ChaosEngine = ChaosEngine::compile(cfg_det_path).unwrap();
+    let mut c14: Context = make_ctx(Method::Get, "/det-path", &[], HttpVersion::Http1_1);
+    let _: ChaosDecision = eng_det_path.evaluate_request(&mut c14);
+}

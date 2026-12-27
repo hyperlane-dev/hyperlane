@@ -60,7 +60,7 @@ pub(crate) fn u64_to_bounded_delay(value: u64, min_ms: u64, max_ms: u64) -> u64 
 ///
 /// # Returns
 ///
-/// - `u64` - 64-bit hash value.
+/// - `u64` - 64-bit `XxHash3_64` digest.
 #[inline(always)]
 pub(crate) fn hash_bytes_xxh3(bytes: &[u8]) -> u64 {
     XxHash3_64::oneshot(bytes)
@@ -363,7 +363,27 @@ pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
     (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
 }
 
-/// Builds a 256-bit first-byte prefilter mask, root flag, and minimum length over normalized paths.
+/// Computes a 256-bit mixed prefilter byte for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes starting with `'/'`.
+/// - `usize` - Minimum byte length across non-root entries (`>= 2`).
+///
+/// # Returns
+///
+/// - `u8` - Mixed prefilter byte index in `0..=255`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_byte(bytes: &[u8], min_len: usize) -> u8 {
+    if min_len >= 3 {
+        bytes[1].wrapping_mul(31).wrapping_add(bytes[2])
+    } else {
+        bytes[1]
+    }
+}
+
+/// Builds a 256-bit mixed prefilter mask, root flag, and minimum non-root length over normalized paths.
 ///
 /// # Arguments
 ///
@@ -371,23 +391,54 @@ pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
 ///
 /// # Returns
 ///
-/// - `([u64; 4], bool, usize)` - `(first_byte_mask, has_root_entry, min_len)`.
+/// - `([u64; 4], bool, usize)` - `(first_byte_mask, has_root_entry, min_non_root_len)`.
 pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool, usize) {
     let mut mask: [u64; 4] = [0u64; 4];
     let mut has_root: bool = false;
     let mut min_len: usize = usize::MAX;
     for path in paths {
         let pb: &[u8] = path.as_bytes();
-        if pb.len() < min_len {
-            min_len = pb.len();
-        }
         if pb.len() == 1 {
             has_root = true;
-        } else {
-            mask256_set(&mut mask, pb[1]);
+        } else if pb.len() < min_len {
+            min_len = pb.len();
+        }
+    }
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() > 1 {
+            mask256_set(&mut mask, path_mix_byte(pb, min_len));
         }
     }
     (mask, has_root, min_len)
+}
+
+/// Cold fallback scanning non-canonical mixed-case request header names.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+/// - `&str` - Pre-lowercased target header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - First matching header value if present.
+#[cold]
+#[inline(never)]
+fn find_header_value_ci_cold<'a>(
+    headers: &'a RequestHeaders,
+    target_lower: &str,
+) -> Option<&'a str> {
+    let tlen: usize = target_lower.len();
+    for (name, values) in headers.iter() {
+        if name.len() == tlen
+            && name.eq_ignore_ascii_case(target_lower)
+            && let Some(first) = values.front()
+        {
+            return Some(first.as_str());
+        }
+    }
+    None
 }
 
 /// Finds the first value of a request header matching `target_lower` ASCII case-insensitively.
@@ -409,29 +460,12 @@ pub(crate) fn find_header_value_ci<'a>(
     if headers.is_empty() {
         return None;
     }
-    let tlen: usize = target_lower.len();
-    if headers.len() <= 2 {
-        for (name, values) in headers.iter() {
-            if name.len() == tlen && name.eq_ignore_ascii_case(target_lower) {
-                return values.front().map(String::as_str);
-            }
-        }
-        return None;
-    }
     if let Some(values) = headers.get(target_lower)
         && let Some(first) = values.front()
     {
         return Some(first.as_str());
     }
-    for (name, values) in headers.iter() {
-        if name.len() == tlen
-            && name.eq_ignore_ascii_case(target_lower)
-            && let Some(first) = values.front()
-        {
-            return Some(first.as_str());
-        }
-    }
-    None
+    find_header_value_ci_cold(headers, target_lower)
 }
 
 /// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
@@ -639,7 +673,7 @@ pub(crate) fn set_response_header_in_place(response: &mut Response, name: &str, 
     let headers: &mut ResponseHeaders = response.get_mut_headers();
     let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
         None
-    } else if headers.len() <= 2 {
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut found: Option<&mut VecDeque<String>> = None;
         for (k, v) in headers.iter_mut() {
             if k.as_str() == name {

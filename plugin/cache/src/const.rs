@@ -115,11 +115,9 @@ pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 pub(crate) const SHARD_SMALL_VEC_LIMIT: usize = 8;
 
 /// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// HTTP/1.1 status line prefix (`HTTP/1.1 `).

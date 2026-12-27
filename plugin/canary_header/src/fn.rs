@@ -251,40 +251,25 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             }
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        let mut idx: usize = 0;
-        for &block in chunks {
-            let word: u64 = u64::from_le_bytes(block);
-            let xored: u64 = word ^ spread;
-            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
-            if has_match != 0 {
-                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
-            }
-            idx += 8;
+    let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+    let mut idx: usize = 0;
+    while idx + 8 <= len {
+        // SAFETY: `idx + 8 <= len` guarantees an 8-byte unaligned load stays inside `bytes`.
+        let word: u64 = unsafe { bytes.as_ptr().add(idx).cast::<u64>().read_unaligned() };
+        let xored: u64 = word ^ spread;
+        let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+        if has_match != 0 {
+            return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
         }
-        let mut t: usize = 0;
-        while t < tail.len() {
-            if tail[t] == needle {
-                return Some(idx + t);
-            }
-            t += 1;
-        }
-        return None;
+        idx += 8;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    {
-        let mut i: usize = 0;
-        while i < len {
-            if bytes[i] == needle {
-                return Some(i);
-            }
-            i += 1;
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
         }
-        None
+        idx += 1;
     }
+    None
 }
 
 /// Trims leading and trailing ASCII spaces and horizontal tabs from `bytes`.
@@ -309,11 +294,171 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-/// Computes a deterministic basis-point bucket (`0..10_000`) from `salt` and `key` using `XxHash3_64` and Lemire fast-range.
+/// Reads a little-endian `u32` from `slice` at `offset` via unaligned load.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Domain separation salt bytes.
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u32` - Decoded little-endian 32-bit word.
+#[inline(always)]
+fn read_le_u32(slice: &[u8], offset: usize) -> u32 {
+    debug_assert!(offset + 4 <= slice.len());
+    // SAFETY: Every caller guarantees `offset + 4 <= slice.len()`.
+    u32::from_le(unsafe { slice.as_ptr().add(offset).cast::<u32>().read_unaligned() })
+}
+
+/// Reads a little-endian `u64` from `slice` at `offset` via unaligned load.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u64` - Decoded little-endian 64-bit word.
+#[inline(always)]
+fn read_le_u64(slice: &[u8], offset: usize) -> u64 {
+    debug_assert!(offset + 8 <= slice.len());
+    // SAFETY: Every caller guarantees `offset + 8 <= slice.len()`.
+    u64::from_le(unsafe { slice.as_ptr().add(offset).cast::<u64>().read_unaligned() })
+}
+
+/// Computes the 128-bit product of `lhs` and `rhs` folded by XOR into 64 bits.
+///
+/// # Arguments
+///
+/// - `u64` - First 64-bit factor.
+/// - `u64` - Second 64-bit factor.
+///
+/// # Returns
+///
+/// - `u64` - Folded 64-bit product.
+#[inline(always)]
+fn xxh3_mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let prod: u128 = u128::from(lhs).wrapping_mul(u128::from(rhs));
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+/// Applies the XXH3 64-bit primary avalanche finalizer.
+///
+/// # Arguments
+///
+/// - `u64` - Input 64-bit accumulator.
+///
+/// # Returns
+///
+/// - `u64` - Avalanched 64-bit digest.
+#[inline(always)]
+fn xxh3_avalanche(mut h: u64) -> u64 {
+    h ^= h >> 37;
+    h = h.wrapping_mul(XXH3_PRIME_MX1);
+    h ^ (h >> 32)
+}
+
+/// Applies the XXH3 `rrmxmx` finalizer used for 4..=8 byte inputs.
+///
+/// # Arguments
+///
+/// - `u64` - Input 64-bit word.
+/// - `u64` - Input byte length.
+///
+/// # Returns
+///
+/// - `u64` - Finalized 64-bit digest.
+#[inline(always)]
+fn xxh3_rrmxmx(mut h: u64, len: u64) -> u64 {
+    h ^= h.rotate_left(49) ^ h.rotate_left(24);
+    h = h.wrapping_mul(XXH3_PRIME_MX2);
+    h ^= (h >> 35).wrapping_add(len);
+    h = h.wrapping_mul(XXH3_PRIME_MX2);
+    h ^ (h >> 28)
+}
+
+/// Mixes a 16-byte input window against a 16-byte secret window per XXH3.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice of at least 16 bytes.
+/// - `&[u8]` - Secret slice of at least 16 bytes.
+///
+/// # Returns
+///
+/// - `u64` - Folded 64-bit mix value.
+#[inline(always)]
+fn xxh3_mix16b(input: &[u8], secret: &[u8]) -> u64 {
+    let lo: u64 = read_le_u64(input, 0) ^ read_le_u64(secret, 0);
+    let hi: u64 = read_le_u64(input, 8) ^ read_le_u64(secret, 8);
+    xxh3_mul128_fold64(lo, hi)
+}
+
+/// Computes the bit-exact 64-bit XXH3 digest (seed `0`) for `1..=128` byte slices without streaming state.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Non-empty input byte slice (`1 <= len <= 128`).
+///
+/// # Returns
+///
+/// - `u64` - Bit-exact 64-bit XXH3 digest matching `XxHash3_64::default()`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn xxh3_64_short_oneshot(data: &[u8]) -> u64 {
+    let len: usize = data.len();
+    if len <= 16 {
+        if len > 8 {
+            let input_lo: u64 = read_le_u64(data, 0) ^ XXH3_BITFLIP_9_16_LO;
+            let input_hi: u64 = read_le_u64(data, len - 8) ^ XXH3_BITFLIP_9_16_HI;
+            let acc: u64 = (len as u64)
+                .wrapping_add(input_lo.swap_bytes())
+                .wrapping_add(input_hi)
+                .wrapping_add(xxh3_mul128_fold64(input_lo, input_hi));
+            return xxh3_avalanche(acc);
+        }
+        if len >= 4 {
+            let input1: u32 = read_le_u32(data, 0);
+            let input2: u32 = read_le_u32(data, len - 4);
+            let input64: u64 = u64::from(input2).wrapping_add(u64::from(input1) << 32);
+            return xxh3_rrmxmx(input64 ^ XXH3_BITFLIP_4_8, len as u64);
+        }
+        let c1: u32 = u32::from(data[0]);
+        let c2: u32 = u32::from(data[len >> 1]);
+        let c3: u32 = u32::from(data[len - 1]);
+        let combined: u32 = (c1 << 16) | (c2 << 24) | c3 | ((len as u32) << 8);
+        let mut h: u64 = u64::from(combined) ^ XXH3_BITFLIP_1_3;
+        h ^= h >> 33;
+        h = h.wrapping_mul(XXH3_PRIME64_2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(XXH3_PRIME64_3);
+        return h ^ (h >> 32);
+    }
+    let mut acc: u64 = (len as u64).wrapping_mul(XXH3_PRIME64_1);
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc = acc.wrapping_add(xxh3_mix16b(&data[48..], &XXH3_DEFAULT_SECRET[96..]));
+                acc = acc.wrapping_add(xxh3_mix16b(&data[len - 64..], &XXH3_DEFAULT_SECRET[112..]));
+            }
+            acc = acc.wrapping_add(xxh3_mix16b(&data[32..], &XXH3_DEFAULT_SECRET[64..]));
+            acc = acc.wrapping_add(xxh3_mix16b(&data[len - 48..], &XXH3_DEFAULT_SECRET[80..]));
+        }
+        acc = acc.wrapping_add(xxh3_mix16b(&data[16..], &XXH3_DEFAULT_SECRET[32..]));
+        acc = acc.wrapping_add(xxh3_mix16b(&data[len - 32..], &XXH3_DEFAULT_SECRET[48..]));
+    }
+    acc = acc.wrapping_add(xxh3_mix16b(data, &XXH3_DEFAULT_SECRET));
+    acc = acc.wrapping_add(xxh3_mix16b(&data[len - 16..], &XXH3_DEFAULT_SECRET[16..]));
+    xxh3_avalanche(acc)
+}
+
+/// Computes a deterministic basis-point bucket (`0..10_000`) from pre-concatenated `salt || HASH_DOMAIN_SEP` and `key`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Precomputed `salt || HASH_DOMAIN_SEP` prefix bytes.
 /// - `&[u8]` - Caller identity or routing key bytes.
 ///
 /// # Returns
@@ -321,12 +466,24 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
 /// - `u16` - Uniform deterministic bucket in `0..CANARY_BASIS_POINTS_MAX`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn compute_bucket_bps(salt: &[u8], key: &[u8]) -> u16 {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(salt);
-    hasher.write(&[HASH_DOMAIN_SEP]);
-    hasher.write(key);
-    let digest: u64 = hasher.finish();
+pub(crate) fn compute_bucket_bps_prefixed(hash_prefix: &[u8], key: &[u8]) -> u16 {
+    let total: usize = hash_prefix.len() + key.len();
+    let digest: u64 = if total <= XXH3_SHORT_STACK_CAP {
+        let mut stack: [MaybeUninit<u8>; XXH3_SHORT_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; XXH3_SHORT_STACK_CAP];
+        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total <= XXH3_SHORT_STACK_CAP` guarantees in-bounds non-overlapping writes.
+        unsafe {
+            copy_nonoverlapping(hash_prefix.as_ptr(), dst, hash_prefix.len());
+            copy_nonoverlapping(key.as_ptr(), dst.add(hash_prefix.len()), key.len());
+            xxh3_64_short_oneshot(from_raw_parts(dst, total))
+        }
+    } else {
+        let mut hasher: XxHash3_64 = XxHash3_64::default();
+        hasher.write(hash_prefix);
+        hasher.write(key);
+        hasher.finish()
+    };
     ((u128::from(digest) * u128::from(CANARY_BASIS_POINTS_MAX)) >> 64) as u16
 }
 
@@ -596,85 +753,77 @@ pub(crate) fn path_matches_non_root_prefix(path: &[u8], prefix: &[u8]) -> bool {
     &path[..plen] == prefix
 }
 
-/// Borrows the last value of a lowercased HTTP request header using linear scan on small maps.
+/// Extracts override header, `Cookie` header values, and bucketing key header in a single pass on small maps.
 ///
 /// # Arguments
 ///
 /// - `&'a RequestHeaders` - Incoming request header map.
-/// - `&str` - Canonical lowercase header name.
+/// - `Option<&str>` - Lowercased override header name when overrides are enabled.
+/// - `bool` - Whether `Cookie` header lines are needed.
+/// - `Option<&str>` - Lowercased bucketing key header name when header bucketing is enabled.
 ///
 /// # Returns
 ///
-/// - `Option<&'a str>` - Borrowed last header value, if present.
+/// - `ScannedCanaryHeaders<'a>` - `(override_val, cookie_vals, key_val)`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn find_req_header_back<'a>(
+pub(crate) fn scan_canary_request_headers<'a>(
     headers: &'a RequestHeaders,
-    lower_key: &str,
-) -> Option<&'a str> {
+    override_key: Option<&str>,
+    need_cookie: bool,
+    key_header: Option<&str>,
+) -> ScannedCanaryHeaders<'a> {
     if headers.is_empty() {
-        return None;
+        return (None, None, None);
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut ov_val: Option<&'a str> = None;
+        let mut ck_vals: Option<&'a VecDeque<String>> = None;
+        let mut kh_val: Option<&'a str> = None;
         for (k, vals) in headers.iter() {
-            if k.as_str() == lower_key {
-                return vals.back().map(String::as_str);
+            if override_key == Some(k.as_str()) {
+                ov_val = vals.back().map(String::as_str);
+            }
+            if need_cookie && k.as_str() == COOKIE {
+                ck_vals = Some(vals);
+            }
+            if key_header == Some(k.as_str()) {
+                kh_val = vals.back().map(String::as_str);
             }
         }
-        return None;
+        return (ov_val, ck_vals, kh_val);
     }
-    headers
-        .get(lower_key)
+    let ov_val: Option<&'a str> = override_key
+        .and_then(|k: &str| headers.get(k))
         .and_then(|vals: &VecDeque<String>| vals.back())
-        .map(String::as_str)
+        .map(String::as_str);
+    let ck_vals: Option<&'a VecDeque<String>> = if need_cookie {
+        headers.get(COOKIE)
+    } else {
+        None
+    };
+    let kh_val: Option<&'a str> = key_header
+        .and_then(|k: &str| headers.get(k))
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    (ov_val, ck_vals, kh_val)
 }
 
-/// Borrows all values of a lowercased HTTP request header using linear scan on small maps.
+/// Extracts the value of cookie `target_name` from pre-fetched `Cookie` header lines using SIMD scanning.
 ///
 /// # Arguments
 ///
-/// - `&'a RequestHeaders` - Incoming request header map.
-/// - `&str` - Canonical lowercase header name.
-///
-/// # Returns
-///
-/// - `Option<&'a VecDeque<String>>` - Borrowed header value list, if present.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn find_req_header_vals<'a>(
-    headers: &'a RequestHeaders,
-    lower_key: &str,
-) -> Option<&'a VecDeque<String>> {
-    if headers.is_empty() {
-        return None;
-    }
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        for (k, vals) in headers.iter() {
-            if k.as_str() == lower_key {
-                return Some(vals);
-            }
-        }
-        return None;
-    }
-    headers.get(lower_key)
-}
-
-/// Extracts the value of cookie `target_name` from `Cookie` header lines using SIMD semicolon scanning.
-///
-/// # Arguments
-///
-/// - `&'a RequestHeaders` - Incoming request headers.
+/// - `&'a VecDeque<String>` - Pre-fetched `Cookie` header lines.
 /// - `&str` - Exact cookie name to locate.
 ///
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed trimmed cookie value, if present and non-empty.
 #[inline]
-pub(crate) fn extract_cookie_value<'a>(
-    headers: &'a RequestHeaders,
+pub(crate) fn extract_cookie_from_vals<'a>(
+    cookie_vals: &'a VecDeque<String>,
     target_name: &str,
 ) -> Option<&'a str> {
-    let cookie_vals: &'a VecDeque<String> = find_req_header_vals(headers, COOKIE)?;
     let target_bytes: &[u8] = target_name.as_bytes();
     for line in cookie_vals.iter() {
         let mut rest: &[u8] = line.as_bytes();
@@ -703,7 +852,85 @@ pub(crate) fn extract_cookie_value<'a>(
     None
 }
 
-/// Inserts or replaces a single request header in place on small maps to avoid SipHash and reallocation.
+/// Replaces a single-value `VecDeque<String>` slot in place without reallocating when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Target header value list.
+/// - `&str` - Desired header value.
+#[inline(always)]
+fn overwrite_single_header_slot(vals: &mut VecDeque<String>, value: &str) {
+    if let Some(slot) = vals.front_mut() {
+        if slot.as_str() != value {
+            slot.clear();
+            slot.push_str(value);
+        }
+        vals.truncate(1);
+    } else {
+        vals.push_back(value.to_owned());
+    }
+}
+
+/// Inserts or replaces two request headers (`k1`, `k2`) in a single scan on small header maps.
+///
+/// # Arguments
+///
+/// - `&mut Request` - Target incoming request.
+/// - `&str` - First lowercased header name.
+/// - `&str` - First header value.
+/// - `&str` - Second lowercased header name.
+/// - `&str` - Second header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_two_request_headers_fast(
+    request: &mut Request,
+    k1: &str,
+    v1: &str,
+    k2: &str,
+    v2: &str,
+) {
+    let headers: &mut RequestHeaders = request.get_mut_headers();
+    if !headers.is_empty() && headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found1: bool = false;
+        let mut found2: bool = false;
+        for (k, vals) in headers.iter_mut() {
+            if k.as_str() == k1 {
+                overwrite_single_header_slot(vals, v1);
+                found1 = true;
+            } else if k.as_str() == k2 {
+                overwrite_single_header_slot(vals, v2);
+                found2 = true;
+            }
+        }
+        if !found1 {
+            let mut q1: VecDeque<String> = VecDeque::with_capacity(1);
+            q1.push_back(v1.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(k1.to_owned(), q1);
+        }
+        if !found2 {
+            let mut q2: VecDeque<String> = VecDeque::with_capacity(1);
+            q2.push_back(v2.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(k2.to_owned(), q2);
+        }
+        return;
+    }
+    if let Some(vals) = headers.get_mut(k1) {
+        overwrite_single_header_slot(vals, v1);
+    } else {
+        let mut q1: VecDeque<String> = VecDeque::with_capacity(1);
+        q1.push_back(v1.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(k1.to_owned(), q1);
+    }
+    if let Some(vals) = headers.get_mut(k2) {
+        overwrite_single_header_slot(vals, v2);
+    } else {
+        let mut q2: VecDeque<String> = VecDeque::with_capacity(1);
+        q2.push_back(v2.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(k2.to_owned(), q2);
+    }
+}
+
+/// Inserts or replaces a single request header in place avoiding reallocation when already present.
 ///
 /// # Arguments
 ///
@@ -714,28 +941,23 @@ pub(crate) fn extract_cookie_value<'a>(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn upsert_request_header_fast(request: &mut Request, lower_name: &str, value: &str) {
     let headers: &mut RequestHeaders = request.get_mut_headers();
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if !headers.is_empty() && headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter_mut() {
             if k.as_str() == lower_name {
-                if let Some(slot) = vals.front_mut() {
-                    if slot.as_str() != value {
-                        slot.clear();
-                        slot.push_str(value);
-                    }
-                    vals.truncate(1);
-                } else {
-                    vals.push_back(value.to_owned());
-                }
+                overwrite_single_header_slot(vals, value);
                 return;
             }
         }
+    } else if let Some(vals) = headers.get_mut(lower_name) {
+        overwrite_single_header_slot(vals, value);
+        return;
     }
     let mut queue: VecDeque<String> = VecDeque::with_capacity(1);
     queue.push_back(value.to_owned());
     let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), queue);
 }
 
-/// Inserts or replaces a single response header in place on small maps to avoid SipHash and reallocation.
+/// Inserts or replaces a single response header in place avoiding reallocation when already present.
 ///
 /// # Arguments
 ///
@@ -746,21 +968,16 @@ pub(crate) fn upsert_request_header_fast(request: &mut Request, lower_name: &str
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn upsert_response_header_fast(response: &mut Response, lower_name: &str, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if !headers.is_empty() && headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter_mut() {
             if k.as_str() == lower_name {
-                if let Some(slot) = vals.front_mut() {
-                    if slot.as_str() != value {
-                        slot.clear();
-                        slot.push_str(value);
-                    }
-                    vals.truncate(1);
-                } else {
-                    vals.push_back(value.to_owned());
-                }
+                overwrite_single_header_slot(vals, value);
                 return;
             }
         }
+    } else if let Some(vals) = headers.get_mut(lower_name) {
+        overwrite_single_header_slot(vals, value);
+        return;
     }
     response.set_header(lower_name, value);
 }
@@ -775,7 +992,7 @@ pub(crate) fn upsert_response_header_fast(response: &mut Response, lower_name: &
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn append_set_cookie_fast(response: &mut Response, cookie_header: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+    if !headers.is_empty() && headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter_mut() {
             if k.as_str() == SET_COOKIE {
                 vals.push_back(cookie_header.to_owned());
@@ -823,6 +1040,43 @@ pub(crate) fn vary_contains_token(vary_value: &str, token: &str) -> bool {
     }
 }
 
+/// Updates an existing `Vary` value deque in place, returning `true` when modified.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing `Vary` header value deque.
+/// - `&[Box<str>]` - Header names to ensure in `Vary`.
+/// - `&str` - Prejoined comma-separated tokens.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `Vary` was inserted or extended.
+#[inline(always)]
+pub(crate) fn merge_vary_slot_in_place(
+    vals: &mut VecDeque<String>,
+    tokens: &[Box<str>],
+    prejoined: &str,
+) -> bool {
+    if let Some(slot) = vals.back_mut() {
+        if slot.as_str() == prejoined || slot.trim_ascii() == VARY_WILDCARD {
+            return false;
+        }
+        let mut modified: bool = false;
+        for tok in tokens {
+            if !vary_contains_token(slot.as_str(), tok) {
+                if !slot.is_empty() {
+                    slot.push_str(", ");
+                }
+                slot.push_str(tok);
+                modified = true;
+            }
+        }
+        return modified;
+    }
+    vals.push_back(prejoined.to_owned());
+    true
+}
+
 /// Merges `tokens` into the response `Vary` header in place without duplicating existing entries or overriding `*`.
 ///
 /// # Arguments
@@ -848,9 +1102,9 @@ pub(crate) fn merge_vary_header_fast(
         None
     } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut found: Option<&mut VecDeque<String>> = None;
-        for (k, vals) in headers.iter_mut() {
+        for (k, v) in headers.iter_mut() {
             if k.as_str() == VARY {
-                found = Some(vals);
+                found = Some(v);
                 break;
             }
         }
@@ -859,27 +1113,73 @@ pub(crate) fn merge_vary_header_fast(
         headers.get_mut(VARY)
     };
     if let Some(vals) = existing_vals {
-        if let Some(slot) = vals.back_mut() {
-            if slot.trim_ascii() == VARY_WILDCARD {
-                return false;
-            }
-            let mut modified: bool = false;
-            for tok in tokens {
-                if !vary_contains_token(slot.as_str(), tok) {
-                    if !slot.is_empty() {
-                        slot.push_str(", ");
-                    }
-                    slot.push_str(tok);
-                    modified = true;
-                }
-            }
-            return modified;
-        }
-        vals.push_back(prejoined.to_owned());
-        return true;
+        return merge_vary_slot_in_place(vals, tokens, prejoined);
     }
     response.set_header(VARY, prejoined);
     true
+}
+
+/// Applies `Vary`, optional `Set-Cookie`, and optional trace header in a single pass on small response maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Non-empty outgoing response with `capacity <= SMALL_MAP_CAP_LIMIT`.
+/// - `bool` - Whether to merge `Vary`.
+/// - `&[Box<str>]` - Tokens to ensure in `Vary`.
+/// - `&str` - Prejoined `Vary` value.
+/// - `Option<&str>` - Optional sticky `Set-Cookie` value to append.
+/// - `Option<(&str, &str)>` - Optional `(header_name, value)` trace header to upsert.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `Vary` was inserted or extended.
+#[inline]
+pub(crate) fn apply_response_headers_small(
+    response: &mut Response,
+    merge_vary: bool,
+    vary_tokens: &[Box<str>],
+    vary_joined: &str,
+    cookie_opt: Option<&str>,
+    trace_opt: Option<(&str, &str)>,
+) -> bool {
+    let want_vary: bool = merge_vary && !vary_tokens.is_empty();
+    let mut found_vary: bool = false;
+    let mut vary_modified: bool = false;
+    let mut found_cookie: bool = false;
+    let mut found_trace: bool = false;
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    for (k, vals) in headers.iter_mut() {
+        let name: &str = k.as_str();
+        if want_vary && name == VARY {
+            vary_modified = merge_vary_slot_in_place(vals, vary_tokens, vary_joined);
+            found_vary = true;
+        } else if let Some(cookie_val) = cookie_opt
+            && name == SET_COOKIE
+        {
+            vals.push_back(cookie_val.to_owned());
+            found_cookie = true;
+        } else if let Some((trace_key, trace_val)) = trace_opt
+            && name == trace_key
+        {
+            overwrite_single_header_slot(vals, trace_val);
+            found_trace = true;
+        }
+    }
+    if want_vary && !found_vary {
+        response.set_header(VARY, vary_joined);
+        vary_modified = true;
+    }
+    if let Some(cookie_val) = cookie_opt
+        && !found_cookie
+    {
+        response.add_header(SET_COOKIE, cookie_val);
+    }
+    if let Some((trace_key, trace_val)) = trace_opt
+        && !found_trace
+    {
+        response.set_header(trace_key, trace_val);
+    }
+    vary_modified
 }
 
 /// Borrows a mutable attribute slot from `attrs` using linear scan on small maps to avoid SipHash.
@@ -965,28 +1265,79 @@ pub(crate) fn store_context_canary_slots(
     resp_state: CanaryResponseState,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = find_attr_mut(attrs, ATTR_CANARY_SUMMARY_MAP_KEY) {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<CanaryHeaderSummary>()
-        {
-            if existing.cohort.as_str() != cohort {
-                existing.cohort.clear();
-                existing.cohort.push_str(cohort);
+    let mut found_summary: bool = false;
+    let mut found_state: bool = false;
+    if !attrs.is_empty() && attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_CANARY_SUMMARY_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<CanaryHeaderSummary>()
+                {
+                    if existing.cohort.as_str() != cohort {
+                        existing.cohort.clear();
+                        existing.cohort.push_str(cohort);
+                    }
+                    existing.bucket_bps = bucket_bps;
+                    existing.source = source;
+                    existing.overridden = overridden;
+                    existing.applied = applied;
+                } else {
+                    *slot = Arc::new(CanaryHeaderSummary {
+                        cohort: cohort.to_owned(),
+                        bucket_bps,
+                        source,
+                        overridden,
+                        applied,
+                    });
+                }
+                found_summary = true;
+            } else if k.as_str() == ATTR_CANARY_STATE_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<CanaryResponseState>()
+                {
+                    *existing = resp_state;
+                } else {
+                    *slot = Arc::new(resp_state);
+                }
+                found_state = true;
             }
-            existing.bucket_bps = bucket_bps;
-            existing.source = source;
-            existing.overridden = overridden;
-            existing.applied = applied;
-        } else {
-            *slot = Arc::new(CanaryHeaderSummary {
-                cohort: cohort.to_owned(),
-                bucket_bps,
-                source,
-                overridden,
-                applied,
-            });
         }
-    } else {
+    } else if !attrs.is_empty() {
+        if let Some(slot) = attrs.get_mut(ATTR_CANARY_SUMMARY_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<CanaryHeaderSummary>()
+            {
+                if existing.cohort.as_str() != cohort {
+                    existing.cohort.clear();
+                    existing.cohort.push_str(cohort);
+                }
+                existing.bucket_bps = bucket_bps;
+                existing.source = source;
+                existing.overridden = overridden;
+                existing.applied = applied;
+            } else {
+                *slot = Arc::new(CanaryHeaderSummary {
+                    cohort: cohort.to_owned(),
+                    bucket_bps,
+                    source,
+                    overridden,
+                    applied,
+                });
+            }
+            found_summary = true;
+        }
+        if let Some(slot) = attrs.get_mut(ATTR_CANARY_STATE_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<CanaryResponseState>()
+            {
+                *existing = resp_state;
+            } else {
+                *slot = Arc::new(resp_state);
+            }
+            found_state = true;
+        }
+    }
+    if !found_summary {
         let _: Option<ArcAnySendSync> = attrs.insert(
             ATTR_CANARY_SUMMARY_MAP_KEY.to_owned(),
             Arc::new(CanaryHeaderSummary {
@@ -998,15 +1349,7 @@ pub(crate) fn store_context_canary_slots(
             }),
         );
     }
-    if let Some(slot) = find_attr_mut(attrs, ATTR_CANARY_STATE_MAP_KEY) {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<CanaryResponseState>()
-        {
-            *existing = resp_state;
-        } else {
-            *slot = Arc::new(resp_state);
-        }
-    } else {
+    if !found_state {
         let _: Option<ArcAnySendSync> =
             attrs.insert(ATTR_CANARY_STATE_MAP_KEY.to_owned(), Arc::new(resp_state));
     }
@@ -1067,20 +1410,20 @@ pub(crate) fn format_trace_header_stack<'a>(
         b";source=",
         source_str.as_bytes(),
     ];
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = 0;
     let mut p: usize = 0;
     while p < parts.len() {
         let seg: &[u8] = parts[p];
-        let mut i: usize = 0;
-        while i < seg.len() {
-            buf[pos].write(seg[i]);
-            pos += 1;
-            i += 1;
+        // SAFETY: `TRACE_STACK_BUF_LEN` (128) exceeds max cohort (64) + static prefixes/bucket/source (<= 40).
+        unsafe {
+            copy_nonoverlapping(seg.as_ptr(), dst.add(pos), seg.len());
         }
+        pos += seg.len();
         p += 1;
     }
     // SAFETY: All written segments are valid UTF-8 ASCII slices.
-    unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), pos)) }
+    unsafe { from_utf8_unchecked(from_raw_parts(dst.cast_const(), pos)) }
 }
 
 /// Prebuilds the RFC 6265 `Set-Cookie` header value for a single sticky canary cohort.

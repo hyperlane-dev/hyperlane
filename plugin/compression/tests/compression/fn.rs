@@ -801,3 +801,54 @@ fn test_wave14_branch_coverage() {
     req_large_cl.set_body(gz_body);
     assert_eq!(plugin.decompress_request(&mut req_large_cl), Ok(true));
 }
+
+#[test]
+fn test_compression_wave27_swar_and_vary_skip() {
+    assert_eq!(find_byte_simd(b"gzip, br", b','), Some(4));
+    assert_eq!(find_byte_simd(b"zstd, gzip", b','), Some(4));
+    assert_eq!(find_byte_simd(b"abcdefghij", b','), None);
+    let plugin: CompressionPlugin =
+        CompressionPlugin::new(CompressionConfig::default().with_min_body_bytes(4));
+    let mut ctx_small_vary_ae: Context = Context::default();
+    put_req_header(
+        ctx_small_vary_ae.get_mut_request(),
+        ACCEPT_ENCODING,
+        "zstd, br, gzip, deflate",
+    );
+    ctx_small_vary_ae
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(VARY, "Accept-Encoding")
+        .set_body(b"hello world compression test");
+    assert!(plugin.apply_response_compression(&mut ctx_small_vary_ae));
+    let mut ctx_large_vary_ae: Context = Context::default();
+    put_req_header(
+        ctx_large_vary_ae.get_mut_request(),
+        ACCEPT_ENCODING,
+        "gzip, deflate, br, zstd",
+    );
+    let resp_l: &mut Response = ctx_large_vary_ae.get_mut_response();
+    resp_l
+        .set_status_code(200)
+        .set_header(VARY, "Accept-Encoding")
+        .set_body(b"hello world compression test");
+    for i in 0..20usize {
+        resp_l.set_header(format!("x-lr-{i}"), "1");
+    }
+    assert!(plugin.apply_response_compression(&mut ctx_large_vary_ae));
+    let mut ctx_large_vary_other: Context = Context::default();
+    put_req_header(
+        ctx_large_vary_other.get_mut_request(),
+        ACCEPT_ENCODING,
+        "gzip, deflate, br",
+    );
+    let resp_lo: &mut Response = ctx_large_vary_other.get_mut_response();
+    resp_lo
+        .set_status_code(200)
+        .set_header(VARY, "Origin")
+        .set_body(b"hello world compression test");
+    for i in 0..20usize {
+        resp_lo.set_header(format!("x-lr-{i}"), "1");
+    }
+    assert!(plugin.apply_response_compression(&mut ctx_large_vary_other));
+}

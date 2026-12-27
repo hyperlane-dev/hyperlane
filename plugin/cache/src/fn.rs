@@ -1,5 +1,27 @@
 use super::*;
 
+/// Initializes the process-wide monotonic cache clock anchor once on the cold first-call path.
+///
+/// # Returns
+///
+/// - `CacheClockAnchor` - Initial monotonic instant paired with Unix epoch milliseconds.
+#[cold]
+#[inline(never)]
+fn init_cache_clock_anchor() -> CacheClockAnchor {
+    let unix_ms: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur: Duration| {
+            dur.as_secs()
+                .wrapping_mul(MILLIS_PER_SECOND)
+                .wrapping_add(u64::from(dur.subsec_millis()))
+        })
+        .unwrap_or(0);
+    CacheClockAnchor {
+        instant: Instant::now(),
+        unix_ms,
+    }
+}
+
 /// Returns the current Unix epoch timestamp in milliseconds via a monotonic 64-bit clock anchor.
 ///
 /// # Returns
@@ -7,20 +29,7 @@ use super::*;
 /// - `u64` - Milliseconds since Unix epoch.
 #[inline(always)]
 pub(crate) fn cache_now_ms() -> u64 {
-    let anchor: &CacheClockAnchor = CACHE_CLOCK_ANCHOR.get_or_init(|| {
-        let unix_ms: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|dur: Duration| {
-                dur.as_secs()
-                    .wrapping_mul(MILLIS_PER_SECOND)
-                    .wrapping_add(u64::from(dur.subsec_millis()))
-            })
-            .unwrap_or(0);
-        CacheClockAnchor {
-            instant: Instant::now(),
-            unix_ms,
-        }
-    });
+    let anchor: &CacheClockAnchor = CACHE_CLOCK_ANCHOR.get_or_init(init_cache_clock_anchor);
     let elapsed: Duration = anchor.instant.elapsed();
     anchor
         .unix_ms
@@ -109,15 +118,19 @@ pub(crate) fn scan_response_cache_headers<'a>(resp: &'a Response) -> (Option<&'a
         let mut vary_star: bool = false;
         let mut has_x_cache: bool = false;
         for (k, vals) in headers.iter() {
-            let name: &str = k.as_str();
-            if name == CACHE_CONTROL {
-                cc_val = vals.back().map(String::as_str);
-            } else if name == VARY {
-                vary_star = vals
-                    .back()
-                    .is_some_and(|val: &String| val.trim_ascii() == "*");
-            } else if name == HEADER_X_CACHE {
-                has_x_cache = true;
+            match k.len() {
+                4 if k.as_str() == VARY => {
+                    vary_star = vals
+                        .back()
+                        .is_some_and(|val: &String| val.trim_ascii() == "*");
+                }
+                7 if k.as_str() == HEADER_X_CACHE => {
+                    has_x_cache = true;
+                }
+                13 if k.as_str() == CACHE_CONTROL => {
+                    cc_val = vals.back().map(String::as_str);
+                }
+                _ => {}
             }
         }
         return (cc_val, vary_star, has_x_cache);
@@ -149,12 +162,20 @@ pub(crate) fn should_bypass_request_cache(req: &Request, bypass_authenticated: b
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut cc_val: Option<&str> = None;
         for (k, vals) in headers.iter() {
-            let name: &str = k.as_str();
-            if bypass_authenticated && (name == AUTHORIZATION || name == COOKIE) {
-                return true;
-            }
-            if name == CACHE_CONTROL {
-                cc_val = vals.back().map(String::as_str);
+            match k.len() {
+                6 if bypass_authenticated && k.as_str() == COOKIE => {
+                    return true;
+                }
+                13 => {
+                    let name: &str = k.as_str();
+                    if bypass_authenticated && name == AUTHORIZATION {
+                        return true;
+                    }
+                    if name == CACHE_CONTROL {
+                        cc_val = vals.back().map(String::as_str);
+                    }
+                }
+                _ => {}
             }
         }
         let (ok, _): (bool, Option<u64>) = parse_cache_control(cc_val);
@@ -336,38 +357,25 @@ pub(crate) fn find_comma_simd(bytes: &[u8]) -> Option<usize> {
             }
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let spread: u64 = SWAR_LO_ONES * u64::from(BYTE_COMMA);
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        let mut idx: usize = 0;
-        for &block in chunks {
-            let word: u64 = u64::from_le_bytes(block);
-            let xored: u64 = word ^ spread;
-            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
-            if has_match != 0 {
-                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
-            }
-            idx += 8;
+    let spread: u64 = SWAR_LO_ONES * u64::from(BYTE_COMMA);
+    let mut idx: usize = 0;
+    while idx + 8 <= len {
+        // SAFETY: `idx + 8 <= len` guarantees an 8-byte unaligned load stays inside `bytes`.
+        let word: u64 = unsafe { bytes.as_ptr().add(idx).cast::<u64>().read_unaligned() };
+        let xored: u64 = word ^ spread;
+        let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+        if has_match != 0 {
+            return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
         }
-        for (offset, &byte) in tail.iter().enumerate() {
-            if byte == BYTE_COMMA {
-                return Some(idx + offset);
-            }
-        }
-        return None;
+        idx += 8;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    {
-        let mut idx: usize = 0;
-        while idx < len {
-            if bytes[idx] == BYTE_COMMA {
-                return Some(idx);
-            }
-            idx += 1;
+    while idx < len {
+        if bytes[idx] == BYTE_COMMA {
+            return Some(idx);
         }
-        None
+        idx += 1;
     }
+    None
 }
 
 /// Evaluates RFC 9110 §13.1.2 `If-None-Match` weak comparison against `cached_etag` with zero heap allocation.
@@ -961,8 +969,9 @@ pub(crate) fn find_attr_mut<'a>(
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = key.len();
         for (k, v) in attrs.iter_mut() {
-            if k.as_str() == key {
+            if k.len() == key_len && k.as_str() == key {
                 return Some(v);
             }
         }

@@ -471,16 +471,21 @@ impl ConcurrencyLimiter {
                 .iter()
                 .any(|rule: &CompiledPrefixLimit| rule.semaphore.is_some());
         let prefixes: Box<[CompiledPrefixLimit]> = prefixes_vec.into_boxed_slice();
-        let mut prefix_first_mask: u64 = 0;
+        let mut prefix_first_mask: [u64; 4] = [0u64; 4];
         let mut has_root_prefix: bool = false;
         let mut min_prefix_len: usize = usize::MAX;
         for rule in prefixes.iter() {
             let pb: &[u8] = rule.prefix.as_bytes();
-            min_prefix_len = min_prefix_len.min(pb.len());
             if pb.len() == 1 {
                 has_root_prefix = true;
-            } else {
-                prefix_first_mask |= mask64_bit(pb[1]);
+            } else if pb.len() < min_prefix_len {
+                min_prefix_len = pb.len();
+            }
+        }
+        for rule in prefixes.iter() {
+            let pb: &[u8] = rule.prefix.as_bytes();
+            if pb.len() > 1 {
+                mask256_set(&mut prefix_first_mask, path_mix_byte(pb, min_prefix_len));
             }
         }
         let non_empty_exempt: Vec<String> = config
@@ -489,21 +494,30 @@ impl ConcurrencyLimiter {
             .filter(|p: &&String| !p.is_empty())
             .cloned()
             .collect();
-        let mut exempt_first_mask: u64 = 0;
+        let mut exempt_first_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_len_mask: u64 = 0;
         let mut min_exempt_len: usize = usize::MAX;
         let mut max_exempt_len: usize = 0;
+        let mut has_root_exempt: bool = false;
         for path in &non_empty_exempt {
             let pb: &[u8] = path.as_bytes();
-            if pb.len() < min_exempt_len {
-                min_exempt_len = pb.len();
-            }
+            exempt_len_mask |= 1u64 << pb.len().min(63);
             if pb.len() > max_exempt_len {
                 max_exempt_len = pb.len();
             }
-            if pb.len() >= 2 {
-                exempt_first_mask |= mask64_bit(pb[1]);
+            if path == "/" {
+                has_root_exempt = true;
+            } else if pb.len() < min_exempt_len {
+                min_exempt_len = pb.len();
             }
         }
+        for path in &non_empty_exempt {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() >= 2 {
+                mask256_set(&mut exempt_first_mask, path_mix_byte(pb, min_exempt_len));
+            }
+        }
+        let needs_path: bool = !non_empty_exempt.is_empty() || !prefixes.is_empty();
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if non_empty_exempt.len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -534,6 +548,7 @@ impl ConcurrencyLimiter {
                 is_adaptive,
                 adaptive_cfg,
                 has_wait_queue,
+                needs_path,
                 epoch: Instant::now(),
                 global_semaphore,
                 prefixes,
@@ -543,8 +558,10 @@ impl ConcurrencyLimiter {
                 exempt_small,
                 exempt_set,
                 exempt_first_mask,
+                exempt_len_mask,
                 min_exempt_len,
                 max_exempt_len,
+                has_root_exempt,
                 prebuilt_reject_wire,
                 global_in_flight: CachePaddedUsize {
                     value: AtomicUsize::new(0),
@@ -592,6 +609,17 @@ impl ConcurrencyLimiter {
         inner.has_wait_queue
     }
 
+    /// Reports whether any exempt path or per-prefix limit requires reading the request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when path inspection is required.
+    #[inline(always)]
+    pub(crate) fn needs_path(&self) -> bool {
+        let Self { inner } = self;
+        inner.needs_path
+    }
+
     /// Reports whether `path` is exempted from concurrency enforcement.
     ///
     /// # Arguments
@@ -606,10 +634,19 @@ impl ConcurrencyLimiter {
         let Self { inner } = self;
         let pb: &[u8] = path.as_bytes();
         let plen: usize = pb.len();
-        if plen < inner.min_exempt_len || plen > inner.max_exempt_len {
+        if path == "/" {
+            return inner.has_root_exempt;
+        }
+        if plen < inner.min_exempt_len
+            || plen > inner.max_exempt_len
+            || (inner.exempt_len_mask & (1u64 << plen.min(63))) == 0
+        {
             return false;
         }
-        if plen >= 2 && (inner.exempt_first_mask & mask64_bit(pb[1])) == 0 {
+        if !mask256_contains(
+            &inner.exempt_first_mask,
+            path_mix_byte(pb, inner.min_exempt_len),
+        ) {
             return false;
         }
         if let Some(ref set) = inner.exempt_set {
@@ -636,11 +673,25 @@ impl ConcurrencyLimiter {
     #[inline(always)]
     pub(crate) fn match_prefix_slot(&self, path: &str) -> u32 {
         let Self { inner } = self;
-        let path_bytes: &[u8] = path.as_bytes();
-        if path_bytes.len() < inner.min_prefix_len {
+        if inner.prefixes.is_empty() {
             return NO_PREFIX_SLOT;
         }
-        if !inner.has_root_prefix && (inner.prefix_first_mask & mask64_bit(path_bytes[1])) == 0 {
+        let path_bytes: &[u8] = path.as_bytes();
+        if inner.prefixes.len() == 1 {
+            if inner.has_root_prefix
+                || path_matches_prefix_bytes(path_bytes, inner.prefixes[0].prefix.as_bytes())
+            {
+                return 0;
+            }
+            return NO_PREFIX_SLOT;
+        }
+        if !inner.has_root_prefix
+            && (path_bytes.len() < inner.min_prefix_len
+                || !mask256_contains(
+                    &inner.prefix_first_mask,
+                    path_mix_byte(path_bytes, inner.min_prefix_len),
+                ))
+        {
             return NO_PREFIX_SLOT;
         }
         for (idx, rule) in inner.prefixes.iter().enumerate() {
@@ -1122,10 +1173,15 @@ impl ConcurrencyRequestHook {
         limiter_ref: LimiterRef,
         ctx: &mut Context,
     ) -> Option<Status> {
-        let path: &str = ctx.get_request().get_path();
-        if limiter.is_path_exempt(path) {
-            return Some(Status::Continue);
-        }
+        let path: &str = if limiter.needs_path() {
+            let p: &str = ctx.get_request().get_path();
+            if limiter.is_path_exempt(p) {
+                return Some(Status::Continue);
+            }
+            p
+        } else {
+            ""
+        };
         match limiter.try_acquire_for_hook(path) {
             HookAcquireOutcome::Admitted(sem_permits, acquired_at_us_plus_one, prefix_slot) => {
                 insert_hook_permit(

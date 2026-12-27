@@ -146,12 +146,18 @@ pub(crate) struct ChaosEngineInner {
     pub(crate) exclude_set: Option<HashSetXxHash3_64<String>>,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
-    /// 256-bit prefilter mask over byte 1 of excluded paths and prefixes.
+    /// 256-bit mixed prefilter mask over excluded paths and prefixes.
     pub(crate) exclude_first_mask: [u64; 4],
+    /// Minimum byte length among excluded paths and prefixes.
+    pub(crate) exclude_min_len: usize,
+    /// 64-bit length prefilter mask over exact excluded paths (`1 << len.min(63)`).
+    pub(crate) exclude_exact_len_mask: u64,
     /// Whether a root `"/"` exclusion exists.
     pub(crate) has_root_exclude: bool,
     /// Fast flag skipping exclusion checks when no exclusions exist.
     pub(crate) has_exclusions: bool,
+    /// `true` when `fault_bps == MAX_FAULT_BPS` still requires a sampled value (variable-jitter delay).
+    pub(crate) needs_sample_at_full_bps: bool,
     /// Validated `Content-Type` header for abort responses.
     pub(crate) abort_content_type: String,
     /// Response body bytes for abort responses.
