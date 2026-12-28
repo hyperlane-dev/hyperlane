@@ -408,6 +408,168 @@ impl ReplayGuardConfig {
     }
 }
 
+/// Open-addressed O(1) index helpers for [`ReplayShardTable`].
+impl ReplayShardTable {
+    /// Creates an empty shard table sized for `per_shard_cap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum entries retained in this shard.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty O(1) indexed shard table.
+    pub(crate) fn new(per_shard_cap: usize) -> Self {
+        let initial_cap: usize = per_shard_cap.min(64);
+        Self {
+            entries: Vec::with_capacity(initial_cap),
+            index: Vec::new(),
+            min_expires_at_ms: u64::MAX,
+            last_inserted_ms: 0,
+            last_ttl_ms: 0,
+            fifo_head: 0,
+            is_monotonic: true,
+        }
+    }
+
+    /// Ensures the open-addressed index table is sized at least `2x` `target_entries`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Expected entry count requiring O(1) hash indexing.
+    #[inline]
+    fn ensure_index(&mut self, target_entries: usize) {
+        let desired: usize = (target_entries.saturating_mul(2))
+            .max(16)
+            .next_power_of_two();
+        let current_len: usize = {
+            let Self { index, .. } = self;
+            index.len()
+        };
+        if current_len >= desired {
+            return;
+        }
+        self.rebuild_index(desired);
+    }
+
+    /// Rebuilds the power-of-two open-addressed index from `self.entries`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - New power-of-two index table length.
+    #[cold]
+    #[inline(never)]
+    fn rebuild_index(&mut self, new_len: usize) {
+        let Self { entries, index, .. } = self;
+        index.clear();
+        index.resize(new_len, 0);
+        let mask: usize = new_len - 1;
+        for (slot, entry) in entries.iter().enumerate() {
+            let mut p: usize = ((entry.key_hash >> 7) as usize) & mask;
+            while index[p] != 0 {
+                p = (p + 1) & mask;
+            }
+            index[p] = (slot + 1) as u32;
+        }
+    }
+
+    /// Looks up `key_hash` in `O(1)` time via the open-addressed index.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Non-zero 64-bit scoped nonce digest.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Slot index in `entries`, if present.
+    #[inline(always)]
+    fn lookup(&self, key_hash: u64) -> Option<usize> {
+        let Self { entries, index, .. } = self;
+        if index.is_empty() {
+            return None;
+        }
+        let mask: usize = index.len() - 1;
+        let mut p: usize = ((key_hash >> 7) as usize) & mask;
+        loop {
+            let slot_plus_1: u32 = index[p];
+            if slot_plus_1 == 0 {
+                return None;
+            }
+            let slot: usize = (slot_plus_1 - 1) as usize;
+            if entries[slot].key_hash == key_hash {
+                return Some(slot);
+            }
+            p = (p + 1) & mask;
+        }
+    }
+
+    /// Inserts `(key_hash, slot)` into the open-addressed index.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Non-zero 64-bit scoped nonce digest.
+    /// - `usize` - Target slot index in `entries`.
+    #[inline(always)]
+    fn index_insert(&mut self, key_hash: u64, slot: usize) {
+        let Self { index, .. } = self;
+        let mask: usize = index.len() - 1;
+        let mut p: usize = ((key_hash >> 7) as usize) & mask;
+        while index[p] != 0 {
+            p = (p + 1) & mask;
+        }
+        index[p] = (slot + 1) as u32;
+    }
+
+    /// Removes `(old_hash, slot)` from the open-addressed index using Knuth backward-shift deletion.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Existing key hash stored at `slot`.
+    /// - `usize` - Slot index in `entries` being overwritten.
+    #[inline(always)]
+    fn index_remove(&mut self, old_hash: u64, slot: usize) {
+        let Self { entries, index, .. } = self;
+        let mask: usize = index.len() - 1;
+        let target: u32 = (slot + 1) as u32;
+        let mut p: usize = ((old_hash >> 7) as usize) & mask;
+        while index[p] != target {
+            p = (p + 1) & mask;
+        }
+        let mut hole: usize = p;
+        let mut next: usize = (hole + 1) & mask;
+        while index[next] != 0 {
+            let next_slot: usize = (index[next] - 1) as usize;
+            let home: usize = ((entries[next_slot].key_hash >> 7) as usize) & mask;
+            let dist_next: usize = next.wrapping_sub(home) & mask;
+            let dist_hole: usize = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_next {
+                index[hole] = index[next];
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        index[hole] = 0;
+    }
+
+    /// Recomputes `min_expires_at_ms` across `entries`.
+    #[cold]
+    #[inline(never)]
+    fn recompute_min_expires(&mut self) {
+        let Self {
+            entries,
+            min_expires_at_ms,
+            ..
+        } = self;
+        let mut min_exp: u64 = u64::MAX;
+        for e in entries.iter() {
+            if e.expires_at_ms < min_exp {
+                min_exp = e.expires_at_ms;
+            }
+        }
+        *min_expires_at_ms = min_exp;
+    }
+}
+
 /// Inherent implementation of [`ReplayShard`].
 impl ReplayShard {
     /// Creates an empty shard with pre-allocated initial capacity bounded cleanly.
@@ -420,13 +582,12 @@ impl ReplayShard {
     ///
     /// - `Self` - Initialized shard.
     pub(crate) fn new(per_shard_cap: usize) -> Self {
-        let initial_cap: usize = per_shard_cap.min(64);
         Self {
-            entries: Mutex::new(Vec::with_capacity(initial_cap)),
+            entries: Mutex::new(ReplayShardTable::new(per_shard_cap)),
         }
     }
 
-    /// Checks whether `key_hash` is currently active, otherwise records it with lazy TTL expiration and oldest-slot eviction.
+    /// Checks whether `key_hash` is currently active in O(1), otherwise records it with lazy TTL expiration and oldest-slot eviction.
     ///
     /// # Arguments
     ///
@@ -449,51 +610,104 @@ impl ReplayShard {
     ) -> ShardInsertOutcome {
         let Self { entries } = self;
         let expires_at_ms: u64 = now_ms.saturating_add(ttl_ms);
-        let mut guard: MutexGuard<'_, Vec<ReplayNonceEntry>> =
+        let mut table: MutexGuard<'_, ReplayShardTable> =
             entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut expired_slot: Option<usize> = None;
-        let mut oldest_idx: usize = 0;
-        let mut oldest_ts: u64 = u64::MAX;
-        for (idx, entry) in guard.iter_mut().enumerate() {
-            if entry.key_hash == key_hash {
-                if now_ms < entry.expires_at_ms {
-                    return (true, false);
-                }
-                entry.expires_at_ms = expires_at_ms;
-                entry.inserted_at_ms = now_ms;
-                return (false, false);
+        if let Some(slot) = table.lookup(key_hash) {
+            if now_ms < table.entries[slot].expires_at_ms {
+                return (true, false);
             }
-            if expired_slot.is_none() && now_ms >= entry.expires_at_ms {
-                expired_slot = Some(idx);
-            }
-            if entry.inserted_at_ms < oldest_ts {
-                oldest_ts = entry.inserted_at_ms;
-                oldest_idx = idx;
-            }
+            table.entries[slot].expires_at_ms = expires_at_ms;
+            table.entries[slot].inserted_at_ms = now_ms;
+            table.is_monotonic = false;
+            table.recompute_min_expires();
+            return (false, false);
         }
         let fresh: ReplayNonceEntry = ReplayNonceEntry {
             key_hash,
             expires_at_ms,
             inserted_at_ms: now_ms,
         };
-        if let Some(slot) = expired_slot {
-            guard[slot] = fresh;
+        if now_ms >= table.min_expires_at_ms {
+            for slot in 0..table.entries.len() {
+                if now_ms >= table.entries[slot].expires_at_ms {
+                    let old_hash: u64 = table.entries[slot].key_hash;
+                    table.index_remove(old_hash, slot);
+                    table.entries[slot] = fresh;
+                    table.index_insert(key_hash, slot);
+                    table.is_monotonic = false;
+                    table.recompute_min_expires();
+                    return (false, false);
+                }
+            }
+        }
+        let cur_len: usize = table.entries.len();
+        if cur_len < per_shard_cap {
+            table.ensure_index(cur_len + 1);
+            if cur_len == 0 {
+                table.last_inserted_ms = now_ms;
+                table.last_ttl_ms = ttl_ms;
+                table.min_expires_at_ms = expires_at_ms;
+            } else {
+                if now_ms < table.last_inserted_ms || ttl_ms != table.last_ttl_ms {
+                    table.is_monotonic = false;
+                }
+                table.last_inserted_ms = now_ms;
+                if expires_at_ms < table.min_expires_at_ms {
+                    table.min_expires_at_ms = expires_at_ms;
+                }
+            }
+            table.entries.push(fresh);
+            table.index_insert(key_hash, cur_len);
             return (false, false);
         }
-        if guard.len() < per_shard_cap {
-            guard.push(fresh);
-            return (false, false);
+        let evict_slot: usize = if table.is_monotonic
+            && now_ms >= table.last_inserted_ms
+            && ttl_ms == table.last_ttl_ms
+        {
+            let head: usize = table.fifo_head;
+            table.fifo_head = if head + 1 >= per_shard_cap {
+                0
+            } else {
+                head + 1
+            };
+            table.last_inserted_ms = now_ms;
+            head
+        } else {
+            table.is_monotonic = false;
+            let mut oldest_idx: usize = 0;
+            let mut oldest_ts: u64 = u64::MAX;
+            for (idx, e) in table.entries.iter().enumerate() {
+                if e.inserted_at_ms < oldest_ts {
+                    oldest_ts = e.inserted_at_ms;
+                    oldest_idx = idx;
+                }
+            }
+            oldest_idx
+        };
+        let old_hash: u64 = table.entries[evict_slot].key_hash;
+        table.index_remove(old_hash, evict_slot);
+        table.entries[evict_slot] = fresh;
+        table.index_insert(key_hash, evict_slot);
+        if table.is_monotonic {
+            table.min_expires_at_ms = table.entries[table.fifo_head].expires_at_ms;
+        } else {
+            table.recompute_min_expires();
         }
-        guard[oldest_idx] = fresh;
         (false, true)
     }
 
     /// Removes all tracked nonce entries from this shard.
     pub(crate) fn clear(&self) {
         let Self { entries } = self;
-        let mut guard: MutexGuard<'_, Vec<ReplayNonceEntry>> =
+        let mut table: MutexGuard<'_, ReplayShardTable> =
             entries.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.clear();
+        table.entries.clear();
+        table.index.fill(0);
+        table.min_expires_at_ms = u64::MAX;
+        table.last_inserted_ms = 0;
+        table.last_ttl_ms = 0;
+        table.fifo_head = 0;
+        table.is_monotonic = true;
     }
 }
 
@@ -995,7 +1209,7 @@ impl ReplayGuardEngine {
             return summary;
         }
         let digest: u64 = match &inner.scope {
-            CompiledReplayScope::None => compute_scoped_nonce_hash(&[], nonce_bytes),
+            CompiledReplayScope::None => compute_unscoped_nonce_hash(nonce_bytes),
             CompiledReplayScope::ClientIp => compute_ip_scoped_nonce_hash(peer_addr, nonce_bytes),
             CompiledReplayScope::Header(_) => {
                 let scope_bytes: &[u8] = scanned

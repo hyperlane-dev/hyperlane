@@ -698,6 +698,13 @@ impl RedirectEngine {
         let has_canonicalization: bool = config.get_force_https()
             || !matches!(host_canonicalization, HostCanonicalization::None)
             || config.get_trailing_slash() != TrailingSlashPolicy::Preserve;
+        let has_host_prefixes: bool = prefix_nodes
+            .iter()
+            .any(|node: &PrefixTrieNode| !node.host_rules.is_empty());
+        let needs_host: bool = !exact_by_host.is_empty()
+            || has_host_prefixes
+            || has_host_exclusions
+            || has_canonicalization;
         let telemetry: Box<[RedirectTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| RedirectTelemetryStripe::default()));
         Ok(Self {
@@ -738,6 +745,7 @@ impl RedirectEngine {
                 has_host_exclusions,
                 has_exclusions,
                 has_canonicalization,
+                needs_host,
                 telemetry,
             }),
         })
@@ -914,10 +922,14 @@ impl RedirectEngine {
         let headers: &RequestHeaders = request.get_headers();
         let scanned: ScannedRedirectHeaders<'_> =
             scan_redirect_headers(headers, inner.trust_forwarded_proto);
-        let raw_host_opt: Option<&str> = scanned
-            .host
-            .map(strip_default_port)
-            .filter(|h: &&str| !h.is_empty() && !contains_ctl_simd(h.as_bytes()));
+        let raw_host_opt: Option<&str> = if inner.needs_host {
+            scanned
+                .host
+                .map(strip_default_port)
+                .filter(|h: &&str| !h.is_empty() && !contains_ctl_simd(h.as_bytes()))
+        } else {
+            None
+        };
         if self.is_excluded(request, raw_host_opt) {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return (
@@ -930,7 +942,7 @@ impl RedirectEngine {
                 None,
             );
         }
-        if parse_hops_str(scanned.hops) >= inner.max_redirect_chain {
+        if scanned.hops.is_some() && parse_hops_str(scanned.hops) >= inner.max_redirect_chain {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return (
                 RedirectDecision {
@@ -945,18 +957,26 @@ impl RedirectEngine {
         let path: &str = request.get_path().as_str();
         let pb: &[u8] = path.as_bytes();
         let querys: &RequestQuerys = request.get_querys();
-        let is_https: bool = is_https_from_scanned(&scanned, inner.trust_forwarded_proto);
         let enforced: bool = inner.mode == RedirectMode::Enforce;
         if inner.has_exact_rules
             && (inner.has_root_exact
                 || (pb.len() >= 2 && mask256_contains(&inner.exact_first_mask, pb[1])))
             && let Some(rule_idx) = self.lookup_exact(path, raw_host_opt)
         {
+            let eff_host: Option<&str> = if inner.needs_host {
+                raw_host_opt
+            } else {
+                scanned
+                    .host
+                    .map(strip_default_port)
+                    .filter(|h: &&str| !h.is_empty() && !contains_ctl_simd(h.as_bytes()))
+            };
+            let is_https: bool = is_https_from_scanned(&scanned, inner.trust_forwarded_proto);
             let rule: &CompiledRedirectRule = &inner.rules[rule_idx];
             let skip_query_append: bool = !rule.preserve_query || rule.target_has_query;
             let can_use_frozen: bool = skip_query_append || querys.is_empty();
             if can_use_frozen {
-                if is_self_redirect(request, &rule.target, is_https, raw_host_opt) {
+                if is_self_redirect(request, &rule.target, is_https, eff_host) {
                     stripe.skipped.fetch_add(1, Ordering::Relaxed);
                     return (
                         RedirectDecision {
@@ -986,7 +1006,7 @@ impl RedirectEngine {
             }
             let location: String = build_exact_location(rule, querys);
             if !is_safe_location_value(&location)
-                || is_self_redirect(request, &location, is_https, raw_host_opt)
+                || is_self_redirect(request, &location, is_https, eff_host)
             {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
                 return (
@@ -1023,10 +1043,19 @@ impl RedirectEngine {
                 || (pb.len() >= 2 && mask256_contains(&inner.prefix_first_mask, pb[1])))
             && let Some(rule_idx) = match_prefix_trie(&inner.prefix_nodes, raw_host_opt, path)
         {
+            let eff_host: Option<&str> = if inner.needs_host {
+                raw_host_opt
+            } else {
+                scanned
+                    .host
+                    .map(strip_default_port)
+                    .filter(|h: &&str| !h.is_empty() && !contains_ctl_simd(h.as_bytes()))
+            };
+            let is_https: bool = is_https_from_scanned(&scanned, inner.trust_forwarded_proto);
             let rule: &CompiledRedirectRule = &inner.rules[rule_idx];
             let location: String = build_prefix_location(rule, path, querys);
             if !is_safe_location_value(&location)
-                || is_self_redirect(request, &location, is_https, raw_host_opt)
+                || is_self_redirect(request, &location, is_https, eff_host)
             {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
                 return (
@@ -1059,6 +1088,7 @@ impl RedirectEngine {
             );
         }
         if inner.has_canonicalization {
+            let is_https: bool = is_https_from_scanned(&scanned, inner.trust_forwarded_proto);
             let need_https: bool = inner.force_https && !is_https;
             let new_host: Option<String> =
                 raw_host_opt.and_then(|h: &str| canonicalize_host(h, &inner.host_canonicalization));

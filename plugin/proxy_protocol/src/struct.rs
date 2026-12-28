@@ -242,6 +242,23 @@ pub(crate) struct PendingProxyRejectSlot {
     pub(crate) kind: AtomicU8,
 }
 
+/// Borrowed proxy and forwarding headers extracted in one pass over incoming request headers.
+#[derive(Default)]
+pub(crate) struct ScannedProxyHeaders<'a> {
+    /// Borrowed last custom raw PROXY Protocol header value, if configured and present.
+    pub(crate) raw_proxy: Option<&'a str>,
+    /// Borrowed RFC 7239 `Forwarded` header value list, if trusted and present.
+    pub(crate) forwarded: Option<&'a VecDeque<String>>,
+    /// Borrowed `X-Forwarded-For` header value list, if trusted and present.
+    pub(crate) xff: Option<&'a VecDeque<String>>,
+    /// Borrowed last `X-Real-IP` header value, if trusted and present.
+    pub(crate) x_real_ip: Option<&'a str>,
+    /// Borrowed last `X-Forwarded-Proto` header value, if present.
+    pub(crate) x_forwarded_proto: Option<&'a str>,
+    /// Borrowed last `X-Forwarded-Host` header value, if present.
+    pub(crate) x_forwarded_host: Option<&'a str>,
+}
+
 /// Opt-in [`ServerHook`] automatically registered at request middleware priority `-128`.
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-128)]

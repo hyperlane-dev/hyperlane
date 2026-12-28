@@ -400,7 +400,7 @@ fn test_shard_lifecycle_eviction_expiry_and_poison_recovery() {
     shard.clear();
     assert_eq!(shard.check_and_insert(44, 2_100, 500, 2), (false, false));
     let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-        let _guard: MutexGuard<'_, Vec<ReplayNonceEntry>> = shard.entries.lock().unwrap();
+        let _guard: MutexGuard<'_, ReplayShardTable> = shard.entries.lock().unwrap();
         panic!("poison shard");
     }));
     assert_eq!(shard.check_and_insert(55, 2_200, 500, 2), (false, false));
@@ -991,4 +991,103 @@ fn test_replay_guard_wave20_full_branch_coverage() {
     assert!(!eng_ex.inner.is_path_excluded("/p"));
     assert!(!eng_ex.inner.is_path_excluded("/publicx"));
     assert!(!eng_ex.inner.is_path_excluded("/other/path"));
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+        dq.push_back("v".to_owned());
+        big_req.get_mut_headers().insert(format!("x-h-{i}"), dq);
+    }
+    let mut dq_n: VecDeque<String> = VecDeque::with_capacity(1);
+    dq_n.push_back("n1".to_owned());
+    big_req.get_mut_headers().insert("x-nonce".to_owned(), dq_n);
+    let mut dq_t: VecDeque<String> = VecDeque::with_capacity(1);
+    dq_t.push_back("100".to_owned());
+    big_req
+        .get_mut_headers()
+        .insert("x-timestamp".to_owned(), dq_t);
+    let mut dq_s: VecDeque<String> = VecDeque::with_capacity(1);
+    dq_s.push_back("s1".to_owned());
+    big_req.get_mut_headers().insert("x-scope".to_owned(), dq_s);
+    let sc_big: ScannedReplayHeaders<'_> = scan_replay_headers(
+        big_req.get_headers(),
+        "x-nonce",
+        "x-timestamp",
+        Some("x-scope"),
+    );
+    assert_eq!(sc_big.nonce, Some("n1"));
+    assert_eq!(sc_big.timestamp, Some("100"));
+    assert_eq!(sc_big.scope_header, Some("s1"));
+    let sc_big_no: ScannedReplayHeaders<'_> =
+        scan_replay_headers(big_req.get_headers(), "x-nonce", "x-timestamp", None);
+    assert!(sc_big_no.scope_header.is_none());
+    let mut sm_req: Request = Request::default();
+    sm_req
+        .get_mut_headers()
+        .insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    let sc_sm: ScannedReplayHeaders<'_> = scan_replay_headers(
+        sm_req.get_headers(),
+        "x-nonce",
+        "x-timestamp",
+        Some("x-scope"),
+    );
+    assert!(sc_sm.scope_header.is_none());
+    let shard_big: ReplayShard = ReplayShard::new(20);
+    for i in 1u64..=12u64 {
+        let h: u64 = (i << 7) | 1;
+        assert_eq!(
+            shard_big.check_and_insert(h, 1_000 + i, 500, 20),
+            (false, false)
+        );
+    }
+    assert_eq!(
+        shard_big.check_and_insert((1u64 << 7) | 3, 1_005, 500, 20),
+        (false, false)
+    );
+    assert_eq!(
+        shard_big.check_and_insert((2u64 << 7) | 5, 1_020, 100, 20),
+        (false, false)
+    );
+    for i in 13u64..=24u64 {
+        let h: u64 = (i << 7) | 1;
+        let _: (bool, bool) = shard_big.check_and_insert(h, 1_025 + i, 500, 20);
+    }
+    let _: (bool, bool) = shard_big.check_and_insert((1u64 << 7) | 7, 1_600, 500, 20);
+    let shard_coll: ReplayShard = ReplayShard::new(8);
+    for i in 0u64..4u64 {
+        let h: u64 = ((i * 16) << 7) | 1;
+        assert_eq!(
+            shard_coll.check_and_insert(h, 1_000 + i, 10, 8),
+            (false, false)
+        );
+    }
+    assert_eq!(
+        shard_coll.check_and_insert((64u64 << 7) | 1, 1_020, 100, 8),
+        (false, false)
+    );
+    let shard_mono1: ReplayShard = ReplayShard::new(2);
+    assert_eq!(
+        shard_mono1.check_and_insert(10, 1_000, 500, 2),
+        (false, false)
+    );
+    assert_eq!(
+        shard_mono1.check_and_insert(20, 1_010, 500, 2),
+        (false, false)
+    );
+    assert_eq!(
+        shard_mono1.check_and_insert(30, 1_005, 500, 2),
+        (false, true)
+    );
+    let shard_mono2: ReplayShard = ReplayShard::new(2);
+    assert_eq!(
+        shard_mono2.check_and_insert(10, 1_000, 500, 2),
+        (false, false)
+    );
+    assert_eq!(
+        shard_mono2.check_and_insert(20, 1_010, 500, 2),
+        (false, false)
+    );
+    assert_eq!(
+        shard_mono2.check_and_insert(30, 1_020, 200, 2),
+        (false, true)
+    );
 }

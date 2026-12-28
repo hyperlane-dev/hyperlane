@@ -847,4 +847,46 @@ fn test_wave14_branch_coverage() {
     assert!(!scoped_plugin.is_path_exempt(&root_ctx));
     root_ctx.get_mut_request().set_path("/h_other".to_owned());
     assert!(!scoped_plugin.is_path_exempt(&root_ctx));
+    assert_ne!(rate_limit_key_hash(""), 123456789u64);
+    let _: u64 = rate_limit_key_hash("ab");
+    let _: u64 = rate_limit_key_hash("abcd");
+    let mut r_hdr: Response = Response::default();
+    r_hdr.set_header("x-other-15-char", "1");
+    r_hdr.set_header("x-other-19-chars!!!", "2");
+    r_hdr.set_header("x-a", "3");
+    let d_ok: RateLimitDecision = RateLimitDecision {
+        allowed: true,
+        limit: 10,
+        remaining: 9,
+        reset_after_secs: 60,
+        retry_after_secs: 0,
+    };
+    let p_ok: RateLimitPolicy = RateLimitPolicy::new(10, 60_000);
+    apply_rate_limit_response(&p_ok, 10, "10", &d_ok, &mut r_hdr);
+    let mut tbl: RateLimitShardTable = RateLimitShardTable::new();
+    assert!(tbl.is_empty());
+    let h0: u64 = rate_limit_key_hash("k0");
+    tbl.insert_hashed(h0, "k0".to_owned(), BucketEntry::new(1));
+    tbl.insert_hashed(
+        rate_limit_key_hash("k9"),
+        "k9".to_owned(),
+        BucketEntry::new(2),
+    );
+    assert!(tbl.get_hashed(h0, "k1").is_none());
+    assert!(tbl.get_hashed(h0, "k00").is_none());
+    assert_eq!(
+        tbl.retain_entries(&mut |e: &BucketEntry| e.last_seen_ns.load(Ordering::Relaxed) == 2),
+        1
+    );
+    assert_eq!(tbl.retain_entries(&mut |_: &BucketEntry| false), 1);
+    for i in 0..=SHARD_LINEAR_SCAN_LIMIT {
+        let k: String = format!("big-k-{i}");
+        tbl.insert_hashed(rate_limit_key_hash(&k), k, BucketEntry::new(1));
+    }
+    assert!(!tbl.is_empty());
+    assert_eq!(
+        tbl.retain_entries(&mut |_: &BucketEntry| false),
+        SHARD_LINEAR_SCAN_LIMIT + 1
+    );
+    assert!(tbl.is_empty());
 }

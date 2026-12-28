@@ -259,7 +259,9 @@ impl RangeEngineInner {
             exact_small,
             exact_paths,
             exact_mask,
+            exact_len_mask,
             exact_min_len,
+            exact_max_len,
             exact_has_root,
             prefix_rules,
             prefix_mask,
@@ -282,14 +284,19 @@ impl RangeEngineInner {
             path
         };
         let pb: &[u8] = normalized.as_bytes();
-        let exact_possible: bool = *exact_has_root
-            || (pb.len() >= *exact_min_len
-                && (exact_mask[usize::from(pb[1]) >> 6] & (1u64 << (usize::from(pb[1]) & 63)))
-                    != 0);
+        let plen: usize = pb.len();
+        let exact_possible: bool = (*exact_has_root && plen == 1)
+            || (plen >= *exact_min_len
+                && plen <= *exact_max_len
+                && (*exact_len_mask & range_len_bit(plen)) != 0
+                && {
+                    let b: usize = path_mix_index(pb, *exact_min_len);
+                    (exact_mask[b >> 6] & (1u64 << (b & 63))) != 0
+                });
         if exact_possible {
             if !exact_small.is_empty() {
                 for ep in exact_small.iter() {
-                    if ep.as_ref() == normalized {
+                    if ep.len() == plen && ep.as_bytes() == pb {
                         return true;
                     }
                 }
@@ -301,9 +308,10 @@ impl RangeEngineInner {
             return false;
         }
         let prefix_possible: bool = *prefix_has_root
-            || (pb.len() >= *prefix_min_len
-                && (prefix_mask[usize::from(pb[1]) >> 6] & (1u64 << (usize::from(pb[1]) & 63)))
-                    != 0);
+            || (plen >= *prefix_min_len && {
+                let b: usize = path_mix_index(pb, *prefix_min_len);
+                (prefix_mask[b >> 6] & (1u64 << (b & 63))) != 0
+            });
         if !prefix_possible {
             return false;
         }
@@ -355,7 +363,9 @@ impl RangeEngine {
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut exact_vec: Vec<Box<str>> = Vec::with_capacity(config.get_exact_paths().len());
         let mut exact_mask: [u64; 4] = [0u64; 4];
+        let mut exact_len_mask: u64 = 0;
         let mut exact_min_len: usize = usize::MAX;
+        let mut exact_max_len: usize = 0;
         let mut exact_has_root: bool = false;
         for raw_path in config.get_exact_paths() {
             let norm: String = normalize_route_path(raw_path)?;
@@ -363,16 +373,23 @@ impl RangeEngine {
                 return Err(RangeError::DuplicatePath(norm));
             }
             let nb: &[u8] = norm.as_bytes();
+            exact_len_mask |= range_len_bit(nb.len());
+            if nb.len() > exact_max_len {
+                exact_max_len = nb.len();
+            }
             if nb.len() < 2 {
                 exact_has_root = true;
-            } else {
-                if nb.len() < exact_min_len {
-                    exact_min_len = nb.len();
-                }
-                let b1: usize = usize::from(nb[1]);
-                exact_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            } else if nb.len() < exact_min_len {
+                exact_min_len = nb.len();
             }
             exact_vec.push(norm.into_boxed_str());
+        }
+        for ep in &exact_vec {
+            let nb: &[u8] = ep.as_bytes();
+            if nb.len() >= 2 {
+                let b: usize = path_mix_index(nb, exact_min_len);
+                exact_mask[b >> 6] |= 1u64 << (b & 63);
+            }
         }
         let exact_small: Box<[Box<str>]> = if exact_vec.len() <= SMALL_EXACT_PATHS_LIMIT {
             exact_paths.clear();
@@ -394,14 +411,17 @@ impl RangeEngine {
             let nb: &[u8] = norm.as_bytes();
             if nb.len() < 2 {
                 prefix_has_root = true;
-            } else {
-                if nb.len() < prefix_min_len {
-                    prefix_min_len = nb.len();
-                }
-                let b1: usize = usize::from(nb[1]);
-                prefix_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            } else if nb.len() < prefix_min_len {
+                prefix_min_len = nb.len();
             }
             prefix_strings.push(norm);
+        }
+        for pfx in &prefix_strings {
+            let nb: &[u8] = pfx.as_bytes();
+            if nb.len() >= 2 {
+                let b: usize = path_mix_index(nb, prefix_min_len);
+                prefix_mask[b >> 6] |= 1u64 << (b & 63);
+            }
         }
         prefix_strings.sort_by_key(|s: &String| Reverse(s.len()));
         let prefix_vec: Vec<Box<[u8]>> = prefix_strings
@@ -426,7 +446,9 @@ impl RangeEngine {
                 exact_small,
                 exact_paths,
                 exact_mask,
+                exact_len_mask,
                 exact_min_len,
+                exact_max_len,
                 exact_has_root,
                 prefix_rules: prefix_vec.into_boxed_slice(),
                 prefix_mask,
@@ -467,6 +489,99 @@ impl RangeEngine {
             inner.max_ranges,
             inner.max_header_bytes,
         )
+    }
+
+    /// Cold helper handling unsatisfiable `416` responses outside the hot single-range stack frame.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    /// - `usize` - Total representation length in bytes.
+    /// - `bool` - Whether enforcement mode is enabled.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, (usize, bool)>` - `Ok(Status::Continue)` or `Err((total_len, is_head))` for HTTP/1.1 `416`.
+    #[cold]
+    #[inline(never)]
+    fn handle_unsatisfiable_cold(
+        &self,
+        ctx: &mut Context,
+        total_len: usize,
+        is_enabled: bool,
+    ) -> Result<Status, (usize, bool)> {
+        let Self { inner } = self;
+        if !is_enabled {
+            return Ok(Status::Continue);
+        }
+        let is_head: bool = ctx.get_request().get_method().is_head();
+        if ctx.get_request().get_version().is_http1_1() {
+            return Err((total_len, is_head));
+        }
+        let mut cr_buf: [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP] =
+            [MaybeUninit::uninit(); CONTENT_RANGE_STACK_CAP];
+        let cr_val: &str = format_unsatisfiable_range_stack(total_len, &mut cr_buf);
+        let resp: &mut Response = ctx.get_mut_response();
+        remove_three_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH, CONTENT_TYPE);
+        resp.set_status_code(HttpStatus::RangeNotSatisfiable.code())
+            .set_reason_phrase(HttpStatus::phrase(HttpStatus::RangeNotSatisfiable.code()))
+            .set_headers_batch(&[
+                (CONTENT_TYPE, inner.reject_content_type.as_str()),
+                (CONTENT_RANGE, cr_val),
+            ]);
+        if is_head {
+            resp.set_body(Vec::new());
+        } else {
+            resp.set_body(inner.reject_body.clone());
+        }
+        Ok(Status::Continue)
+    }
+
+    /// Cold helper framing `multipart/byteranges` `206` responses outside the hot single-range stack frame.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    /// - `&[ByteRange]` - Satisfiable multi-range slices.
+    /// - `bool` - Whether enforcement mode is enabled.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, (usize, bool)>` - Always `Ok(Status::Continue)`.
+    #[cold]
+    #[inline(never)]
+    fn handle_multi_range_cold(
+        &self,
+        ctx: &mut Context,
+        ranges: &[ByteRange],
+        is_enabled: bool,
+    ) -> Result<Status, (usize, bool)> {
+        let Self { inner } = self;
+        if !is_enabled {
+            return Ok(Status::Continue);
+        }
+        let part_ct: String = find_response_header_ci(ctx.get_response(), CONTENT_TYPE)
+            .map(|val: &str| val.trim().to_owned())
+            .unwrap_or_else(|| DEFAULT_PART_CONTENT_TYPE.to_owned());
+        let multipart_body: Vec<u8> = build_multipart_byteranges(
+            ctx.get_response().get_body(),
+            ranges,
+            &part_ct,
+            &inner.boundary,
+        );
+        let multipart_len: usize = multipart_body.len();
+        let mut cl_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+        let cl_val: &str = format_usize_stack(multipart_len, &mut cl_buf);
+        let resp: &mut Response = ctx.get_mut_response();
+        remove_three_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH, CONTENT_TYPE);
+        resp.set_status_code(HttpStatus::PartialContent.code())
+            .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
+            .set_headers_batch(&[
+                (CONTENT_TYPE, inner.multipart_content_type.as_str()),
+                (CONTENT_LENGTH, cl_val),
+            ])
+            .set_body(multipart_body);
+        Ok(Status::Continue)
     }
 
     /// Internal zero-allocation range evaluation returning `Err((total_len, is_head))` for HTTP/1.1 `416` responses.
@@ -534,30 +649,7 @@ impl RangeEngine {
             }
             ParsedRangeFast::Unsatisfiable => {
                 stripe.rejected_416.fetch_add(1, Ordering::Relaxed);
-                if !is_enabled {
-                    return Ok(Status::Continue);
-                }
-                let is_head: bool = ctx.get_request().get_method().is_head();
-                if ctx.get_request().get_version().is_http1_1() {
-                    return Err((total_len, is_head));
-                }
-                let mut cr_buf: [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP] =
-                    [MaybeUninit::uninit(); CONTENT_RANGE_STACK_CAP];
-                let cr_val: &str = format_unsatisfiable_range_stack(total_len, &mut cr_buf);
-                let resp: &mut Response = ctx.get_mut_response();
-                remove_three_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH, CONTENT_TYPE);
-                resp.set_status_code(HttpStatus::RangeNotSatisfiable.code())
-                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::RangeNotSatisfiable.code()))
-                    .set_headers_batch(&[
-                        (CONTENT_TYPE, inner.reject_content_type.as_str()),
-                        (CONTENT_RANGE, cr_val),
-                    ]);
-                if is_head {
-                    resp.set_body(Vec::new());
-                } else {
-                    resp.set_body(inner.reject_body.clone());
-                }
-                Ok(Status::Continue)
+                self.handle_unsatisfiable_cold(ctx, total_len, is_enabled)
             }
             ParsedRangeFast::Single(range) => {
                 stripe.served_206_single.fetch_add(1, Ordering::Relaxed);
@@ -585,31 +677,7 @@ impl RangeEngine {
             }
             ParsedRangeFast::Multi(ranges) => {
                 stripe.served_206_multi.fetch_add(1, Ordering::Relaxed);
-                if !is_enabled {
-                    return Ok(Status::Continue);
-                }
-                let part_ct: String = find_response_header_ci(ctx.get_response(), CONTENT_TYPE)
-                    .map(|val: &str| val.trim().to_owned())
-                    .unwrap_or_else(|| DEFAULT_PART_CONTENT_TYPE.to_owned());
-                let multipart_body: Vec<u8> = build_multipart_byteranges(
-                    ctx.get_response().get_body(),
-                    &ranges,
-                    &part_ct,
-                    &inner.boundary,
-                );
-                let multipart_len: usize = multipart_body.len();
-                let mut cl_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
-                let cl_val: &str = format_usize_stack(multipart_len, &mut cl_buf);
-                let resp: &mut Response = ctx.get_mut_response();
-                remove_three_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH, CONTENT_TYPE);
-                resp.set_status_code(HttpStatus::PartialContent.code())
-                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
-                    .set_headers_batch(&[
-                        (CONTENT_TYPE, inner.multipart_content_type.as_str()),
-                        (CONTENT_LENGTH, cl_val),
-                    ])
-                    .set_body(multipart_body);
-                Ok(Status::Continue)
+                self.handle_multi_range_cold(ctx, &ranges, is_enabled)
             }
         }
     }

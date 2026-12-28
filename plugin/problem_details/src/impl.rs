@@ -364,13 +364,9 @@ impl ProblemDetailsPlugin {
     /// # Returns
     ///
     /// - `bool` - `true` if the response was converted to RFC 9457 JSON.
-    #[inline]
+    #[inline(always)]
     pub fn normalize_context(&self, ctx: &mut Context) -> bool {
-        let Self {
-            config,
-            type_base_json_prefix,
-            ..
-        } = self;
+        let Self { config, .. } = self;
         if !config.get_auto_normalize() {
             return false;
         }
@@ -378,6 +374,27 @@ impl ProblemDetailsPlugin {
         if status < 400 {
             return false;
         }
+        self.normalize_context_slow(ctx, status)
+    }
+
+    /// Outlined slow path converting eligible `4xx`/`5xx` responses into RFC 9457 `application/problem+json`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    /// - `usize` - Error HTTP status code (`>= 400`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if the response was converted to RFC 9457 JSON.
+    #[cold]
+    #[inline(never)]
+    fn normalize_context_slow(&self, ctx: &mut Context, status: usize) -> bool {
+        let Self {
+            config,
+            type_base_json_prefix,
+            ..
+        } = self;
         let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
         if let Some(ct) = find_content_type_back(resp_headers) {
             let trimmed: &str = ct.trim();
@@ -404,31 +421,35 @@ impl ProblemDetailsPlugin {
             let body: &[u8] = ctx.get_response().get_body();
             if body.is_empty() {
                 None
-            } else if let Ok(text) = from_utf8(body) {
-                let trimmed: &str = text.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    let tb: &[u8] = trimmed.as_bytes();
-                    if tb.len() <= STACK_COPY_CAP {
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                tb.as_ptr(),
-                                detail_stack.as_mut_ptr().cast::<u8>(),
-                                tb.len(),
-                            );
-                            Some(slice::from_raw_parts(
-                                detail_stack.as_ptr().cast::<u8>(),
-                                tb.len(),
-                            ))
-                        }
-                    } else {
-                        detail_heap = tb.to_vec();
-                        Some(&detail_heap)
-                    }
-                }
             } else {
-                None
+                let trimmed_opt: Option<&[u8]> = if body.is_ascii() {
+                    Some(body.trim_ascii())
+                } else {
+                    from_utf8(body)
+                        .ok()
+                        .map(|text: &str| text.trim().as_bytes())
+                };
+                match trimmed_opt {
+                    Some(tb) if !tb.is_empty() => {
+                        if tb.len() <= STACK_COPY_CAP {
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    tb.as_ptr(),
+                                    detail_stack.as_mut_ptr().cast::<u8>(),
+                                    tb.len(),
+                                );
+                                Some(slice::from_raw_parts(
+                                    detail_stack.as_ptr().cast::<u8>(),
+                                    tb.len(),
+                                ))
+                            }
+                        } else {
+                            detail_heap = tb.to_vec();
+                            Some(&detail_heap)
+                        }
+                    }
+                    _ => None,
+                }
             }
         };
         let mut instance_stack: [MaybeUninit<u8>; STACK_COPY_CAP] =

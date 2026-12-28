@@ -1771,4 +1771,100 @@ fn test_redirect_large_maps_and_hop_parser_coverage() {
         eng_canon_loop.evaluate(&mut ctx_cl).get_reason(),
         RedirectReason::LoopPrevented
     );
+    let eng_many_pfx: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default()
+            .with_exact_rule(RedirectRule::moved_permanently("/ex1", "/tx1"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p1/x", "/t1"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p2/x", "/t2"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p3/x", "/t3"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p4/x", "/t4"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p5/x", "/t5"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p6/x", "/t6"))
+            .with_prefix_rule(RedirectRule::moved_permanently("/p5/y", "/t5y")),
+    )
+    .unwrap();
+    let mut ctx_mp: Context = Context::default();
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/ex1",
+        &[(HOST, "bad\r\nhost")],
+        &[],
+    ));
+    assert_eq!(
+        eng_many_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::ExactRule
+    );
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/p5/x/1",
+        &[(HOST, "bad\r\nhost")],
+        &[],
+    ));
+    assert_eq!(
+        eng_many_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::PrefixRule
+    );
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/ex1",
+        &[(HOST, "")],
+        &[],
+    ));
+    assert_eq!(
+        eng_many_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::ExactRule
+    );
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/p5/x/1",
+        &[(HOST, "")],
+        &[],
+    ));
+    assert_eq!(
+        eng_many_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::PrefixRule
+    );
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/p5/x/1",
+        &[(HOST, "ok.example")],
+        &[],
+    ));
+    assert_eq!(
+        eng_many_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::PrefixRule
+    );
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/p9/x",
+        &[],
+        &[],
+    ));
+    assert_eq!(
+        eng_many_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::None
+    );
+    let eng_host_pfx: RedirectEngine = RedirectEngine::compile(
+        RedirectConfig::default()
+            .with_prefix_rule(RedirectRule::moved_permanently("/hp", "/t").with_host("a.example")),
+    )
+    .unwrap();
+    ctx_mp.set_request(make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/hp/1",
+        &[(HOST, "a.example")],
+        &[],
+    ));
+    assert_eq!(
+        eng_host_pfx.evaluate(&mut ctx_mp).get_reason(),
+        RedirectReason::PrefixRule
+    );
+    assert_eq!(parse_hops_str(None), 0);
 }

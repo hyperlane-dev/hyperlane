@@ -1282,4 +1282,117 @@ fn quota_wave15_large_maps_upsert_and_many_plans_edges() {
             .get_cost(),
         7
     );
+    let mut many_ex_cfg: QuotaConfig =
+        QuotaConfig::default().with_plan(QuotaPlan::new("p", 60, 1000));
+    let _: &mut QuotaConfig = many_ex_cfg.set_default_plan("p".to_owned());
+    for i in 0..20usize {
+        many_ex_cfg = many_ex_cfg.with_route(
+            RouteCost::exact(format!("/r-{i:02}"), (i as u64) + 1).with_methods(QUOTA_METHOD_GET),
+        );
+    }
+    many_ex_cfg = many_ex_cfg.with_route(RouteCost::exact("/r-any", 9));
+    let many_ex_plugin: QuotaPlugin = QuotaPlugin::compile(many_ex_cfg).unwrap();
+    let mut c_hit: Context = make_ctx(
+        Method::Get,
+        "/r-05",
+        &[
+            ("x-api-key", "k1"),
+            ("x-other-9", "a"),
+            ("x-other-12!!", "b"),
+        ],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        many_ex_plugin.evaluate_at_ms(&mut c_hit, 1_000).get_cost(),
+        6
+    );
+    let mut c_any: Context = make_ctx(
+        Method::Post,
+        "/r-any",
+        &[("x-other-9", "a")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        many_ex_plugin.evaluate_at_ms(&mut c_any, 1_000).get_cost(),
+        9
+    );
+    let mut c_mm: Context = make_ctx(
+        Method::Post,
+        "/r-05",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        many_ex_plugin.evaluate_at_ms(&mut c_mm, 1_000).get_cost(),
+        1
+    );
+    let mut c_miss: Context = make_ctx(
+        Method::Get,
+        "/r-99",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        many_ex_plugin.evaluate_at_ms(&mut c_miss, 1_000).get_cost(),
+        1
+    );
+    let mut c_mask_miss: Context = make_ctx(
+        Method::Get,
+        "/z-99",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        many_ex_plugin
+            .evaluate_at_ms(&mut c_mask_miss, 1_000)
+            .get_cost(),
+        1
+    );
+    let mut small_ex_cfg: QuotaConfig = QuotaConfig::default()
+        .with_plan(QuotaPlan::new("p", 60, 1000))
+        .with_route(RouteCost::exact("/a", 2))
+        .with_route(RouteCost::exact("/acde", 5));
+    let _: &mut QuotaConfig = small_ex_cfg.set_default_plan("p".to_owned());
+    let small_ex_plugin: QuotaPlugin = QuotaPlugin::compile(small_ex_cfg).unwrap();
+    let mut c_sm: Context = make_ctx(
+        Method::Get,
+        "/acxe",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        small_ex_plugin.evaluate_at_ms(&mut c_sm, 1_000).get_cost(),
+        1
+    );
+    let mut c_sm2: Context = make_ctx(
+        Method::Get,
+        "/acdx",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        small_ex_plugin.evaluate_at_ms(&mut c_sm2, 1_000).get_cost(),
+        1
+    );
+    let mut q_tbl: QuotaShardTable = QuotaShardTable::new();
+    let qh: u64 = quota_key_hash("k1");
+    q_tbl.insert_new_hashed(qh, "k1".to_owned(), Arc::new(QuotaSlot::new(0)));
+    assert!(q_tbl.get_hashed(qh, "k2").is_none());
+    assert!(q_tbl.get_hashed(qh, "k11").is_none());
+    let mut big_plan_cfg: QuotaConfig =
+        QuotaConfig::default().with_plan(QuotaPlan::new("big", 5_000_000, 10_000_000_000u64));
+    let _: &mut QuotaConfig = big_plan_cfg.set_default_plan("big".to_owned());
+    let big_plan_plugin: QuotaPlugin = QuotaPlugin::compile(big_plan_cfg).unwrap();
+    let big_plan: &CompiledPlan = big_plan_plugin.inner.plans.last().unwrap();
+    let win_ms: u64 = big_plan.window_ms;
+    let big_slot: QuotaSlot = QuotaSlot::new(0);
+    let _: (QuotaOutcome, u64, u64, u64, u64) =
+        big_slot.evaluate_and_charge(big_plan, 4_000_000_000u64, 1_000);
+    let _: (QuotaOutcome, u64, u64, u64, u64) =
+        big_slot.evaluate_and_charge(big_plan, 1u64, win_ms + 1_000);
+    let med_slot: QuotaSlot = QuotaSlot::new(0);
+    let _: (QuotaOutcome, u64, u64, u64, u64) =
+        med_slot.evaluate_and_charge(big_plan, 1_000u64, 1_000);
+    let _: (QuotaOutcome, u64, u64, u64, u64) =
+        med_slot.evaluate_and_charge(big_plan, 1u64, win_ms + 1_000);
 }

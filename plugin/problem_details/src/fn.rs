@@ -83,8 +83,9 @@ pub(crate) fn find_content_type_back(headers: &ResponseHeaders) -> Option<&str> 
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let ct_len: usize = CONTENT_TYPE.len();
         for (k, vals) in headers.iter() {
-            if k.as_str() == CONTENT_TYPE {
+            if k.len() == ct_len && k.as_str() == CONTENT_TYPE {
                 return vals.back().map(String::as_str);
             }
         }
@@ -105,9 +106,12 @@ pub(crate) fn find_content_type_back(headers: &ResponseHeaders) -> Option<&str> 
 pub(crate) fn set_content_type_problem_json(headers: &mut ResponseHeaders) {
     if !headers.is_empty() {
         let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let ct_len: usize = CONTENT_TYPE.len();
             headers
                 .iter_mut()
-                .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == CONTENT_TYPE)
+                .find(|(k, _): &(&String, &mut VecDeque<String>)| {
+                    k.len() == ct_len && k.as_str() == CONTENT_TYPE
+                })
                 .map(|(_, v): (&String, &mut VecDeque<String>)| v)
         } else {
             headers.get_mut(CONTENT_TYPE)
@@ -232,14 +236,14 @@ pub(crate) fn find_json_escape_offset(bytes: &[u8]) -> usize {
         ]);
         let q0: u64 = w0 ^ SWAR_QUOTE;
         let bs0: u64 = w0 ^ SWAR_BACKSLASH;
-        let bad0: u64 = ((w0 & SWAR_HIGH_BITS)
-            | (w0.wrapping_sub(SWAR_SPACE) & !w0 & SWAR_HIGH_BITS))
+        let lt0: u64 = !((w0 | SWAR_HIGH_BITS).wrapping_sub(SWAR_SPACE)) & !w0 & SWAR_HIGH_BITS;
+        let bad0: u64 = lt0
             | ((q0.wrapping_sub(SWAR_ONES) & !q0 & SWAR_HIGH_BITS)
                 | (bs0.wrapping_sub(SWAR_ONES) & !bs0 & SWAR_HIGH_BITS));
         let q1: u64 = w1 ^ SWAR_QUOTE;
         let bs1: u64 = w1 ^ SWAR_BACKSLASH;
-        let bad1: u64 = ((w1 & SWAR_HIGH_BITS)
-            | (w1.wrapping_sub(SWAR_SPACE) & !w1 & SWAR_HIGH_BITS))
+        let lt1: u64 = !((w1 | SWAR_HIGH_BITS).wrapping_sub(SWAR_SPACE)) & !w1 & SWAR_HIGH_BITS;
+        let bad1: u64 = lt1
             | ((q1.wrapping_sub(SWAR_ONES) & !q1 & SWAR_HIGH_BITS)
                 | (bs1.wrapping_sub(SWAR_ONES) & !bs1 & SWAR_HIGH_BITS));
         if (bad0 | bad1) == 0 {
@@ -334,11 +338,44 @@ pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Ve
         && let Some(template) = default_template_for_status(status)
     {
         if let Some(instance_bytes) = instance {
-            out.reserve(template.len() + JSON_INSTANCE_KEY.len() + instance_bytes.len() + 3);
-            out.extend_from_slice(&template[..template.len() - 1]);
-            out.extend_from_slice(JSON_INSTANCE_KEY);
-            write_json_quoted(instance_bytes, out);
-            out.push(BYTE_RBRACE);
+            let prefix_len: usize = template.len() - 1;
+            let esc_off: usize = find_json_escape_offset(instance_bytes);
+            if esc_off == instance_bytes.len() {
+                let extra: usize = prefix_len + JSON_INSTANCE_KEY.len() + instance_bytes.len() + 3;
+                out.reserve(extra);
+                let base_len: usize = out.len();
+                unsafe {
+                    let dst: *mut u8 = out.as_mut_ptr().add(base_len);
+                    let mut off: usize = 0;
+                    ptr::copy_nonoverlapping(template.as_ptr(), dst.add(off), prefix_len);
+                    off += prefix_len;
+                    ptr::copy_nonoverlapping(
+                        JSON_INSTANCE_KEY.as_ptr(),
+                        dst.add(off),
+                        JSON_INSTANCE_KEY.len(),
+                    );
+                    off += JSON_INSTANCE_KEY.len();
+                    dst.add(off).write(BYTE_QUOTE);
+                    off += 1;
+                    ptr::copy_nonoverlapping(
+                        instance_bytes.as_ptr(),
+                        dst.add(off),
+                        instance_bytes.len(),
+                    );
+                    off += instance_bytes.len();
+                    dst.add(off).write(BYTE_QUOTE);
+                    off += 1;
+                    dst.add(off).write(BYTE_RBRACE);
+                    off += 1;
+                    out.set_len(base_len + off);
+                }
+            } else {
+                out.reserve(prefix_len + JSON_INSTANCE_KEY.len() + instance_bytes.len() + 16);
+                out.extend_from_slice(&template[..prefix_len]);
+                out.extend_from_slice(JSON_INSTANCE_KEY);
+                write_json_quoted(instance_bytes, out);
+                out.push(BYTE_RBRACE);
+            }
         } else {
             out.extend_from_slice(template);
         }

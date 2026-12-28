@@ -39,7 +39,7 @@ use std::arch::x86_64::{
 use std::{
     array::from_fn,
     cmp::Reverse,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter, Write as _},
     mem::MaybeUninit,

@@ -195,8 +195,8 @@ pub(crate) struct QuotaSlot {
 
 /// Hybrid small-slice / hash-map shard table eliminating redundant `XxHash3_64` probing on sparse shards.
 pub(crate) struct QuotaShardTable {
-    /// Contiguous key-slot pairs used while `len <= QUOTA_SHARD_SMALL_LIMIT`.
-    pub(crate) small: Vec<(String, Arc<QuotaSlot>)>,
+    /// Contiguous `(key_hash, key, slot)` entries used while `len <= QUOTA_SHARD_SMALL_LIMIT`.
+    pub(crate) small: Vec<(u64, String, Arc<QuotaSlot>)>,
     /// Promoted hash map used once a shard holds more than [`QUOTA_SHARD_SMALL_LIMIT`] keys.
     pub(crate) large: Option<HashMapXxHash3_64<String, Arc<QuotaSlot>>>,
 }
@@ -282,6 +282,14 @@ pub(crate) struct QuotaEvalSummary {
 }
 
 /// Shared compiled state of [`QuotaPlugin`].
+/// Compact exact-path route bucket scanned linearly when exact route count is small.
+pub(crate) struct QuotaExactRouteEntry {
+    /// Exact normalized request path.
+    pub(crate) path: Box<str>,
+    /// Compiled method-cost rules matching `path`.
+    pub(crate) rules: Box<[CompiledRouteCost]>,
+}
+
 pub(crate) struct CompiledQuota {
     /// Monotonic startup instant for zero-syscall millisecond timestamps.
     pub(crate) epoch: Instant,
@@ -293,10 +301,16 @@ pub(crate) struct CompiledQuota {
     pub(crate) default_plan_idx: usize,
     /// `O(1)` exact-path route cost lookup table.
     pub(crate) exact_routes: HashMapXxHash3_64<String, Box<[CompiledRouteCost]>>,
+    /// Compact flat exact-path table scanned linearly when `exact_routes.len() <= QUOTA_SHARD_SMALL_LIMIT`.
+    pub(crate) exact_small: Box<[QuotaExactRouteEntry]>,
     /// 256-bit mixed prefilter mask over non-root exact routes.
     pub(crate) exact_first_mask: [u64; 4],
+    /// 64-bit saturating length bitmask over exact routes (`1 << len.min(63)`).
+    pub(crate) exact_len_mask: u64,
     /// Minimum normalized byte length across non-root exact routes.
     pub(crate) exact_min_len: usize,
+    /// Maximum normalized byte length across exact routes.
+    pub(crate) exact_max_len: usize,
     /// Whether a root `"/"` exact route is configured.
     pub(crate) has_root_exact: bool,
     /// Longest-first sorted segment-bounded prefix route cost list (or CSR-bucketed when `prefix_csr_offsets` is `Some`).

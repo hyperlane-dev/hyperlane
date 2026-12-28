@@ -1263,4 +1263,182 @@ fn test_proxy_protocol_wave20_full_coverage() {
     store_client_info(&mut large_ctx, info.clone());
     store_client_info(&mut large_ctx, info);
     assert!(ProxyProtocolPlugin::client_info_from_context(&large_ctx).is_some());
+    let mut p_idx: usize = 0;
+    assert_eq!(
+        parse_strict_port_at(b"", &mut p_idx),
+        Err(ProxyProtocolError::InvalidPort)
+    );
+    let mut p_idx2: usize = 0;
+    assert_eq!(
+        parse_strict_port_at(b"01 ", &mut p_idx2),
+        Err(ProxyProtocolError::InvalidPort)
+    );
+    for bad_v1 in [
+        b"PROXY TCP4 bad\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4x\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4 bad\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8x\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 bad\r\n".as_slice(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 80\r\n".as_slice(),
+    ] {
+        assert!(ProxyProtocolParser::parse_v1(bad_v1).is_err());
+    }
+    let empty_req: Request = Request::default();
+    let sc_empty: ScannedProxyHeaders<'_> =
+        scan_proxy_headers(empty_req.get_headers(), None, true, true, true, true);
+    assert!(sc_empty.xff.is_none());
+    let mut small_req: Request = Request::default();
+    set_req_header(&mut small_req, "x-other-9", "v");
+    set_req_header(&mut small_req, "x-other-15-char", "v");
+    set_req_header(&mut small_req, "x-other-17-chars!", "v");
+    set_req_header(&mut small_req, "x-other-16-chars", "v");
+    let sc_small: ScannedProxyHeaders<'_> = scan_proxy_headers(
+        small_req.get_headers(),
+        Some("x-proxy"),
+        true,
+        true,
+        true,
+        true,
+    );
+    assert!(sc_small.forwarded.is_none());
+    let mut big_req: Request = Request::default();
+    for i in 0..24usize {
+        set_req_header(&mut big_req, &format!("x-h-{i}"), "v");
+    }
+    set_req_header(
+        &mut big_req,
+        "x-proxy",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80 443\r\n",
+    );
+    set_req_header(
+        &mut big_req,
+        FORWARDED,
+        "for=203.0.113.1;xxxx=1;yyyyyy=2;zzzzz=3",
+    );
+    set_req_header(&mut big_req, X_FORWARDED_FOR, "203.0.113.2");
+    set_req_header(&mut big_req, X_REAL_IP, "203.0.113.3");
+    set_req_header(&mut big_req, "x-forwarded-proto", "https");
+    set_req_header(&mut big_req, "x-forwarded-host", "a.example");
+    let sc_big: ScannedProxyHeaders<'_> = scan_proxy_headers(
+        big_req.get_headers(),
+        Some("x-proxy"),
+        true,
+        true,
+        true,
+        true,
+    );
+    assert!(sc_big.raw_proxy.is_some());
+    assert!(sc_big.forwarded.is_some());
+    assert!(sc_big.xff.is_some());
+    assert!(sc_big.x_real_ip.is_some());
+    assert_eq!(sc_big.x_forwarded_proto, Some("https"));
+    assert_eq!(sc_big.x_forwarded_host, Some("a.example"));
+    assert!(parse_forwarded_element("for=203.0.113.1;xxxx=1;yyyyyy=2;zzzzz=3").is_some());
+    let cidr_eng: ProxyProtocolEngine = ProxyProtocolEngine::new(
+        ProxyProtocolConfig::default()
+            .with_trusted_proxies([
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "127.0.0.0/8",
+            ])
+            .unwrap(),
+    );
+    let peer4: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    assert!(
+        cidr_eng
+            .resolve_request(peer4, &empty_req)
+            .unwrap()
+            .is_some()
+    );
+    let untrusted4: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+    assert!(
+        cidr_eng
+            .resolve_request(untrusted4, &big_req)
+            .unwrap()
+            .is_some()
+    );
+    let mut p_zero: usize = 0;
+    assert_eq!(parse_strict_port_at(b"0", &mut p_zero), Ok(0));
+    let sc_off: ScannedProxyHeaders<'_> =
+        scan_proxy_headers(big_req.get_headers(), None, false, false, false, false);
+    assert!(sc_off.forwarded.is_none());
+    assert!(parse_forwarded_element("for=203.0.113.1;xxx=1").is_some());
+    let peer_match: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    assert!(
+        cidr_eng
+            .resolve_request(peer_match, &big_req)
+            .unwrap()
+            .is_some()
+    );
+    let mut bad_fwd_req: Request = Request::default();
+    set_req_header(&mut bad_fwd_req, FORWARDED, "for=invalid");
+    assert!(
+        cidr_eng
+            .resolve_request(peer_match, &bad_fwd_req)
+            .unwrap()
+            .is_some()
+    );
+    let mut xff_only_req: Request = Request::default();
+    set_req_header(&mut xff_only_req, X_FORWARDED_FOR, "203.0.113.9");
+    assert!(
+        cidr_eng
+            .resolve_request(untrusted4, &xff_only_req)
+            .unwrap()
+            .is_some()
+    );
+    let mut xrip_only_req: Request = Request::default();
+    set_req_header(&mut xrip_only_req, X_REAL_IP, "203.0.113.10");
+    assert!(
+        cidr_eng
+            .resolve_request(untrusted4, &xrip_only_req)
+            .unwrap()
+            .is_some()
+    );
+    let mut unrelated_req: Request = Request::default();
+    set_req_header(&mut unrelated_req, "user-agent", "bench");
+    assert!(
+        cidr_eng
+            .resolve_request(untrusted4, &unrelated_req)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(parse_strict_port(b""), Err(ProxyProtocolError::InvalidPort));
+    assert_eq!(
+        parse_strict_port(b"123456"),
+        Err(ProxyProtocolError::InvalidPort)
+    );
+    assert_eq!(
+        parse_strict_port(b"01"),
+        Err(ProxyProtocolError::InvalidPort)
+    );
+    assert_eq!(parse_strict_port(b"0"), Ok(0));
+    assert_eq!(
+        parse_strict_port(b"1a"),
+        Err(ProxyProtocolError::InvalidPort)
+    );
+    assert_eq!(get_header_back_ref(empty_req.get_headers(), "x-a"), None);
+    let mut one_req: Request = Request::default();
+    set_req_header(&mut one_req, "x-a", "v1");
+    assert_eq!(
+        get_header_back_ref(one_req.get_headers(), "x-a"),
+        Some("v1")
+    );
+    assert_eq!(get_header_back_ref(one_req.get_headers(), "x-b"), None);
+    let mut v2_no_crc: Vec<u8> = Vec::new();
+    v2_no_crc.extend_from_slice(&PROXY_V2_SIGNATURE);
+    v2_no_crc.push(0x21);
+    v2_no_crc.push(0x11);
+    v2_no_crc.extend_from_slice(&16u16.to_be_bytes());
+    v2_no_crc.extend_from_slice(&[192, 0, 2, 1, 10, 0, 0, 1]);
+    v2_no_crc.extend_from_slice(&1234u16.to_be_bytes());
+    v2_no_crc.extend_from_slice(&443u16.to_be_bytes());
+    v2_no_crc.push(PP2_TYPE_NOOP);
+    v2_no_crc.extend_from_slice(&1u16.to_be_bytes());
+    v2_no_crc.push(0);
+    let (hdr_no_crc, _): (ProxyHeader, usize) =
+        ProxyProtocolParser::parse_v2(&v2_no_crc, true).unwrap();
+    assert!(!hdr_no_crc.get_crc32c_verified());
 }

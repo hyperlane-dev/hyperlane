@@ -158,6 +158,8 @@ pub(crate) struct CompiledRbac {
     pub(crate) role_small: Box<[(Box<str>, CompiledRoleBits)]>,
     /// 256-bit first-byte prefilter mask across all registered role names.
     pub(crate) role_first_mask: [u64; 4],
+    /// 64-bit saturating length bitmask across all registered role names.
+    pub(crate) role_len_mask: u64,
     /// Minimum byte length among registered role names (`usize::MAX` when empty).
     pub(crate) role_min_len: usize,
     /// Maximum byte length among registered role names.
@@ -168,8 +170,12 @@ pub(crate) struct CompiledRbac {
     pub(crate) exact_routes: HashMapXxHash3_64<String, Box<[CompiledRoutePolicy]>>,
     /// Compact flat exact-path route table scanned linearly when `exact_routes.len() <= SMALL_EXACT_ROUTE_LINEAR_LIMIT`.
     pub(crate) exact_small: Box<[ExactRouteEntry]>,
-    /// 256-bit prefilter mask over byte 1 of every non-root exact route.
+    /// 256-bit mixed prefilter mask over non-root exact routes.
     pub(crate) exact_first_mask: [u64; 4],
+    /// 64-bit saturating length bitmask across exact routes.
+    pub(crate) exact_len_mask: u64,
+    /// Minimum byte length among non-root exact routes (`usize::MAX` when empty).
+    pub(crate) exact_non_root_min_len: usize,
     /// Whether root `"/"` is registered in exact routes.
     pub(crate) has_root_exact_route: bool,
     /// Minimum byte length among exact route paths (`usize::MAX` when empty).
@@ -180,10 +186,16 @@ pub(crate) struct CompiledRbac {
     pub(crate) exact_method_union: u16,
     /// Cached flag skipping exact-route lookup when no exact policies exist.
     pub(crate) has_exact_routes: bool,
-    /// Longest-first sorted segment-bounded prefix route policies.
+    /// Longest-first sorted segment-bounded prefix route policies (or CSR-bucketed when `prefix_csr_offsets` is `Some`).
     pub(crate) prefix_routes: Box<[CompiledRoutePolicy]>,
-    /// 256-bit prefilter mask over byte 1 of every non-root prefix route.
+    /// Optional 256-bucket CSR boundary offsets partitioning non-root `prefix_routes` by `prefix[1]`.
+    pub(crate) prefix_csr_offsets: Option<Box<[u16; 257]>>,
+    /// Root `"/"` prefix route policies evaluated after CSR-bucketed rules when `prefix_csr_offsets` is `Some`.
+    pub(crate) root_prefix_routes: Box<[CompiledRoutePolicy]>,
+    /// 256-bit mixed prefilter mask over non-root prefix routes.
     pub(crate) prefix_first_mask: [u64; 4],
+    /// Minimum byte length among non-root prefix routes (`usize::MAX` when empty).
+    pub(crate) prefix_non_root_min_len: usize,
     /// Whether a root `"/"` prefix route policy is present.
     pub(crate) has_root_prefix_route: bool,
     /// Minimum byte length among prefix route paths (`usize::MAX` when empty).
@@ -192,8 +204,10 @@ pub(crate) struct CompiledRbac {
     pub(crate) prefix_method_union: u16,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
-    /// 256-bit prefilter mask over byte 1 of every non-root exempt prefix.
+    /// 256-bit mixed prefilter mask over non-root exempt prefixes.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// Minimum byte length among non-root exempt prefixes (`usize::MAX` when empty).
+    pub(crate) exempt_non_root_min_len: usize,
     /// Whether a root `"/"` exempt prefix is present.
     pub(crate) has_root_exempt: bool,
     /// Minimum byte length among exempt path prefixes (`usize::MAX` when empty).

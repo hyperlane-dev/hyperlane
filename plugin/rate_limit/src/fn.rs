@@ -1,5 +1,50 @@
 use super::*;
 
+/// Computes a fast 64-bit hash for `key` using zero-allocation 8-byte word hashing.
+///
+/// # Arguments
+///
+/// - `&str` - Bucket key.
+///
+/// # Returns
+///
+/// - `u64` - Mixed 64-bit key hash.
+#[inline(always)]
+pub(crate) fn rate_limit_key_hash(key: &str) -> u64 {
+    let bytes: &[u8] = key.as_bytes();
+    let len: usize = bytes.len();
+    let mut h: u64 = (len as u64).wrapping_mul(FX_HASH_K);
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut idx: usize = 0;
+        unsafe {
+            while idx + 8 < len {
+                let w: u64 = ptr.add(idx).cast::<u64>().read_unaligned();
+                h = (h.rotate_left(5) ^ w).wrapping_mul(FX_HASH_K);
+                idx += 8;
+            }
+            let tail: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(FX_HASH_K);
+        }
+    } else if len >= 4 {
+        let lo: u32 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let hi: u32 = u32::from_ne_bytes([
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        h = (h.rotate_left(5) ^ u64::from(lo) ^ (u64::from(hi) << 32)).wrapping_mul(FX_HASH_K);
+    } else if len > 0 {
+        let mut w: u64 = 0;
+        for &b in bytes {
+            w = (w << 8) | u64::from(b);
+        }
+        h = (h.rotate_left(5) ^ w).wrapping_mul(FX_HASH_K);
+    }
+    (h >> 32) ^ h
+}
+
 /// Computes the shard index for `key` using zero-allocation 8-byte word hashing.
 ///
 /// # Arguments
@@ -9,12 +54,10 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Shard index in `0..RATE_LIMIT_SHARD_COUNT`.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn rate_limit_shard_index(key: &str) -> usize {
-    let mut hasher: FxHasher = FxHasher::default();
-    hasher.write(key.as_bytes());
-    let h: u64 = hasher.finish();
-    (((h >> 32) ^ h) as usize) & (RATE_LIMIT_SHARD_COUNT - 1)
+    (rate_limit_key_hash(key) as usize) & (RATE_LIMIT_SHARD_COUNT - 1)
 }
 
 /// Converts nanoseconds upward to whole seconds (minimum `1` when `nanos > 0`) without hardware division.
@@ -528,6 +571,54 @@ pub(crate) fn resolve_client_ip(stream: &Stream, ctx: &Context, trust_proxy: boo
     FALLBACK_CLIENT_KEY.to_owned()
 }
 
+/// Outlined cold path populating a `429 Too Many Requests` response when a request is throttled.
+///
+/// # Arguments
+///
+/// - `bool` - Whether `RateLimit-*` headers should be attached alongside `Retry-After`.
+/// - `u64` - Expected quota limit matching `preformatted_limit`.
+/// - `&str` - Preformatted decimal string for `expected_limit`.
+/// - `&RateLimitDecision` - Throttled quota decision.
+/// - `&mut Response` - Target HTTP response.
+#[cold]
+#[inline(never)]
+fn apply_rate_limit_429_cold(
+    include_headers: bool,
+    expected_limit: u64,
+    preformatted_limit: &str,
+    decision: &RateLimitDecision,
+    response: &mut Response,
+) {
+    let mut retry_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+    let retry_str: &str = format_u64_stack(decision.get_retry_after_secs(), &mut retry_buf);
+    response.set_status_code(HttpStatus::TooManyRequests.code());
+    response.get_mut_body().clear();
+    if include_headers {
+        let mut limit_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let mut rem_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let mut reset_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let limit_str: &str = if decision.get_limit() == expected_limit {
+            preformatted_limit
+        } else {
+            format_u64_stack(decision.get_limit(), &mut limit_buf)
+        };
+        let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
+        let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+        response.set_headers_batch(&[
+            (HEADER_RATE_LIMIT_LIMIT, limit_str),
+            (HEADER_RATE_LIMIT_REMAINING, rem_str),
+            (HEADER_RATE_LIMIT_RESET, reset_str),
+            (RETRY_AFTER, retry_str),
+        ]);
+    } else {
+        response.set_header(RETRY_AFTER, retry_str);
+    }
+}
+
 /// Applies `RateLimit-*` headers and `429 Too Many Requests` status onto `response` in one batch.
 ///
 /// # Arguments
@@ -566,29 +657,37 @@ pub(crate) fn apply_rate_limit_response(
                 let mut updated: u8 = 0;
                 for (k, vals) in resp_headers.iter_mut() {
                     let k_str: &str = k.as_str();
-                    let val_opt: Option<&str> = if k_str == HEADER_RATE_LIMIT_LIMIT {
-                        updated |= 1;
-                        Some(limit_str)
-                    } else if k_str == HEADER_RATE_LIMIT_REMAINING {
-                        updated |= 2;
-                        Some(rem_str)
-                    } else if k_str == HEADER_RATE_LIMIT_RESET {
-                        updated |= 4;
-                        Some(reset_str)
-                    } else {
-                        None
+                    let val_opt: Option<&str> = match k_str.len() {
+                        15 => {
+                            if k_str == HEADER_RATE_LIMIT_LIMIT {
+                                updated |= 1;
+                                Some(limit_str)
+                            } else if k_str == HEADER_RATE_LIMIT_RESET {
+                                updated |= 4;
+                                Some(reset_str)
+                            } else {
+                                None
+                            }
+                        }
+                        19 if k_str == HEADER_RATE_LIMIT_REMAINING => {
+                            updated |= 2;
+                            Some(rem_str)
+                        }
+                        _ => None,
                     };
                     if let Some(val) = val_opt {
                         if let Some(slot) = vals.back_mut() {
-                            slot.clear();
-                            slot.push_str(val);
+                            if slot.as_str() != val {
+                                slot.clear();
+                                slot.push_str(val);
+                            }
                         } else {
                             vals.push_back(val.to_owned());
                         }
+                        if updated == 7 {
+                            return;
+                        }
                     }
-                }
-                if updated == 7 {
-                    return;
                 }
             }
             response.set_headers_batch(&[
@@ -599,34 +698,13 @@ pub(crate) fn apply_rate_limit_response(
         }
         return;
     }
-    let mut retry_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
-        [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
-    let retry_str: &str = format_u64_stack(decision.get_retry_after_secs(), &mut retry_buf);
-    response.set_status_code(HttpStatus::TooManyRequests.code());
-    response.get_mut_body().clear();
-    if include_headers {
-        let mut limit_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
-            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
-        let mut rem_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
-            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
-        let mut reset_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
-            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
-        let limit_str: &str = if decision.get_limit() == expected_limit {
-            preformatted_limit
-        } else {
-            format_u64_stack(decision.get_limit(), &mut limit_buf)
-        };
-        let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
-        let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
-        response.set_headers_batch(&[
-            (HEADER_RATE_LIMIT_LIMIT, limit_str),
-            (HEADER_RATE_LIMIT_REMAINING, rem_str),
-            (HEADER_RATE_LIMIT_RESET, reset_str),
-            (RETRY_AFTER, retry_str),
-        ]);
-    } else {
-        response.set_header(RETRY_AFTER, retry_str);
-    }
+    apply_rate_limit_429_cold(
+        include_headers,
+        expected_limit,
+        preformatted_limit,
+        decision,
+        response,
+    );
 }
 
 /// Appends `bytes` into an uninitialized stack wire buffer at `*pos`.

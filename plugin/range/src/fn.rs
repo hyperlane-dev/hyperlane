@@ -391,12 +391,16 @@ fn try_parse_single_range_fused(spec_list: &[u8], total_len: usize) -> Option<Pa
         let d: u8 = b.wrapping_sub(BYTE_ZERO);
         if d <= 9 {
             has_start = true;
-            match start
-                .checked_mul(10)
-                .and_then(|v: usize| v.checked_add(usize::from(d)))
-            {
-                Some(v) => start = v,
-                None => return Some(ParsedRangeFast::Ignore),
+            if start <= SAFE_MUL10_MAX {
+                start = start * 10 + usize::from(d);
+            } else {
+                match start
+                    .checked_mul(10)
+                    .and_then(|v: usize| v.checked_add(usize::from(d)))
+                {
+                    Some(v) => start = v,
+                    None => return Some(ParsedRangeFast::Ignore),
+                }
             }
             i += 1;
         } else if b == BYTE_DASH {
@@ -418,12 +422,16 @@ fn try_parse_single_range_fused(spec_list: &[u8], total_len: usize) -> Option<Pa
         let d: u8 = b.wrapping_sub(BYTE_ZERO);
         if d <= 9 {
             has_end = true;
-            match end
-                .checked_mul(10)
-                .and_then(|v: usize| v.checked_add(usize::from(d)))
-            {
-                Some(v) => end = v,
-                None => return Some(ParsedRangeFast::Ignore),
+            if end <= SAFE_MUL10_MAX {
+                end = end * 10 + usize::from(d);
+            } else {
+                match end
+                    .checked_mul(10)
+                    .and_then(|v: usize| v.checked_add(usize::from(d)))
+                {
+                    Some(v) => end = v,
+                    None => return Some(ParsedRangeFast::Ignore),
+                }
             }
             i += 1;
         } else if b == BYTE_COMMA {
@@ -763,7 +771,7 @@ pub(crate) fn path_matches_prefix_segment(path_bytes: &[u8], prefix_bytes: &[u8]
     path_bytes.len() == plen || path_bytes[plen] == BYTE_SLASH
 }
 
-/// Updates or inserts `Content-Range` and `Content-Length` in one pass, avoiding `retain` when absent.
+/// Updates or inserts `Content-Range` and `Content-Length` in place on small maps, avoiding `retain` and reallocation.
 ///
 /// # Arguments
 ///
@@ -773,25 +781,65 @@ pub(crate) fn path_matches_prefix_segment(path_bytes: &[u8], prefix_bytes: &[u8]
 #[inline]
 pub(crate) fn set_single_range_headers(response: &mut Response, cr_val: &str, cl_val: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    let mut needs_clean: bool = false;
     if headers.capacity() <= SMALL_HEADER_MAP_CAP {
-        for key in headers.keys() {
+        let mut has_mixed_case: bool = false;
+        let mut cr_updated: bool = false;
+        let mut cl_updated: bool = false;
+        for (key, vals) in headers.iter_mut() {
             let klen: usize = key.len();
-            if (klen == CONTENT_RANGE.len() && key.eq_ignore_ascii_case(CONTENT_RANGE))
-                || (klen == CONTENT_LENGTH.len() && key.eq_ignore_ascii_case(CONTENT_LENGTH))
-            {
-                needs_clean = true;
-                break;
+            if klen == CONTENT_RANGE.len() {
+                if key.as_str() == CONTENT_RANGE {
+                    vals.truncate(1);
+                    if let Some(slot) = vals.front_mut() {
+                        if slot.as_str() != cr_val {
+                            slot.clear();
+                            slot.push_str(cr_val);
+                        }
+                    } else {
+                        vals.push_back(cr_val.to_owned());
+                    }
+                    cr_updated = true;
+                } else if key.eq_ignore_ascii_case(CONTENT_RANGE) {
+                    has_mixed_case = true;
+                    break;
+                }
+            } else if klen == CONTENT_LENGTH.len() {
+                if key.as_str() == CONTENT_LENGTH {
+                    vals.truncate(1);
+                    if let Some(slot) = vals.front_mut() {
+                        if slot.as_str() != cl_val {
+                            slot.clear();
+                            slot.push_str(cl_val);
+                        }
+                    } else {
+                        vals.push_back(cl_val.to_owned());
+                    }
+                    cl_updated = true;
+                } else if key.eq_ignore_ascii_case(CONTENT_LENGTH) {
+                    has_mixed_case = true;
+                    break;
+                }
             }
         }
-    } else {
-        needs_clean = true;
+        if !has_mixed_case {
+            if cr_updated && cl_updated {
+                return;
+            }
+            if !cr_updated && !cl_updated {
+                response.set_headers_batch(&[(CONTENT_RANGE, cr_val), (CONTENT_LENGTH, cl_val)]);
+                return;
+            }
+            if !cr_updated {
+                response.set_header(CONTENT_RANGE, cr_val);
+            } else {
+                response.set_header(CONTENT_LENGTH, cl_val);
+            }
+            return;
+        }
     }
-    if needs_clean {
-        headers.retain(|key: &String, _: &mut VecDeque<String>| {
-            !(key.eq_ignore_ascii_case(CONTENT_RANGE) || key.eq_ignore_ascii_case(CONTENT_LENGTH))
-        });
-    }
+    headers.retain(|key: &String, _: &mut VecDeque<String>| {
+        !(key.eq_ignore_ascii_case(CONTENT_RANGE) || key.eq_ignore_ascii_case(CONTENT_LENGTH))
+    });
     response.set_headers_batch(&[(CONTENT_RANGE, cr_val), (CONTENT_LENGTH, cl_val)]);
 }
 
@@ -984,6 +1032,40 @@ pub(crate) fn format_416_wire_stack<'a>(
     }
 }
 
+/// Computes a 256-bit mixed prefilter byte for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes starting with `/`.
+/// - `usize` - Minimum non-root entry length (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Mixed bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_index(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        usize::from(bytes[1].wrapping_mul(31).wrapping_add(bytes[2]))
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Maps a byte length into its saturating 64-bit length mask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn range_len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
+}
+
 /// Stashes HTTP/1.1 `416` framing parameters in `ctx`, reusing any existing unique slot in place on keep-alive.
 ///
 /// # Arguments
@@ -993,7 +1075,18 @@ pub(crate) fn format_416_wire_stack<'a>(
 /// - `bool` - Whether the request method is `HEAD`.
 #[inline(always)]
 pub(crate) fn store_pending_416(ctx: &mut Context, total_len: usize, is_head: bool) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(PENDING_416_ATTR_MAP_KEY)
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_HEADER_MAP_CAP {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == PENDING_416_ATTR_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(PENDING_416_ATTR_MAP_KEY)
+    };
+    if let Some(slot) = slot_opt
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RangePending416Slot>()
     {
@@ -1023,10 +1116,18 @@ pub(crate) fn store_pending_416(ctx: &mut Context, total_len: usize, is_head: bo
 /// - `Option<(usize, bool)>` - Staged `(total_len, is_head)` pair when pending, or `None`.
 #[inline(always)]
 pub(crate) fn take_pending_416(ctx: &mut Context) -> Option<(usize, bool)> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(PENDING_416_ATTR_MAP_KEY)?;
+    let slot: &mut ArcAnySendSync = if attrs.capacity() <= SMALL_HEADER_MAP_CAP {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == PENDING_416_ATTR_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)?
+    } else {
+        attrs.get_mut(PENDING_416_ATTR_MAP_KEY)?
+    };
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RangePending416Slot>()
         && existing.pending

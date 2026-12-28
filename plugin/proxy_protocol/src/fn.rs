@@ -335,6 +335,7 @@ pub(crate) fn parse_ipv4_at(bytes: &[u8], idx: &mut usize) -> Option<Ipv4Addr> {
 /// # Returns
 ///
 /// - `Option<Ipv4Addr>` - Parsed IPv4 address when syntactically valid.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_ipv4_strict_bytes(bytes: &[u8]) -> Option<Ipv4Addr> {
@@ -438,6 +439,56 @@ pub(crate) fn parse_strict_port(bytes: &[u8]) -> Result<u16, ProxyProtocolError>
     u16::try_from(acc).map_err(|_| ProxyProtocolError::InvalidPort)
 }
 
+/// Parses a strict HAProxy v1 TCP port starting at `*idx` up to a space delimiter, advancing `*idx`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input ASCII slice.
+/// - `&mut usize` - Cursor position advanced to the space following the port.
+///
+/// # Returns
+///
+/// - `Result<u16, ProxyProtocolError>` - Decoded port or error.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_strict_port_at(
+    bytes: &[u8],
+    idx: &mut usize,
+) -> Result<u16, ProxyProtocolError> {
+    let len: usize = bytes.len();
+    let start: usize = *idx;
+    if start >= len {
+        return Err(ProxyProtocolError::InvalidPort);
+    }
+    let d0: u8 = bytes[start].wrapping_sub(b'0');
+    if d0 > 9 {
+        return Err(ProxyProtocolError::InvalidPort);
+    }
+    let mut pos: usize = start + 1;
+    let mut acc: u32 = u32::from(d0);
+    if d0 == 0 {
+        if pos < len && bytes[pos] != b' ' {
+            return Err(ProxyProtocolError::InvalidPort);
+        }
+        *idx = pos;
+        return Ok(0);
+    }
+    while pos < len {
+        let b: u8 = bytes[pos];
+        if b == b' ' {
+            break;
+        }
+        let d: u8 = b.wrapping_sub(b'0');
+        if d > 9 || pos - start >= 5 {
+            return Err(ProxyProtocolError::InvalidPort);
+        }
+        acc = acc * 10 + u32::from(d);
+        pos += 1;
+    }
+    *idx = pos;
+    u16::try_from(acc).map_err(|_| ProxyProtocolError::InvalidPort)
+}
+
 /// Parses a NUL-terminated UTF-8 UNIX socket path from a 108-byte PROXY v2 slot.
 ///
 /// # Arguments
@@ -536,7 +587,7 @@ pub(crate) fn decode_hex_stack(
     while idx < decoded_len {
         let hi: u8 = HEX_DECODE_LUT[usize::from(bytes[idx * 2])];
         let lo: u8 = HEX_DECODE_LUT[usize::from(bytes[idx * 2 + 1])];
-        if hi == HEX_INVALID || lo == HEX_INVALID {
+        if (hi | lo) >= 16 {
             return None;
         }
         out[idx] = (hi << 4) | lo;
@@ -575,6 +626,85 @@ pub(crate) fn get_header_back_ref<'a>(
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
+}
+
+/// Extracts all relevant proxy and forwarding headers in a single pass over compact header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request header map.
+/// - `Option<&str>` - Optional lowercased custom PROXY header name.
+/// - `bool` - Whether RFC 7239 `Forwarded` headers are trusted.
+/// - `bool` - Whether `X-Forwarded-For` headers are trusted.
+/// - `bool` - Whether `X-Real-IP` headers are trusted.
+/// - `bool` - Whether `X-Forwarded-Proto` and `X-Forwarded-Host` should also be captured.
+///
+/// # Returns
+///
+/// - `ScannedProxyHeaders<'a>` - Borrowed matching header values.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_proxy_headers<'a>(
+    headers: &'a RequestHeaders,
+    proxy_header_lower: Option<&str>,
+    trust_forwarded: bool,
+    trust_xff: bool,
+    trust_x_real_ip: bool,
+    capture_meta: bool,
+) -> ScannedProxyHeaders<'a> {
+    let mut out: ScannedProxyHeaders<'a> = ScannedProxyHeaders::default();
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            let ks: &str = k.as_str();
+            if let Some(pname) = proxy_header_lower
+                && ks.len() == pname.len()
+                && ks == pname
+            {
+                out.raw_proxy = vals.back().map(String::as_str);
+                continue;
+            }
+            match ks.len() {
+                9 => {
+                    if trust_forwarded && ks == FORWARDED {
+                        out.forwarded = Some(vals);
+                    } else if trust_x_real_ip && ks == X_REAL_IP {
+                        out.x_real_ip = vals.back().map(String::as_str);
+                    }
+                }
+                15 if trust_xff && ks == X_FORWARDED_FOR => {
+                    out.xff = Some(vals);
+                }
+                16 if capture_meta && ks == HEADER_X_FORWARDED_HOST => {
+                    out.x_forwarded_host = vals.back().map(String::as_str);
+                }
+                17 if capture_meta && ks == HEADER_X_FORWARDED_PROTO => {
+                    out.x_forwarded_proto = vals.back().map(String::as_str);
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    if let Some(pname) = proxy_header_lower {
+        out.raw_proxy = get_header_back_ref(headers, pname);
+    }
+    if trust_forwarded {
+        out.forwarded = headers.get(FORWARDED);
+    }
+    if trust_xff {
+        out.xff = headers.get(X_FORWARDED_FOR);
+    }
+    if trust_x_real_ip {
+        out.x_real_ip = get_header_back_ref(headers, X_REAL_IP);
+    }
+    if capture_meta {
+        out.x_forwarded_proto = get_header_back_ref(headers, HEADER_X_FORWARDED_PROTO);
+        out.x_forwarded_host = get_header_back_ref(headers, HEADER_X_FORWARDED_HOST);
+    }
+    out
 }
 
 /// Parses an IP address with optional port from a forwarding token (`1.2.3.4`, `1.2.3.4:8080`, `[::1]:8080`).
@@ -636,12 +766,17 @@ pub(crate) fn parse_forwarded_element<'a>(element: &'a str) -> Option<ForwardedE
         };
         let key: &str = k.trim();
         let val: &'a str = v.trim().trim_matches('"').trim();
-        if key.eq_ignore_ascii_case(FORWARDED_PARAM_FOR) {
-            ip_port = parse_forwarded_ip_port(val);
-        } else if key.eq_ignore_ascii_case(FORWARDED_PARAM_PROTO) && !val.is_empty() {
-            proto = Some(val);
-        } else if key.eq_ignore_ascii_case(FORWARDED_PARAM_HOST) && !val.is_empty() {
-            host = Some(val);
+        match key.len() {
+            3 if key.eq_ignore_ascii_case(FORWARDED_PARAM_FOR) => {
+                ip_port = parse_forwarded_ip_port(val);
+            }
+            4 if !val.is_empty() && key.eq_ignore_ascii_case(FORWARDED_PARAM_HOST) => {
+                host = Some(val);
+            }
+            5 if !val.is_empty() && key.eq_ignore_ascii_case(FORWARDED_PARAM_PROTO) => {
+                proto = Some(val);
+            }
+            _ => {}
         }
     }
     let (ip, port): (IpAddr, Option<u16>) = ip_port?;

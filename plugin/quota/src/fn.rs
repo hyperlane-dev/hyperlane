@@ -10,7 +10,7 @@ pub(crate) fn current_quota_stripe() -> usize {
     QUOTA_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Hashes a partition key onto one of 64 cache-line-isolated quota shards using overlapping 8-byte word mixing.
+/// Computes a 64-bit mixed hash over a partition key using overlapping 8-byte word loads.
 ///
 /// # Arguments
 ///
@@ -18,9 +18,9 @@ pub(crate) fn current_quota_stripe() -> usize {
 ///
 /// # Returns
 ///
-/// - `usize` - Shard index in `0..QUOTA_SHARD_COUNT`.
+/// - `u64` - Mixed 64-bit key hash.
 #[inline(always)]
-pub(crate) fn quota_shard_idx(key: &str) -> usize {
+pub(crate) fn quota_key_hash(key: &str) -> u64 {
     let bytes: &[u8] = key.as_bytes();
     let len: usize = bytes.len();
     let mut hash: u64 = QUOTA_FNV_OFFSET ^ (len as u64);
@@ -45,7 +45,36 @@ pub(crate) fn quota_shard_idx(key: &str) -> usize {
         hash = (hash ^ tail).wrapping_mul(QUOTA_FNV_PRIME);
     }
     let av: u64 = (hash ^ (hash >> 33)).wrapping_mul(QUOTA_FNV_PRIME);
-    ((av ^ (av >> 32)) as usize) & (QUOTA_SHARD_COUNT - 1)
+    av ^ (av >> 32)
+}
+
+/// Hashes a partition key onto one of 64 cache-line-isolated quota shards using overlapping 8-byte word mixing.
+///
+/// # Arguments
+///
+/// - `&str` - Partition key string.
+///
+/// # Returns
+///
+/// - `usize` - Shard index in `0..QUOTA_SHARD_COUNT`.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn quota_shard_idx(key: &str) -> usize {
+    (quota_key_hash(key) as usize) & (QUOTA_SHARD_COUNT - 1)
+}
+
+/// Maps a byte length into its saturating 64-bit length bitmask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn quota_len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
 }
 
 /// Maps a Hyperlane [`Method`] onto its compact quota method bitmask.
@@ -542,9 +571,12 @@ pub(crate) fn request_key_tier_headers<'a>(
     }
     let mut found_key: Option<&'a str> = None;
     let mut found_tier: Option<&'a str> = None;
+    let klen: usize = key_lower.len();
+    let tlen: usize = tier_lower.len();
     for (name, vals) in headers.iter() {
         let ns: &str = name.as_str();
-        if found_key.is_none() && ns == key_lower {
+        let nlen: usize = ns.len();
+        if found_key.is_none() && nlen == klen && ns == key_lower {
             found_key = vals
                 .front()
                 .map(|v: &String| v.trim())
@@ -552,7 +584,7 @@ pub(crate) fn request_key_tier_headers<'a>(
             if found_tier.is_some() {
                 break;
             }
-        } else if found_tier.is_none() && ns == tier_lower {
+        } else if found_tier.is_none() && nlen == tlen && ns == tier_lower {
             found_tier = vals
                 .front()
                 .map(|v: &String| v.trim())

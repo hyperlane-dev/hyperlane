@@ -137,42 +137,60 @@ impl ProxyProtocolParser {
             ));
         }
         if body.len() > 5 && &body[..4] == PROXY_V1_TCP4 && body[4] == b' ' {
+            let blen: usize = body.len();
             let mut pos: usize = 5;
-            let src_start: usize = pos;
-            while pos < body.len() && body[pos] != b' ' {
-                pos += 1;
+            let src: Ipv4Addr = match parse_ipv4_at(body, &mut pos) {
+                Some(ip) => ip,
+                None => {
+                    if find_byte_simd(&body[5..], b' ').is_none() {
+                        return Err(ProxyProtocolError::InvalidLength);
+                    }
+                    return Err(ProxyProtocolError::InvalidAddress);
+                }
+            };
+            if pos >= blen || body[pos] != b' ' {
+                return Err(if pos >= blen {
+                    ProxyProtocolError::InvalidLength
+                } else {
+                    ProxyProtocolError::InvalidAddress
+                });
             }
-            if pos >= body.len() {
-                return Err(ProxyProtocolError::InvalidLength);
-            }
-            let src_slice: &[u8] = &body[src_start..pos];
             pos += 1;
             let dst_start: usize = pos;
-            while pos < body.len() && body[pos] != b' ' {
-                pos += 1;
+            let dst: Ipv4Addr = match parse_ipv4_at(body, &mut pos) {
+                Some(ip) => ip,
+                None => {
+                    if find_byte_simd(&body[dst_start..], b' ').is_none() {
+                        return Err(ProxyProtocolError::InvalidLength);
+                    }
+                    return Err(ProxyProtocolError::InvalidAddress);
+                }
+            };
+            if pos >= blen || body[pos] != b' ' {
+                return Err(if pos >= blen {
+                    ProxyProtocolError::InvalidLength
+                } else {
+                    ProxyProtocolError::InvalidAddress
+                });
             }
-            if pos >= body.len() {
-                return Err(ProxyProtocolError::InvalidLength);
-            }
-            let dst_slice: &[u8] = &body[dst_start..pos];
             pos += 1;
             let src_port_start: usize = pos;
-            while pos < body.len() && body[pos] != b' ' {
-                pos += 1;
-            }
-            if pos >= body.len() {
+            let src_port: u16 = match parse_strict_port_at(body, &mut pos) {
+                Ok(p) => p,
+                Err(err) => {
+                    if find_byte_simd(&body[src_port_start..], b' ').is_none() {
+                        return Err(ProxyProtocolError::InvalidLength);
+                    }
+                    return Err(err);
+                }
+            };
+            if pos >= blen {
                 return Err(ProxyProtocolError::InvalidLength);
             }
-            let src_port_slice: &[u8] = &body[src_port_start..pos];
             let dst_port_slice: &[u8] = &body[pos + 1..];
-            if dst_port_slice.contains(&b' ') {
+            if find_byte_simd(dst_port_slice, b' ').is_some() {
                 return Err(ProxyProtocolError::InvalidLength);
             }
-            let src: Ipv4Addr =
-                parse_ipv4_strict_bytes(src_slice).ok_or(ProxyProtocolError::InvalidAddress)?;
-            let dst: Ipv4Addr =
-                parse_ipv4_strict_bytes(dst_slice).ok_or(ProxyProtocolError::InvalidAddress)?;
-            let src_port: u16 = parse_strict_port(src_port_slice)?;
             let dst_port: u16 = parse_strict_port(dst_port_slice)?;
             return Ok((
                 ProxyHeader {
@@ -385,6 +403,29 @@ impl ProxyProtocolParser {
                 PROXY_V2_UNIX_ADDR_LEN
             }
         };
+        if addr_len == payload_len {
+            return Ok((
+                ProxyHeader {
+                    version: ProxyVersion::V2,
+                    command,
+                    family,
+                    transport,
+                    source_ip,
+                    destination_ip,
+                    source_port,
+                    destination_port,
+                    unix_source,
+                    unix_destination,
+                    alpn: None,
+                    authority: None,
+                    netns: None,
+                    ssl: None,
+                    crc32c_verified: false,
+                    tlvs: Vec::new(),
+                },
+                total_len,
+            ));
+        }
         let mut alpn: Option<Vec<u8>> = None;
         let mut authority: Option<String> = None;
         let mut netns: Option<String> = None;
@@ -669,6 +710,49 @@ impl ProxyCidrTable {
         }
     }
 
+    /// Reports whether already-canonicalized `ip` matches any compiled prefix in this table.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Already-canonicalized IP address.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when matched.
+    #[inline(always)]
+    pub(crate) fn contains_canonical(&self, ip: IpAddr) -> bool {
+        let Self { v4, v6 } = self;
+        match ip {
+            IpAddr::V4(addr) => {
+                let bits: u32 = u32::from(addr);
+                let len: usize = v4.len();
+                let mut i: usize = 0;
+                while i + 4 <= len {
+                    if ((bits & v4[i].1) == v4[i].0)
+                        | ((bits & v4[i + 1].1) == v4[i + 1].0)
+                        | ((bits & v4[i + 2].1) == v4[i + 2].0)
+                        | ((bits & v4[i + 3].1) == v4[i + 3].0)
+                    {
+                        return true;
+                    }
+                    i += 4;
+                }
+                while i < len {
+                    if (bits & v4[i].1) == v4[i].0 {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            IpAddr::V6(addr) => {
+                let bits: u128 = u128::from(addr);
+                v6.iter()
+                    .any(|&(net, mask): &(u128, u128)| (bits & mask) == net)
+            }
+        }
+    }
+
     /// Reports whether canonicalized `ip` matches any compiled prefix in this table.
     ///
     /// # Arguments
@@ -680,19 +764,7 @@ impl ProxyCidrTable {
     /// - `bool` - `true` when matched.
     #[inline(always)]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let Self { v4, v6 } = self;
-        match ProxyCidrNet::canonicalize_ip(ip) {
-            IpAddr::V4(addr) => {
-                let bits: u32 = u32::from(addr);
-                v4.iter()
-                    .any(|&(net, mask): &(u32, u32)| (bits & mask) == net)
-            }
-            IpAddr::V6(addr) => {
-                let bits: u128 = u128::from(addr);
-                v6.iter()
-                    .any(|&(net, mask): &(u128, u128)| (bits & mask) == net)
-            }
-        }
+        self.contains_canonical(ProxyCidrNet::canonicalize_ip(ip))
     }
 
     /// Reports whether this table contains zero networks.
@@ -1012,46 +1084,19 @@ impl ProxyProtocolEngine {
         }
     }
 
-    /// Checks whether `headers` carries any proxy or forwarding header governed by this engine.
+    /// Resolves client attribution via right-to-left peeling over pre-scanned RFC 7239 `Forwarded` values.
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Incoming HTTP request headers.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when at least one configured proxy header is present.
-    #[inline]
-    fn has_any_proxy_header(&self, headers: &RequestHeaders) -> bool {
-        let Self {
-            config,
-            proxy_header_lower,
-            ..
-        } = self;
-        if let Some(name) = proxy_header_lower
-            && get_header_back_ref(headers, name).is_some()
-        {
-            return true;
-        }
-        (config.get_trust_forwarded() && get_header_back_ref(headers, FORWARDED).is_some())
-            || (config.get_trust_x_forwarded_for()
-                && get_header_back_ref(headers, X_FORWARDED_FOR).is_some())
-            || (config.get_trust_x_real_ip() && get_header_back_ref(headers, X_REAL_IP).is_some())
-    }
-
-    /// Resolves client attribution via right-to-left peeling over RFC 7239 `Forwarded` headers.
-    ///
-    /// # Arguments
-    ///
-    /// - `&RequestHeaders` - Incoming HTTP request headers.
+    /// - `&VecDeque<String>` - Pre-scanned `Forwarded` header values.
     /// - `IpAddr` - Canonical trusted transport peer IP.
     ///
     /// # Returns
     ///
     /// - `Option<ProxyClientInfo>` - Attributed client info when a valid `for=` hop is found.
-    fn resolve_forwarded(
+    fn resolve_forwarded_vals(
         &self,
-        headers: &RequestHeaders,
+        values: &VecDeque<String>,
         peer_ip: IpAddr,
     ) -> Option<ProxyClientInfo> {
         let Self {
@@ -1059,7 +1104,6 @@ impl ProxyProtocolEngine {
             trusted_table,
             ..
         } = self;
-        let values: &VecDeque<String> = headers.get(FORWARDED)?;
         let max_hops: usize = config.get_max_trusted_hops();
         let mut hops: usize = 0;
         let mut candidate: Option<ForwardedElement<'_>> = None;
@@ -1070,7 +1114,7 @@ impl ProxyProtocolEngine {
                 };
                 hops += 1;
                 candidate = Some(parsed);
-                if !trusted_table.contains(parsed.0) || hops >= max_hops {
+                if !trusted_table.contains_canonical(parsed.0) || hops >= max_hops {
                     let (ip, port, proto, host): ForwardedElement<'_> = parsed;
                     return Some(ProxyClientInfo {
                         client_ip: ip,
@@ -1097,23 +1141,28 @@ impl ProxyProtocolEngine {
         )
     }
 
-    /// Resolves client attribution via right-to-left peeling over `X-Forwarded-For` headers.
+    /// Resolves client attribution via right-to-left peeling over pre-scanned `X-Forwarded-For` values.
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Incoming HTTP request headers.
+    /// - `&VecDeque<String>` - Pre-scanned `X-Forwarded-For` header values.
+    /// - `&ScannedProxyHeaders<'_>` - Pre-scanned proxy metadata headers.
     /// - `IpAddr` - Canonical trusted transport peer IP.
     ///
     /// # Returns
     ///
     /// - `Option<ProxyClientInfo>` - Attributed client info when a valid IP entry is found.
-    fn resolve_xff(&self, headers: &RequestHeaders, peer_ip: IpAddr) -> Option<ProxyClientInfo> {
+    fn resolve_xff_vals(
+        &self,
+        values: &VecDeque<String>,
+        scanned: &ScannedProxyHeaders<'_>,
+        peer_ip: IpAddr,
+    ) -> Option<ProxyClientInfo> {
         let Self {
             config,
             trusted_table,
             ..
         } = self;
-        let values: &VecDeque<String> = headers.get(X_FORWARDED_FOR)?;
         let max_hops: usize = config.get_max_trusted_hops();
         let mut hops: usize = 0;
         let mut candidate: Option<(IpAddr, Option<u16>)> = None;
@@ -1125,7 +1174,7 @@ impl ProxyProtocolEngine {
                 };
                 hops += 1;
                 candidate = Some(parsed);
-                if !trusted_table.contains(parsed.0) || hops >= max_hops {
+                if !trusted_table.contains_canonical(parsed.0) || hops >= max_hops {
                     done = true;
                     break;
                 }
@@ -1135,11 +1184,13 @@ impl ProxyProtocolEngine {
             }
         }
         let (ip, port): (IpAddr, Option<u16>) = candidate?;
-        let scheme: Option<String> = get_header_back_ref(headers, HEADER_X_FORWARDED_PROTO)
+        let scheme: Option<String> = scanned
+            .x_forwarded_proto
             .map(str::trim)
             .filter(|s: &&str| !s.is_empty())
             .map(str::to_owned);
-        let authority: Option<String> = get_header_back_ref(headers, HEADER_X_FORWARDED_HOST)
+        let authority: Option<String> = scanned
+            .x_forwarded_host
             .map(str::trim)
             .filter(|s: &&str| !s.is_empty())
             .map(str::to_owned);
@@ -1154,28 +1205,31 @@ impl ProxyProtocolEngine {
         })
     }
 
-    /// Resolves client attribution via `X-Real-IP` from a trusted proxy.
+    /// Resolves client attribution via pre-scanned `X-Real-IP` from a trusted proxy.
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Incoming HTTP request headers.
+    /// - `&str` - Pre-scanned `X-Real-IP` header value.
+    /// - `&ScannedProxyHeaders<'_>` - Pre-scanned proxy metadata headers.
     /// - `IpAddr` - Canonical trusted transport peer IP.
     ///
     /// # Returns
     ///
     /// - `Option<ProxyClientInfo>` - Attributed client info when `X-Real-IP` is valid.
-    fn resolve_x_real_ip(
+    fn resolve_x_real_ip_val(
         &self,
-        headers: &RequestHeaders,
+        raw: &str,
+        scanned: &ScannedProxyHeaders<'_>,
         peer_ip: IpAddr,
     ) -> Option<ProxyClientInfo> {
-        let raw: &str = get_header_back_ref(headers, X_REAL_IP)?;
         let (ip, port): (IpAddr, Option<u16>) = parse_forwarded_ip_port(raw)?;
-        let scheme: Option<String> = get_header_back_ref(headers, HEADER_X_FORWARDED_PROTO)
+        let scheme: Option<String> = scanned
+            .x_forwarded_proto
             .map(str::trim)
             .filter(|s: &&str| !s.is_empty())
             .map(str::to_owned);
-        let authority: Option<String> = get_header_back_ref(headers, HEADER_X_FORWARDED_HOST)
+        let authority: Option<String> = scanned
+            .x_forwarded_host
             .map(str::trim)
             .filter(|s: &&str| !s.is_empty())
             .map(str::to_owned);
@@ -1281,53 +1335,71 @@ impl ProxyProtocolEngine {
         };
         let canonical_peer: IpAddr = ProxyCidrNet::canonicalize_ip(raw_peer);
         let headers: &RequestHeaders = request.get_headers();
-        if trusted_table.contains(canonical_peer) {
-            if let Some(hdr_name) = proxy_header_lower
-                && let Some(raw_proxy) = get_header_back_ref(headers, hdr_name)
-            {
-                match self.resolve_raw_proxy_header(raw_proxy, canonical_peer) {
-                    Ok(Some(info)) => return Ok(Some(info)),
-                    Ok(None) => {}
-                    Err(err) => {
-                        if config.get_strict_malformed() {
-                            return Err((PendingRejectKind::Malformed, err));
+        if !headers.is_empty() {
+            let is_trusted: bool = trusted_table.contains_canonical(canonical_peer);
+            let scanned: ScannedProxyHeaders<'_> = scan_proxy_headers(
+                headers,
+                proxy_header_lower.as_deref(),
+                config.get_trust_forwarded(),
+                config.get_trust_x_forwarded_for(),
+                config.get_trust_x_real_ip(),
+                is_trusted,
+            );
+            if is_trusted {
+                if let Some(raw_proxy) = scanned.raw_proxy {
+                    match self.resolve_raw_proxy_header(raw_proxy, canonical_peer) {
+                        Ok(Some(info)) => return Ok(Some(info)),
+                        Ok(None) => {}
+                        Err(err) => {
+                            if config.get_strict_malformed() {
+                                return Err((PendingRejectKind::Malformed, err));
+                            }
                         }
                     }
                 }
-            }
-            if config.get_trust_forwarded()
-                && let Some(info) = self.resolve_forwarded(headers, canonical_peer)
+                if let Some(fwd_vals) = scanned.forwarded
+                    && let Some(info) = self.resolve_forwarded_vals(fwd_vals, canonical_peer)
+                {
+                    let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                        .forwarded_resolved
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(info));
+                }
+                if let Some(xff_vals) = scanned.xff
+                    && let Some(info) = self.resolve_xff_vals(xff_vals, &scanned, canonical_peer)
+                {
+                    let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                        .forwarded_resolved
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(info));
+                }
+                if let Some(raw_real) = scanned.x_real_ip
+                    && let Some(info) =
+                        self.resolve_x_real_ip_val(raw_real, &scanned, canonical_peer)
+                {
+                    let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                        .forwarded_resolved
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(info));
+                }
+            } else if scanned.raw_proxy.is_some()
+                || scanned
+                    .forwarded
+                    .is_some_and(|v: &VecDeque<String>| !v.is_empty())
+                || scanned
+                    .xff
+                    .is_some_and(|v: &VecDeque<String>| !v.is_empty())
+                || scanned.x_real_ip.is_some()
             {
                 let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
-                    .forwarded_resolved
+                    .untrusted_ignored
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(info));
-            }
-            if config.get_trust_x_forwarded_for()
-                && let Some(info) = self.resolve_xff(headers, canonical_peer)
-            {
-                let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
-                    .forwarded_resolved
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(info));
-            }
-            if config.get_trust_x_real_ip()
-                && let Some(info) = self.resolve_x_real_ip(headers, canonical_peer)
-            {
-                let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
-                    .forwarded_resolved
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(info));
-            }
-        } else if self.has_any_proxy_header(headers) {
-            let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
-                .untrusted_ignored
-                .fetch_add(1, Ordering::Relaxed);
-            if config.get_strict_untrusted() {
-                return Err((
-                    PendingRejectKind::Untrusted,
-                    ProxyProtocolError::InvalidSignature,
-                ));
+                if config.get_strict_untrusted() {
+                    return Err((
+                        PendingRejectKind::Untrusted,
+                        ProxyProtocolError::InvalidSignature,
+                    ));
+                }
             }
         }
         Ok(Some(ProxyClientInfo {
