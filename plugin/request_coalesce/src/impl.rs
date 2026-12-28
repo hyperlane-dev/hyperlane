@@ -208,7 +208,7 @@ impl PrefixMask256 {
 
 /// Inherent implementation of [`ExactPathTable`].
 impl ExactPathTable {
-    /// Compiles a normalized list of exact excluded paths.
+    /// Compiles a normalized list of exact excluded paths with 64-bit length and 256-bit byte-1 prefilters.
     ///
     /// # Arguments
     ///
@@ -218,14 +218,27 @@ impl ExactPathTable {
     ///
     /// - `Self` - Compiled exact lookup table.
     pub(crate) fn compile(paths: Vec<String>) -> Self {
+        let mut len_mask: u64 = 0;
+        let mut first_byte_mask: PrefixMask256 = PrefixMask256::default();
+        for p in &paths {
+            let pb: &[u8] = p.as_bytes();
+            len_mask |= 1u64 << pb.len().min(63);
+            if pb.len() >= 2 {
+                first_byte_mask.insert(pb[1]);
+            }
+        }
         if paths.len() <= EXACT_LINEAR_THRESHOLD {
             Self {
+                len_mask,
+                first_byte_mask,
                 flat: paths,
                 hashed: None,
             }
         } else {
             let hashed: HashSet<String> = paths.into_iter().collect();
             Self {
+                len_mask,
+                first_byte_mask,
                 flat: Vec::new(),
                 hashed: Some(hashed),
             }
@@ -243,11 +256,22 @@ impl ExactPathTable {
     /// - `bool` - `true` when excluded.
     #[inline]
     pub(crate) fn contains(&self, path: &str) -> bool {
-        let Self { flat, hashed } = self;
+        let Self {
+            len_mask,
+            first_byte_mask,
+            flat,
+            hashed,
+        } = self;
+        let target: &[u8] = path.as_bytes();
+        if (*len_mask & (1u64 << target.len().min(63))) == 0 {
+            return false;
+        }
+        if target.len() >= 2 && !first_byte_mask.contains(target[1]) {
+            return false;
+        }
         if let Some(set) = hashed.as_ref() {
             return set.contains(path);
         }
-        let target: &[u8] = path.as_bytes();
         for item in flat.iter() {
             if item.as_bytes() == target {
                 return true;
@@ -472,14 +496,12 @@ impl RequestCoalesceEngineInner {
         monitor_only: bool,
     ) {
         let Self { emit_headers, .. } = self;
-        let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-        let _: &mut RequestCoalesceSummary = summary
-            .set_decision(decision)
-            .set_status_label(status_label.to_owned())
-            .set_key_hash(key_hash)
-            .set_monitor_only(monitor_only)
-            .set_bypassed(!monitor_only);
-        stash_summary_reusing_slot(ctx, summary);
+        let flags: u8 = if monitor_only {
+            SUMMARY_FLAG_MONITOR_ONLY
+        } else {
+            SUMMARY_FLAG_BYPASSED
+        };
+        write_summary_in_place(ctx, decision, status_label, key_hash, 0, flags);
         stash_state_reusing_slot(
             ctx,
             RequestCoalesceState {
@@ -488,6 +510,164 @@ impl RequestCoalesceEngineInner {
                 stamp_response: *emit_headers,
             },
         );
+    }
+
+    /// Acquires or joins a singleflight shard slot using a borrowed key slice, allocating key bytes only for new leaders.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Arc<Self>` - Shared engine handle.
+    /// - `&mut Context` - Active Hyperlane request context.
+    /// - `&RequestCoalesceTelemetryStripe` - Calling thread's telemetry stripe.
+    /// - `u64` - 64-bit `XxHash3_64` composite key hash.
+    /// - `&[u8]` - Borrowed composite key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `RequestIngressAction` - Synchronous continuation, micro-TTL hit, leader wait, or overflow reject.
+    #[inline]
+    pub(crate) fn coordinate_shard_with_key(
+        self: &Arc<Self>,
+        ctx: &mut Context,
+        stripe: &RequestCoalesceTelemetryStripe,
+        key_hash: u64,
+        key_slice: &[u8],
+    ) -> RequestIngressAction {
+        let Self {
+            monitor_only,
+            shards,
+            share_window,
+            max_waiters_per_key,
+            overflow_policy,
+            active_inflight_keys,
+            max_inflight_keys,
+            emit_headers,
+            ..
+        } = self.as_ref();
+        if *monitor_only {
+            let _: u64 = stripe.monitor_only_observed.fetch_add(1, Ordering::Relaxed);
+            self.record_bypass_state(
+                ctx,
+                RequestCoalesceDecision::MonitorObserved,
+                COALESCE_STATUS_BYPASS,
+                key_hash,
+                true,
+            );
+            return RequestIngressAction::SyncContinue;
+        }
+        let shard_idx: usize = (key_hash as usize) & SINGLEFLIGHT_SHARD_MASK;
+        let mut shard_guard: MutexGuard<'_, SingleflightShardState> = shards[shard_idx]
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if share_window.is_some() {
+            let now: Instant = Instant::now();
+            let mut expired: bool = false;
+            if let Some(shared_entry) = shard_guard.shared_window.get(&key_hash) {
+                if shared_entry.expires_at > now {
+                    if shared_entry.key_bytes.as_slice() == key_slice {
+                        let shared_resp: Arc<CoalescedResponse> =
+                            Arc::clone(&shared_entry.response);
+                        drop(shard_guard);
+                        let _: u64 = stripe.shared_window_hits.fetch_add(1, Ordering::Relaxed);
+                        return RequestIngressAction::ServeSharedWindow(shared_resp, key_hash);
+                    }
+                } else {
+                    expired = true;
+                }
+            }
+            if expired {
+                let _: Option<SharedWindowEntry> = shard_guard.shared_window.remove(&key_hash);
+            }
+        }
+        let existing_leader: Option<Arc<InflightEntry>> = shard_guard
+            .inflight
+            .get(&key_hash)
+            .and_then(|bucket: &Vec<Arc<InflightEntry>>| {
+                bucket
+                    .iter()
+                    .find(|item: &&Arc<InflightEntry>| item.key_bytes.as_slice() == key_slice)
+                    .cloned()
+            });
+        if let Some(leader_entry) = existing_leader {
+            let current_waiters: usize = leader_entry.waiters.load(Ordering::Acquire);
+            if current_waiters >= *max_waiters_per_key {
+                drop(shard_guard);
+                match *overflow_policy {
+                    OverflowPolicy::Bypass => {
+                        let _: u64 = stripe
+                            .waiter_overflow_bypass
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.record_bypass_state(
+                            ctx,
+                            RequestCoalesceDecision::BypassWaiterOverflow,
+                            COALESCE_STATUS_OVERFLOW,
+                            key_hash,
+                            false,
+                        );
+                        return RequestIngressAction::SyncContinue;
+                    }
+                    OverflowPolicy::Reject => {
+                        let _: u64 = stripe
+                            .waiter_overflow_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return RequestIngressAction::RejectOverflow(key_hash);
+                    }
+                }
+            }
+            let _: usize = leader_entry.waiters.fetch_add(1, Ordering::AcqRel);
+            drop(shard_guard);
+            return RequestIngressAction::AwaitLeader(leader_entry, key_hash);
+        }
+        let prev_active: usize = active_inflight_keys.load(Ordering::Acquire);
+        if prev_active >= *max_inflight_keys {
+            drop(shard_guard);
+            let _: u64 = stripe.bypass_inflight_cap.fetch_add(1, Ordering::Relaxed);
+            self.record_bypass_state(
+                ctx,
+                RequestCoalesceDecision::BypassInflightCap,
+                COALESCE_STATUS_BYPASS,
+                key_hash,
+                false,
+            );
+            return RequestIngressAction::SyncContinue;
+        }
+        let _: usize = active_inflight_keys.fetch_add(1, Ordering::AcqRel);
+        let leader_entry: Arc<InflightEntry> = Arc::new(InflightEntry {
+            key_bytes: key_slice.to_vec(),
+            notify: Notify::new(),
+            outcome: Mutex::new(None),
+            waiters: AtomicUsize::new(0),
+        });
+        shard_guard
+            .inflight
+            .entry(key_hash)
+            .or_default()
+            .push(Arc::clone(&leader_entry));
+        drop(shard_guard);
+        let _: u64 = stripe.leader_requests.fetch_add(1, Ordering::Relaxed);
+        write_summary_in_place(
+            ctx,
+            RequestCoalesceDecision::Leader,
+            COALESCE_STATUS_LEADER,
+            key_hash,
+            0,
+            0,
+        );
+        stash_state_reusing_slot(
+            ctx,
+            RequestCoalesceState {
+                leader_guard: Some(LeaderSlotGuard {
+                    engine: Arc::clone(self),
+                    key_hash,
+                    entry: leader_entry,
+                    completed: AtomicBool::new(false),
+                }),
+                status_label: COALESCE_STATUS_LEADER,
+                stamp_response: *emit_headers,
+            },
+        );
+        RequestIngressAction::SyncContinue
     }
 }
 
@@ -746,17 +926,18 @@ impl RequestCoalesceEngine {
         let _: u64 = stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
             let _: u64 = stripe.bypass_disabled.fetch_add(1, Ordering::Relaxed);
-            let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-            let _: &mut RequestCoalesceSummary = summary
-                .set_decision(RequestCoalesceDecision::BypassDisabled)
-                .set_status_label(COALESCE_STATUS_BYPASS.to_owned())
-                .set_bypassed(true);
-            stash_summary_reusing_slot(ctx, summary);
+            write_summary_in_place(
+                ctx,
+                RequestCoalesceDecision::BypassDisabled,
+                COALESCE_STATUS_BYPASS,
+                0,
+                0,
+                SUMMARY_FLAG_BYPASSED,
+            );
             return RequestIngressAction::SyncContinue;
         }
-        let manual_bypass: bool = ctx
-            .try_get_attribute_ref::<RequestCoalesceSummary, &str>(REQUEST_COALESCE_ATTR)
-            .is_some_and(|existing: &RequestCoalesceSummary| {
+        let manual_bypass: bool =
+            find_summary_ref(ctx).is_some_and(|existing: &RequestCoalesceSummary| {
                 existing.get_decision() == RequestCoalesceDecision::BypassManual
             });
         if manual_bypass {
@@ -798,8 +979,10 @@ impl RequestCoalesceEngine {
             return RequestIngressAction::SyncContinue;
         }
         let headers: &RequestHeaders = request.get_headers();
-        let has_auth: bool = inner.skip_on_authorization && headers.contains_key(AUTHORIZATION);
-        let has_cookie: bool = inner.skip_on_cookie && headers.contains_key(COOKIE);
+        let has_auth: bool =
+            inner.skip_on_authorization && find_req_header_values(headers, AUTHORIZATION).is_some();
+        let has_cookie: bool =
+            inner.skip_on_cookie && find_req_header_values(headers, COOKIE).is_some();
         if has_auth || has_cookie {
             let _: u64 = stripe.bypass_private_header.fetch_add(1, Ordering::Relaxed);
             inner.record_bypass_state(
@@ -822,137 +1005,34 @@ impl RequestCoalesceEngine {
             );
             return RequestIngressAction::SyncContinue;
         }
+        let mut stack_key: [MaybeUninit<u8>; STACK_KEY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_KEY_CAP];
+        if let Some(key_len) = try_write_composite_key_stack(
+            request,
+            inner.include_query,
+            inner.vary_headers.as_slice(),
+            inner.tenant_header.as_deref(),
+            &mut stack_key,
+        ) {
+            // SAFETY: `try_write_composite_key_stack` initialized exactly `0..key_len` bytes.
+            let key_slice: &[u8] =
+                unsafe { from_raw_parts(stack_key.as_ptr().cast::<u8>(), key_len) };
+            let key_hash: u64 = hash_key_bytes(key_slice);
+            return inner.coordinate_shard_with_key(ctx, stripe, key_hash, key_slice);
+        }
         let (key_hash, key_bytes): (u64, Vec<u8>) = build_composite_key(
             request,
             inner.include_query,
             inner.vary_headers.as_slice(),
             inner.tenant_header.as_deref(),
         );
-        if inner.monitor_only {
-            let _: u64 = stripe.monitor_only_observed.fetch_add(1, Ordering::Relaxed);
-            inner.record_bypass_state(
-                ctx,
-                RequestCoalesceDecision::MonitorObserved,
-                COALESCE_STATUS_BYPASS,
-                key_hash,
-                true,
-            );
-            return RequestIngressAction::SyncContinue;
-        }
-        let shard_idx: usize = (key_hash as usize) & SINGLEFLIGHT_SHARD_MASK;
-        let mut shard_guard: MutexGuard<'_, SingleflightShardState> = inner.shards[shard_idx]
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if inner.share_window.is_some() {
-            let now: Instant = Instant::now();
-            let mut expired: bool = false;
-            if let Some(shared_entry) = shard_guard.shared_window.get(&key_hash) {
-                if shared_entry.expires_at > now {
-                    if shared_entry.key_bytes == key_bytes {
-                        let shared_resp: Arc<CoalescedResponse> =
-                            Arc::clone(&shared_entry.response);
-                        drop(shard_guard);
-                        let _: u64 = stripe.shared_window_hits.fetch_add(1, Ordering::Relaxed);
-                        return RequestIngressAction::ServeSharedWindow(shared_resp, key_hash);
-                    }
-                } else {
-                    expired = true;
-                }
-            }
-            if expired {
-                let _: Option<SharedWindowEntry> = shard_guard.shared_window.remove(&key_hash);
-            }
-        }
-        let existing_leader: Option<Arc<InflightEntry>> = shard_guard
-            .inflight
-            .get(&key_hash)
-            .and_then(|bucket: &Vec<Arc<InflightEntry>>| {
-                bucket
-                    .iter()
-                    .find(|item: &&Arc<InflightEntry>| item.key_bytes == key_bytes)
-                    .cloned()
-            });
-        if let Some(leader_entry) = existing_leader {
-            let current_waiters: usize = leader_entry.waiters.load(Ordering::Acquire);
-            if current_waiters >= inner.max_waiters_per_key {
-                drop(shard_guard);
-                match inner.overflow_policy {
-                    OverflowPolicy::Bypass => {
-                        let _: u64 = stripe
-                            .waiter_overflow_bypass
-                            .fetch_add(1, Ordering::Relaxed);
-                        inner.record_bypass_state(
-                            ctx,
-                            RequestCoalesceDecision::BypassWaiterOverflow,
-                            COALESCE_STATUS_OVERFLOW,
-                            key_hash,
-                            false,
-                        );
-                        return RequestIngressAction::SyncContinue;
-                    }
-                    OverflowPolicy::Reject => {
-                        let _: u64 = stripe
-                            .waiter_overflow_rejected
-                            .fetch_add(1, Ordering::Relaxed);
-                        return RequestIngressAction::RejectOverflow(key_hash);
-                    }
-                }
-            }
-            let _: usize = leader_entry.waiters.fetch_add(1, Ordering::AcqRel);
-            drop(shard_guard);
-            return RequestIngressAction::AwaitLeader(leader_entry, key_hash);
-        }
-        let prev_active: usize = inner.active_inflight_keys.load(Ordering::Acquire);
-        if prev_active >= inner.max_inflight_keys {
-            drop(shard_guard);
-            let _: u64 = stripe.bypass_inflight_cap.fetch_add(1, Ordering::Relaxed);
-            inner.record_bypass_state(
-                ctx,
-                RequestCoalesceDecision::BypassInflightCap,
-                COALESCE_STATUS_BYPASS,
-                key_hash,
-                false,
-            );
-            return RequestIngressAction::SyncContinue;
-        }
-        let _: usize = inner.active_inflight_keys.fetch_add(1, Ordering::AcqRel);
-        let leader_entry: Arc<InflightEntry> = Arc::new(InflightEntry {
-            key_bytes,
-            notify: Notify::new(),
-            outcome: Mutex::new(None),
-            waiters: AtomicUsize::new(0),
-        });
-        shard_guard
-            .inflight
-            .entry(key_hash)
-            .or_default()
-            .push(Arc::clone(&leader_entry));
-        drop(shard_guard);
-        let _: u64 = stripe.leader_requests.fetch_add(1, Ordering::Relaxed);
-        let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-        let _: &mut RequestCoalesceSummary = summary
-            .set_decision(RequestCoalesceDecision::Leader)
-            .set_status_label(COALESCE_STATUS_LEADER.to_owned())
-            .set_key_hash(key_hash);
-        stash_summary_reusing_slot(ctx, summary);
-        stash_state_reusing_slot(
-            ctx,
-            RequestCoalesceState {
-                leader_guard: Some(LeaderSlotGuard {
-                    engine: Arc::clone(inner),
-                    key_hash,
-                    entry: leader_entry,
-                    completed: AtomicBool::new(false),
-                }),
-                status_label: COALESCE_STATUS_LEADER,
-                stamp_response: inner.emit_headers,
-            },
-        );
-        RequestIngressAction::SyncContinue
+        inner.coordinate_shard_with_key(ctx, stripe, key_hash, key_bytes.as_slice())
     }
 
     /// Zero-future synchronous request fast path invoked by [`RequestCoalesceRequestHook::try_handle_sync`].
+    ///
+    /// Executes bypasses, monitor-only observations, and uncontested leader acquisitions entirely synchronously
+    /// without constructing an async future; stages follower waits, micro-TTL sends, or overflow rejections for `handle`.
     ///
     /// # Arguments
     ///
@@ -963,52 +1043,13 @@ impl RequestCoalesceEngine {
     /// - `Option<Status>` - `Some(Status::Continue)` for bypass/monitor/leader, or `None` when async waiting/sending is required.
     #[inline]
     pub(crate) fn process_request_sync(&self, ctx: &mut Context) -> Option<Status> {
-        let Self { inner } = self;
-        if !inner.enabled {
-            let stripe: &RequestCoalesceTelemetryStripe = inner.telemetry_stripe();
-            let _: u64 = stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-            let _: u64 = stripe.bypass_disabled.fetch_add(1, Ordering::Relaxed);
-            let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-            let _: &mut RequestCoalesceSummary = summary
-                .set_decision(RequestCoalesceDecision::BypassDisabled)
-                .set_status_label(COALESCE_STATUS_BYPASS.to_owned())
-                .set_bypassed(true);
-            stash_summary_reusing_slot(ctx, summary);
-            return Some(Status::Continue);
+        match self.evaluate_request_ingress(ctx) {
+            RequestIngressAction::SyncContinue => Some(Status::Continue),
+            pending => {
+                stash_pending_action(ctx, pending);
+                None
+            }
         }
-        let request: &Request = ctx.get_request();
-        let bit: u8 = method_bit(request.get_method());
-        if (inner.allowed_methods_mask & bit) == 0 {
-            let _: RequestIngressAction = self.evaluate_request_ingress(ctx);
-            return Some(Status::Continue);
-        }
-        let path: &str = request.get_path().as_str();
-        let excluded_exact: bool = inner.excluded_paths.contains(path);
-        let excluded_prefix: bool = !excluded_exact && inner.excluded_prefixes.matches(path);
-        if excluded_exact || excluded_prefix {
-            let _: RequestIngressAction = self.evaluate_request_ingress(ctx);
-            return Some(Status::Continue);
-        }
-        let headers: &RequestHeaders = request.get_headers();
-        let has_auth: bool = inner.skip_on_authorization && headers.contains_key(AUTHORIZATION);
-        let has_cookie: bool = inner.skip_on_cookie && headers.contains_key(COOKIE);
-        let has_no_cache: bool = inner.skip_on_no_cache && request_has_no_cache(headers);
-        let fast_skip_a: bool = has_auth || has_cookie;
-        let fast_skip_b: bool = has_no_cache || inner.monitor_only;
-        if fast_skip_a || fast_skip_b {
-            let _: RequestIngressAction = self.evaluate_request_ingress(ctx);
-            return Some(Status::Continue);
-        }
-        let manual_bypass: bool = ctx
-            .try_get_attribute_ref::<RequestCoalesceSummary, &str>(REQUEST_COALESCE_ATTR)
-            .is_some_and(|existing: &RequestCoalesceSummary| {
-                existing.get_decision() == RequestCoalesceDecision::BypassManual
-            });
-        if manual_bypass {
-            let _: RequestIngressAction = self.evaluate_request_ingress(ctx);
-            return Some(Status::Continue);
-        }
-        None
     }
 
     /// Executes the full asynchronous request coalescing flow for followers, micro-TTL hits, and overflow rejections.
@@ -1022,7 +1063,9 @@ impl RequestCoalesceEngine {
     ///
     /// - `Status` - [`Status::Reject`] when answered as follower/micro-TTL/overflow, or [`Status::Continue`] for leader/bypass/timeout.
     pub async fn process_request_async(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        match self.evaluate_request_ingress(ctx) {
+        let action: RequestIngressAction =
+            take_pending_action(ctx).unwrap_or_else(|| self.evaluate_request_ingress(ctx));
+        match action {
             RequestIngressAction::SyncContinue => Status::Continue,
             RequestIngressAction::ServeSharedWindow(shared_resp, key_hash) => {
                 self.send_coalesced_response(stream, ctx, &shared_resp, key_hash, 0, true)
@@ -1141,15 +1184,19 @@ impl RequestCoalesceEngine {
         } else {
             RequestCoalesceDecision::Follower
         };
-        let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-        let _: &mut RequestCoalesceSummary = summary
-            .set_decision(decision)
-            .set_status_label(COALESCE_STATUS_FOLLOWER.to_owned())
-            .set_key_hash(key_hash)
-            .set_waiters(waiters)
-            .set_coalesced(true)
-            .set_shared_window(shared_window);
-        stash_summary_reusing_slot(ctx, summary);
+        let flags: u8 = if shared_window {
+            SUMMARY_FLAG_COALESCED | SUMMARY_FLAG_SHARED_WINDOW
+        } else {
+            SUMMARY_FLAG_COALESCED
+        };
+        write_summary_in_place(
+            ctx,
+            decision,
+            COALESCE_STATUS_FOLLOWER,
+            key_hash,
+            waiters,
+            flags,
+        );
         let response: &mut Response = ctx.get_mut_response();
         apply_coalesced_response(response, shared_resp);
         if inner.emit_headers {
@@ -1167,13 +1214,14 @@ impl RequestCoalesceEngine {
     /// - `u64` - Composite key hash.
     async fn send_overflow_rejection(&self, stream: &mut Stream, ctx: &mut Context, key_hash: u64) {
         let Self { inner } = self;
-        let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-        let _: &mut RequestCoalesceSummary = summary
-            .set_decision(RequestCoalesceDecision::RejectedOverflow)
-            .set_status_label(COALESCE_STATUS_OVERFLOW.to_owned())
-            .set_key_hash(key_hash)
-            .set_blocked(true);
-        stash_summary_reusing_slot(ctx, summary);
+        write_summary_in_place(
+            ctx,
+            RequestCoalesceDecision::RejectedOverflow,
+            COALESCE_STATUS_OVERFLOW,
+            key_hash,
+            0,
+            SUMMARY_FLAG_BLOCKED,
+        );
         let is_h11: bool = ctx.get_request().get_version().is_http1_1();
         let is_head: bool = ctx.get_request().get_method().is_head();
         if is_h11 {
@@ -1208,28 +1256,21 @@ impl RequestCoalesceEngine {
     /// Finalizes a leader response (publishing to waiting followers and optional micro-TTL share window)
     /// and stamps `X-Coalesce-Status` / `X-Coalesce-Waiters` diagnostic headers.
     ///
+    /// Publishes any active leader response snapshot and stamps diagnostic headers in place without cloning the summary.
+    ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request context.
-    ///
-    /// # Returns
-    ///
-    /// - `RequestCoalesceSummary` - Finalized per-request summary.
-    pub fn evaluate_response(&self, ctx: &mut Context) -> RequestCoalesceSummary {
+    #[inline]
+    pub(crate) fn finalize_response(&self, ctx: &mut Context) {
         let Self { inner } = self;
         let stripe: &RequestCoalesceTelemetryStripe = inner.telemetry_stripe();
         let _: u64 = stripe.total_responses.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
-            return ctx
-                .try_get_attribute_ref::<RequestCoalesceSummary, &str>(REQUEST_COALESCE_ATTR)
-                .cloned()
-                .unwrap_or_default();
+            return;
         }
         let Some(state) = take_request_state(ctx) else {
-            return ctx
-                .try_get_attribute_ref::<RequestCoalesceSummary, &str>(REQUEST_COALESCE_ATTR)
-                .cloned()
-                .unwrap_or_default();
+            return;
         };
         if let Some(guard) = state.leader_guard.as_ref() {
             let _: bool = guard.completed.swap(true, Ordering::AcqRel);
@@ -1241,16 +1282,21 @@ impl RequestCoalesceEngine {
             let status_ok: bool = status_is_shareable(inner.status_policy, status_code);
             let body_ok: bool = body_len <= inner.max_body_bytes;
             if status_ok && body_ok {
-                let snapshot: Arc<CoalescedResponse> = capture_coalesced_response(response_ref);
-                if let Some(window) = inner.share_window {
-                    inner.store_shared_window(
-                        guard.key_hash,
-                        guard.entry.key_bytes.clone(),
-                        Arc::clone(&snapshot),
-                        window,
-                    );
+                if waiters > 0 || inner.share_window.is_some() {
+                    let snapshot: Arc<CoalescedResponse> = capture_coalesced_response(response_ref);
+                    if let Some(window) = inner.share_window {
+                        inner.store_shared_window(
+                            guard.key_hash,
+                            guard.entry.key_bytes.clone(),
+                            Arc::clone(&snapshot),
+                            window,
+                        );
+                    }
+                    if waiters > 0 {
+                        inner
+                            .publish_outcome(&guard.entry, SharedResponseOutcome::Shared(snapshot));
+                    }
                 }
-                inner.publish_outcome(&guard.entry, SharedResponseOutcome::Shared(snapshot));
             } else {
                 if !status_ok {
                     let _: u64 = stripe
@@ -1259,26 +1305,41 @@ impl RequestCoalesceEngine {
                 } else {
                     let _: u64 = stripe.body_too_large_skips.fetch_add(1, Ordering::Relaxed);
                 }
-                inner.publish_outcome(&guard.entry, SharedResponseOutcome::BypassLeader);
+                if waiters > 0 {
+                    inner.publish_outcome(&guard.entry, SharedResponseOutcome::BypassLeader);
+                }
             }
             if state.stamp_response {
                 stamp_coalesce_headers(ctx.get_mut_response(), COALESCE_STATUS_LEADER, waiters);
             }
-            let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-            let _: &mut RequestCoalesceSummary = summary
-                .set_decision(RequestCoalesceDecision::Leader)
-                .set_status_label(COALESCE_STATUS_LEADER.to_owned())
-                .set_key_hash(guard.key_hash)
-                .set_waiters(waiters);
-            stash_summary_reusing_slot(ctx, summary.clone());
-            return summary;
+            write_summary_in_place(
+                ctx,
+                RequestCoalesceDecision::Leader,
+                COALESCE_STATUS_LEADER,
+                guard.key_hash,
+                waiters,
+                0,
+            );
+            return;
         }
         if state.stamp_response {
             stamp_coalesce_headers(ctx.get_mut_response(), state.status_label, 0);
         }
-        ctx.try_get_attribute_ref::<RequestCoalesceSummary, &str>(REQUEST_COALESCE_ATTR)
-            .cloned()
-            .unwrap_or_default()
+    }
+
+    /// Finalizes a leader response (publishing to waiting followers and optional micro-TTL share window)
+    /// and stamps `X-Coalesce-Status` / `X-Coalesce-Waiters` diagnostic headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `RequestCoalesceSummary` - Finalized per-request summary.
+    pub fn evaluate_response(&self, ctx: &mut Context) -> RequestCoalesceSummary {
+        self.finalize_response(ctx);
+        find_summary_ref(ctx).cloned().unwrap_or_default()
     }
 
     /// Zero-future synchronous response fast path invoked by [`RequestCoalesceResponseHook::try_handle_sync`].
@@ -1292,7 +1353,7 @@ impl RequestCoalesceEngine {
     /// - `Option<Status>` - Always `Some(Status::Continue)`.
     #[inline]
     pub(crate) fn process_response_sync(&self, ctx: &mut Context) -> Option<Status> {
-        let _: RequestCoalesceSummary = self.evaluate_response(ctx);
+        self.finalize_response(ctx);
         Some(Status::Continue)
     }
 }
@@ -1339,8 +1400,7 @@ impl RequestCoalescePlugin {
     /// - `Option<RequestCoalesceSummary>` - Recorded summary for the active request.
     #[inline]
     pub fn summary(ctx: &Context) -> Option<RequestCoalesceSummary> {
-        ctx.try_get_attribute_ref::<RequestCoalesceSummary, &str>(REQUEST_COALESCE_ATTR)
-            .cloned()
+        find_summary_ref(ctx).cloned()
     }
 
     /// Marks the active request to bypass singleflight coalescing.
@@ -1350,12 +1410,14 @@ impl RequestCoalescePlugin {
     /// - `&mut Context` - Active Hyperlane request context.
     #[inline]
     pub fn bypass_request(ctx: &mut Context) {
-        let mut summary: RequestCoalesceSummary = RequestCoalesceSummary::default();
-        let _: &mut RequestCoalesceSummary = summary
-            .set_decision(RequestCoalesceDecision::BypassManual)
-            .set_status_label(COALESCE_STATUS_BYPASS.to_owned())
-            .set_bypassed(true);
-        stash_summary_reusing_slot(ctx, summary);
+        write_summary_in_place(
+            ctx,
+            RequestCoalesceDecision::BypassManual,
+            COALESCE_STATUS_BYPASS,
+            0,
+            0,
+            SUMMARY_FLAG_BYPASSED,
+        );
     }
 
     /// Returns aggregated telemetry counters from the globally installed engine, or zeroes if uninitialized.

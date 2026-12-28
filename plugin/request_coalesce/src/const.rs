@@ -92,8 +92,29 @@ pub const MICRO_CACHE_MAX_WAITERS_PER_KEY: usize = 256;
 /// Preset micro-cache burst response share window (`250` ms).
 pub const MICRO_CACHE_SHARE_WINDOW_MS: u64 = 250;
 
-/// Internal context attribute key holding active leader guard or precomputed follower action.
-pub(crate) const REQUEST_STATE_ATTR: &str = "hyperlane.request_coalesce.req_state";
+/// Preformatted `Context` attribute map key for [`REQUEST_COALESCE_ATTR`].
+pub(crate) const REQUEST_COALESCE_ATTR_MAP_KEY: &str =
+    "External(\"hyperlane.request_coalesce.summary\")";
+
+/// Preformatted `Context` attribute map key for internal per-request singleflight state.
+pub(crate) const REQUEST_STATE_ATTR_MAP_KEY: &str =
+    "External(\"hyperlane.request_coalesce.req_state\")";
+
+/// Preformatted `Context` attribute map key for staged async request ingress actions.
+pub(crate) const PENDING_ACTION_ATTR_MAP_KEY: &str =
+    "External(\"hyperlane.request_coalesce.pending_action\")";
+
+/// Static zero waiter count string avoiding decimal formatting on uncontested leaders/bypasses.
+pub(crate) const ZERO_WAITERS_STR: &str = "0";
+
+/// Maximum map capacity for linear scan avoiding SipHash on compact request/response/attribute maps.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Stack scratch capacity for zero-allocation singleflight composite key assembly.
+pub(crate) const STACK_KEY_CAP: usize = 256;
+
+/// Maximum query entries sorted on the stack before falling back to heap `Vec`.
+pub(crate) const STACK_QUERY_SORT_CAP: usize = 16;
 
 /// Number of cache-line-aligned atomic telemetry stripes (`32`).
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
@@ -124,12 +145,6 @@ pub(crate) const PRESET_VARY_ACCEPT_ENCODING: &str = "accept-encoding";
 
 /// Vary header name `accept` used by presets.
 pub(crate) const PRESET_VARY_ACCEPT: &str = "accept";
-
-/// Lowercase `Cache-Control` directive token `no-cache`.
-pub(crate) const DIRECTIVE_NO_CACHE: &[u8] = b"no-cache";
-
-/// Lowercase `Cache-Control` directive token `no-store`.
-pub(crate) const DIRECTIVE_NO_STORE: &[u8] = b"no-store";
 
 /// Composite key field separator byte (`0x1f`, ASCII unit separator).
 pub(crate) const KEY_FIELD_SEP: u8 = 0x1f;
@@ -170,11 +185,20 @@ pub(crate) const WIRE_CONNECTION_KEEP_ALIVE: &str = "connection: keep-alive\r\n"
 /// HTTP/1.1 CRLF terminator.
 pub(crate) const WIRE_CRLF: &str = "\r\n";
 
-/// Default `CacheableOnly` eligible HTTP status codes (`200`, `203`, `204`, `206`, `301`, `404`, `410`).
-pub(crate) const CACHEABLE_STATUS_CODES: [usize; 7] = [200, 203, 204, 206, 301, 404, 410];
+/// Summary flag bit marking a coalesced follower or micro-TTL response.
+pub(crate) const SUMMARY_FLAG_COALESCED: u8 = 0x01;
 
-/// `SuccessOnly` eligible HTTP status codes (`200`, `203`, `204`, `206`).
-pub(crate) const SUCCESS_STATUS_CODES: [usize; 4] = [200, 203, 204, 206];
+/// Summary flag bit marking a micro-TTL shared window hit.
+pub(crate) const SUMMARY_FLAG_SHARED_WINDOW: u8 = 0x02;
+
+/// Summary flag bit marking `monitor_only` dry-run evaluation.
+pub(crate) const SUMMARY_FLAG_MONITOR_ONLY: u8 = 0x04;
+
+/// Summary flag bit marking an overflow rejection response.
+pub(crate) const SUMMARY_FLAG_BLOCKED: u8 = 0x08;
+
+/// Summary flag bit marking a bypassed request.
+pub(crate) const SUMMARY_FLAG_BYPASSED: u8 = 0x10;
 
 /// Diagnostic message prefix for invalid path exclusion rules.
 pub(crate) const ERR_MSG_INVALID_PATH_RULE: &str = "invalid request coalesce path rule: ";
@@ -233,3 +257,12 @@ pub(crate) const SWAR_CASE_FOLD: u64 = 0x2020_2020_2020_2020;
 
 /// SWAR broadcast pattern for lowercase `'n'` (`0x6e`).
 pub(crate) const SWAR_LOWER_N: u64 = 0x6e6e_6e6e_6e6e_6e6e;
+
+/// Little-endian 64-bit representation of lowercase `b"no-cache"` for single-instruction SWAR matching.
+pub(crate) const SWAR_NO_CACHE_LE: u64 = u64::from_le_bytes(*b"no-cache");
+
+/// Little-endian 64-bit representation of lowercase `b"no-store"` for single-instruction SWAR matching.
+pub(crate) const SWAR_NO_STORE_LE: u64 = u64::from_le_bytes(*b"no-store");
+
+/// 64-bit case-folding mask for 8-byte directives with literal `'-'` at byte index 2 (not folded).
+pub(crate) const SWAR_ALPHA_FOLD_DASH_MASK: u64 = 0x2020_2020_2000_2020;

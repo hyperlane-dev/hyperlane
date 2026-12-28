@@ -326,7 +326,32 @@ pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
         vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
         out.assume_init()
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    unsafe {
+        let lut: __m128i = _mm_loadu_si128(HEX_LOWER_ALPHABET.as_ptr().cast::<__m128i>());
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut chunk_idx: usize = 0;
+        while chunk_idx < 2 {
+            let v: __m128i = _mm_loadu_si128(src.add(chunk_idx * 16).cast::<__m128i>());
+            let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+            let lo_n: __m128i = _mm_and_si128(v, mask_lo);
+            let hi_a: __m128i = _mm_shuffle_epi8(lut, hi_n);
+            let lo_a: __m128i = _mm_shuffle_epi8(lut, lo_n);
+            _mm_storeu_si128(
+                dst.add(chunk_idx * 32).cast::<__m128i>(),
+                _mm_unpacklo_epi8(hi_a, lo_a),
+            );
+            _mm_storeu_si128(
+                dst.add(chunk_idx * 32 + 16).cast::<__m128i>(),
+                _mm_unpackhi_epi8(hi_a, lo_a),
+            );
+            chunk_idx += 1;
+        }
+        out.assume_init()
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
     unsafe {
         let mask_lo: __m128i = _mm_set1_epi8(0x0F);
         let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
@@ -371,7 +396,7 @@ pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
     }
 }
 
-/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
+/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 and 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -383,41 +408,105 @@ pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
 #[inline(always)]
 pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+    if len >= 16 {
+        unsafe {
+            let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(tail_start)), vsemi);
             if vmaxvq_u8(eq) != 0 {
                 let nibbles: u64 = vget_lane_u64(
                     vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
                     0,
                 );
-                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                return tail_start + ((nibbles.trailing_zeros() as usize) >> 2);
             }
-            idx += 16;
+            return len;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
-            if mask != 0 {
-                return idx + (mask.trailing_zeros() as usize);
+    if len >= 16 {
+        unsafe {
+            let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
+                if mask != 0 {
+                    return idx + (mask.trailing_zeros() as usize);
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vsemi));
+            if mask != 0 {
+                return tail_start + (mask.trailing_zeros() as usize);
+            }
+            return len;
         }
+    }
+    if len >= 8 {
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let x0: u64 = w0 ^ SWAR_SEMICOLON;
+        let h0: u64 = x0.wrapping_sub(SWAR_LO_ONES) & !x0 & SWAR_HI_BITS;
+        if h0 != 0 {
+            return (h0.trailing_zeros() as usize) >> 3;
+        }
+        let tail_start: usize = len - 8;
+        let w1: u64 = u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() });
+        let x1: u64 = w1 ^ SWAR_SEMICOLON;
+        let h1: u64 = x1.wrapping_sub(SWAR_LO_ONES) & !x1 & SWAR_HI_BITS;
+        if h1 != 0 {
+            return tail_start + ((h1.trailing_zeros() as usize) >> 3);
+        }
+        return len;
     }
     while idx < len && bytes[idx] != BYTE_SEMICOLON {
         idx += 1;
     }
     idx
+}
+
+/// Checks whether a candidate trigger byte at `bytes[i]` starts a path-traversal, backslash, or NUL sequence.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Request path byte slice.
+/// - `usize` - Offset of a detected `0x00`, `'\\'`, `'.'`, or `'%'` byte.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the byte initiates a forbidden sequence.
+#[inline(always)]
+pub(crate) fn is_traversal_trigger_at(bytes: &[u8], i: usize) -> bool {
+    let len: usize = bytes.len();
+    let b: u8 = bytes[i];
+    if b == BYTE_BACKSLASH || b == 0 {
+        return true;
+    }
+    if b == BYTE_DOT {
+        return (i + 1 < len && bytes[i + 1] == BYTE_DOT) || is_encoded_dot_at(bytes, i + 1);
+    }
+    i + 2 < len
+        && (is_encoded_traversal_tail(bytes, i + 1)
+            || (bytes[i + 1] == BYTE_TWO
+                && bytes[i + 2] == BYTE_FIVE
+                && i + 4 < len
+                && is_encoded_traversal_tail(bytes, i + 3)))
 }
 
 /// Verifies a stateless HMAC-SHA256 signed CSRF token using a precomputed key without heap allocation.
@@ -548,7 +637,7 @@ pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
     (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
 }
 
-/// Reports whether `bytes` contains any ASCII control byte (`<= 0x1F` or `0x7F`) using 16-byte SIMD.
+/// Reports whether `bytes` contains any ASCII control byte (`<= 0x1F` or `0x7F`) using 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -560,38 +649,64 @@ pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
 #[inline(always)]
 pub(crate) fn has_ctl_bytes_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_ctl: uint8x16_t = vdupq_n_u8(0x1F);
-        let v_del: uint8x16_t = vdupq_n_u8(0x7F);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del));
-            if vmaxvq_u8(bad) != 0 {
-                return true;
+    if len >= 16 {
+        unsafe {
+            let v_ctl: uint8x16_t = vdupq_n_u8(0x1F);
+            let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let bad: uint8x16_t = vorrq_u8(vcleq_u8(tail, v_ctl), vceqq_u8(tail, v_del));
+            return vmaxvq_u8(bad) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
-        let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
-        let v_del: __m128i = _mm_set1_epi8(0x7F);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let bad: __m128i = _mm_or_si128(
-                _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
-                _mm_cmpeq_epi8(chunk, v_del),
-            );
-            if _mm_movemask_epi8(bad) != 0 {
-                return true;
+    if len >= 16 {
+        unsafe {
+            let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+            let v_sp_biased: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
+            let v_del: __m128i = _mm_set1_epi8(0x7F);
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let bad: __m128i = _mm_or_si128(
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                    _mm_cmpeq_epi8(chunk, v_del),
+                );
+                if _mm_movemask_epi8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let bad: __m128i = _mm_or_si128(
+                _mm_cmplt_epi8(_mm_add_epi8(tail, v_bias), v_sp_biased),
+                _mm_cmpeq_epi8(tail, v_del),
+            );
+            return _mm_movemask_epi8(bad) != 0;
         }
+    }
+    if len >= 8 {
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let ctl0: u64 = (w0 & !SWAR_HI_BITS).wrapping_sub(SWAR_SPACES) & !w0 & SWAR_HI_BITS;
+        let dx0: u64 = w0 ^ SWAR_DEL;
+        let del0: u64 = dx0.wrapping_sub(SWAR_LO_ONES) & !dx0 & SWAR_HI_BITS;
+        if (ctl0 | del0) != 0 {
+            return true;
+        }
+        let w1: u64 = u64::from_le(unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() });
+        let ctl1: u64 = (w1 & !SWAR_HI_BITS).wrapping_sub(SWAR_SPACES) & !w1 & SWAR_HI_BITS;
+        let dx1: u64 = w1 ^ SWAR_DEL;
+        let del1: u64 = dx1.wrapping_sub(SWAR_LO_ONES) & !dx1 & SWAR_HI_BITS;
+        return (ctl1 | del1) != 0;
     }
     while idx < len {
         let b: u8 = bytes[idx];
@@ -603,7 +718,7 @@ pub(crate) fn has_ctl_bytes_simd(bytes: &[u8]) -> bool {
     false
 }
 
-/// Extracts the first valid cookie value matching pre-validated `target_name` directly from a raw `Cookie` header.
+/// Extracts the first valid cookie value matching pre-validated `target_name` directly from a raw `Cookie` header in a single pass.
 ///
 /// # Arguments
 ///
@@ -623,62 +738,69 @@ pub(crate) fn find_cookie_value<'a>(
     if !target_valid || raw_cookie.is_empty() {
         return None;
     }
-    if raw_cookie.is_ascii() {
-        let bytes: &[u8] = raw_cookie.as_bytes();
-        let target: &[u8] = target_name.as_bytes();
-        let target_len: usize = target.len();
-        let len: usize = bytes.len();
-        let mut pos: usize = 0;
-        while pos < len {
-            while pos < len && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos >= len {
-                break;
-            }
-            let pair_start: usize = pos;
-            let pair_end: usize = pos + find_semicolon_simd(&bytes[pos..]);
-            if pair_end - pair_start > target_len
-                && &bytes[pair_start..pair_start + target_len] == target
+    let bytes: &[u8] = raw_cookie.as_bytes();
+    let target: &[u8] = target_name.as_bytes();
+    let target_len: usize = target.len();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos < len {
+        let pair_start: usize = pos;
+        let pair_end: usize = pos + find_semicolon_simd(&bytes[pos..]);
+        let mut p: usize = pair_start;
+        while p < pair_end && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < pair_end {
+            if bytes[p] < 0x80 {
+                if pair_end - p > target_len && &bytes[p..p + target_len] == target {
+                    let mut eq_pos: usize = p + target_len;
+                    while eq_pos < pair_end && bytes[eq_pos].is_ascii_whitespace() {
+                        eq_pos += 1;
+                    }
+                    if eq_pos < pair_end && bytes[eq_pos] == BYTE_EQUALS {
+                        let mut val_start: usize = eq_pos + 1;
+                        while val_start < pair_end && bytes[val_start].is_ascii_whitespace() {
+                            val_start += 1;
+                        }
+                        let mut val_end: usize = pair_end;
+                        while val_end > val_start && bytes[val_end - 1].is_ascii_whitespace() {
+                            val_end -= 1;
+                        }
+                        let val_str: &'a str = if val_start < val_end
+                            && (bytes[val_start] >= 0x80 || bytes[val_end - 1] >= 0x80)
+                        {
+                            raw_cookie[val_start..val_end].trim()
+                        } else {
+                            &raw_cookie[val_start..val_end]
+                        };
+                        if !has_ctl_bytes_simd(val_str.as_bytes()) {
+                            return Some(val_str);
+                        }
+                    } else if eq_pos < pair_end
+                        && bytes[eq_pos] >= 0x80
+                        && let Some((name, value)) = raw_cookie[p..pair_end]
+                            .trim()
+                            .split_once(COOKIE_KV_DELIMITER)
+                        && name.trim() == target_name
+                    {
+                        let trimmed_val: &'a str = value.trim();
+                        if !has_ctl_bytes_simd(trimmed_val.as_bytes()) {
+                            return Some(trimmed_val);
+                        }
+                    }
+                }
+            } else if let Some((name, value)) = raw_cookie[p..pair_end]
+                .trim()
+                .split_once(COOKIE_KV_DELIMITER)
+                && name.trim() == target_name
             {
-                let mut eq_pos: usize = pair_start + target_len;
-                while eq_pos < pair_end && bytes[eq_pos].is_ascii_whitespace() {
-                    eq_pos += 1;
-                }
-                if eq_pos < pair_end && bytes[eq_pos] == BYTE_EQUALS {
-                    let mut val_start: usize = eq_pos + 1;
-                    while val_start < pair_end && bytes[val_start].is_ascii_whitespace() {
-                        val_start += 1;
-                    }
-                    let mut val_end: usize = pair_end;
-                    while val_end > val_start && bytes[val_end - 1].is_ascii_whitespace() {
-                        val_end -= 1;
-                    }
-                    let val_bytes: &[u8] = &bytes[val_start..val_end];
-                    if !has_ctl_bytes_simd(val_bytes) {
-                        return Some(&raw_cookie[val_start..val_end]);
-                    }
+                let trimmed_val: &'a str = value.trim();
+                if !has_ctl_bytes_simd(trimmed_val.as_bytes()) {
+                    return Some(trimmed_val);
                 }
             }
-            pos = if pair_end < len { pair_end + 1 } else { len };
         }
-        return None;
-    }
-    for part in raw_cookie.split(COOKIE_PAIR_DELIMITER) {
-        let trimmed: &'a str = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((name, value)) = trimmed.split_once(COOKIE_KV_DELIMITER) {
-            let name: &'a str = name.trim();
-            if name != target_name {
-                continue;
-            }
-            let value: &'a str = value.trim();
-            if !value.bytes().any(|b: u8| b <= 0x1F || b == 0x7F) {
-                return Some(value);
-            }
-        }
+        pos = if pair_end < len { pair_end + 1 } else { len };
     }
     None
 }
@@ -695,34 +817,44 @@ pub(crate) fn find_cookie_value<'a>(
 #[inline(always)]
 pub(crate) fn has_ascii_uppercase_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
-        let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
-            if vmaxvq_u8(is_upper) != 0 {
-                return true;
+    if len >= 16 {
+        unsafe {
+            let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
+            let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+                if vmaxvq_u8(is_upper) != 0 {
+                    return true;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(tail, va), vcleq_u8(tail, vz));
+            return vmaxvq_u8(is_upper) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
-        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let is_upper: __m128i =
-                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
-            if _mm_movemask_epi8(is_upper) != 0 {
-                return true;
+    if len >= 16 {
+        unsafe {
+            let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+            let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+                if _mm_movemask_epi8(is_upper) != 0 {
+                    return true;
+                }
+                idx += 16;
             }
-            idx += 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(tail, va_m1), _mm_cmplt_epi8(tail, vz_p1));
+            return _mm_movemask_epi8(is_upper) != 0;
         }
     }
     while idx < len {
@@ -746,30 +878,47 @@ pub(crate) unsafe fn lowercase_ascii_into_ptr(bytes: &[u8], dst: *mut u8) {
     let src: *const u8 = bytes.as_ptr();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
-        let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
-        let vbit: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(src.add(idx));
-            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
-            let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit));
-            vst1q_u8(dst.add(idx), lowered);
-            idx += 16;
+    if len >= 16 {
+        unsafe {
+            let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
+            let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
+            let vbit: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(src.add(idx));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+                let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit));
+                vst1q_u8(dst.add(idx), lowered);
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: uint8x16_t = vld1q_u8(src.add(tail_start));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(tail, va), vcleq_u8(tail, vz));
+            let lowered: uint8x16_t = vorrq_u8(tail, vandq_u8(is_upper, vbit));
+            vst1q_u8(dst.add(tail_start), lowered);
+            return;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
-        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
-        let vbit: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+    if len >= 16 {
+        unsafe {
+            let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+            let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+            let vbit: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+                let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, vbit));
+                _mm_storeu_si128(dst.add(idx).cast::<__m128i>(), lowered);
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(src.add(tail_start).cast::<__m128i>());
             let is_upper: __m128i =
-                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
-            let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, vbit));
-            _mm_storeu_si128(dst.add(idx).cast::<__m128i>(), lowered);
-            idx += 16;
+                _mm_and_si128(_mm_cmpgt_epi8(tail, va_m1), _mm_cmplt_epi8(tail, vz_p1));
+            let lowered: __m128i = _mm_or_si128(tail, _mm_and_si128(is_upper, vbit));
+            _mm_storeu_si128(dst.add(tail_start).cast::<__m128i>(), lowered);
+            return;
         }
     }
     while idx < len {
@@ -924,6 +1073,7 @@ pub(crate) fn scan_security_headers<'a>(
         let host_bytes: &[u8] = HOST.as_bytes();
         let cookie_bytes: &[u8] = COOKIE.as_bytes();
         let csrf_bytes: &[u8] = csrf_header_lower.as_bytes();
+        let mut remaining: u8 = u8::from(need_host) + if need_csrf { 2 } else { 0 };
         for (k, vals) in headers.iter() {
             let kb: &[u8] = k.as_bytes();
             let klen: usize = kb.len();
@@ -933,6 +1083,12 @@ pub(crate) fn scan_security_headers<'a>(
                 out.cookie = vals.back().map(String::as_str);
             } else if need_csrf && klen == csrf_bytes.len() && kb == csrf_bytes {
                 out.csrf_header = vals.back().map(String::as_str);
+            } else {
+                continue;
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
             }
         }
         return out;

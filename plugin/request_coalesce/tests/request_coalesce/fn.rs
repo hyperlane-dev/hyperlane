@@ -317,8 +317,22 @@ fn test_slot_reuse_and_sync_bypass_paths() {
     let engine: RequestCoalesceEngine = RequestCoalesceEngine::new(cfg).expect("engine");
     let mut ctx: Context = make_ctx(Method::Get, "/items");
     let _: &mut Context = ctx.set_attribute("unrelated.key", 42usize);
-    stash_summary_reusing_slot(&mut ctx, RequestCoalesceSummary::default());
-    stash_summary_reusing_slot(&mut ctx, RequestCoalesceSummary::default());
+    write_summary_in_place(
+        &mut ctx,
+        RequestCoalesceDecision::BypassDisabled,
+        COALESCE_STATUS_BYPASS,
+        0,
+        0,
+        SUMMARY_FLAG_BYPASSED,
+    );
+    write_summary_in_place(
+        &mut ctx,
+        RequestCoalesceDecision::BypassDisabled,
+        COALESCE_STATUS_BYPASS,
+        0,
+        0,
+        SUMMARY_FLAG_BYPASSED,
+    );
     stash_state_reusing_slot(
         &mut ctx,
         RequestCoalesceState {
@@ -424,7 +438,11 @@ fn test_slot_reuse_and_sync_bypass_paths() {
     );
     let mut cc_ok_ctx: Context = make_ctx(Method::Get, "/items");
     insert_req_header(&mut cc_ok_ctx, CACHE_CONTROL, "public, max-age=60");
-    assert_eq!(engine.process_request_sync(&mut cc_ok_ctx), None);
+    assert_eq!(
+        engine.process_request_sync(&mut cc_ok_ctx),
+        Some(Status::Continue)
+    );
+    let _: RequestCoalesceSummary = engine.evaluate_response(&mut cc_ok_ctx);
     let mut manual_ctx: Context = make_ctx(Method::Get, "/items");
     RequestCoalescePlugin::bypass_request(&mut manual_ctx);
     assert_eq!(
@@ -494,15 +512,19 @@ fn test_slot_reuse_and_sync_bypass_paths() {
     insert_req_header(&mut allow_priv_ctx, CACHE_CONTROL, "no-store");
     assert_eq!(
         no_hdr_engine.process_request_sync(&mut allow_priv_ctx),
+        Some(Status::Continue)
+    );
+    let mut allow_priv_follower: Context = make_ctx(Method::Get, "/items");
+    insert_req_header(&mut allow_priv_follower, AUTHORIZATION, "Bearer allow");
+    insert_req_header(&mut allow_priv_follower, COOKIE, "sid=allow");
+    insert_req_header(&mut allow_priv_follower, CACHE_CONTROL, "no-store");
+    assert_eq!(
+        no_hdr_engine.process_request_sync(&mut allow_priv_follower),
         None
     );
-    assert!(matches!(
-        no_hdr_engine.evaluate_request_ingress(&mut allow_priv_ctx),
-        RequestIngressAction::SyncContinue
-    ));
     let _: RequestCoalesceSummary = no_hdr_engine.evaluate_response(&mut allow_priv_ctx);
     let stats: RequestCoalesceStats = engine.stats();
-    assert_eq!(stats.get_total_requests(), 7);
+    assert_eq!(stats.get_total_requests(), 8);
     assert_eq!(stats.get_bypass_method(), 1);
     assert_eq!(stats.get_bypass_excluded(), 3);
     assert_eq!(stats.get_bypass_private_header(), 2);
@@ -967,11 +989,7 @@ async fn test_global_plugin_hooks_lifecycle() {
         RequestCoalesceRequestHook::new(&mut s, &mut ctx).await;
     assert_eq!(
         RequestCoalesceRequestHook::try_handle_sync(&mut s, &mut ctx),
-        None
-    );
-    assert_eq!(
-        req_hook_post.handle(&mut s, &mut ctx).await,
-        Status::Continue
+        Some(Status::Continue)
     );
     let resp_hook_post: RequestCoalesceResponseHook =
         RequestCoalesceResponseHook::new(&mut s, &mut ctx).await;
@@ -983,6 +1001,12 @@ async fn test_global_plugin_hooks_lifecycle() {
         resp_hook_post.handle(&mut s, &mut ctx).await,
         Status::Continue
     );
+    let mut ctx_async: Context = make_ctx(Method::Get, "/hook-async-leader");
+    assert_eq!(
+        req_hook_post.handle(&mut s, &mut ctx_async).await,
+        Status::Continue
+    );
+    let _: Option<Status> = RequestCoalesceResponseHook::try_handle_sync(&mut s, &mut ctx_async);
     assert!(RequestCoalescePlugin::stats().get_total_requests() >= 1);
     assert_eq!(
         engine.stats().get_total_requests(),
@@ -995,4 +1019,303 @@ async fn test_global_plugin_hooks_lifecycle() {
         .total_requests
         .load(Ordering::Relaxed);
     let _: Option<Status> = engine.process_response_sync(&mut dummy_ctx);
+
+    let mut big_req_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        big_req_hdrs.insert(format!("x-bh-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert!(find_req_header_values(&big_req_hdrs, "x-bh-5").is_some());
+    assert!(find_req_header_values(&big_req_hdrs, "x-missing").is_none());
+
+    for code in [200usize, 203, 204, 206, 301, 404, 410] {
+        assert!(status_is_shareable(
+            CoalesceStatusPolicy::CacheableOnly,
+            code
+        ));
+    }
+    assert!(!status_is_shareable(
+        CoalesceStatusPolicy::CacheableOnly,
+        500
+    ));
+    for code in [200usize, 203, 204, 206] {
+        assert!(status_is_shareable(CoalesceStatusPolicy::SuccessOnly, code));
+    }
+    assert!(!status_is_shareable(CoalesceStatusPolicy::SuccessOnly, 301));
+
+    let mut stack_buf: [MaybeUninit<u8>; STACK_KEY_CAP] =
+        [const { MaybeUninit::uninit() }; STACK_KEY_CAP];
+    let mut long_path_req: Request = Request::default();
+    long_path_req.set_path(format!("/{}", "a".repeat(STACK_KEY_CAP)));
+    assert!(
+        try_write_composite_key_stack(&long_path_req, true, &[], None, &mut stack_buf).is_none()
+    );
+    let mut one_q_req: Request = Request::default();
+    one_q_req.set_path("/q1".to_owned());
+    one_q_req
+        .get_mut_querys()
+        .insert("k".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(
+        try_write_composite_key_stack(
+            &one_q_req,
+            true,
+            &["accept".to_owned()],
+            Some("x-tenant"),
+            &mut stack_buf
+        )
+        .is_some()
+    );
+    let mut multi_q_req: Request = Request::default();
+    multi_q_req.set_path("/q2".to_owned());
+    multi_q_req
+        .get_mut_querys()
+        .insert("b".to_owned(), VecDeque::from(["2".to_owned()]));
+    multi_q_req
+        .get_mut_querys()
+        .insert("a".to_owned(), VecDeque::from(["1".to_owned()]));
+    multi_q_req.get_mut_headers().insert(
+        "accept".to_owned(),
+        VecDeque::from([" application/json ".to_owned()]),
+    );
+    multi_q_req
+        .get_mut_headers()
+        .insert("x-tenant".to_owned(), VecDeque::from(["t1".to_owned()]));
+    assert!(
+        try_write_composite_key_stack(
+            &multi_q_req,
+            true,
+            &["accept".to_owned()],
+            Some("x-tenant"),
+            &mut stack_buf
+        )
+        .is_some()
+    );
+    let mut too_many_q_req: Request = Request::default();
+    too_many_q_req.set_path("/qm".to_owned());
+    for i in 0..=STACK_QUERY_SORT_CAP {
+        too_many_q_req
+            .get_mut_querys()
+            .insert(format!("k{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    assert!(
+        try_write_composite_key_stack(&too_many_q_req, true, &[], None, &mut stack_buf).is_none()
+    );
+    let mut ovf_qk_req: Request = Request::default();
+    ovf_qk_req.set_path("/qk".to_owned());
+    ovf_qk_req
+        .get_mut_querys()
+        .insert("k".repeat(STACK_KEY_CAP), VecDeque::from(["1".to_owned()]));
+    assert!(try_write_composite_key_stack(&ovf_qk_req, true, &[], None, &mut stack_buf).is_none());
+    let mut ovf_qv_req: Request = Request::default();
+    ovf_qv_req.set_path("/qv".to_owned());
+    ovf_qv_req
+        .get_mut_querys()
+        .insert("k".to_owned(), VecDeque::from(["v".repeat(STACK_KEY_CAP)]));
+    assert!(try_write_composite_key_stack(&ovf_qv_req, true, &[], None, &mut stack_buf).is_none());
+    let mut ovf_hk_req: Request = Request::default();
+    ovf_hk_req.set_path("/hk".to_owned());
+    assert!(
+        try_write_composite_key_stack(
+            &ovf_hk_req,
+            false,
+            &["h".repeat(STACK_KEY_CAP)],
+            None,
+            &mut stack_buf
+        )
+        .is_none()
+    );
+    let mut ovf_hv_req: Request = Request::default();
+    ovf_hv_req.set_path("/hv".to_owned());
+    ovf_hv_req.get_mut_headers().insert(
+        "x-v".to_owned(),
+        VecDeque::from(["v".repeat(STACK_KEY_CAP)]),
+    );
+    assert!(
+        try_write_composite_key_stack(
+            &ovf_hv_req,
+            false,
+            &["x-v".to_owned()],
+            None,
+            &mut stack_buf
+        )
+        .is_none()
+    );
+
+    let mut attr_cov_ctx: Context = Context::default();
+    for i in 0..24usize {
+        attr_cov_ctx.set_attribute(format!("ka-{i}"), i);
+    }
+    assert!(find_attr_ref(attr_cov_ctx.get_attributes(), "missing").is_none());
+    assert!(find_attr_mut(attr_cov_ctx.get_mut_attributes(), "missing").is_none());
+    write_summary_in_place(
+        &mut attr_cov_ctx,
+        RequestCoalesceDecision::Leader,
+        COALESCE_STATUS_LEADER,
+        1,
+        0,
+        0,
+    );
+    write_summary_in_place(
+        &mut attr_cov_ctx,
+        RequestCoalesceDecision::Leader,
+        COALESCE_STATUS_LEADER,
+        2,
+        1,
+        SUMMARY_FLAG_COALESCED,
+    );
+    write_summary_in_place(
+        &mut attr_cov_ctx,
+        RequestCoalesceDecision::BypassManual,
+        COALESCE_STATUS_BYPASS,
+        3,
+        0,
+        SUMMARY_FLAG_BYPASSED,
+    );
+    let pinned_sum: ArcAnySendSync = Arc::clone(
+        attr_cov_ctx
+            .get_attributes()
+            .get(REQUEST_COALESCE_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    write_summary_in_place(
+        &mut attr_cov_ctx,
+        RequestCoalesceDecision::BypassManual,
+        COALESCE_STATUS_BYPASS,
+        4,
+        0,
+        0,
+    );
+    drop(pinned_sum);
+    attr_cov_ctx
+        .get_mut_attributes()
+        .insert(REQUEST_STATE_ATTR_MAP_KEY.to_owned(), Arc::new(99u32));
+    assert!(take_request_state(&mut attr_cov_ctx).is_none());
+    stash_state_reusing_slot(
+        &mut attr_cov_ctx,
+        RequestCoalesceState {
+            leader_guard: None,
+            status_label: COALESCE_STATUS_BYPASS,
+            stamp_response: false,
+        },
+    );
+    let pinned_st: ArcAnySendSync = Arc::clone(
+        attr_cov_ctx
+            .get_attributes()
+            .get(REQUEST_STATE_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    stash_state_reusing_slot(
+        &mut attr_cov_ctx,
+        RequestCoalesceState {
+            leader_guard: None,
+            status_label: COALESCE_STATUS_BYPASS,
+            stamp_response: false,
+        },
+    );
+    drop(pinned_st);
+    assert!(take_request_state(&mut attr_cov_ctx).is_some());
+    assert!(take_request_state(&mut attr_cov_ctx).is_none());
+
+    stash_pending_action(&mut attr_cov_ctx, RequestIngressAction::SyncContinue);
+    stash_pending_action(&mut attr_cov_ctx, RequestIngressAction::SyncContinue);
+    let pinned_act: ArcAnySendSync = Arc::clone(
+        attr_cov_ctx
+            .get_attributes()
+            .get(PENDING_ACTION_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    stash_pending_action(&mut attr_cov_ctx, RequestIngressAction::SyncContinue);
+    drop(pinned_act);
+    assert!(take_pending_action(&mut attr_cov_ctx).is_some());
+    assert!(take_pending_action(&mut attr_cov_ctx).is_none());
+
+    let mut hdr_reuse_resp: Response = Response::default();
+    stamp_coalesce_headers(&mut hdr_reuse_resp, COALESCE_STATUS_LEADER, 0);
+    stamp_coalesce_headers(&mut hdr_reuse_resp, COALESCE_STATUS_LEADER, 0);
+    stamp_coalesce_headers(&mut hdr_reuse_resp, COALESCE_STATUS_BYPASS, 2);
+    hdr_reuse_resp
+        .get_mut_headers()
+        .get_mut(HEADER_COALESCE_STATUS)
+        .unwrap()
+        .clear();
+    stamp_coalesce_headers(&mut hdr_reuse_resp, COALESCE_STATUS_LEADER, 0);
+    for i in 0..24usize {
+        hdr_reuse_resp.set_header(format!("x-rh-{i}"), "1");
+    }
+    stamp_coalesce_headers(&mut hdr_reuse_resp, COALESCE_STATUS_BYPASS, 1);
+
+    let many_ex: Vec<String> = (0..20usize).map(|i: usize| format!("/ex-{i:02}")).collect();
+    let ex_tbl: ExactPathTable = ExactPathTable::compile(many_ex);
+    assert!(ex_tbl.contains("/ex-05"));
+    assert!(!ex_tbl.contains("/ex-99"));
+    assert!(!ex_tbl.contains("/zz-99"));
+    let small_ex: ExactPathTable = ExactPathTable::compile(vec!["/ok".to_owned()]);
+    assert!(!small_ex.contains("/oz"));
+    assert!(!small_ex.contains("/zz"));
+    assert!(!small_ex.contains("/"));
+
+    let mut long_ctx: Context = make_ctx(Method::Get, &format!("/{}", "l".repeat(STACK_KEY_CAP)));
+    assert_eq!(
+        engine.process_request_sync(&mut long_ctx),
+        Some(Status::Continue)
+    );
+    let _: RequestCoalesceSummary = engine.evaluate_response(&mut long_ctx);
+
+    let mut small_body_cfg: RequestCoalesceConfig = RequestCoalesceConfig::default();
+    small_body_cfg.set_max_body_bytes(4);
+    let small_body_eng: RequestCoalesceEngine =
+        RequestCoalesceEngine::new(small_body_cfg).expect("sb");
+    let mut sb_ctx: Context = make_ctx(Method::Get, "/too-big-body");
+    assert_eq!(
+        small_body_eng.process_request_sync(&mut sb_ctx),
+        Some(Status::Continue)
+    );
+    sb_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"1234567890");
+    let _: RequestCoalesceSummary = small_body_eng.evaluate_response(&mut sb_ctx);
+    assert_eq!(small_body_eng.stats().get_body_too_large_skips(), 1);
+
+    let mut small_attr_miss: Context = Context::default();
+    small_attr_miss.get_mut_attributes().insert(
+        "a".repeat(REQUEST_COALESCE_ATTR_MAP_KEY.len()),
+        Arc::new(1u8),
+    );
+    assert!(
+        find_attr_ref(
+            small_attr_miss.get_attributes(),
+            REQUEST_COALESCE_ATTR_MAP_KEY
+        )
+        .is_none()
+    );
+    assert!(
+        find_attr_mut(
+            small_attr_miss.get_mut_attributes(),
+            REQUEST_COALESCE_ATTR_MAP_KEY
+        )
+        .is_none()
+    );
+    small_attr_miss
+        .get_mut_attributes()
+        .insert(REQUEST_COALESCE_ATTR_MAP_KEY.to_owned(), Arc::new(7u32));
+    write_summary_in_place(
+        &mut small_attr_miss,
+        RequestCoalesceDecision::Leader,
+        COALESCE_STATUS_LEADER,
+        9,
+        0,
+        0,
+    );
+    small_attr_miss
+        .get_mut_attributes()
+        .insert(PENDING_ACTION_ATTR_MAP_KEY.to_owned(), Arc::new(7u32));
+    stash_pending_action(&mut small_attr_miss, RequestIngressAction::SyncContinue);
+    assert!(find_attr_ref(attr_cov_ctx.get_attributes(), REQUEST_COALESCE_ATTR_MAP_KEY).is_some());
+
+    let mut small_resp_same_len: Response = Response::default();
+    small_resp_same_len.set_header("x".repeat(HEADER_COALESCE_STATUS.len()), "1");
+    stamp_coalesce_headers(&mut small_resp_same_len, COALESCE_STATUS_LEADER, 0);
+
+    let root_ex: ExactPathTable = ExactPathTable::compile(vec!["/".to_owned()]);
+    assert!(root_ex.contains("/"));
 }

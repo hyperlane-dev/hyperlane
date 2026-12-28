@@ -148,12 +148,16 @@ pub struct CompiledRewrite {
     pub(crate) exact_min_len: usize,
     /// Maximum exact-rule path length for fast out-of-range rejection.
     pub(crate) exact_max_len: usize,
+    /// 64-bit length bitmask over exact rules for 1-cycle rejection.
+    pub(crate) exact_len_mask: u64,
     /// 256-bit 2-byte mixed prefilter mask over non-root exact rules.
     pub(crate) exact_mix_mask: [u64; 4],
     /// Minimum non-root exact-rule length for `exact_mix_mask`.
     pub(crate) exact_non_root_min_len: usize,
     /// Whether an exact rule has length `< 2` (such as `"/"`).
     pub(crate) has_short_exact: bool,
+    /// Compact linear table used when `exact_map.len() <= EXACT_LINEAR_LIMIT` to avoid hashing.
+    pub(crate) exact_small: Box<[(Box<str>, CompiledExactTarget)]>,
     /// `O(1)` zero-allocation exact-path lookup table.
     pub(crate) exact_map: FxHashMap<String, CompiledExactTarget>,
     /// Prebuilt static HTTP/1.1 redirect wire buffers for exact redirect rules.

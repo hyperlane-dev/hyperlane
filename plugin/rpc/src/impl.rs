@@ -317,7 +317,7 @@ impl<'de> Deserialize<'de> for LenientStr<'de> {
 
 /// Implements [`Visitor`] for [`LenientIdVisitor`] without `#[serde(untagged)]` content buffering.
 impl<'de> Visitor<'de> for LenientIdVisitor {
-    type Value = LenientId;
+    type Value = LenientId<'de>;
 
     /// Describes the expected JSON-RPC correlation id for diagnostics.
     ///
@@ -346,7 +346,7 @@ impl<'de> Visitor<'de> for LenientIdVisitor {
     where
         E: de::Error,
     {
-        Ok(LenientId::Valid(Some(RpcId::Number(v))))
+        Ok(LenientId::Valid(Some(BorrowedRpcId::Number(v))))
     }
 
     /// Accepts an unsigned integer correlation id when representable as `i64`.
@@ -364,12 +364,31 @@ impl<'de> Visitor<'de> for LenientIdVisitor {
         E: de::Error,
     {
         Ok(match i64::try_from(v) {
-            Ok(n) => LenientId::Valid(Some(RpcId::Number(n))),
+            Ok(n) => LenientId::Valid(Some(BorrowedRpcId::Number(n))),
             Err(_) => LenientId::Invalid,
         })
     }
 
-    /// Accepts a string correlation id.
+    /// Borrows an escape-free string correlation id directly from the input slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'de str` - Borrowed string id slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid borrowed text id.
+    #[inline(always)]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Valid(Some(BorrowedRpcId::Text(Cow::Borrowed(
+            v,
+        )))))
+    }
+
+    /// Accepts a string slice correlation id (also invoked by serde's default `visit_string`).
     ///
     /// # Arguments
     ///
@@ -383,24 +402,9 @@ impl<'de> Visitor<'de> for LenientIdVisitor {
     where
         E: de::Error,
     {
-        Ok(LenientId::Valid(Some(RpcId::Text(v.to_owned()))))
-    }
-
-    /// Accepts an owned string correlation id without re-cloning.
-    ///
-    /// # Arguments
-    ///
-    /// - `String` - Owned string id.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Valid text id.
-    #[inline]
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(LenientId::Valid(Some(RpcId::Text(v))))
+        Ok(LenientId::Valid(Some(BorrowedRpcId::Text(Cow::Owned(
+            v.to_owned(),
+        )))))
     }
 
     /// Accepts explicit JSON `null` matching `Option<RpcId>` notification semantics.
@@ -484,7 +488,7 @@ impl<'de> Visitor<'de> for LenientIdVisitor {
 }
 
 /// Streaming [`Deserialize`] implementation for [`LenientId`].
-impl<'de> Deserialize<'de> for LenientId {
+impl<'de> Deserialize<'de> for LenientId<'de> {
     /// Deserializes a JSON-RPC correlation id directly via [`LenientIdVisitor`].
     ///
     /// # Arguments
@@ -537,7 +541,7 @@ impl<'de> Visitor<'de> for BorrowedBatchItemVisitor {
         let mut jsonrpc: Option<Cow<'de, str>> = None;
         let mut method: Option<Cow<'de, str>> = None;
         let mut params: Option<Value> = None;
-        let mut id: Option<RpcId> = None;
+        let mut id: Option<BorrowedRpcId<'de>> = None;
         let mut seen: u8 = 0;
         let mut bad: bool = false;
         while let Some(key) = map.next_key::<RpcFieldKey>()? {
@@ -1097,19 +1101,19 @@ impl Default for RpcRouter {
 }
 
 /// Inherent constructors for [`CompactRpcResponse`].
-impl CompactRpcResponse {
+impl<'a> CompactRpcResponse<'a> {
     /// Builds a compact success envelope borrowing the static JSON-RPC version string.
     ///
     /// # Arguments
     ///
-    /// - `RpcId` - Correlation identifier.
+    /// - `BorrowedRpcId<'a>` - Borrowed correlation identifier.
     /// - `Value` - Result payload.
     ///
     /// # Returns
     ///
     /// - `Self` - Success response envelope.
     #[inline(always)]
-    pub(crate) fn success(id: RpcId, result: Value) -> Self {
+    pub(crate) fn success(id: BorrowedRpcId<'a>, result: Value) -> Self {
         Self {
             body: CompactRpcBody::Result(result),
             id,
@@ -1120,14 +1124,14 @@ impl CompactRpcResponse {
     ///
     /// # Arguments
     ///
-    /// - `RpcId` - Correlation identifier.
+    /// - `BorrowedRpcId<'a>` - Borrowed correlation identifier.
     /// - `RpcError` - Structured error object.
     ///
     /// # Returns
     ///
     /// - `Self` - Error response envelope.
     #[inline(always)]
-    pub(crate) fn failure(id: RpcId, error: RpcError) -> Self {
+    pub(crate) fn failure(id: BorrowedRpcId<'a>, error: RpcError) -> Self {
         Self {
             body: CompactRpcBody::Error(error),
             id,
@@ -1138,14 +1142,14 @@ impl CompactRpcResponse {
     ///
     /// # Arguments
     ///
-    /// - `RpcId` - Correlation identifier.
+    /// - `BorrowedRpcId<'a>` - Borrowed correlation identifier.
     /// - `&'static [u8]` - Pre-serialized JSON error object bytes.
     ///
     /// # Returns
     ///
     /// - `Self` - Static error response envelope.
     #[inline(always)]
-    pub(crate) fn static_error(id: RpcId, raw_error: &'static [u8]) -> Self {
+    pub(crate) fn static_error(id: BorrowedRpcId<'a>, raw_error: &'static [u8]) -> Self {
         Self {
             body: CompactRpcBody::StaticError(raw_error),
             id,
@@ -1411,23 +1415,27 @@ impl RpcRouter {
     ///
     /// # Arguments
     ///
-    /// - `BorrowedRpcRequest<'_>` - Deserialized request envelope borrowing method/version slices.
+    /// - `&'a self` - Dispatcher registry reference.
+    /// - `BorrowedRpcRequest<'a>` - Deserialized request envelope borrowing method/version slices.
     ///
     /// # Returns
     ///
-    /// - `PreparedBorrowedCall<'_>` - Ready call or unboxed short-circuit reply.
+    /// - `PreparedBorrowedCall<'a>` - Ready call or unboxed short-circuit reply.
     #[inline]
-    fn prepare_borrowed_call(&self, req: BorrowedRpcRequest<'_>) -> PreparedBorrowedCall<'_> {
+    fn prepare_borrowed_call<'a>(
+        &'a self,
+        req: BorrowedRpcRequest<'a>,
+    ) -> PreparedBorrowedCall<'a> {
         let Self { interceptors, .. } = self;
         let BorrowedRpcRequest {
             jsonrpc,
             method,
             params,
             id,
-        }: BorrowedRpcRequest<'_> = req;
+        }: BorrowedRpcRequest<'a> = req;
         let Some(method_name) = method else {
             return Err(Some(CompactRpcResponse::static_error(
-                id.unwrap_or(RpcId::Null),
+                id.unwrap_or(BorrowedRpcId::Null),
                 STATIC_ERR_INVALID_REQUEST,
             )));
         };
@@ -1437,18 +1445,20 @@ impl RpcRouter {
         );
         if !version_ok || method_name.is_empty() {
             return Err(Some(CompactRpcResponse::static_error(
-                id.unwrap_or(RpcId::Null),
+                id.unwrap_or(BorrowedRpcId::Null),
                 STATIC_ERR_INVALID_REQUEST,
             )));
         }
         let method_str: &str = method_name.as_ref();
         for interceptor in interceptors {
             if let Err(err) = interceptor.before_call(method_str, &params) {
-                return Err(id.map(|corr: RpcId| CompactRpcResponse::failure(corr, err)));
+                return Err(
+                    id.map(|corr: BorrowedRpcId<'a>| CompactRpcResponse::failure(corr, err))
+                );
             }
         }
         let Some(handler) = self.find_method(method_str) else {
-            return Err(id.map(|corr: RpcId| {
+            return Err(id.map(|corr: BorrowedRpcId<'a>| {
                 CompactRpcResponse::static_error(corr, STATIC_ERR_METHOD_NOT_FOUND)
             }));
         };
@@ -1459,20 +1469,21 @@ impl RpcRouter {
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Raw single-object JSON payload bytes.
+    /// - `&'a self` - Dispatcher registry reference.
+    /// - `&'a [u8]` - Raw single-object JSON payload bytes.
     ///
     /// # Returns
     ///
-    /// - `Result<Option<CompactRpcResponse>, StaticRpcErrorKind>` - Compact response (`None` for notification) or static error kind.
+    /// - `Result<Option<CompactRpcResponse<'a>>, StaticRpcErrorKind>` - Compact response (`None` for notification) or static error kind.
     #[inline]
-    async fn dispatch_single_object(
-        &self,
-        raw: &[u8],
-    ) -> Result<Option<CompactRpcResponse>, StaticRpcErrorKind> {
-        let req: BorrowedRpcRequest<'_> = match try_parse_single_rpc_fast(raw) {
+    async fn dispatch_single_object<'a>(
+        &'a self,
+        raw: &'a [u8],
+    ) -> Result<Option<CompactRpcResponse<'a>>, StaticRpcErrorKind> {
+        let req: BorrowedRpcRequest<'a> = match try_parse_single_rpc_fast(raw) {
             Some(fast_req) => fast_req,
             None => {
-                let item: BorrowedBatchItem<'_> = match from_slice(raw) {
+                let item: BorrowedBatchItem<'a> = match from_slice(raw) {
                     Ok(parsed) => parsed,
                     Err(_) => return Err(StaticRpcErrorKind::ParseError),
                 };
@@ -1488,7 +1499,7 @@ impl RpcRouter {
                 let Some(id) = id_opt else {
                     return Ok(None);
                 };
-                let compact: CompactRpcResponse = match outcome {
+                let compact: CompactRpcResponse<'a> = match outcome {
                     Ok(value) => CompactRpcResponse::success(id, value),
                     Err(err) => CompactRpcResponse::failure(id, err),
                 };
@@ -1502,18 +1513,19 @@ impl RpcRouter {
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Raw JSON batch payload bytes.
+    /// - `&'a self` - Dispatcher registry reference.
+    /// - `&'a [u8]` - Raw JSON batch payload bytes.
     /// - `&RpcConfig` - Batch safety bounds.
     ///
     /// # Returns
     ///
-    /// - `Result<Pin<Box<[Option<BatchDispatchSlot>]>>, StaticRpcErrorKind>` - Completed dispatch slots or static error kind.
-    async fn dispatch_batch_slots(
-        &self,
-        raw: &[u8],
+    /// - `Result<Pin<Box<[Option<BatchDispatchSlot<'a>>]>>, StaticRpcErrorKind>` - Completed dispatch slots or static error kind.
+    async fn dispatch_batch_slots<'a>(
+        &'a self,
+        raw: &'a [u8],
         config: &RpcConfig,
-    ) -> Result<Pin<Box<[Option<BatchDispatchSlot>]>>, StaticRpcErrorKind> {
-        let mut slots: Vec<Option<BatchDispatchSlot>>;
+    ) -> Result<Pin<Box<[Option<BatchDispatchSlot<'a>>]>>, StaticRpcErrorKind> {
+        let mut slots: Vec<Option<BatchDispatchSlot<'a>>>;
         let mut active: Vec<usize>;
         if let Some(fast_reqs) = try_parse_batch_rpc_fast(raw, config.get_max_batch_size()) {
             slots = Vec::with_capacity(fast_reqs.len());
@@ -1533,7 +1545,7 @@ impl RpcRouter {
                 }
             }
         } else {
-            let items: Vec<BorrowedBatchItem<'_>> =
+            let items: Vec<BorrowedBatchItem<'a>> =
                 match parse_bounded_batch(raw, config.get_max_batch_size()) {
                     Ok(BatchParseOutcome::Items(parsed)) => parsed,
                     Ok(BatchParseOutcome::TooLarge) => {
@@ -1563,7 +1575,7 @@ impl RpcRouter {
                     BorrowedBatchItem::Invalid => {
                         slots.push(Some(BatchDispatchSlot::Ready(
                             CompactRpcResponse::static_error(
-                                RpcId::Null,
+                                BorrowedRpcId::Null,
                                 STATIC_ERR_INVALID_REQUEST,
                             ),
                         )));
@@ -1571,7 +1583,7 @@ impl RpcRouter {
                 }
             }
         }
-        let mut pinned_slots: Pin<Box<[Option<BatchDispatchSlot>]>> =
+        let mut pinned_slots: Pin<Box<[Option<BatchDispatchSlot<'a>>]>> =
             Pin::from(slots.into_boxed_slice());
         poll_batch_slots(pinned_slots.as_mut(), active).await;
         Ok(pinned_slots)

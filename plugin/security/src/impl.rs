@@ -299,36 +299,53 @@ impl SecurityPlugin {
         if len != b.len() {
             return false;
         }
+        let ap: *const u8 = a.as_ptr();
+        let bp: *const u8 = b.as_ptr();
         let mut idx: usize = 0;
-        let mut diff: u8 = 0;
         #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let ap: *const u8 = a.as_ptr();
-            let bp: *const u8 = b.as_ptr();
-            let mut acc: uint8x16_t = vdupq_n_u8(0);
-            while idx + 16 <= len {
-                let va: uint8x16_t = vld1q_u8(ap.add(idx));
-                let vb: uint8x16_t = vld1q_u8(bp.add(idx));
-                acc = vorrq_u8(acc, veorq_u8(va, vb));
-                idx += 16;
+        if len >= 16 {
+            unsafe {
+                let mut acc: uint8x16_t = vdupq_n_u8(0);
+                while idx + 16 < len {
+                    let va: uint8x16_t = vld1q_u8(ap.add(idx));
+                    let vb: uint8x16_t = vld1q_u8(bp.add(idx));
+                    acc = vorrq_u8(acc, veorq_u8(va, vb));
+                    idx += 16;
+                }
+                let tail: usize = len - 16;
+                acc = vorrq_u8(
+                    acc,
+                    veorq_u8(vld1q_u8(ap.add(tail)), vld1q_u8(bp.add(tail))),
+                );
+                return vmaxvq_u8(acc) == 0;
             }
-            diff |= vmaxvq_u8(acc);
         }
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            let ap: *const u8 = a.as_ptr();
-            let bp: *const u8 = b.as_ptr();
-            let mut acc: __m128i = _mm_setzero_si128();
-            while idx + 16 <= len {
-                let va: __m128i = _mm_loadu_si128(ap.add(idx).cast::<__m128i>());
-                let vb: __m128i = _mm_loadu_si128(bp.add(idx).cast::<__m128i>());
+        if len >= 16 {
+            unsafe {
+                let mut acc: __m128i = _mm_setzero_si128();
+                while idx + 16 < len {
+                    let va: __m128i = _mm_loadu_si128(ap.add(idx).cast::<__m128i>());
+                    let vb: __m128i = _mm_loadu_si128(bp.add(idx).cast::<__m128i>());
+                    acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                    idx += 16;
+                }
+                let tail: usize = len - 16;
+                let va: __m128i = _mm_loadu_si128(ap.add(tail).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(bp.add(tail).cast::<__m128i>());
                 acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
-                idx += 16;
-            }
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) != 0xFFFF {
-                diff |= 1;
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) == 0xFFFF;
             }
         }
+        if len >= 8 {
+            let a0: u64 = unsafe { ap.cast::<u64>().read_unaligned() };
+            let b0: u64 = unsafe { bp.cast::<u64>().read_unaligned() };
+            let tail: usize = len - 8;
+            let a1: u64 = unsafe { ap.add(tail).cast::<u64>().read_unaligned() };
+            let b1: u64 = unsafe { bp.add(tail).cast::<u64>().read_unaligned() };
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        let mut diff: u8 = 0;
         while idx < len {
             diff |= a[idx] ^ b[idx];
             idx += 1;
@@ -392,16 +409,15 @@ impl SecurityPlugin {
     pub fn has_path_traversal(path: &str) -> bool {
         let bytes: &[u8] = path.as_bytes();
         let len: usize = bytes.len();
-        let mut idx: usize = 0;
-        let first_hit: usize = if len >= 16 {
-            #[cfg(target_arch = "aarch64")]
+        let ptr: *const u8 = bytes.as_ptr();
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16 {
             unsafe {
-                let ptr: *const u8 = bytes.as_ptr();
                 let vzero: uint8x16_t = vdupq_n_u8(0);
                 let vdot: uint8x16_t = vdupq_n_u8(BYTE_DOT);
                 let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
                 let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
-                let mut found: usize = len;
+                let mut idx: usize = 0;
                 while idx + 16 < len {
                     let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                     let hit: uint8x16_t = vorrq_u8(
@@ -409,74 +425,84 @@ impl SecurityPlugin {
                         vorrq_u8(vceqq_u8(chunk, vdot), vceqq_u8(chunk, vpct)),
                     );
                     if vmaxvq_u8(hit) != 0 {
-                        let nibbles: u64 = vget_lane_u64(
+                        let mut nibbles: u64 = vget_lane_u64(
                             vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
                             0,
                         );
-                        found = idx + ((nibbles.trailing_zeros() as usize) >> 2);
-                        break;
+                        while nibbles != 0 {
+                            let k: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                            nibbles &= !(0xFu64 << (k * 4));
+                            if is_traversal_trigger_at(bytes, idx + k) {
+                                return true;
+                            }
+                        }
                     }
                     idx += 16;
                 }
-                if found == len {
-                    let tail_start: usize = len - 16;
-                    let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
-                    let hit: uint8x16_t = vorrq_u8(
-                        vorrq_u8(vceqq_u8(tail, vzero), vceqq_u8(tail, vbs)),
-                        vorrq_u8(vceqq_u8(tail, vdot), vceqq_u8(tail, vpct)),
+                let tail_start: usize = len - 16;
+                let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let hit: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(tail, vzero), vceqq_u8(tail, vbs)),
+                    vorrq_u8(vceqq_u8(tail, vdot), vceqq_u8(tail, vpct)),
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    let mut nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
                     );
-                    if vmaxvq_u8(hit) != 0 {
-                        let nibbles: u64 = vget_lane_u64(
-                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
-                            0,
-                        );
-                        found = tail_start + ((nibbles.trailing_zeros() as usize) >> 2);
+                    while nibbles != 0 {
+                        let k: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                        nibbles &= !(0xFu64 << (k * 4));
+                        if is_traversal_trigger_at(bytes, tail_start + k) {
+                            return true;
+                        }
                     }
                 }
-                found
+                return false;
             }
-            #[cfg(target_arch = "x86_64")]
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
             unsafe {
-                let ptr: *const u8 = bytes.as_ptr();
                 let vzero: __m128i = _mm_setzero_si128();
                 let vdot: __m128i = _mm_set1_epi8(BYTE_DOT as i8);
                 let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
                 let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
-                let mut found: usize = len;
+                let mut idx: usize = 0;
                 while idx + 16 < len {
                     let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                     let hit: __m128i = _mm_or_si128(
                         _mm_or_si128(_mm_cmpeq_epi8(chunk, vzero), _mm_cmpeq_epi8(chunk, vbs)),
                         _mm_or_si128(_mm_cmpeq_epi8(chunk, vdot), _mm_cmpeq_epi8(chunk, vpct)),
                     );
-                    let mask: i32 = _mm_movemask_epi8(hit);
-                    if mask != 0 {
-                        found = idx + (mask.trailing_zeros() as usize);
-                        break;
+                    let mut mask: u32 = (_mm_movemask_epi8(hit) & 0xFFFF) as u32;
+                    while mask != 0 {
+                        let k: usize = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if is_traversal_trigger_at(bytes, idx + k) {
+                            return true;
+                        }
                     }
                     idx += 16;
                 }
-                if found == len {
-                    let tail_start: usize = len - 16;
-                    let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
-                    let hit: __m128i = _mm_or_si128(
-                        _mm_or_si128(_mm_cmpeq_epi8(tail, vzero), _mm_cmpeq_epi8(tail, vbs)),
-                        _mm_or_si128(_mm_cmpeq_epi8(tail, vdot), _mm_cmpeq_epi8(tail, vpct)),
-                    );
-                    let mask: i32 = _mm_movemask_epi8(hit);
-                    if mask != 0 {
-                        found = tail_start + (mask.trailing_zeros() as usize);
+                let tail_start: usize = len - 16;
+                let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(tail, vzero), _mm_cmpeq_epi8(tail, vbs)),
+                    _mm_or_si128(_mm_cmpeq_epi8(tail, vdot), _mm_cmpeq_epi8(tail, vpct)),
+                );
+                let mut mask: u32 = (_mm_movemask_epi8(hit) & 0xFFFF) as u32;
+                while mask != 0 {
+                    let k: usize = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if is_traversal_trigger_at(bytes, tail_start + k) {
+                        return true;
                     }
                 }
-                found
+                return false;
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            {
-                0
-            }
-        } else if len >= 8 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: `len >= 8` guarantees both overlapping 8-byte unaligned loads stay within `0..len`.
+        }
+        if len >= 8 {
             let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
             let z0: u64 = w0.wrapping_sub(SWAR_LO_ONES) & !w0 & SWAR_HI_BITS;
             let xd0: u64 = w0 ^ SWAR_DOT;
@@ -485,62 +511,39 @@ impl SecurityPlugin {
             let hp0: u64 = xp0.wrapping_sub(SWAR_LO_ONES) & !xp0 & SWAR_HI_BITS;
             let xb0: u64 = w0 ^ SWAR_BACKSLASH;
             let hb0: u64 = xb0.wrapping_sub(SWAR_LO_ONES) & !xb0 & SWAR_HI_BITS;
-            let hit0: u64 = (z0 | hd0) | (hp0 | hb0);
-            if hit0 != 0 {
-                (hit0.trailing_zeros() as usize) >> 3
-            } else {
-                let tail_start: usize = len - 8;
-                let w1: u64 =
-                    u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() });
-                let z1: u64 = w1.wrapping_sub(SWAR_LO_ONES) & !w1 & SWAR_HI_BITS;
-                let xd1: u64 = w1 ^ SWAR_DOT;
-                let hd1: u64 = xd1.wrapping_sub(SWAR_LO_ONES) & !xd1 & SWAR_HI_BITS;
-                let xp1: u64 = w1 ^ SWAR_PERCENT;
-                let hp1: u64 = xp1.wrapping_sub(SWAR_LO_ONES) & !xp1 & SWAR_HI_BITS;
-                let xb1: u64 = w1 ^ SWAR_BACKSLASH;
-                let hb1: u64 = xb1.wrapping_sub(SWAR_LO_ONES) & !xb1 & SWAR_HI_BITS;
-                let hit1: u64 = (z1 | hd1) | (hp1 | hb1);
-                if hit1 != 0 {
-                    tail_start + ((hit1.trailing_zeros() as usize) >> 3)
-                } else {
-                    len
-                }
-            }
-        } else {
-            let mut tail_hit: usize = len;
-            while idx < len {
-                let b: u8 = bytes[idx];
-                if b == 0 || b == BYTE_BACKSLASH {
+            let mut hit0: u64 = (z0 | hd0) | (hp0 | hb0);
+            while hit0 != 0 {
+                let k: usize = (hit0.trailing_zeros() as usize) >> 3;
+                hit0 &= !(0x80u64 << (k * 8));
+                if is_traversal_trigger_at(bytes, k) {
                     return true;
                 }
-                if b == BYTE_DOT || b == BYTE_PERCENT {
-                    tail_hit = idx;
-                    break;
-                }
-                idx += 1;
             }
-            tail_hit
-        };
-        if first_hit == len {
+            let tail_start: usize = len - 8;
+            let w1: u64 =
+                u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() });
+            let z1: u64 = w1.wrapping_sub(SWAR_LO_ONES) & !w1 & SWAR_HI_BITS;
+            let xd1: u64 = w1 ^ SWAR_DOT;
+            let hd1: u64 = xd1.wrapping_sub(SWAR_LO_ONES) & !xd1 & SWAR_HI_BITS;
+            let xp1: u64 = w1 ^ SWAR_PERCENT;
+            let hp1: u64 = xp1.wrapping_sub(SWAR_LO_ONES) & !xp1 & SWAR_HI_BITS;
+            let xb1: u64 = w1 ^ SWAR_BACKSLASH;
+            let hb1: u64 = xb1.wrapping_sub(SWAR_LO_ONES) & !xb1 & SWAR_HI_BITS;
+            let mut hit1: u64 = (z1 | hd1) | (hp1 | hb1);
+            while hit1 != 0 {
+                let k: usize = (hit1.trailing_zeros() as usize) >> 3;
+                hit1 &= !(0x80u64 << (k * 8));
+                if is_traversal_trigger_at(bytes, tail_start + k) {
+                    return true;
+                }
+            }
             return false;
         }
-        let mut i: usize = first_hit;
+        let mut i: usize = 0;
         while i < len {
             let b: u8 = bytes[i];
-            if b == BYTE_BACKSLASH || b == 0 {
-                return true;
-            }
-            if b == BYTE_DOT {
-                if (i + 1 < len && bytes[i + 1] == BYTE_DOT) || is_encoded_dot_at(bytes, i + 1) {
-                    return true;
-                }
-            } else if b == BYTE_PERCENT
-                && i + 2 < len
-                && (is_encoded_traversal_tail(bytes, i + 1)
-                    || (bytes[i + 1] == BYTE_TWO
-                        && bytes[i + 2] == BYTE_FIVE
-                        && i + 4 < len
-                        && is_encoded_traversal_tail(bytes, i + 3)))
+            if (b == 0 || b == BYTE_BACKSLASH || b == BYTE_DOT || b == BYTE_PERCENT)
+                && is_traversal_trigger_at(bytes, i)
             {
                 return true;
             }
@@ -571,10 +574,14 @@ impl SecurityPlugin {
         let csrf_cookie_name_valid: bool =
             is_valid_cookie_name(config.get_csrf().get_cookie_name());
         let mut allowed_host_mask: [u64; 4] = [0u64; 4];
+        let mut allowed_host_len_mask: u64 = 0;
         let mut min_allowed_host_len: usize = usize::MAX;
         let mut max_allowed_host_len: usize = 0;
         for host in config.get_guard().get_allowed_hosts() {
             let hb: &[u8] = host.as_bytes();
+            if hb.len() < 64 {
+                allowed_host_len_mask |= 1u64 << hb.len();
+            }
             if hb.len() < min_allowed_host_len {
                 min_allowed_host_len = hb.len();
             }
@@ -598,10 +605,14 @@ impl SecurityPlugin {
                 None
             };
         let mut csrf_exempt_mask: [u64; 4] = [0u64; 4];
+        let mut csrf_exempt_len_mask: u64 = 0;
         let mut min_csrf_exempt_len: usize = usize::MAX;
         let mut max_csrf_exempt_len: usize = 0;
         for exempt in config.get_csrf().get_exempt_paths() {
             let pb: &[u8] = exempt.as_bytes();
+            if pb.len() < 64 {
+                csrf_exempt_len_mask |= 1u64 << pb.len();
+            }
             if pb.len() < min_csrf_exempt_len {
                 min_csrf_exempt_len = pb.len();
             }
@@ -641,10 +652,12 @@ impl SecurityPlugin {
             remove_powered_by,
             allowed_hosts_set,
             allowed_host_mask,
+            allowed_host_len_mask,
             min_allowed_host_len,
             max_allowed_host_len,
             csrf_exempt_set,
             csrf_exempt_mask,
+            csrf_exempt_len_mask,
             min_csrf_exempt_len,
             max_csrf_exempt_len,
             wire_reject_400,
@@ -721,10 +734,12 @@ impl SecurityPlugin {
             csrf_cookie_name_valid,
             allowed_hosts_set,
             allowed_host_mask,
+            allowed_host_len_mask,
             min_allowed_host_len,
             max_allowed_host_len,
             csrf_exempt_set,
             csrf_exempt_mask,
+            csrf_exempt_len_mask,
             min_csrf_exempt_len,
             max_csrf_exempt_len,
             ..
@@ -750,6 +765,7 @@ impl SecurityPlugin {
             let plen: usize = pb.len();
             let is_exempt: bool = plen >= *min_csrf_exempt_len
                 && plen <= *max_csrf_exempt_len
+                && (plen >= 64 || ((csrf_exempt_len_mask >> plen) & 1) != 0)
                 && (plen < 2 || mask256_contains(csrf_exempt_mask, pb[1]))
                 && match csrf_exempt_set {
                     Some(set) => set.contains(path),
@@ -773,7 +789,10 @@ impl SecurityPlugin {
                 let trimmed: &str = incoming.trim();
                 let bytes: &[u8] = trimmed.as_bytes();
                 let blen: usize = bytes.len();
-                if blen < *min_allowed_host_len || blen > *max_allowed_host_len {
+                if blen < *min_allowed_host_len
+                    || blen > *max_allowed_host_len
+                    || (blen < 64 && ((allowed_host_len_mask >> blen) & 1) == 0)
+                {
                     return false;
                 }
                 if let Some(&b0) = bytes.first()
@@ -799,7 +818,8 @@ impl SecurityPlugin {
                     return host_set.contains(&trimmed.to_ascii_lowercase());
                 }
                 guard.get_allowed_hosts().iter().any(|allowed: &String| {
-                    allowed.len() == blen && allowed.eq_ignore_ascii_case(trimmed)
+                    allowed.len() == blen
+                        && (allowed.as_bytes() == bytes || allowed.eq_ignore_ascii_case(trimmed))
                 })
             });
             if !host_ok {
@@ -1028,17 +1048,53 @@ impl SecurityPlugin {
         }
         let first_name: &str = headers_slice[0].0;
         let last_name: &str = headers_slice[headers_slice.len() - 1].0;
-        if resp_headers.len() >= headers_slice.len()
-            && resp_headers_contains_key(resp_headers, first_name)
-            && (headers_slice.len() == 1 || resp_headers_contains_key(resp_headers, last_name))
-        {
-            if *remove_powered_by
-                && resp_headers.len() > headers_slice.len()
-                && resp_headers_contains_key(resp_headers, X_POWERED_BY)
+        if resp_headers.len() >= headers_slice.len() {
+            if resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                let first_bytes: &[u8] = first_name.as_bytes();
+                let last_bytes: &[u8] = last_name.as_bytes();
+                let xpb_bytes: &[u8] = X_POWERED_BY.as_bytes();
+                let check_last: bool = headers_slice.len() > 1;
+                let check_xpb: bool =
+                    *remove_powered_by && resp_headers.len() > headers_slice.len();
+                let mut has_first: bool = false;
+                let mut has_last: bool = !check_last;
+                let mut has_xpb: bool = false;
+                for k in resp_headers.keys() {
+                    let kb: &[u8] = k.as_bytes();
+                    let klen: usize = kb.len();
+                    if klen == first_bytes.len() && kb == first_bytes {
+                        has_first = true;
+                        if has_last && !check_xpb {
+                            return;
+                        }
+                    } else if check_last && klen == last_bytes.len() && kb == last_bytes {
+                        has_last = true;
+                        if has_first && !check_xpb {
+                            return;
+                        }
+                    } else if check_xpb && klen == xpb_bytes.len() && kb == xpb_bytes {
+                        has_xpb = true;
+                    }
+                }
+                if has_first && has_last {
+                    if has_xpb {
+                        let _: Option<VecDeque<String>> =
+                            response.get_mut_headers().remove(X_POWERED_BY);
+                    }
+                    return;
+                }
+            } else if resp_headers_contains_key(resp_headers, first_name)
+                && (headers_slice.len() == 1 || resp_headers_contains_key(resp_headers, last_name))
             {
-                let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
+                if *remove_powered_by
+                    && resp_headers.len() > headers_slice.len()
+                    && resp_headers_contains_key(resp_headers, X_POWERED_BY)
+                {
+                    let _: Option<VecDeque<String>> =
+                        response.get_mut_headers().remove(X_POWERED_BY);
+                }
+                return;
             }
-            return;
         }
         self.apply_headers(response);
     }

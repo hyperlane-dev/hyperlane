@@ -170,26 +170,22 @@ fn is_cc_right_delim(byte: u8) -> bool {
     is_cc_left_delim(byte) || byte == b'='
 }
 
-/// Case-insensitively compares an 8-byte slice against a lowercase ASCII target (`no-cache` / `no-store`).
+/// Case-insensitively compares an 8-byte slice against a lowercase ASCII target (`no-cache` / `no-store`) using single-instruction 64-bit SWAR.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - 8-byte slice from the `Cache-Control` header value.
-/// - `&[u8]` - 8-byte lowercase reference directive.
+/// - `u64` - Little-endian 64-bit lowercase reference directive (`SWAR_NO_CACHE_LE` or `SWAR_NO_STORE_LE`).
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when every byte matches ASCII case-insensitively.
-#[inline]
-fn eq_ascii_8(slice: &[u8], target: &[u8]) -> bool {
-    let mut idx: usize = 0;
-    while idx < 8 {
-        if slice[idx].to_ascii_lowercase() != target[idx] {
-            return false;
-        }
-        idx += 1;
-    }
-    true
+#[inline(always)]
+fn eq_ascii_8_swar(slice: &[u8], target_le: u64) -> bool {
+    let word: u64 = u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]);
+    (word | SWAR_ALPHA_FOLD_DASH_MASK) == target_le
 }
 
 /// Finds the first offset at or after `start` containing ASCII `'n'` or `'N'` using 16-byte SIMD (NEON/SSE2) or 64-bit SWAR.
@@ -218,7 +214,11 @@ pub(crate) fn find_next_ascii_n(bytes: &[u8], mut idx: usize) -> Option<usize> {
                     let lowered: uint8x16_t = vorrq_u8(chunk, v_fold);
                     let eq: uint8x16_t = vceqq_u8(lowered, v_n);
                     if vmaxvq_u8(eq) != 0 {
-                        break;
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
                     }
                     idx += 16;
                 }
@@ -315,8 +315,8 @@ pub(crate) fn has_no_cache_or_no_store_directive(bytes: &[u8]) -> bool {
         let right_ok: bool = n_pos + 8 == len || is_cc_right_delim(bytes[n_pos + 8]);
         if left_ok && right_ok {
             let candidate: &[u8] = &bytes[n_pos..n_pos + 8];
-            let is_nc: bool = eq_ascii_8(candidate, DIRECTIVE_NO_CACHE);
-            let is_ns: bool = eq_ascii_8(candidate, DIRECTIVE_NO_STORE);
+            let is_nc: bool = eq_ascii_8_swar(candidate, SWAR_NO_CACHE_LE);
+            let is_ns: bool = eq_ascii_8_swar(candidate, SWAR_NO_STORE_LE);
             if is_nc || is_ns {
                 return true;
             }
@@ -324,6 +324,36 @@ pub(crate) fn has_no_cache_or_no_store_directive(bytes: &[u8]) -> bool {
         pos = n_pos + 1;
     }
     false
+}
+
+/// Borrows the value deque for `lower_name` avoiding SipHash on small request header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request headers map.
+/// - `&str` - Canonical lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Matching header values if present.
+#[inline(always)]
+pub(crate) fn find_req_header_values<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_name.len();
+        for (k, vals) in headers.iter() {
+            if k.len() == target_len && k.as_str() == lower_name {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    headers.get(lower_name)
 }
 
 /// Checks whether a request carries any `Cache-Control` header containing `no-cache` or `no-store`.
@@ -337,7 +367,7 @@ pub(crate) fn has_no_cache_or_no_store_directive(bytes: &[u8]) -> bool {
 /// - `bool` - `true` when any `Cache-Control` value carries `no-cache` or `no-store`.
 #[inline]
 pub(crate) fn request_has_no_cache(headers: &RequestHeaders) -> bool {
-    let Some(values) = headers.get(CACHE_CONTROL) else {
+    let Some(values) = find_req_header_values(headers, CACHE_CONTROL) else {
         return false;
     };
     for value in values.iter() {
@@ -358,14 +388,217 @@ pub(crate) fn request_has_no_cache(headers: &RequestHeaders) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when the response status may be broadcast to followers.
-#[inline]
+#[inline(always)]
 pub(crate) fn status_is_shareable(policy: CoalesceStatusPolicy, status_code: usize) -> bool {
     match policy {
-        CoalesceStatusPolicy::CacheableOnly => CACHEABLE_STATUS_CODES.contains(&status_code),
-        CoalesceStatusPolicy::SuccessOnly => SUCCESS_STATUS_CODES.contains(&status_code),
+        CoalesceStatusPolicy::CacheableOnly => {
+            status_code == 200
+                || status_code == 203
+                || status_code == 204
+                || status_code == 206
+                || status_code == 301
+                || status_code == 404
+                || status_code == 410
+        }
+        CoalesceStatusPolicy::SuccessOnly => {
+            status_code == 200 || status_code == 203 || status_code == 204 || status_code == 206
+        }
         CoalesceStatusPolicy::AllNonServerError => (100..500).contains(&status_code),
         CoalesceStatusPolicy::AllStatuses => (100..=599).contains(&status_code),
     }
+}
+
+/// Attempts to assemble the composite singleflight key directly into `stack_buf` with zero heap allocation.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming Hyperlane request.
+/// - `bool` - Whether sorted query parameters are included in the key.
+/// - `&[String]` - Normalized lowercase Vary header names to partition on.
+/// - `Option<&str>` - Optional lowercase tenant header name to partition on.
+/// - `&mut [MaybeUninit<u8>; STACK_KEY_CAP]` - Uninitialized caller-owned stack scratch buffer.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Exact byte length written into `stack_buf`, or `None` if key exceeds stack capacity.
+#[inline]
+pub(crate) fn try_write_composite_key_stack(
+    request: &Request,
+    include_query: bool,
+    vary_headers: &[String],
+    tenant_header: Option<&str>,
+    stack_buf: &mut [MaybeUninit<u8>; STACK_KEY_CAP],
+) -> Option<usize> {
+    let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+    let path_bytes: &[u8] = request.get_path().as_bytes();
+    let mut pos: usize = 3 + path_bytes.len();
+    if pos > STACK_KEY_CAP {
+        return None;
+    }
+    // SAFETY: `pos <= STACK_KEY_CAP` guarantees all writes remain within `stack_buf`.
+    unsafe {
+        base.write(method_bit(request.get_method()));
+        base.add(1).write(KEY_FIELD_SEP);
+        copy_nonoverlapping(path_bytes.as_ptr(), base.add(2), path_bytes.len());
+        base.add(2 + path_bytes.len()).write(KEY_FIELD_SEP);
+    }
+    if include_query {
+        let querys: &RequestQuerys = request.get_querys();
+        let qlen: usize = querys.len();
+        if qlen == 1 {
+            for (q_key, vals) in querys.iter() {
+                pos = append_query_entry_stack(base, pos, q_key, vals)?;
+            }
+        } else if qlen > 1 {
+            if qlen > STACK_QUERY_SORT_CAP {
+                return None;
+            }
+            let mut entries: [MaybeUninit<(&String, &VecDeque<String>)>; STACK_QUERY_SORT_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_QUERY_SORT_CAP];
+            for (idx, pair) in querys.iter().enumerate() {
+                entries[idx].write(pair);
+            }
+            // SAFETY: `entries[..qlen]` were all initialized in the loop above.
+            let slice: &mut [(&String, &VecDeque<String>)] = unsafe {
+                from_raw_parts_mut(
+                    entries.as_mut_ptr().cast::<(&String, &VecDeque<String>)>(),
+                    qlen,
+                )
+            };
+            slice.sort_unstable_by(
+                |a: &(&String, &VecDeque<String>), b: &(&String, &VecDeque<String>)| a.0.cmp(b.0),
+            );
+            for (q_key, vals) in slice.iter() {
+                pos = append_query_entry_stack(base, pos, q_key, vals)?;
+            }
+        }
+    }
+    let headers: &RequestHeaders = request.get_headers();
+    for vary_name in vary_headers {
+        pos = append_header_entry_stack(base, pos, vary_name.as_str(), headers)?;
+    }
+    if let Some(tenant_name) = tenant_header {
+        pos = append_header_entry_stack(base, pos, tenant_name, headers)?;
+    }
+    Some(pos)
+}
+
+/// Appends one `key=val1<sep>...<field_sep>` query entry into a raw stack key buffer.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Base pointer of `STACK_KEY_CAP` buffer.
+/// - `usize` - Current write cursor offset.
+/// - `&String` - Query parameter key.
+/// - `&VecDeque<String>` - Query parameter values.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Updated offset, or `None` on stack overflow.
+#[inline(always)]
+fn append_query_entry_stack(
+    base: *mut u8,
+    mut pos: usize,
+    q_key: &String,
+    vals: &VecDeque<String>,
+) -> Option<usize> {
+    let kb: &[u8] = q_key.as_bytes();
+    if pos + kb.len() + 2 > STACK_KEY_CAP {
+        return None;
+    }
+    // SAFETY: Bounds checked above.
+    unsafe {
+        copy_nonoverlapping(kb.as_ptr(), base.add(pos), kb.len());
+        pos += kb.len();
+        base.add(pos).write(b'=');
+        pos += 1;
+    }
+    for val in vals.iter() {
+        let vb: &[u8] = val.as_bytes();
+        if pos + vb.len() + 2 > STACK_KEY_CAP {
+            return None;
+        }
+        // SAFETY: Bounds checked above.
+        unsafe {
+            copy_nonoverlapping(vb.as_ptr(), base.add(pos), vb.len());
+            pos += vb.len();
+            base.add(pos).write(KEY_ITEM_SEP);
+            pos += 1;
+        }
+    }
+    // SAFETY: Extra byte reserved above (`+ 2` checks ensure room for trailing `KEY_FIELD_SEP`).
+    unsafe {
+        base.add(pos).write(KEY_FIELD_SEP);
+    }
+    Some(pos + 1)
+}
+
+/// Appends one `name:val1<sep>...<field_sep>` header entry into a raw stack key buffer.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Base pointer of `STACK_KEY_CAP` buffer.
+/// - `usize` - Current write cursor offset.
+/// - `&str` - Normalized lowercase header name.
+/// - `&RequestHeaders` - Request headers map.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Updated offset, or `None` on stack overflow.
+#[inline(always)]
+fn append_header_entry_stack(
+    base: *mut u8,
+    mut pos: usize,
+    name: &str,
+    headers: &RequestHeaders,
+) -> Option<usize> {
+    let nb: &[u8] = name.as_bytes();
+    if pos + nb.len() + 2 > STACK_KEY_CAP {
+        return None;
+    }
+    // SAFETY: Bounds checked above.
+    unsafe {
+        copy_nonoverlapping(nb.as_ptr(), base.add(pos), nb.len());
+        pos += nb.len();
+        base.add(pos).write(b':');
+        pos += 1;
+    }
+    if let Some(vals) = find_req_header_values(headers, name) {
+        for val in vals.iter() {
+            let vb: &[u8] = val.trim().as_bytes();
+            if pos + vb.len() + 2 > STACK_KEY_CAP {
+                return None;
+            }
+            // SAFETY: Bounds checked above.
+            unsafe {
+                copy_nonoverlapping(vb.as_ptr(), base.add(pos), vb.len());
+                pos += vb.len();
+                base.add(pos).write(KEY_ITEM_SEP);
+                pos += 1;
+            }
+        }
+    }
+    // SAFETY: Extra byte reserved above (`+ 2` checks ensure room for trailing `KEY_FIELD_SEP`).
+    unsafe {
+        base.add(pos).write(KEY_FIELD_SEP);
+    }
+    Some(pos + 1)
+}
+
+/// Computes the 64-bit `XxHash3_64` digest of `key_bytes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Composite key bytes.
+///
+/// # Returns
+///
+/// - `u64` - 64-bit `XxHash3_64` digest.
+#[inline(always)]
+pub(crate) fn hash_key_bytes(key_bytes: &[u8]) -> u64 {
+    let mut hasher: XxHash3_64 = XxHash3_64::with_seed(0);
+    hasher.write(key_bytes);
+    hasher.finish()
 }
 
 /// Builds a collision-proof composite singleflight key and computes its 64-bit `XxHash3_64` digest.
@@ -414,7 +647,7 @@ pub(crate) fn build_composite_key(
     for vary_name in vary_headers {
         key_bytes.extend_from_slice(vary_name.as_bytes());
         key_bytes.push(b':');
-        if let Some(vals) = headers.get(vary_name.as_str()) {
+        if let Some(vals) = find_req_header_values(headers, vary_name.as_str()) {
             for val in vals.iter() {
                 key_bytes.extend_from_slice(val.trim().as_bytes());
                 key_bytes.push(KEY_ITEM_SEP);
@@ -425,7 +658,7 @@ pub(crate) fn build_composite_key(
     if let Some(tenant_name) = tenant_header {
         key_bytes.extend_from_slice(tenant_name.as_bytes());
         key_bytes.push(b':');
-        if let Some(vals) = headers.get(tenant_name) {
+        if let Some(vals) = find_req_header_values(headers, tenant_name) {
             for val in vals.iter() {
                 key_bytes.extend_from_slice(val.trim().as_bytes());
                 key_bytes.push(KEY_ITEM_SEP);
@@ -433,9 +666,7 @@ pub(crate) fn build_composite_key(
         }
         key_bytes.push(KEY_FIELD_SEP);
     }
-    let mut hasher: XxHash3_64 = XxHash3_64::with_seed(0);
-    hasher.write(&key_bytes);
-    let hash: u64 = hasher.finish();
+    let hash: u64 = hash_key_bytes(&key_bytes);
     (hash, key_bytes)
 }
 
@@ -511,19 +742,155 @@ pub(crate) fn build_frozen_overflow_wire(
     wire
 }
 
-/// Inserts or updates the per-request [`RequestCoalesceSummary`] in `ctx`, reusing the existing
-/// keep-alive attribute slot when present to avoid repeated `String` key allocations.
+/// Borrows a [`Context`] attribute slot by preformatted map key avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Borrowed attribute handle, if present.
+#[inline(always)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
+        for (k, v) in attrs.iter() {
+            if k.len() == key_len && k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Borrows a mutable [`Context`] attribute slot by preformatted map key avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute handle, if present.
+#[inline(always)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
+        for (k, v) in attrs.iter_mut() {
+            if k.len() == key_len && k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Borrows the per-request [`RequestCoalesceSummary`] recorded on `ctx` without formatting keys.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&RequestCoalesceSummary>` - Borrowed summary reference, if present.
+#[inline(always)]
+pub(crate) fn find_summary_ref(ctx: &Context) -> Option<&RequestCoalesceSummary> {
+    find_attr_ref(ctx.get_attributes(), REQUEST_COALESCE_ATTR_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RequestCoalesceSummary>())
+}
+
+/// Updates the per-request [`RequestCoalesceSummary`] fields in place on `ctx`, reusing the keep-alive
+/// `Arc` and `status_label` `String` capacity with zero heap allocation.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane request context.
-/// - `RequestCoalesceSummary` - Summary value to record.
+/// - `RequestCoalesceDecision` - Final coalescing decision.
+/// - `&str` - Canonical status label string.
+/// - `u64` - Composite key hash.
+/// - `usize` - Coalesced waiter count.
+/// - `u8` - Bitmask of `SUMMARY_FLAG_*` booleans.
 #[inline]
-pub(crate) fn stash_summary_reusing_slot(ctx: &mut Context, summary: RequestCoalesceSummary) {
-    let _: &mut Context = ctx.set_attribute(REQUEST_COALESCE_ATTR, summary);
+pub(crate) fn write_summary_in_place(
+    ctx: &mut Context,
+    decision: RequestCoalesceDecision,
+    status_label: &str,
+    key_hash: u64,
+    waiters: usize,
+    flags: u8,
+) {
+    let coalesced: bool = (flags & SUMMARY_FLAG_COALESCED) != 0;
+    let shared_window: bool = (flags & SUMMARY_FLAG_SHARED_WINDOW) != 0;
+    let monitor_only: bool = (flags & SUMMARY_FLAG_MONITOR_ONLY) != 0;
+    let blocked: bool = (flags & SUMMARY_FLAG_BLOCKED) != 0;
+    let bypassed: bool = (flags & SUMMARY_FLAG_BYPASSED) != 0;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, REQUEST_COALESCE_ATTR_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<RequestCoalesceSummary>()
+        {
+            existing.decision = decision;
+            if existing.status_label.as_str() != status_label {
+                existing.status_label.clear();
+                existing.status_label.push_str(status_label);
+            }
+            existing.key_hash = key_hash;
+            existing.waiters = waiters;
+            existing.coalesced = coalesced;
+            existing.shared_window = shared_window;
+            existing.monitor_only = monitor_only;
+            existing.blocked = blocked;
+            existing.bypassed = bypassed;
+            return;
+        }
+        *slot = Arc::new(RequestCoalesceSummary {
+            decision,
+            status_label: status_label.to_owned(),
+            key_hash,
+            waiters,
+            coalesced,
+            shared_window,
+            monitor_only,
+            blocked,
+            bypassed,
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        REQUEST_COALESCE_ATTR_MAP_KEY.to_owned(),
+        Arc::new(RequestCoalesceSummary {
+            decision,
+            status_label: status_label.to_owned(),
+            key_hash,
+            waiters,
+            coalesced,
+            shared_window,
+            monitor_only,
+            blocked,
+            bypassed,
+        }),
+    );
 }
 
-/// Inserts or updates the internal [`RequestCoalesceState`] in `ctx`, reusing the existing slot.
+/// Inserts or updates the internal [`RequestCoalesceState`] in `ctx`, reusing the keep-alive slot in place.
 ///
 /// # Arguments
 ///
@@ -531,10 +898,24 @@ pub(crate) fn stash_summary_reusing_slot(ctx: &mut Context, summary: RequestCoal
 /// - `RequestCoalesceState` - Internal per-request bridge state to store.
 #[inline]
 pub(crate) fn stash_state_reusing_slot(ctx: &mut Context, state: RequestCoalesceState) {
-    let _: &mut Context = ctx.set_attribute(REQUEST_STATE_ATTR, Arc::new(state));
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, REQUEST_STATE_ATTR_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(holder) = any_mut.downcast_mut::<CoalesceStateSlot>()
+        {
+            holder.state = Some(state);
+            return;
+        }
+        *slot = Arc::new(CoalesceStateSlot { state: Some(state) });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        REQUEST_STATE_ATTR_MAP_KEY.to_owned(),
+        Arc::new(CoalesceStateSlot { state: Some(state) }),
+    );
 }
 
-/// Removes and returns any staged [`RequestCoalesceState`] stored on `ctx`.
+/// Extracts any staged [`RequestCoalesceState`] from `ctx` while retaining the keep-alive slot for reuse.
 ///
 /// # Arguments
 ///
@@ -542,15 +923,104 @@ pub(crate) fn stash_state_reusing_slot(ctx: &mut Context, state: RequestCoalesce
 ///
 /// # Returns
 ///
-/// - `Option<Arc<RequestCoalesceState>>` - Staged request state if present.
+/// - `Option<RequestCoalesceState>` - Staged request state if present.
 #[inline]
-pub(crate) fn take_request_state(ctx: &mut Context) -> Option<Arc<RequestCoalesceState>> {
-    let state: Option<Arc<RequestCoalesceState>> =
-        ctx.try_get_attribute::<Arc<RequestCoalesceState>, &str>(REQUEST_STATE_ATTR);
-    if state.is_some() {
-        let _: &mut Context = ctx.remove_attribute(REQUEST_STATE_ATTR);
+pub(crate) fn take_request_state(ctx: &mut Context) -> Option<RequestCoalesceState> {
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), REQUEST_STATE_ATTR_MAP_KEY)?;
+    let any_mut: &mut (dyn Any + Send + Sync) = Arc::get_mut(slot)?;
+    any_mut
+        .downcast_mut::<CoalesceStateSlot>()
+        .and_then(|holder: &mut CoalesceStateSlot| holder.state.take())
+}
+
+/// Stashes a pending async [`RequestIngressAction`] into `ctx` for `RequestCoalesceRequestHook::handle`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `RequestIngressAction` - Async action staged by `try_handle_sync`.
+#[inline]
+pub(crate) fn stash_pending_action(ctx: &mut Context, action: RequestIngressAction) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, PENDING_ACTION_ATTR_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(holder) = any_mut.downcast_mut::<PendingActionSlot>()
+        {
+            holder.action = Some(action);
+            return;
+        }
+        *slot = Arc::new(PendingActionSlot {
+            action: Some(action),
+        });
+        return;
     }
-    state
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        PENDING_ACTION_ATTR_MAP_KEY.to_owned(),
+        Arc::new(PendingActionSlot {
+            action: Some(action),
+        }),
+    );
+}
+
+/// Consumes any pending async [`RequestIngressAction`] staged on `ctx` without removing the keep-alive slot.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<RequestIngressAction>` - Staged async action, if present.
+#[inline]
+pub(crate) fn take_pending_action(ctx: &mut Context) -> Option<RequestIngressAction> {
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), PENDING_ACTION_ATTR_MAP_KEY)?;
+    let any_mut: &mut (dyn Any + Send + Sync) = Arc::get_mut(slot)?;
+    any_mut
+        .downcast_mut::<PendingActionSlot>()
+        .and_then(|holder: &mut PendingActionSlot| holder.action.take())
+}
+
+/// Writes or updates a single-value response header in place, reusing key/buffer capacity on keep-alive responses.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Outgoing response header map.
+/// - `&str` - Canonical lowercase response header name.
+/// - `&str` - Header value to write.
+#[inline(always)]
+fn set_resp_header_reuse(headers: &mut ResponseHeaders, lower_key: &str, value: &str) {
+    if !headers.is_empty() {
+        let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let key_len: usize = lower_key.len();
+            let mut found: Option<&mut VecDeque<String>> = None;
+            for (k, v) in headers.iter_mut() {
+                if k.len() == key_len && k.as_str() == lower_key {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            headers.get_mut(lower_key)
+        };
+        if let Some(vals) = existing {
+            vals.truncate(1);
+            if let Some(first) = vals.front_mut() {
+                if first.as_str() != value {
+                    first.clear();
+                    first.push_str(value);
+                }
+                return;
+            }
+            vals.push_back(value.to_owned());
+            return;
+        }
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_key.to_owned(), vals);
 }
 
 /// Stamps `X-Coalesce-Status` and `X-Coalesce-Waiters` diagnostic headers onto `response`.
@@ -562,12 +1032,16 @@ pub(crate) fn take_request_state(ctx: &mut Context) -> Option<Arc<RequestCoalesc
 /// - `usize` - Number of coalesced follower waiters.
 #[inline]
 pub(crate) fn stamp_coalesce_headers(response: &mut Response, status_label: &str, waiters: usize) {
-    let mut waiters_buf: [MaybeUninit<u8>; DECIMAL_STACK_CAP] =
-        [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
-    let waiters_str: &str = format_usize_stack(waiters, &mut waiters_buf);
-    let _: &mut Response = response
-        .set_header(HEADER_COALESCE_STATUS, status_label)
-        .set_header(HEADER_COALESCE_WAITERS, waiters_str);
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    set_resp_header_reuse(headers, HEADER_COALESCE_STATUS, status_label);
+    if waiters == 0 {
+        set_resp_header_reuse(headers, HEADER_COALESCE_WAITERS, ZERO_WAITERS_STR);
+    } else {
+        let mut waiters_buf: [MaybeUninit<u8>; DECIMAL_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
+        let waiters_str: &str = format_usize_stack(waiters, &mut waiters_buf);
+        set_resp_header_reuse(headers, HEADER_COALESCE_WAITERS, waiters_str);
+    }
 }
 
 /// Captures an immutable [`CoalescedResponse`] snapshot from a completed leader [`Response`].

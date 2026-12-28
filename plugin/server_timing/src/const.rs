@@ -47,6 +47,12 @@ pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 /// Stack buffer capacity in bytes for zero-allocation `Server-Timing` header formatting.
 pub(crate) const STACK_HEADER_CAP: usize = 512;
 
+/// Maximum number of cleared `String` buffers retained in the per-thread metric string pool.
+pub(crate) const STRING_POOL_MAX_LEN: usize = 32;
+
+/// Maximum byte capacity eligible for retention in the per-thread metric string pool.
+pub(crate) const STRING_POOL_MAX_CAP: usize = 256;
+
 /// Maximum permitted byte length of a metric name token.
 pub(crate) const MAX_METRIC_NAME_LEN: usize = 64;
 
@@ -109,15 +115,21 @@ pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"\
 6061626364656667686970717273747576777879\
 8081828384858687888990919293949596979899";
 
-/// NEON high-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const TCHAR_HI_LUT_NEON: [u8; 16] = [
+/// SIMD high-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const TCHAR_HI_LUT_SIMD: [u8; 16] = [
     0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// NEON low-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const TCHAR_LO_LUT_NEON: [u8; 16] = [
+/// SIMD low-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const TCHAR_LO_LUT_SIMD: [u8; 16] = [
     0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
 ];
 
@@ -152,20 +164,22 @@ pub(crate) const TCHAR_LUT: [bool; 256] = {
 };
 
 /// SWAR broadcast constant of `0x01` across 8 byte lanes.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast constant of `0x80` across 8 byte lanes.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR broadcast constant of `0x20` across 8 byte lanes.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
 
 /// SWAR broadcast constant of `0x7F` across 8 byte lanes.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+/// SWAR broadcast constant of `'"'` (`0x22`) across 8 byte lanes.
+pub(crate) const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast constant of `'\\'` (`0x5C`) across 8 byte lanes.
+pub(crate) const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
 /// Error display prefix for invalid configured metric token names.
 pub(crate) const ERR_INVALID_METRIC_NAME_PREFIX: &str = "invalid server-timing metric name: ";

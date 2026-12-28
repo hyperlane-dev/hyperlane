@@ -1,19 +1,19 @@
 use super::*;
 
-/// Formats an unsigned 64-bit integer into `digits`, returning the start offset.
+/// Formats an unsigned 64-bit integer into uninitialized `digits`, returning the start offset.
 ///
 /// # Arguments
 ///
 /// - `u64` - Unsigned integer value.
-/// - `&mut [u8; 20]` - Destination digit array.
+/// - `&mut [MaybeUninit<u8>; 20]` - Destination uninitialized digit array.
 ///
 /// # Returns
 ///
-/// - `usize` - Start index inside `digits`.
+/// - `usize` - Start index inside `digits` (`digits[idx..20]` are initialized ASCII digits).
 #[inline(always)]
-pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [u8; 20]) -> usize {
+pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [MaybeUninit<u8>; 20]) -> usize {
     if value < 10 {
-        digits[19] = BYTE_ZERO + value as u8;
+        digits[19].write(BYTE_ZERO + value as u8);
         return 19;
     }
     let mut idx: usize = 20;
@@ -21,25 +21,25 @@ pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [u8; 20]) -> usize 
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     while value >= 100 {
         let q: u64 = (value * RPC_RECIP_DIV100_MUL) >> RPC_RECIP_DIV100_SHIFT;
         let pair: usize = ((value - q * 100) as usize) * 2;
         value = q;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = (value as usize) * 2;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        digits[idx] = BYTE_ZERO + value as u8;
+        digits[idx].write(BYTE_ZERO + value as u8);
     }
     idx
 }
@@ -52,9 +52,11 @@ pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [u8; 20]) -> usize 
 /// - `&mut Vec<u8>` - Destination byte buffer.
 #[inline(always)]
 pub(crate) fn write_u64_decimal(value: u64, buf: &mut Vec<u8>) {
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     let idx: usize = format_u64_digits(value, &mut digits);
-    buf.extend_from_slice(&digits[idx..]);
+    // SAFETY: `format_u64_digits` initialized every byte in `idx..20`.
+    let slice: &[u8] = unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), 20 - idx) };
+    buf.extend_from_slice(slice);
 }
 
 /// Appends signed decimal ASCII digits for `value` directly into `buf`.
@@ -73,7 +75,7 @@ pub(crate) fn write_i64_decimal(value: i64, buf: &mut Vec<u8>) {
     }
 }
 
-/// Reports whether `bytes` contains characters requiring JSON string escaping (`< 0x20`, `"`, `\`) using 16-byte SIMD.
+/// Reports whether `bytes` contains characters requiring JSON string escaping (`< 0x20`, `"`, `\`) using overlapping-tail 16-byte SIMD and 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -85,64 +87,79 @@ pub(crate) fn write_i64_decimal(value: i64, buf: &mut Vec<u8>) {
 #[inline(always)]
 pub(crate) fn needs_json_escape(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_space: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
-        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(BYTE_QUOTE) };
-        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(BYTE_BACKSLASH) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let ctrl: uint8x16_t = unsafe { vcltq_u8(chunk, v_space) };
-            let quote: uint8x16_t = unsafe { vceqq_u8(chunk, v_quote) };
-            let bs: uint8x16_t = unsafe { vceqq_u8(chunk, v_bs) };
-            let any: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(ctrl, quote), bs) };
-            if unsafe { vmaxvq_u8(any) } != 0 {
-                return true;
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_space: uint8x16_t = vdupq_n_u8(0x20);
+            let v_quote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+            let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let any: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vcltq_u8(chunk, v_space), vceqq_u8(chunk, v_quote)),
+                    vceqq_u8(chunk, v_bs),
+                );
+                if vmaxvq_u8(any) != 0 {
+                    return true;
+                }
+                i += 16;
             }
-            i += 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let any: uint8x16_t = vorrq_u8(
+                vorrq_u8(vcltq_u8(tail, v_space), vceqq_u8(tail, v_quote)),
+                vceqq_u8(tail, v_bs),
+            );
+            return vmaxvq_u8(any) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        let v_sign: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
-        let v_space_xor: __m128i = unsafe { _mm_set1_epi8((0x20u8 ^ 0x80u8) as i8) };
-        let v_quote: __m128i = unsafe { _mm_set1_epi8(BYTE_QUOTE as i8) };
-        let v_bs: __m128i = unsafe { _mm_set1_epi8(BYTE_BACKSLASH as i8) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let ctrl: __m128i =
-                unsafe { _mm_cmplt_epi8(_mm_xor_si128(chunk, v_sign), v_space_xor) };
-            let quote: __m128i = unsafe { _mm_cmpeq_epi8(chunk, v_quote) };
-            let bs: __m128i = unsafe { _mm_cmpeq_epi8(chunk, v_bs) };
-            let any: __m128i = unsafe { _mm_or_si128(_mm_or_si128(ctrl, quote), bs) };
-            if unsafe { _mm_movemask_epi8(any) } != 0 {
-                return true;
+        // SAFETY: SSE2 is mandatory on `x86_64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_sign: __m128i = _mm_set1_epi8(i8::MIN);
+            let v_space_xor: __m128i = _mm_set1_epi8((0x20u8 ^ 0x80u8) as i8);
+            let v_quote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+            let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let ctrl: __m128i = _mm_cmplt_epi8(_mm_xor_si128(chunk, v_sign), v_space_xor);
+                let any: __m128i = _mm_or_si128(
+                    _mm_or_si128(ctrl, _mm_cmpeq_epi8(chunk, v_quote)),
+                    _mm_cmpeq_epi8(chunk, v_bs),
+                );
+                if _mm_movemask_epi8(any) != 0 {
+                    return true;
+                }
+                i += 16;
             }
-            i += 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let ctrl: __m128i = _mm_cmplt_epi8(_mm_xor_si128(tail, v_sign), v_space_xor);
+            let any: __m128i = _mm_or_si128(
+                _mm_or_si128(ctrl, _mm_cmpeq_epi8(tail, v_quote)),
+                _mm_cmpeq_epi8(tail, v_bs),
+            );
+            return _mm_movemask_epi8(any) != 0;
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let (chunks, _): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            let word: u64 = u64::from_ne_bytes(*chunk);
-            let has_ctrl: u64 = word.wrapping_sub(SWAR_SPACES) & !word;
-            let xq: u64 = word ^ SWAR_QUOTE_MASK;
-            let has_q: u64 = xq.wrapping_sub(SWAR_LO_BITS) & !xq;
-            let xb: u64 = word ^ SWAR_BSLASH_MASK;
-            let has_b: u64 = xb.wrapping_sub(SWAR_LO_BITS) & !xb;
-            let has_ctrl_or_q: u64 = has_ctrl | has_q;
-            if ((has_ctrl_or_q | has_b) & SWAR_HI_BITS) != 0 {
-                return true;
-            }
-            i += 8;
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word: u64 = u64::from_ne_bytes(*chunk);
+        let has_ctrl: u64 = word.wrapping_sub(SWAR_SPACES) & !word;
+        let xq: u64 = word ^ SWAR_QUOTE_MASK;
+        let has_q: u64 = xq.wrapping_sub(SWAR_LO_BITS) & !xq;
+        let xb: u64 = word ^ SWAR_BSLASH_MASK;
+        let has_b: u64 = xb.wrapping_sub(SWAR_LO_BITS) & !xb;
+        let has_ctrl_or_q: u64 = has_ctrl | has_q;
+        if ((has_ctrl_or_q | has_b) & SWAR_HI_BITS) != 0 {
+            return true;
         }
     }
-    bytes[i..]
-        .iter()
+    rem.iter()
         .any(|b: &u8| *b < 0x20 || *b == BYTE_QUOTE || *b == BYTE_BACKSLASH)
 }
 
@@ -164,18 +181,18 @@ pub(crate) fn write_json_str_fast(s: &str, buf: &mut Vec<u8>) {
     }
 }
 
-/// Serializes [`RpcId`] directly into `buf` without `serde_json::Serializer` setup for common variants.
+/// Serializes [`BorrowedRpcId`] directly into `buf` without `serde_json::Serializer` setup.
 ///
 /// # Arguments
 ///
-/// - `&RpcId` - Correlation identifier.
+/// - `&BorrowedRpcId<'_>` - Borrowed correlation identifier.
 /// - `&mut Vec<u8>` - Destination JSON byte buffer.
 #[inline]
-pub(crate) fn write_rpc_id(id: &RpcId, buf: &mut Vec<u8>) {
+pub(crate) fn write_borrowed_rpc_id(id: &BorrowedRpcId<'_>, buf: &mut Vec<u8>) {
     match id {
-        RpcId::Number(n) => write_i64_decimal(*n, buf),
-        RpcId::Null => buf.extend_from_slice(JSON_NULL),
-        RpcId::Text(s) => write_json_str_fast(s, buf),
+        BorrowedRpcId::Number(n) => write_i64_decimal(*n, buf),
+        BorrowedRpcId::Null => buf.extend_from_slice(JSON_NULL),
+        BorrowedRpcId::Text(s) => write_json_str_fast(s.as_ref(), buf),
     }
 }
 
@@ -233,10 +250,10 @@ pub(crate) fn write_rpc_error_fast(err: &RpcError, buf: &mut Vec<u8>) {
 /// - `&CompactRpcResponse` - Compact response envelope to serialize.
 /// - `&mut Vec<u8>` - Destination JSON byte buffer.
 #[inline]
-pub(crate) fn write_compact_response(response: &CompactRpcResponse, buf: &mut Vec<u8>) {
+pub(crate) fn write_compact_response(response: &CompactRpcResponse<'_>, buf: &mut Vec<u8>) {
     let CompactRpcResponse { body, id } = response;
     buf.extend_from_slice(RPC_JSON_PREFIX);
-    write_rpc_id(id, buf);
+    write_borrowed_rpc_id(id, buf);
     match body {
         CompactRpcBody::Result(res) => {
             buf.extend_from_slice(RPC_JSON_RESULT_KEY);
@@ -307,9 +324,11 @@ pub(crate) fn return_wire_buf(mut buf: Vec<u8>) {
 #[inline]
 pub(crate) fn finalize_http11_json_wire_in_place(buf: &mut [u8]) -> usize {
     let payload_len: usize = buf.len() - RPC_WIRE_HEADER_RESERVE;
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     let idx: usize = format_u64_digits(payload_len as u64, &mut digits);
-    let len_bytes: &[u8] = &digits[idx..];
+    // SAFETY: `format_u64_digits` initialized every byte in `idx..20`.
+    let len_bytes: &[u8] =
+        unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), 20 - idx) };
     let pfx: &[u8] = WIRE_HTTP11_200_JSON_PREFIX;
     let header_len: usize = pfx.len() + len_bytes.len() + WIRE_HEADER_END.len();
     let start: usize = RPC_WIRE_HEADER_RESERVE - header_len;
@@ -333,9 +352,11 @@ pub(crate) fn finalize_http11_json_wire_in_place(buf: &mut [u8]) -> usize {
 #[inline]
 pub(crate) fn build_http11_json_wire_vec(payload: &[u8]) -> Vec<u8> {
     let pfx: &[u8] = WIRE_HTTP11_200_JSON_PREFIX;
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     let idx: usize = format_u64_digits(payload.len() as u64, &mut digits);
-    let len_bytes: &[u8] = &digits[idx..];
+    // SAFETY: `format_u64_digits` initialized every byte in `idx..20`.
+    let len_bytes: &[u8] =
+        unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), 20 - idx) };
     let mut out: Vec<u8> =
         Vec::with_capacity(pfx.len() + len_bytes.len() + WIRE_HEADER_END.len() + payload.len());
     out.extend_from_slice(pfx);
@@ -399,7 +420,7 @@ pub(crate) fn get_prebuilt_empty_wire(
 ///
 /// - `Vec<u8>` - Serialized JSON payload bytes.
 #[inline]
-pub(crate) fn encode_compact_response(response: &CompactRpcResponse) -> Vec<u8> {
+pub(crate) fn encode_compact_response(response: &CompactRpcResponse<'_>) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::with_capacity(RPC_SINGLE_RESPONSE_CAP);
     write_compact_response(response, &mut buf);
     buf
@@ -409,7 +430,7 @@ pub(crate) fn encode_compact_response(response: &CompactRpcResponse) -> Vec<u8> 
 ///
 /// # Arguments
 ///
-/// - `&[Option<BatchDispatchSlot>]` - Completed batch dispatch slots.
+/// - `&[Option<BatchDispatchSlot<'_>>]` - Completed batch dispatch slots.
 /// - `&mut Vec<u8>` - Destination JSON byte buffer.
 ///
 /// # Returns
@@ -417,7 +438,7 @@ pub(crate) fn encode_compact_response(response: &CompactRpcResponse) -> Vec<u8> 
 /// - `bool` - `true` when non-empty JSON array bytes were appended, `false` when all items were notifications.
 #[inline]
 pub(crate) fn write_ready_batch_slots_into(
-    slots: &[Option<BatchDispatchSlot>],
+    slots: &[Option<BatchDispatchSlot<'_>>],
     buf: &mut Vec<u8>,
 ) -> bool {
     let base: usize = buf.len();
@@ -444,13 +465,13 @@ pub(crate) fn write_ready_batch_slots_into(
 ///
 /// # Arguments
 ///
-/// - `&[Option<BatchDispatchSlot>]` - Completed batch dispatch slots.
+/// - `&[Option<BatchDispatchSlot<'_>>]` - Completed batch dispatch slots.
 ///
 /// # Returns
 ///
 /// - `Option<Vec<u8>>` - Serialized JSON array bytes, or `None` when empty.
 #[inline]
-pub(crate) fn encode_ready_batch_slots(slots: &[Option<BatchDispatchSlot>]) -> Option<Vec<u8>> {
+pub(crate) fn encode_ready_batch_slots(slots: &[Option<BatchDispatchSlot<'_>>]) -> Option<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::with_capacity(slots.len() * RPC_BATCH_ITEM_EST_CAP);
     if write_ready_batch_slots_into(slots, &mut buf) {
         Some(buf)
@@ -529,16 +550,16 @@ pub(crate) fn parse_bounded_batch<'a>(
 ///
 /// # Arguments
 ///
-/// - `&mut Option<BatchDispatchSlot>` - Slot currently holding `BatchDispatchSlot::Pending`.
+/// - `&mut Option<BatchDispatchSlot<'_>>` - Slot currently holding `BatchDispatchSlot::Pending`.
 /// - `Result<Value, RpcError>` - Completed RPC handler outcome.
 #[inline(always)]
 pub(crate) fn complete_batch_slot(
-    slot_opt: &mut Option<BatchDispatchSlot>,
+    slot_opt: &mut Option<BatchDispatchSlot<'_>>,
     outcome: Result<Value, RpcError>,
 ) {
-    let ready_slot: Option<BatchDispatchSlot> = match slot_opt.take() {
+    let ready_slot: Option<BatchDispatchSlot<'_>> = match slot_opt.take() {
         Some(BatchDispatchSlot::Pending { id: Some(corr), .. }) => {
-            let compact: CompactRpcResponse = match outcome {
+            let compact: CompactRpcResponse<'_> = match outcome {
                 Ok(value) => CompactRpcResponse::success(corr, value),
                 Err(err) => CompactRpcResponse::failure(corr, err),
             };
@@ -553,7 +574,7 @@ pub(crate) fn complete_batch_slot(
 ///
 /// # Arguments
 ///
-/// - `Pin<&mut Option<BatchDispatchSlot>>` - Candidate pinned batch dispatch slot.
+/// - `Pin<&mut Option<BatchDispatchSlot<'_>>>` - Candidate pinned batch dispatch slot.
 /// - `&mut task::Context<'_>` - Task polling context.
 ///
 /// # Returns
@@ -561,11 +582,11 @@ pub(crate) fn complete_batch_slot(
 /// - `bool` - `true` when the slot transitioned from `Pending` to completed on this poll.
 #[inline(always)]
 pub(crate) fn poll_pending_slot(
-    slot_opt: Pin<&mut Option<BatchDispatchSlot>>,
+    slot_opt: Pin<&mut Option<BatchDispatchSlot<'_>>>,
     cx: &mut task::Context<'_>,
 ) -> bool {
     // SAFETY: We never move `future` out of `slot_opt`; on `Poll::Ready`, `complete_batch_slot` drops `future` in place before overwriting.
-    let slot_mut: &mut Option<BatchDispatchSlot> = unsafe { slot_opt.get_unchecked_mut() };
+    let slot_mut: &mut Option<BatchDispatchSlot<'_>> = unsafe { slot_opt.get_unchecked_mut() };
     let outcome: Result<Value, RpcError> = {
         let Some(BatchDispatchSlot::Pending { future, .. }) = slot_mut else {
             return false;
@@ -584,10 +605,10 @@ pub(crate) fn poll_pending_slot(
 ///
 /// # Arguments
 ///
-/// - `Pin<&mut [Option<BatchDispatchSlot>]>` - All pinned batch dispatch slots.
+/// - `Pin<&mut [Option<BatchDispatchSlot<'_>>]>` - All pinned batch dispatch slots.
 /// - `Vec<usize>` - Indices of slots initially in [`BatchDispatchSlot::Pending`] state.
 pub(crate) async fn poll_batch_slots(
-    mut slots: Pin<&mut [Option<BatchDispatchSlot>]>,
+    mut slots: Pin<&mut [Option<BatchDispatchSlot<'_>>]>,
     mut active: Vec<usize>,
 ) {
     if active.is_empty() {
@@ -596,9 +617,10 @@ pub(crate) async fn poll_batch_slots(
     if active.len() == 1 {
         let slot_idx: usize = active[0];
         poll_fn(|cx: &mut task::Context<'_>| {
-            let slot_pin: Pin<&mut Option<BatchDispatchSlot>> =
+            let slot_pin: Pin<&mut Option<BatchDispatchSlot<'_>>> =
                 unsafe { Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx]) };
-            let slot_mut: &mut Option<BatchDispatchSlot> = unsafe { slot_pin.get_unchecked_mut() };
+            let slot_mut: &mut Option<BatchDispatchSlot<'_>> =
+                unsafe { slot_pin.get_unchecked_mut() };
             let outcome: Result<Value, RpcError> = {
                 let Some(BatchDispatchSlot::Pending { future, .. }) = slot_mut else {
                     return Poll::Ready(());
@@ -628,7 +650,7 @@ pub(crate) async fn poll_batch_slots(
                     mask &= mask - 1;
                     let active_idx: usize = (word_idx << 6) + (bit as usize);
                     let slot_idx: usize = active[active_idx];
-                    let slot_pin: Pin<&mut Option<BatchDispatchSlot>> = unsafe {
+                    let slot_pin: Pin<&mut Option<BatchDispatchSlot<'_>>> = unsafe {
                         Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx])
                     };
                     let mut slot_cx: task::Context<'_> =
@@ -646,7 +668,7 @@ pub(crate) async fn poll_batch_slots(
         let mut i: usize = 0;
         while i < active.len() {
             let slot_idx: usize = active[i];
-            let slot_pin: Pin<&mut Option<BatchDispatchSlot>> =
+            let slot_pin: Pin<&mut Option<BatchDispatchSlot<'_>>> =
                 unsafe { Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx]) };
             if poll_pending_slot(slot_pin, cx) {
                 let _: usize = active.swap_remove(i);
@@ -671,7 +693,7 @@ pub(crate) async fn poll_batch_slots(
             })));
         }
         for (active_idx, &slot_idx) in active.iter().enumerate() {
-            let slot_pin: Pin<&mut Option<BatchDispatchSlot>> =
+            let slot_pin: Pin<&mut Option<BatchDispatchSlot<'_>>> =
                 unsafe { Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx]) };
             let mut slot_cx: task::Context<'_> =
                 task::Context::from_waker(&slot_wakers[active_idx]);
@@ -1025,25 +1047,54 @@ pub(crate) fn try_parse_single_rpc_at<'a>(
     let mut jsonrpc: Option<Cow<'a, str>> = None;
     let mut method: Option<Cow<'a, str>> = None;
     let mut params: Option<Value> = None;
-    let mut id: Option<RpcId> = None;
+    let mut id: Option<BorrowedRpcId<'a>> = None;
     let mut seen: u8 = 0;
     loop {
-        let key: &'a str = parse_simple_json_str(raw, &mut cur)?;
+        let field: u8 = if cur + QUOTED_KEY_JSONRPC.len() <= len
+            && raw[cur..cur + QUOTED_KEY_JSONRPC.len()] == *QUOTED_KEY_JSONRPC
+        {
+            cur += QUOTED_KEY_JSONRPC.len();
+            0
+        } else if cur + QUOTED_KEY_METHOD.len() <= len
+            && raw[cur..cur + QUOTED_KEY_METHOD.len()] == *QUOTED_KEY_METHOD
+        {
+            cur += QUOTED_KEY_METHOD.len();
+            1
+        } else if cur + QUOTED_KEY_PARAMS.len() <= len
+            && raw[cur..cur + QUOTED_KEY_PARAMS.len()] == *QUOTED_KEY_PARAMS
+        {
+            cur += QUOTED_KEY_PARAMS.len();
+            2
+        } else if cur + QUOTED_KEY_ID.len() <= len
+            && raw[cur..cur + QUOTED_KEY_ID.len()] == *QUOTED_KEY_ID
+        {
+            cur += QUOTED_KEY_ID.len();
+            3
+        } else {
+            return None;
+        };
         cur = skip_json_ws(raw, cur);
         if cur >= len || raw[cur] != BYTE_COLON {
             return None;
         }
         cur = skip_json_ws(raw, cur + 1);
-        match key {
-            FIELD_JSONRPC => {
+        match field {
+            0 => {
                 if (seen & 0x01) != 0 {
                     return None;
                 }
                 seen |= 0x01;
-                let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
-                jsonrpc = Some(Cow::Borrowed(s));
+                if cur + QUOTED_JSONRPC_VERSION.len() <= len
+                    && raw[cur..cur + QUOTED_JSONRPC_VERSION.len()] == *QUOTED_JSONRPC_VERSION
+                {
+                    cur += QUOTED_JSONRPC_VERSION.len();
+                    jsonrpc = Some(Cow::Borrowed(JSONRPC_VERSION));
+                } else {
+                    let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                    jsonrpc = Some(Cow::Borrowed(s));
+                }
             }
-            FIELD_METHOD => {
+            1 => {
                 if (seen & 0x02) != 0 {
                     return None;
                 }
@@ -1051,30 +1102,29 @@ pub(crate) fn try_parse_single_rpc_at<'a>(
                 let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
                 method = Some(Cow::Borrowed(s));
             }
-            FIELD_PARAMS => {
+            2 => {
                 if (seen & 0x04) != 0 {
                     return None;
                 }
                 seen |= 0x04;
                 params = parse_simple_rpc_params(raw, &mut cur)?;
             }
-            FIELD_ID => {
+            _ => {
                 if (seen & 0x08) != 0 {
                     return None;
                 }
                 seen |= 0x08;
                 if cur < len && raw[cur] == BYTE_QUOTE {
                     let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
-                    id = Some(RpcId::Text(s.to_owned()));
+                    id = Some(BorrowedRpcId::Text(Cow::Borrowed(s)));
                 } else if cur + 4 <= len && raw[cur..cur + 4] == *JSON_NULL {
                     cur += 4;
                     id = None;
                 } else {
                     let n: i64 = parse_simple_json_i64(raw, &mut cur)?;
-                    id = Some(RpcId::Number(n));
+                    id = Some(BorrowedRpcId::Number(n));
                 }
             }
-            _ => return None,
         }
         cur = skip_json_ws(raw, cur);
         if cur >= len {

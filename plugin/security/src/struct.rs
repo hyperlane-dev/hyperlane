@@ -116,6 +116,8 @@ pub struct SecurityPlugin {
     pub(crate) allowed_hosts_set: Option<HashSetXxHash3_64<String>>,
     /// 256-bit case-folded prefilter mask over byte 0 of allowed hosts.
     pub(crate) allowed_host_mask: [u64; 4],
+    /// 64-bit length bitmask over allowed host byte lengths `0..64`.
+    pub(crate) allowed_host_len_mask: u64,
     /// Minimum byte length among allowed hosts.
     pub(crate) min_allowed_host_len: usize,
     /// Maximum byte length among allowed hosts.
@@ -124,6 +126,8 @@ pub struct SecurityPlugin {
     pub(crate) csrf_exempt_set: Option<HashSetXxHash3_64<String>>,
     /// 256-bit prefilter mask over byte 1 of CSRF exempt paths with length >= 2.
     pub(crate) csrf_exempt_mask: [u64; 4],
+    /// 64-bit length bitmask over CSRF exempt path byte lengths `0..64`.
+    pub(crate) csrf_exempt_len_mask: u64,
     /// Minimum byte length among CSRF exempt paths.
     pub(crate) min_csrf_exempt_len: usize,
     /// Maximum byte length among CSRF exempt paths.

@@ -37,11 +37,14 @@ use std::{
 };
 
 use {
-    hyperlane::tokio::{
-        select, spawn,
-        sync::watch::{self, Receiver, Sender},
-        task::{JoinError, JoinHandle},
-        time::{Instant, Sleep, sleep_until},
+    hyperlane::{
+        HashMapXxHash3_64, HashMapXxHash3_64Factory,
+        tokio::{
+            select, spawn,
+            sync::watch::{self, Receiver, Sender},
+            task::{JoinError, JoinHandle},
+            time::{Instant, Sleep, sleep_until},
+        },
     },
     lombok_macros::*,
 };

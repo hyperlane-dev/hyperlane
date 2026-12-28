@@ -16,6 +16,12 @@ pub(crate) type RpcMethodMap = HashMap<String, RpcMethodHandler, BuildHasherDefa
 pub(crate) type PreparedRpcCall =
     Result<(RpcMethodHandler, Option<Value>, Option<RpcId>), Option<Box<RpcResponse>>>;
 
-/// Pre-validated borrowed JSON-RPC call borrowing the registered handler without cloning `Arc`.
-pub(crate) type PreparedBorrowedCall<'a> =
-    Result<(&'a RpcMethodHandler, Option<Value>, Option<RpcId>), Option<CompactRpcResponse>>;
+/// Pre-validated borrowed JSON-RPC call borrowing the registered handler and correlation ID without allocation.
+pub(crate) type PreparedBorrowedCall<'a> = Result<
+    (
+        &'a RpcMethodHandler,
+        Option<Value>,
+        Option<BorrowedRpcId<'a>>,
+    ),
+    Option<CompactRpcResponse<'a>>,
+>;

@@ -643,8 +643,7 @@ impl RequestIdEngineInner {
                 active_str,
             );
         }
-        set_attr_string_reuse(ctx, attribute_map_key, active_str);
-        store_decision(ctx, decision);
+        store_id_and_decision_reuse(ctx, attribute_map_key, active_str, decision);
         Some(Status::Continue)
     }
 

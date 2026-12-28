@@ -62,6 +62,12 @@ fn test_simd_scanners_tokens_descriptions_and_paths() {
     assert!(!ServerTimingPlugin::is_valid_metric_name(""));
     assert!(!ServerTimingPlugin::is_valid_metric_name("bad name"));
     assert!(!ServerTimingPlugin::is_valid_metric_name("bad\r\n"));
+    assert!(!ServerTimingPlugin::is_valid_metric_name(
+        "metric_long_name_bad\r\n"
+    ));
+    assert!(!ServerTimingPlugin::is_valid_metric_name(
+        "metric_long_name_with space"
+    ));
     let oversized_name: String = "a".repeat(MAX_METRIC_NAME_LEN + 1);
     assert!(!ServerTimingPlugin::is_valid_metric_name(&oversized_name));
 
@@ -901,5 +907,254 @@ fn test_large_maps_tao_edge_cases_and_invalid_init() {
         ServerTimingHeaderMode::Replace,
         None,
         false
+    ));
+
+    assert!(!has_quote_or_backslash_simd(b"12345678"));
+    assert!(has_quote_or_backslash_simd(b"123\"5678"));
+    assert!(has_quote_or_backslash_simd(b"123456789\"a"));
+    assert!(!has_quote_or_backslash_simd(b"1234567890a"));
+    assert!(has_quote_or_backslash_simd(b"12\"4"));
+    assert!(!has_quote_or_backslash_simd(b"1234"));
+
+    let mut small_hdrs_cov: RequestHeaders = RequestHeaders::default();
+    small_hdrs_cov.insert("x-same-len".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(request_header_back(&small_hdrs_cov, "x-diff-len").is_none());
+    assert!(request_header_back(&small_hdrs_cov, "x-otherkey").is_none());
+    let mut small_resp_cov: ResponseHeaders = ResponseHeaders::default();
+    small_resp_cov.insert("x-same-len".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(response_has_header(&small_resp_cov, "x-same-len"));
+    assert!(!response_has_header(&small_resp_cov, "x-otherkey"));
+    let mut small_attr_cov: Context = Context::default();
+    small_attr_cov.set_attribute("a".repeat(ATTR_SERVER_TIMING_STATE_MAP_KEY.len()), 1u8);
+    assert!(find_timing_state_ref(&small_attr_cov).is_none());
+
+    let mut big_cap_ctx: Context = make_ctx("/bigcap");
+    let pool_eng: ServerTimingEngine =
+        ServerTimingEngine::compile(ServerTimingConfig::default().with_max_metrics(64)).unwrap();
+    THREAD_STRING_POOL.with(|cell: &RefCell<Vec<String>>| {
+        cell.borrow_mut().clear();
+    });
+    pool_eng.apply_request(&mut big_cap_ctx);
+    let mut big_name_str: String = String::with_capacity(512);
+    big_name_str.push_str("nm");
+    let mut big_desc_str: String = String::with_capacity(512);
+    big_desc_str.push_str("ds");
+    let empty_name_str: String = String::new();
+    let empty_desc_str: String = String::new();
+    if let Some(slot) = big_cap_ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_SERVER_TIMING_STATE_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(st) = any_mut.downcast_mut::<ServerTimingState>()
+    {
+        st.metrics.push(ServerTimingMetric {
+            name: big_name_str,
+            duration_micros: Some(1),
+            description: Some(big_desc_str),
+        });
+        st.metrics.push(ServerTimingMetric {
+            name: empty_name_str,
+            duration_micros: None,
+            description: Some(empty_desc_str),
+        });
+    }
+    pool_eng.apply_request(&mut big_cap_ctx);
+    let mut pool_ctx: Context = make_ctx("/pool");
+    pool_eng.apply_request(&mut pool_ctx);
+    for i in 0..40usize {
+        assert!(record_metric_on_ctx(
+            &mut pool_ctx,
+            &format!("m{i}"),
+            Some(100),
+            Some(&format!("desc {i}"))
+        ));
+    }
+    let big_desc: String = "d".repeat(64);
+    assert!(record_metric_on_ctx(
+        &mut pool_ctx,
+        "big_m",
+        Some(100),
+        Some(&big_desc)
+    ));
+    let long_name: String = "n".repeat(64);
+    assert!(record_metric_on_ctx(
+        &mut pool_ctx,
+        &long_name,
+        Some(100),
+        None
+    ));
+    assert!(!record_metric_on_ctx(
+        &mut pool_ctx,
+        "bad_desc",
+        Some(100),
+        Some(&"x".repeat(MAX_METRIC_DESC_LEN + 1))
+    ));
+    pool_eng.apply_request(&mut pool_ctx);
+
+    let mut dis_ctx: Context = make_ctx("/dis");
+    upsert_disallowed_timing_state(&mut dis_ctx);
+    upsert_disallowed_timing_state(&mut dis_ctx);
+    pool_eng.apply_request(&mut dis_ctx);
+    assert!(record_metric_on_ctx(&mut dis_ctx, "m", Some(10), Some("d")));
+    upsert_disallowed_timing_state(&mut dis_ctx);
+    let pinned_dis: ArcAnySendSync = Arc::clone(
+        dis_ctx
+            .get_attributes()
+            .get(ATTR_SERVER_TIMING_STATE_MAP_KEY)
+            .unwrap(),
+    );
+    upsert_disallowed_timing_state(&mut dis_ctx);
+    drop(pinned_dis);
+    let mut dis_large_ctx: Context = make_ctx("/dis-large");
+    for i in 0..24usize {
+        dis_large_ctx.set_attribute(format!("p-{i}"), i);
+    }
+    upsert_disallowed_timing_state(&mut dis_large_ctx);
+    upsert_disallowed_timing_state(&mut dis_large_ctx);
+
+    let mut ms_buf: [u8; 32] = [0u8; 32];
+    let mut ms_pos: usize = 0;
+    unsafe {
+        write_duration_ms_raw(ms_buf.as_mut_ptr(), &mut ms_pos, 5_000, 3);
+    }
+    assert_eq!(&ms_buf[..ms_pos], b"5");
+    ms_pos = 0;
+    unsafe {
+        write_duration_ms_raw(ms_buf.as_mut_ptr(), &mut ms_pos, 5_050, 1);
+    }
+    assert_eq!(&ms_buf[..ms_pos], b"5");
+
+    let mut empty_desc_ctx: Context = make_ctx("/empty-desc");
+    pool_eng.apply_request(&mut empty_desc_ctx);
+    assert!(record_metric_on_ctx(
+        &mut empty_desc_ctx,
+        "ed",
+        Some(1_000),
+        Some("")
+    ));
+    pool_eng.apply_response(&mut empty_desc_ctx);
+    assert!(
+        empty_desc_ctx
+            .get_response()
+            .try_get_header_back(HEADER_SERVER_TIMING)
+            .unwrap()
+            .contains("ed;dur=1;desc=\"\"")
+    );
+
+    let mut tao_resp1: Response = Response::default();
+    tao_resp1.set_header(HEADER_TIMING_ALLOW_ORIGIN, "https://a.test");
+    tao_resp1.set_header(HEADER_SERVER_TIMING, "old;dur=1");
+    assert!(stamp_response_headers(
+        &mut tao_resp1,
+        "new;dur=2",
+        ServerTimingHeaderMode::AppendExisting,
+        Some("*"),
+        false
+    ));
+    assert!(!stamp_response_headers(
+        &mut tao_resp1,
+        "new;dur=3",
+        ServerTimingHeaderMode::AppendExisting,
+        Some("*"),
+        true
+    ));
+    tao_resp1
+        .get_mut_headers()
+        .get_mut(HEADER_TIMING_ALLOW_ORIGIN)
+        .unwrap()
+        .clear();
+    assert!(stamp_response_headers(
+        &mut tao_resp1,
+        "new;dur=4",
+        ServerTimingHeaderMode::Replace,
+        Some("*"),
+        true
+    ));
+    let mut tao_resp2: Response = Response::default();
+    tao_resp2.set_header(HEADER_SERVER_TIMING, "old;dur=1");
+    tao_resp2.set_header(HEADER_TIMING_ALLOW_ORIGIN, "https://a.test");
+    assert!(stamp_response_headers(
+        &mut tao_resp2,
+        "new;dur=2",
+        ServerTimingHeaderMode::Replace,
+        Some("*"),
+        false
+    ));
+    let mut tao_large_resp: Response = Response::default();
+    for i in 0..24usize {
+        tao_large_resp.set_header(format!("x-t-{i}"), "1");
+    }
+    assert!(stamp_response_headers(
+        &mut tao_large_resp,
+        "total;dur=1",
+        ServerTimingHeaderMode::AppendExisting,
+        Some("*"),
+        false
+    ));
+    assert!(!stamp_response_headers(
+        &mut tao_large_resp,
+        "total;dur=2",
+        ServerTimingHeaderMode::AppendExisting,
+        Some("*"),
+        true
+    ));
+    assert!(stamp_response_headers(
+        &mut tao_large_resp,
+        "total;dur=3",
+        ServerTimingHeaderMode::Replace,
+        Some("*"),
+        false
+    ));
+
+    let mut sl_find_ctx: Context = make_ctx("/sl-find");
+    sl_find_ctx
+        .get_mut_attributes()
+        .insert("x".to_owned(), Arc::new(1u8));
+    sl_find_ctx.get_mut_attributes().insert(
+        "z".repeat(ATTR_SERVER_TIMING_STATE_MAP_KEY.len()),
+        Arc::new(1u8),
+    );
+    assert!(find_timing_state_ref(&sl_find_ctx).is_none());
+    upsert_disallowed_timing_state(&mut sl_find_ctx);
+    sl_find_ctx
+        .get_mut_attributes()
+        .insert(ATTR_SERVER_TIMING_STATE_MAP_KEY.to_owned(), Arc::new(9u32));
+    upsert_disallowed_timing_state(&mut sl_find_ctx);
+
+    let mut st_same_len: Response = Response::default();
+    st_same_len.set_header("z".repeat(HEADER_SERVER_TIMING.len()), "1");
+    st_same_len.set_header("y".repeat(HEADER_TIMING_ALLOW_ORIGIN.len()), "2");
+    assert!(stamp_response_headers(
+        &mut st_same_len,
+        "total;dur=1",
+        ServerTimingHeaderMode::Replace,
+        Some("*"),
+        false
+    ));
+    for pad in 0..8usize {
+        let mut ord_resp: Response = Response::default();
+        for p in 0..pad {
+            ord_resp.set_header(format!("x-ord-{p}"), "1");
+        }
+        ord_resp.set_header(HEADER_SERVER_TIMING, "a;dur=1");
+        ord_resp.set_header(HEADER_TIMING_ALLOW_ORIGIN, "*");
+        let _: bool = stamp_response_headers(
+            &mut ord_resp,
+            "b;dur=2",
+            ServerTimingHeaderMode::AppendExisting,
+            Some("*"),
+            false,
+        );
+    }
+    let mut tao_large_skip_absent: Response = Response::default();
+    for i in 0..24usize {
+        tao_large_skip_absent.set_header(format!("x-sa-{i}"), "1");
+    }
+    assert!(stamp_response_headers(
+        &mut tao_large_skip_absent,
+        "total;dur=1",
+        ServerTimingHeaderMode::Replace,
+        Some("*"),
+        true
     ));
 }

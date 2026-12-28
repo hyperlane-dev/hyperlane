@@ -26,9 +26,9 @@ pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vbicq_u8, vceqq_u8, vcgtq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64,
-    vld1q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
-    vshrn_n_u16, vshrq_n_u8,
+    uint8x16_t, vandq_u8, vbicq_u8, vceqq_u8, vcgtq_u8, vcltq_u8, vdupq_n_u8, vextq_u8,
+    vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -60,8 +60,8 @@ use {
     hyperlane::{
         ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, Context, ETAG, HOST, HashMapXxHash3_64,
         HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus,
-        IF_NONE_MATCH, Method, Request, RequestHeaders, Response, ResponseError, ServerHook,
-        Status, Stream, USER_AGENT, request_middleware, response_middleware,
+        IF_NONE_MATCH, Method, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
+        ServerHook, Status, Stream, USER_AGENT, request_middleware, response_middleware,
     },
     lombok_macros::*,
     twox_hash::XxHash3_64,

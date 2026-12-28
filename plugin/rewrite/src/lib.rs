@@ -43,6 +43,7 @@ use std::{
     mem::{self, MaybeUninit},
     ptr::copy_nonoverlapping,
     slice::{from_raw_parts, from_raw_parts_mut},
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
 };
 

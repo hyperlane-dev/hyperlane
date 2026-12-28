@@ -46,7 +46,9 @@ use std::{
     future::{Future, poll_fn},
     hash::{BuildHasherDefault, Hasher},
     marker::PhantomPinned,
+    mem::MaybeUninit,
     pin::Pin,
+    slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,

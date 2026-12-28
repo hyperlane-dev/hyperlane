@@ -37,10 +37,21 @@ pub(crate) enum LenientStr<'a> {
     Invalid,
 }
 
+/// Zero-copy borrowed JSON-RPC correlation identifier avoiding `String` allocation for escape-free text IDs.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum BorrowedRpcId<'a> {
+    /// Signed integer correlation identifier.
+    Number(i64),
+    /// Borrowed or owned text correlation identifier.
+    Text(Cow<'a, str>),
+    /// Explicit null correlation identifier.
+    Null,
+}
+
 /// Zero-copy JSON-RPC `id` deserialization outcome avoiding `#[serde(untagged)]` buffering.
-pub(crate) enum LenientId {
+pub(crate) enum LenientId<'a> {
     /// Valid correlation id (`None` for explicit JSON `null`).
-    Valid(Option<RpcId>),
+    Valid(Option<BorrowedRpcId<'a>>),
     /// Invalid JSON type for `id` (array/object/boolean/float).
     Invalid,
 }
@@ -79,15 +90,15 @@ pub(crate) enum InlineRpcFutureStorage {
 }
 
 /// Internal per-item batch execution slot avoiding `tokio::spawn` and per-item `Box::pin` overhead.
-pub(crate) enum BatchDispatchSlot {
+pub(crate) enum BatchDispatchSlot<'a> {
     /// Immediately resolved static response (for example validation or method-not-found error).
-    Ready(CompactRpcResponse),
+    Ready(CompactRpcResponse<'a>),
     /// Async handler future executing concurrently inside `poll_fn`.
     Pending {
         /// Running inline-or-boxed handler future.
         future: InlineRpcFuture,
-        /// Optional correlation id (`None` for notifications).
-        id: Option<RpcId>,
+        /// Optional borrowed correlation id (`None` for notifications).
+        id: Option<BorrowedRpcId<'a>>,
     },
 }
 

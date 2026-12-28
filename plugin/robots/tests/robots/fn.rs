@@ -955,32 +955,45 @@ fn robots_wave14_large_maps_prefix_mask_and_host_policy_coverage() {
     let sl_attr: String = "z".repeat(ROBOTS_EVALUATION_MAP_KEY.len());
     sl_ctx.get_mut_attributes().insert(sl_attr, Arc::new(1u8));
     assert!(find_attr_ref(&sl_ctx, ROBOTS_EVALUATION_MAP_KEY).is_none());
-    let dummy_eval: RobotsEvaluation = RobotsEvaluation {
-        allowed: true,
-        matched_group_agent: Some("*".to_owned()),
-        matched_rule: None,
-    };
-    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    set_eval_and_decision_reusing_slot(&mut sl_ctx, true, Some("*"), None, RobotsDecision::Allowed);
     let sl_miss_key: String = "y".repeat(ROBOTS_EVALUATION_MAP_KEY.len());
     set_context_attr_reusing_slot(&mut sl_ctx, &sl_miss_key, Arc::new(1u8));
     set_context_attr_reusing_slot(&mut sl_ctx, ROBOTS_EVALUATION_MAP_KEY, Arc::new(1u8));
-    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
-    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    set_eval_and_decision_reusing_slot(
+        &mut sl_ctx,
+        true,
+        Some("*"),
+        Some("/a"),
+        RobotsDecision::Allowed,
+    );
+    set_eval_and_decision_reusing_slot(
+        &mut sl_ctx,
+        true,
+        Some("*"),
+        Some("/b"),
+        RobotsDecision::Allowed,
+    );
     let shared_eval: ArcAnySendSync = Arc::clone(
         sl_ctx
             .get_attributes()
             .get(ROBOTS_EVALUATION_MAP_KEY)
             .unwrap(),
     );
-    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
+    set_eval_and_decision_reusing_slot(&mut sl_ctx, true, None, None, RobotsDecision::Blocked);
     drop(shared_eval);
     for i in 0..24usize {
         sl_ctx.set_attribute(format!("rb-{i}"), i);
     }
     set_context_attr_reusing_slot(&mut sl_ctx, "missing_large_key", Arc::new(1u8));
     set_context_attr_reusing_slot(&mut sl_ctx, ROBOTS_EVALUATION_MAP_KEY, Arc::new(1u8));
-    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval.clone());
-    set_evaluation_attr_reusing_slot(&mut sl_ctx, dummy_eval);
+    set_eval_and_decision_reusing_slot(&mut sl_ctx, true, Some("*"), None, RobotsDecision::Allowed);
+    set_eval_and_decision_reusing_slot(
+        &mut sl_ctx,
+        true,
+        Some("*"),
+        Some("/x"),
+        RobotsDecision::Allowed,
+    );
     let mut large_host_cfg: RobotsConfig = RobotsConfig::default()
         .with_enforce_crawlers(true)
         .with_excluded_path("/ok")
@@ -1052,4 +1065,315 @@ fn robots_wave14_large_maps_prefix_mask_and_host_policy_coverage() {
         non_root_exact_tag_eng.apply_response_headers(&mut ctx_nr3),
         0
     );
+
+    assert!(!has_invalid_header_byte_simd(b"abcdefghij"));
+    assert!(!has_invalid_header_byte_simd(b"abcd\tfghij"));
+    assert!(has_invalid_header_byte_simd(b"abcd\x01fghij"));
+    assert!(has_invalid_header_byte_simd(b"abcd\x7ffghij"));
+
+    let teddy_eng: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default()
+            .with_enforce_crawlers(true)
+            .with_group(
+                RobotsGroup::new(["googlebot", "bingbot", "aqbot", "bpbot"]).with_disallow("/no"),
+            ),
+    )
+    .unwrap();
+    for ua in [
+        "Mozilla/5.0 (compatible; aqxx0123456789; apxx) googlebot/2",
+        "Mozilla/5.0 (compatible; aqxx012345678901234567; apxx)",
+        "0123456789abcdef01234googlebot",
+        "0123456789abcdefgooglebot01234",
+        "0123456789abcdef01234aqxx5678",
+        "0123456789aqxxdef0123456789",
+    ] {
+        let mut c: Context = make_ctx(Method::Get, "/no", HttpVersion::Http2, &[(USER_AGENT, ua)]);
+        let _: Result<Status, PendingWireAction> = teddy_eng.evaluate_request_internal(&mut c);
+    }
+
+    let mut many_grp_cfg: RobotsConfig = RobotsConfig::default().with_enforce_crawlers(true);
+    many_grp_cfg = many_grp_cfg
+        .with_group(
+            RobotsGroup::new(["*"])
+                .with_disallow("/sec")
+                .with_allow("/sec/ok"),
+        )
+        .with_group(
+            RobotsGroup::new(["*"])
+                .with_disallow("/sec/tie")
+                .with_allow("/sec/tie"),
+        )
+        .with_group(RobotsGroup::new(["specialbot"]).with_disallow("/only"))
+        .with_group(RobotsGroup::new(["specialbot"]).with_allow("/only/open"));
+    for i in 0..64usize {
+        many_grp_cfg = many_grp_cfg.with_group(
+            RobotsGroup::new([format!("bot{i:02}")]).with_disallow(format!("/b{i:02}")),
+        );
+    }
+    let many_grp_eng: RobotsEngine = RobotsEngine::compile(many_grp_cfg).unwrap();
+    for (ua, path) in [
+        ("specialbot/1.0", "/only"),
+        ("specialbot/1.0", "/only/open"),
+        ("specialbot/1.0", "/free"),
+        ("unknowncrawler/1.0", "/sec/tie"),
+        ("unknowncrawler/1.0", "/sec/ok"),
+        ("unknowncrawler/1.0", "/open"),
+    ] {
+        let mut c: Context = make_ctx(Method::Get, path, HttpVersion::Http2, &[(USER_AGENT, ua)]);
+        let _: Result<Status, PendingWireAction> = many_grp_eng.evaluate_request_internal(&mut c);
+    }
+    let mut no_wild_many: RobotsConfig = RobotsConfig::default().with_enforce_crawlers(true);
+    for i in 0..66usize {
+        no_wild_many =
+            no_wild_many.with_group(RobotsGroup::new([format!("nbot{i:02}")]).with_disallow("/x"));
+    }
+    let no_wild_eng: RobotsEngine = RobotsEngine::compile(no_wild_many).unwrap();
+    let mut c_nomatch: Context = make_ctx(
+        Method::Get,
+        "/x",
+        HttpVersion::Http2,
+        &[(USER_AGENT, "unlisted-bot")],
+    );
+    assert!(matches!(
+        no_wild_eng.evaluate_request_internal(&mut c_nomatch),
+        Ok(Status::Continue)
+    ));
+
+    let mut dec_first_ctx: Context = Context::default();
+    set_decision_attr_reusing_slot(&mut dec_first_ctx, RobotsDecision::Allowed);
+    set_decision_attr_reusing_slot(&mut dec_first_ctx, RobotsDecision::Allowed);
+    set_decision_attr_reusing_slot(&mut dec_first_ctx, RobotsDecision::Skipped);
+    set_eval_and_decision_reusing_slot(
+        &mut dec_first_ctx,
+        true,
+        Some("*"),
+        None,
+        RobotsDecision::Skipped,
+    );
+    set_eval_and_decision_reusing_slot(
+        &mut dec_first_ctx,
+        true,
+        Some("*"),
+        None,
+        RobotsDecision::Allowed,
+    );
+    let mut eval_first_ctx: Context = Context::default();
+    eval_first_ctx.get_mut_attributes().insert(
+        ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+        Arc::new(RobotsEvaluation {
+            allowed: true,
+            matched_group_agent: None,
+            matched_rule: None,
+        }),
+    );
+    eval_first_ctx.get_mut_attributes().insert(
+        ROBOTS_DECISION_MAP_KEY.to_owned(),
+        Arc::clone(decision_slot_ref(RobotsDecision::Allowed)),
+    );
+    set_eval_and_decision_reusing_slot(
+        &mut eval_first_ctx,
+        false,
+        Some("bot"),
+        Some("/no"),
+        RobotsDecision::Blocked,
+    );
+    let mut big_eval_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_eval_ctx.set_attribute(format!("be-{i}"), i);
+    }
+    set_eval_and_decision_reusing_slot(
+        &mut big_eval_ctx,
+        true,
+        Some("*"),
+        None,
+        RobotsDecision::Allowed,
+    );
+    set_eval_and_decision_reusing_slot(
+        &mut big_eval_ctx,
+        true,
+        Some("*"),
+        None,
+        RobotsDecision::Allowed,
+    );
+    let pinned_big_eval: ArcAnySendSync = Arc::clone(
+        big_eval_ctx
+            .get_attributes()
+            .get(ROBOTS_EVALUATION_MAP_KEY)
+            .unwrap(),
+    );
+    set_eval_and_decision_reusing_slot(
+        &mut big_eval_ctx,
+        false,
+        None,
+        None,
+        RobotsDecision::Blocked,
+    );
+    drop(pinned_big_eval);
+    set_decision_attr_reusing_slot(&mut big_eval_ctx, RobotsDecision::Blocked);
+    set_decision_attr_reusing_slot(&mut big_eval_ctx, RobotsDecision::Monitored);
+    let mut big_dec_miss: Context = Context::default();
+    for i in 0..24usize {
+        big_dec_miss.set_attribute(format!("bd-{i}"), i);
+    }
+    set_decision_attr_reusing_slot(&mut big_dec_miss, RobotsDecision::ServedRobotsTxt);
+
+    let mut tag_resp: Response = Response::default();
+    add_robots_tag_header_reuse(&mut tag_resp, "noindex");
+    add_robots_tag_header_reuse(&mut tag_resp, "nofollow");
+    let mut tag_resp_other: Response = Response::default();
+    tag_resp_other.set_header("x-same-len12", "v");
+    add_robots_tag_header_reuse(&mut tag_resp_other, "noindex");
+    let mut tag_resp_big: Response = Response::default();
+    for i in 0..24usize {
+        tag_resp_big.set_header(format!("x-tr-{i}"), "1");
+    }
+    add_robots_tag_header_reuse(&mut tag_resp_big, "noindex");
+    add_robots_tag_header_reuse(&mut tag_resp_big, "nofollow");
+
+    let teddy_fp_eng: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default()
+            .with_enforce_crawlers(true)
+            .with_group(
+                RobotsGroup::new([
+                    "googlebot",
+                    "b1bot",
+                    "b2bot",
+                    "b3bot",
+                    "b4bot",
+                    "b5bot",
+                    "b6bot",
+                    "b7bot",
+                    "ppbot",
+                ])
+                .with_disallow("/no"),
+            ),
+    )
+    .unwrap();
+    for ua in [
+        "01234wo789abcdef01234wo789",
+        "0123456789abcdgooglebot",
+        "0123456789abcdef0123456wo",
+    ] {
+        let mut c: Context = make_ctx(Method::Get, "/no", HttpVersion::Http2, &[(USER_AGENT, ua)]);
+        let _: Result<Status, PendingWireAction> = teddy_fp_eng.evaluate_request_internal(&mut c);
+    }
+
+    let mut tie_many_cfg: RobotsConfig = RobotsConfig::default().with_enforce_crawlers(true);
+    tie_many_cfg = tie_many_cfg
+        .with_group(RobotsGroup::new(["tiebot"]).with_allow("/a/b/c"))
+        .with_group(RobotsGroup::new(["tiebot"]).with_disallow("/a"))
+        .with_group(RobotsGroup::new(["tiebot"]).with_disallow("/a/b/c"))
+        .with_group(RobotsGroup::new(["tiebot"]).with_allow("/a/b/c"))
+        .with_group(RobotsGroup::new(["tiebot"]).with_disallow("/same"))
+        .with_group(RobotsGroup::new(["tiebot"]).with_allow("/same"));
+    for i in 0..64usize {
+        tie_many_cfg =
+            tie_many_cfg.with_group(RobotsGroup::new([format!("tbot{i:02}")]).with_disallow("/z"));
+    }
+    let tie_many_eng: RobotsEngine = RobotsEngine::compile(tie_many_cfg).unwrap();
+    for path in ["/a/b/c", "/same"] {
+        let mut c: Context = make_ctx(
+            Method::Get,
+            path,
+            HttpVersion::Http2,
+            &[(USER_AGENT, "tiebot/1.0")],
+        );
+        let _: Result<Status, PendingWireAction> = tie_many_eng.evaluate_request_internal(&mut c);
+    }
+
+    let mut small_rb_sl: Context = Context::default();
+    small_rb_sl
+        .get_mut_attributes()
+        .insert("z".repeat(ROBOTS_DECISION_MAP_KEY.len()), Arc::new(1u8));
+    small_rb_sl
+        .get_mut_attributes()
+        .insert("y".repeat(ROBOTS_EVALUATION_MAP_KEY.len()), Arc::new(1u8));
+    set_decision_attr_reusing_slot(&mut small_rb_sl, RobotsDecision::Allowed);
+    set_eval_and_decision_reusing_slot(
+        &mut small_rb_sl,
+        true,
+        Some("*"),
+        None,
+        RobotsDecision::Allowed,
+    );
+    for i in 0..24usize {
+        let mut ord_rb: Context = Context::default();
+        if i % 2 == 0 {
+            ord_rb.get_mut_attributes().insert(
+                ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+                Arc::new(RobotsEvaluation {
+                    allowed: true,
+                    matched_group_agent: None,
+                    matched_rule: None,
+                }),
+            );
+            ord_rb.get_mut_attributes().insert(
+                ROBOTS_DECISION_MAP_KEY.to_owned(),
+                Arc::clone(decision_slot_ref(RobotsDecision::Allowed)),
+            );
+        } else {
+            ord_rb.get_mut_attributes().insert(
+                ROBOTS_DECISION_MAP_KEY.to_owned(),
+                Arc::clone(decision_slot_ref(RobotsDecision::Allowed)),
+            );
+            ord_rb.get_mut_attributes().insert(
+                ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+                Arc::new(RobotsEvaluation {
+                    allowed: true,
+                    matched_group_agent: None,
+                    matched_rule: None,
+                }),
+            );
+        }
+        set_eval_and_decision_reusing_slot(&mut ord_rb, true, None, None, RobotsDecision::Allowed);
+    }
+    let mut tag_sl_resp: Response = Response::default();
+    tag_sl_resp.set_header("x-a", "1");
+    tag_sl_resp.set_header("z".repeat(HEADER_X_ROBOTS_TAG.len()), "1");
+    add_robots_tag_header_reuse(&mut tag_sl_resp, "noindex");
+
+    let mut c_overlap: Context = make_ctx(
+        Method::Get,
+        "/no",
+        HttpVersion::Http2,
+        &[(USER_AGENT, "0123456789abcdegooglebot12345678")],
+    );
+    let _: Result<Status, PendingWireAction> =
+        teddy_fp_eng.evaluate_request_internal(&mut c_overlap);
+
+    let mut eval_only_ctx: Context = Context::default();
+    eval_only_ctx.get_mut_attributes().insert(
+        ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+        Arc::new(RobotsEvaluation {
+            allowed: true,
+            matched_group_agent: None,
+            matched_rule: None,
+        }),
+    );
+    set_eval_and_decision_reusing_slot(
+        &mut eval_only_ctx,
+        true,
+        Some("*"),
+        None,
+        RobotsDecision::Allowed,
+    );
+    for pad in 0..8usize {
+        let mut cap_ctx: Context = Context::default();
+        for p in 0..pad {
+            cap_ctx.set_attribute(format!("p{p}"), p);
+        }
+        cap_ctx.get_mut_attributes().insert(
+            ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+            Arc::new(RobotsEvaluation {
+                allowed: true,
+                matched_group_agent: None,
+                matched_rule: None,
+            }),
+        );
+        cap_ctx.get_mut_attributes().insert(
+            ROBOTS_DECISION_MAP_KEY.to_owned(),
+            Arc::clone(decision_slot_ref(RobotsDecision::Allowed)),
+        );
+        set_eval_and_decision_reusing_slot(&mut cap_ctx, true, None, None, RobotsDecision::Allowed);
+    }
 }

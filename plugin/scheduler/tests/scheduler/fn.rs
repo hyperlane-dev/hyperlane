@@ -1,5 +1,16 @@
 use super::*;
 
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y: i64 = i64::from(year) - i64::from(month <= 2);
+    let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe: u64 = (y - era * 400) as u64;
+    let m: u64 = u64::from(month);
+    let mp: u64 = if m > 2 { m - 3 } else { m + 9 };
+    let doy: u64 = (153 * mp + 2) / 5 + u64::from(day) - 1;
+    let doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
 #[test]
 fn test_cron_mask_parsing_matching_calendar_and_next_tick() {
     assert!(!SchedulerError::InvalidCron.to_string().is_empty());
@@ -340,4 +351,109 @@ async fn test_scheduler_interval_cron_overlap_errors_panics_and_wheel() {
     let nye_ts: i64 = days_from_civil(2024, 12, 31) * 86_400 + 23 * 3600 + 60;
     let next_nye: i64 = nye_late.next_unix_secs_after(nye_ts).unwrap();
     assert_eq!(next_nye, days_from_civil(2025, 12, 31) * 86_400 + 23 * 3600);
+
+    assert_eq!(
+        parse_cron_field("1,5,10", 0, 59, false).unwrap(),
+        (1u64 << 1) | (1u64 << 5) | (1u64 << 10)
+    );
+    assert!(parse_cron_field("1,99", 0, 59, false).is_err());
+
+    let sunday_midnight: CronMask = CronMask::parse("0 0 * * 0").unwrap();
+    let dec31_2024_tue: i64 = days_from_civil(2024, 12, 31) * 86_400 + 3600;
+    assert_eq!(
+        sunday_midnight.next_unix_secs_after(dec31_2024_tue),
+        Some(days_from_civil(2025, 1, 5) * 86_400)
+    );
+    let nov30_2024_sat: i64 = days_from_civil(2024, 11, 30) * 86_400 + 3600;
+    assert_eq!(
+        sunday_midnight.next_unix_secs_after(nov30_2024_sat),
+        Some(days_from_civil(2024, 12, 1) * 86_400)
+    );
+    let nov29_2024_fri: i64 = days_from_civil(2024, 11, 29) * 86_400 + 3600;
+    let sat_midnight: CronMask = CronMask::parse("0 0 * * 6").unwrap();
+    assert_eq!(
+        sat_midnight.next_unix_secs_after(nov29_2024_fri),
+        Some(days_from_civil(2024, 11, 30) * 86_400)
+    );
+
+    let early_morning: CronMask = CronMask::parse("0 1 * * *").unwrap();
+    let nov30_sat_late: i64 = days_from_civil(2024, 11, 30) * 86_400 + 2 * 3600;
+    assert_eq!(
+        early_morning.next_unix_secs_after(nov30_sat_late),
+        Some(days_from_civil(2024, 12, 1) * 86_400 + 3600)
+    );
+    let dec31_tue_late: i64 = days_from_civil(2024, 12, 31) * 86_400 + 2 * 3600;
+    assert_eq!(
+        early_morning.next_unix_secs_after(dec31_tue_late),
+        Some(days_from_civil(2025, 1, 1) * 86_400 + 3600)
+    );
+
+    let hour23_min0: CronMask = CronMask::parse("0 23 * * *").unwrap();
+    let nov30_sat_2301: i64 = days_from_civil(2024, 11, 30) * 86_400 + 23 * 3600 + 60;
+    assert_eq!(
+        hour23_min0.next_unix_secs_after(nov30_sat_2301),
+        Some(days_from_civil(2024, 12, 1) * 86_400 + 23 * 3600)
+    );
+    let dec31_tue_2301: i64 = days_from_civil(2024, 12, 31) * 86_400 + 23 * 3600 + 60;
+    assert_eq!(
+        hour23_min0.next_unix_secs_after(dec31_tue_2301),
+        Some(days_from_civil(2025, 1, 1) * 86_400 + 23 * 3600)
+    );
+    let hour10_min0: CronMask = CronMask::parse("0 10,12 * * *").unwrap();
+    let jan1_1001: i64 = days_from_civil(2025, 1, 1) * 86_400 + 10 * 3600 + 60;
+    assert_eq!(
+        hour10_min0.next_unix_secs_after(jan1_1001),
+        Some(days_from_civil(2025, 1, 1) * 86_400 + 12 * 3600)
+    );
+    let nov29_fri_1001: i64 = days_from_civil(2024, 11, 29) * 86_400 + 23 * 3600 + 60;
+    assert_eq!(
+        hour23_min0.next_unix_secs_after(nov29_fri_1001),
+        Some(days_from_civil(2024, 11, 30) * 86_400 + 23 * 3600)
+    );
+
+    let gen_sun_m: CronMask = CronMask::parse("0 0 1-31 1,11,12 0").unwrap();
+    assert_eq!(
+        gen_sun_m.next_unix_secs_after(dec31_2024_tue),
+        Some(days_from_civil(2025, 1, 5) * 86_400)
+    );
+    assert_eq!(
+        gen_sun_m.next_unix_secs_after(nov30_2024_sat),
+        Some(days_from_civil(2024, 12, 1) * 86_400)
+    );
+    let gen_sat_m: CronMask = CronMask::parse("0 0 1-31 11 6").unwrap();
+    assert_eq!(
+        gen_sat_m.next_unix_secs_after(nov29_2024_fri),
+        Some(days_from_civil(2024, 11, 30) * 86_400)
+    );
+    let gen_early_m: CronMask = CronMask::parse("0 1 1-31 1,11,12 *").unwrap();
+    assert_eq!(
+        gen_early_m.next_unix_secs_after(nov29_2024_fri),
+        Some(days_from_civil(2024, 11, 30) * 86_400 + 3600)
+    );
+    assert_eq!(
+        gen_early_m.next_unix_secs_after(nov30_sat_late),
+        Some(days_from_civil(2024, 12, 1) * 86_400 + 3600)
+    );
+    assert_eq!(
+        gen_early_m.next_unix_secs_after(dec31_tue_late),
+        Some(days_from_civil(2025, 1, 1) * 86_400 + 3600)
+    );
+    let gen_h23_m: CronMask = CronMask::parse("0 23 1-31 1,11,12 *").unwrap();
+    assert_eq!(
+        gen_h23_m.next_unix_secs_after(nov29_fri_1001),
+        Some(days_from_civil(2024, 11, 30) * 86_400 + 23 * 3600)
+    );
+    assert_eq!(
+        gen_h23_m.next_unix_secs_after(nov30_sat_2301),
+        Some(days_from_civil(2024, 12, 1) * 86_400 + 23 * 3600)
+    );
+    assert_eq!(
+        gen_h23_m.next_unix_secs_after(dec31_tue_2301),
+        Some(days_from_civil(2025, 1, 1) * 86_400 + 23 * 3600)
+    );
+    let gen_h10_m: CronMask = CronMask::parse("0 10,12 1-31 1 *").unwrap();
+    assert_eq!(
+        gen_h10_m.next_unix_secs_after(jan1_1001),
+        Some(days_from_civil(2025, 1, 1) * 86_400 + 12 * 3600)
+    );
 }

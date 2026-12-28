@@ -9,6 +9,9 @@ pub(crate) static NEXT_STRIPE_ID: AtomicUsize = AtomicUsize::new(0);
 /// Monotonic counter mixed into every thread-local PRNG seed for cross-thread uniqueness.
 pub(crate) static RNG_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic wall-clock anchor (`(Instant, unix_millis)`) avoiding per-request `SystemTime::now()` syscalls.
+pub(crate) static CLOCK_ANCHOR: OnceLock<(Instant, u64)> = OnceLock::new();
+
 /// Shared static [`ArcAnySendSync`] marker for [`RequestIdDecision::Generated`].
 pub(crate) static DECISION_GENERATED: OnceLock<ArcAnySendSync> = OnceLock::new();
 
