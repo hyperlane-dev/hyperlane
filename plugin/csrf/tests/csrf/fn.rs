@@ -997,4 +997,75 @@ fn test_csrf_wave15_large_maps_and_prefilter_edges() {
         small_orig_plugin.evaluate(&big_orig_req),
         CsrfOutcome::BlockedOrigin
     );
+
+    assert!(has_ctl_byte_simd(b"0123456789abcdef\x01tail"));
+    assert!(has_ctl_byte_simd(b"01234567\x0189abcdef0123456789abcdef"));
+    assert!(has_ctl_byte_simd(b"0123456789abcdef\x7f"));
+    assert!(!has_ctl_byte_simd(b"0123456789abcdef0123456789abcdef"));
+    assert!(CsrfPlugin::constant_time_eq(&[1u8; 32], &[1u8; 32]));
+    assert!(!CsrfPlugin::constant_time_eq(&[1u8; 32], &[2u8; 32]));
+    let bad_unmasked: String = format!("nonce.{}", "z".repeat(64));
+    assert!(parse_and_unmask_token(&bad_unmasked).is_none());
+    let no_dot_long: String = "a".repeat(135);
+    assert!(parse_and_unmask_token(&no_dot_long).is_none());
+    let extra_dot_nonce: String = format!("a.b.{}", "0".repeat(64));
+    assert!(parse_and_unmask_token(&extra_dot_nonce).is_none());
+
+    assert_eq!(
+        find_cookie_value("\u{00A0}__Host-csrf=tok1", "__Host-csrf", true),
+        Some("tok1")
+    );
+    assert_eq!(
+        find_cookie_value("__Host-csrf\u{00A0}=tok2", "__Host-csrf", true),
+        Some("tok2")
+    );
+    assert_eq!(
+        find_cookie_value("__Host-csrf=\u{00A0}tok3", "__Host-csrf", true),
+        Some("tok3")
+    );
+    assert_eq!(
+        find_cookie_value("__Host-csrf=tok4\u{00A0}", "__Host-csrf", true),
+        Some("tok4")
+    );
+    assert_eq!(
+        find_cookie_value(
+            "\u{00A0}noeq; other=1; __Host-csrf=\u{00A0}bad\x01val",
+            "__Host-csrf",
+            true
+        ),
+        None
+    );
+
+    let mut dummy_len_req: Request = req_with_headers(
+        Method::Post,
+        "/submit",
+        &[
+            ("x-44", "1"),
+            ("x-6666", "1"),
+            ("x-77777", "1"),
+            ("x-1234567890", "1"),
+            ("x-123456789012", "1"),
+            (SEC_FETCH_SITE, "xxxx"),
+        ],
+    );
+    assert_eq!(
+        small_orig_plugin.evaluate(&dummy_len_req),
+        CsrfOutcome::BlockedOrigin
+    );
+    let _: Option<VecDeque<String>> = dummy_len_req.get_mut_headers().insert(
+        SEC_FETCH_SITE.to_owned(),
+        VecDeque::from(["xxxxxxxxx".to_owned()]),
+    );
+    assert_eq!(
+        small_orig_plugin.evaluate(&dummy_len_req),
+        CsrfOutcome::BlockedOrigin
+    );
+    let _: Option<VecDeque<String>> = dummy_len_req.get_mut_headers().insert(
+        SEC_FETCH_SITE.to_owned(),
+        VecDeque::from(["xxxxxxxxxx".to_owned()]),
+    );
+    assert_eq!(
+        small_orig_plugin.evaluate(&dummy_len_req),
+        CsrfOutcome::BlockedOrigin
+    );
 }

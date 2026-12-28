@@ -43,11 +43,9 @@ pub(crate) const BYTE_TAB: u8 = b'\t';
 pub(crate) const BYTE_ASTERISK: u8 = b'*';
 
 /// SWAR constant with the lowest bit set in every byte lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR constant with the highest bit set in every byte lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// Root slash constant.

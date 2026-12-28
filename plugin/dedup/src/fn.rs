@@ -45,12 +45,27 @@ pub(crate) fn dedup_shard_index(key: &str) -> usize {
 ///
 /// # Returns
 ///
-/// - `MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>>` - Locked shard flight map.
+/// - `MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>>` - Locked shard flight map.
 #[inline(always)]
 pub(crate) fn lock_shard(
     shard: &DedupShard,
-) -> MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> {
+) -> MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> {
     shard.flights.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Computes the 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Path byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn length_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
 }
 
 /// Normalizes a bypass path prefix by trimming trailing slashes while preserving root `"/"`.
@@ -305,6 +320,54 @@ pub(crate) fn find_attr_mut<'a>(
         return None;
     }
     attrs.get_mut(key)
+}
+
+/// Stashes a follower flight handle staged by `try_handle_sync` inside `ctx`, reusing any existing unique slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `Arc<DedupFlight>` - Shared in-flight leader coordination cell to await asynchronously.
+#[inline(always)]
+pub(crate) fn put_pending_flight(ctx: &mut Context, flight: Arc<DedupFlight>) {
+    if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_DEDUP_PENDING_FLIGHT) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<Arc<DedupFlight>>>()
+        {
+            *existing = Some(flight);
+            return;
+        }
+        *slot = Arc::new(Some(flight));
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_PENDING_FLIGHT.to_owned(), Arc::new(Some(flight)));
+}
+
+/// Consumes any follower flight handle staged by `try_handle_sync`, retaining the unique slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<Arc<DedupFlight>>` - Staged follower flight handle, if any.
+#[inline(always)]
+pub(crate) fn take_pending_flight(ctx: &mut Context) -> Option<Arc<DedupFlight>> {
+    let slot: &mut ArcAnySendSync =
+        find_attr_mut(ctx.get_mut_attributes(), ATTR_DEDUP_PENDING_FLIGHT)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<Option<Arc<DedupFlight>>>()
+    {
+        return existing.take();
+    }
+    let cloned: Option<Arc<DedupFlight>> = slot
+        .downcast_ref::<Option<Arc<DedupFlight>>>()
+        .and_then(Clone::clone);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().remove(ATTR_DEDUP_PENDING_FLIGHT);
+    cloned
 }
 
 /// Stores the active leader RAII guard inside `ctx` for pickup by [`DedupResponseHook`], reusing any existing unique slot in place.

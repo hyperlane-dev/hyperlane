@@ -789,4 +789,39 @@ fn test_etag_wave19_fast_paths_and_slots() {
         .set_status_code(200)
         .set_body(b"hello");
     assert!(!plugin_non_match.apply_response(&mut get_he_miss));
+
+    assert_eq!(find_byte_simd(b"01234567", b','), None);
+    assert_eq!(find_byte_simd(b"0123456789,z", b','), Some(10));
+    assert!(!path_matches_prefix("/a", "/api"));
+
+    let mut req_bad_inm: Request = Request::default();
+    put_req_header(&mut req_bad_inm, IF_NONE_MATCH, "\"0123456789abcdef\", bad");
+    assert!(!matches_if_none_match_opaque(
+        &req_bad_inm,
+        b"\"0123456789abcdef\""
+    ));
+    let mut req_no_comma: Request = Request::default();
+    put_req_header(
+        &mut req_no_comma,
+        IF_NONE_MATCH,
+        "\"0123456789abcdef\" \"bbbbbbbbbbbbbbbb\", \"c\"",
+    );
+    assert!(!matches_if_none_match_opaque(
+        &req_no_comma,
+        b"\"0123456789abcdef\""
+    ));
+
+    let mut empty_resp: Response = Response::default();
+    upsert_etag_header_fast(&mut empty_resp, "\"1111111111111111\"");
+    assert_eq!(
+        find_resp_header_back(empty_resp.get_headers(), ETAG),
+        Some("\"1111111111111111\"")
+    );
+    let mut other_resp: Response = Response::default();
+    other_resp.set_header("x-other", "1");
+    upsert_etag_header_fast(&mut other_resp, "\"2222222222222222\"");
+    assert_eq!(
+        find_resp_header_back(other_resp.get_headers(), ETAG),
+        Some("\"2222222222222222\"")
+    );
 }

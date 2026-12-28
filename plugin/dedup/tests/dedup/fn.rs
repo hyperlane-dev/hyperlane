@@ -407,7 +407,7 @@ async fn test_dedup_plugin_singleton_hooks_poison_and_end_to_end() {
     let shard_idx: usize = dedup_shard_index(poison_key);
     let eng_clone: DedupEngine = plugin.get_engine().as_ref().clone();
     let join_res: thread::Result<()> = thread::spawn(move || {
-        let _guard: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+        let _guard: MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> =
             eng_clone.inner.shards[shard_idx].flights.lock().unwrap();
         panic!("poison dedup shard");
     })
@@ -437,7 +437,7 @@ async fn test_dedup_plugin_singleton_hooks_poison_and_end_to_end() {
     );
     let rep_idx: usize = dedup_shard_index("GET\x1f/replaced");
     {
-        let mut guard: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+        let mut guard: MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> =
             lock_shard(&plugin.get_engine().inner.shards[rep_idx]);
         let _: Option<Arc<DedupFlight>> = guard.remove("GET\x1f/replaced");
     }
@@ -457,7 +457,7 @@ async fn test_dedup_plugin_singleton_hooks_poison_and_end_to_end() {
     );
     let dr_idx: usize = dedup_shard_index("GET\x1f/drop-replaced");
     {
-        let mut guard: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+        let mut guard: MutexGuard<'_, HashMapXxHash3_64<Arc<str>, Arc<DedupFlight>>> =
             lock_shard(&plugin.get_engine().inner.shards[dr_idx]);
         let _: Option<Arc<DedupFlight>> = guard.remove("GET\x1f/drop-replaced");
     }
@@ -493,16 +493,36 @@ async fn test_dedup_plugin_singleton_hooks_poison_and_end_to_end() {
         DedupRequestHook::try_handle_sync(&mut s0, &mut post_ctx),
         Some(Status::Continue)
     );
-    assert_eq!(DedupRequestHook::try_handle_sync(&mut s0, &mut ctx0), None);
-    let req_hook1: DedupRequestHook = DedupRequestHook::new(&mut s0, &mut ctx0).await;
-    assert_eq!(req_hook1.handle(&mut s0, &mut ctx0).await, Status::Continue);
+    assert_eq!(
+        DedupRequestHook::try_handle_sync(&mut s0, &mut ctx0),
+        Some(Status::Continue)
+    );
+    let mut ctx0_follow: Context = build_get_context("/uninit", HttpVersion::Http1_1);
+    assert_eq!(
+        DedupRequestHook::try_handle_sync(&mut s0, &mut ctx0_follow),
+        None
+    );
+    ctx0.get_mut_response()
+        .set_status_code(200)
+        .set_body(b"sync-leader-ok");
     assert_eq!(
         DedupResponseHook::try_handle_sync(&mut s0, &mut ctx0),
         Some(Status::Continue)
     );
-    let resp_hook1: DedupResponseHook = DedupResponseHook::new(&mut s0, &mut ctx0).await;
+    let req_hook_follow: DedupRequestHook = DedupRequestHook::new(&mut s0, &mut ctx0_follow).await;
     assert_eq!(
-        resp_hook1.handle(&mut s0, &mut ctx0).await,
+        req_hook_follow.handle(&mut s0, &mut ctx0_follow).await,
+        Status::Reject
+    );
+    let mut ctx_direct: Context = build_get_context("/direct-async", HttpVersion::Http1_1);
+    let req_hook1: DedupRequestHook = DedupRequestHook::new(&mut s0, &mut ctx_direct).await;
+    assert_eq!(
+        req_hook1.handle(&mut s0, &mut ctx_direct).await,
+        Status::Continue
+    );
+    let resp_hook1: DedupResponseHook = DedupResponseHook::new(&mut s0, &mut ctx_direct).await;
+    assert_eq!(
+        resp_hook1.handle(&mut s0, &mut ctx_direct).await,
         Status::Continue
     );
     assert!(global.get_engine().metrics().get_leaders_total() >= 1);
@@ -985,4 +1005,122 @@ fn test_wave14_branch_coverage() {
             .try_derive_simple_key_stack(ctx_q.get_request(), &mut key_buf)
             .is_some()
     );
+
+    assert_eq!(length_mask_bit(70), 1u64);
+    let flight_a: Arc<DedupFlight> = Arc::new(DedupFlight {
+        notify: Notify::new(),
+        outcome: OnceLock::new(),
+    });
+    let flight_b: Arc<DedupFlight> = Arc::new(DedupFlight {
+        notify: Notify::new(),
+        outcome: OnceLock::new(),
+    });
+    let mut pf_ctx: Context = Context::default();
+    put_pending_flight(&mut pf_ctx, Arc::clone(&flight_a));
+    put_pending_flight(&mut pf_ctx, Arc::clone(&flight_b));
+    let shared_pf: ArcAnySendSync = Arc::clone(
+        pf_ctx
+            .get_attributes()
+            .get(ATTR_DEDUP_PENDING_FLIGHT)
+            .unwrap(),
+    );
+    put_pending_flight(&mut pf_ctx, Arc::clone(&flight_a));
+    drop(shared_pf);
+    let shared_pf2: ArcAnySendSync = Arc::clone(
+        pf_ctx
+            .get_attributes()
+            .get(ATTR_DEDUP_PENDING_FLIGHT)
+            .unwrap(),
+    );
+    assert!(take_pending_flight(&mut pf_ctx).is_some());
+    drop(shared_pf2);
+    let _: Option<ArcAnySendSync> = pf_ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_PENDING_FLIGHT.to_owned(), Arc::new(55u32));
+    put_pending_flight(&mut pf_ctx, Arc::clone(&flight_a));
+    let _: Option<ArcAnySendSync> = pf_ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_PENDING_FLIGHT.to_owned(), Arc::new(55u32));
+    assert!(take_pending_flight(&mut pf_ctx).is_none());
+
+    let mut fresh_resp_ctx: Context = Context::default();
+    assert_eq!(
+        eng_plain.handle_response(&mut fresh_resp_ctx),
+        Status::Continue
+    );
+
+    let eng_root_bp: DedupEngine = DedupEngine::new(
+        DedupConfig::default()
+            .with_bypass_paths(["/", "/bp-root"])
+            .with_emit_status_header(false),
+    );
+    let mut req_bp_root: Request = Request::default();
+    req_bp_root.set_method(Method::Get).set_path("/".to_owned());
+    assert!(eng_root_bp.derive_key(&req_bp_root).is_none());
+
+    let mut req_bp_len_hit_miss: Request = Request::default();
+    req_bp_len_hit_miss
+        .set_method(Method::Get)
+        .set_path("/bp-miss".to_owned());
+    assert!(eng_root_bp.derive_key(&req_bp_len_hit_miss).is_some());
+
+    let mut many_miss_same_len: Request = Request::default();
+    many_miss_same_len
+        .set_method(Method::Get)
+        .set_path("/bpz".to_owned());
+    assert!(eng_many_bp.derive_key(&many_miss_same_len).is_some());
+
+    rt_key.block_on(async {
+        let (mut s_nohdr, _c_nohdr): (Stream, TcpStream) = make_test_stream().await;
+        let mut ctx_l: Context = build_get_context("/no-hdr-lead", HttpVersion::Http1_1);
+        assert_eq!(
+            eng_root_bp.handle_request(&mut s_nohdr, &mut ctx_l).await,
+            Status::Continue
+        );
+        ctx_l
+            .get_mut_response()
+            .set_status_code(200)
+            .set_body(b"ok");
+        assert_eq!(eng_root_bp.handle_response(&mut ctx_l), Status::Continue);
+
+        let mut ctx_b: Context = Context::default();
+        ctx_b
+            .get_mut_request()
+            .set_method(Method::Post)
+            .set_path("/post".to_owned());
+        assert_eq!(
+            eng_root_bp.handle_request(&mut s_nohdr, &mut ctx_b).await,
+            Status::Continue
+        );
+        assert_eq!(eng_root_bp.handle_response(&mut ctx_b), Status::Continue);
+
+        let eng_cap0: DedupEngine = DedupEngine::new(
+            DedupConfig::default()
+                .with_max_inflight_flights(1)
+                .with_wait_timeout_ms(1)
+                .with_emit_status_header(false),
+        );
+        let mut ctx_c1: Context = build_get_context("/cap-1", HttpVersion::Http1_1);
+        assert_eq!(
+            eng_cap0.handle_request(&mut s_nohdr, &mut ctx_c1).await,
+            Status::Continue
+        );
+        let mut ctx_c2: Context = build_get_context("/cap-2", HttpVersion::Http1_1);
+        assert_eq!(
+            eng_cap0.handle_request(&mut s_nohdr, &mut ctx_c2).await,
+            Status::Continue
+        );
+        let mut ctx_to: Context = build_get_context("/cap-1", HttpVersion::Http1_1);
+        assert_eq!(
+            eng_cap0.handle_request(&mut s_nohdr, &mut ctx_to).await,
+            Status::Continue
+        );
+        let mut ctx_ab: Context = build_get_context("/cap-1", HttpVersion::Http1_1);
+        let (st_ab, ()): (Status, ()) =
+            tokio::join!(eng_cap0.handle_request(&mut s_nohdr, &mut ctx_ab), async {
+                tokio::task::yield_now().await;
+                let _: Option<DedupLeaderGuard> = take_leader_guard(&mut ctx_c1);
+            });
+        assert_eq!(st_ab, Status::Continue);
+    });
 }

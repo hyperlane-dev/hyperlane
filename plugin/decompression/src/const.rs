@@ -91,6 +91,9 @@ pub(crate) const DECODE_CHUNK_BYTES: usize = 8192;
 /// Brotli streaming decoder internal buffer size in bytes.
 pub(crate) const BROTLI_DECODE_BUFFER_SIZE: usize = 4096;
 
+/// Two-digit ASCII decimal lookup table for branch-light `usize` formatting.
+pub(crate) const DEC_PAIR_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 /// Stack buffer size in bytes for formatting `usize` decimal strings.
 pub(crate) const USIZE_STACK_BUF_LEN: usize = 20;
 

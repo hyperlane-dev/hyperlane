@@ -26,6 +26,25 @@ pub(crate) fn bitset_contains(mask: &[u64; 4], byte: u8) -> bool {
     ((mask[(byte >> 6) as usize] >> (byte & 63)) & 1) != 0
 }
 
+/// Computes a 256-bit mixed prefilter byte for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum length across guarded non-root entries.
+///
+/// # Returns
+///
+/// - `u8` - Prefilter bit index in `0..=255`.
+#[inline(always)]
+pub(crate) fn path_mix_byte(bytes: &[u8], min_len: usize) -> u8 {
+    if min_len >= 3 {
+        bytes[1].wrapping_mul(31).wrapping_add(bytes[min_len - 1])
+    } else {
+        bytes[1]
+    }
+}
+
 /// Computes the 64-bit length bitmask bit for `len` (saturating at bit 63).
 ///
 /// # Arguments
@@ -323,6 +342,9 @@ pub(crate) fn inspect_early_data_headers(request: &Request) -> EarlyDataHeaderSt
     let Some(values) = values_opt else {
         return EarlyDataHeaderState::Absent;
     };
+    if values.len() == 1 {
+        return parse_early_data_value(values[0].as_str());
+    }
     if values.is_empty() {
         return EarlyDataHeaderState::Absent;
     }
@@ -383,6 +405,9 @@ pub(crate) fn vary_contains_early_data_or_star(raw: &str) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn merge_vary_deque(values: &mut VecDeque<String>) -> Option<bool> {
+    if values.len() == 1 && values[0].as_str() == HEADER_EARLY_DATA_VARY_TOKEN {
+        return Some(false);
+    }
     for val in values.iter() {
         if vary_contains_early_data_or_star(val.as_str()) {
             return Some(false);
@@ -453,9 +478,14 @@ pub(crate) fn insert_response_header(headers: &mut ResponseHeaders, name: &str, 
 /// # Returns
 ///
 /// - `bool` - `true` when `Vary` was inserted or appended, `false` when already covered.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn inject_vary_early_data(response: &mut Response) -> bool {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        insert_response_header(headers, VARY, HEADER_EARLY_DATA_VARY_TOKEN);
+        return true;
+    }
     let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         headers
             .iter_mut()
@@ -497,33 +527,39 @@ pub(crate) fn apply_response_headers(
         return false;
     }
     let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        if should_vary {
+            insert_response_header(headers, VARY, HEADER_EARLY_DATA_VARY_TOKEN);
+        }
+        if let Some(status) = status_val {
+            insert_response_header(headers, HEADER_EARLY_DATA_STATUS, status);
+        }
+        return should_vary;
+    }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let mut vary_handled: bool = !should_vary;
         let mut vary_injected: bool = false;
         let mut pending_status: Option<&str> = status_val;
-        if !headers.is_empty() {
-            for (k, values) in headers.iter_mut() {
-                if !vary_handled && k.len() == VARY.len() && k.as_str() == VARY {
-                    if let Some(injected) = merge_vary_deque(values) {
-                        vary_handled = true;
-                        vary_injected = injected;
-                    } else {
-                        values.push_back(HEADER_EARLY_DATA_VARY_TOKEN.to_owned());
-                        vary_handled = true;
-                        vary_injected = true;
-                    }
-                    if pending_status.is_none() {
-                        break;
-                    }
-                } else if let Some(status) = pending_status
-                    && k.len() == HEADER_EARLY_DATA_STATUS.len()
-                    && k.as_str() == HEADER_EARLY_DATA_STATUS
-                {
-                    set_header_deque_in_place(values, status);
-                    pending_status = None;
-                    if vary_handled {
-                        break;
-                    }
+        for (k, values) in headers.iter_mut() {
+            if !vary_handled && k.as_str() == VARY {
+                if let Some(injected) = merge_vary_deque(values) {
+                    vary_handled = true;
+                    vary_injected = injected;
+                } else {
+                    values.push_back(HEADER_EARLY_DATA_VARY_TOKEN.to_owned());
+                    vary_handled = true;
+                    vary_injected = true;
+                }
+                if pending_status.is_none() {
+                    break;
+                }
+            } else if let Some(status) = pending_status
+                && k.as_str() == HEADER_EARLY_DATA_STATUS
+            {
+                set_header_deque_in_place(values, status);
+                pending_status = None;
+                if vary_handled {
+                    break;
                 }
             }
         }
@@ -725,7 +761,7 @@ pub(crate) fn set_decision_attr(ctx: &mut Context, decision: EarlyDataDecision) 
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, slot) in attrs.iter_mut() {
-            if k == ATTR_DECISION_MAP_KEY {
+            if k.as_str() == ATTR_DECISION_MAP_KEY {
                 if !Arc::ptr_eq(slot, val_ref) {
                     *slot = Arc::clone(val_ref);
                 }
@@ -760,7 +796,7 @@ pub(crate) fn get_decision_attr(ctx: &Context) -> Option<EarlyDataDecision> {
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, arc) in attrs.iter() {
-            if k == ATTR_DECISION_MAP_KEY {
+            if k.as_str() == ATTR_DECISION_MAP_KEY {
                 return arc.downcast_ref::<EarlyDataDecision>().copied();
             }
         }
@@ -784,7 +820,7 @@ pub(crate) fn mark_pending_reject(ctx: &mut Context) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for k in attrs.keys() {
-            if k == ATTR_PENDING_REJECT_MAP_KEY {
+            if k.as_str() == ATTR_PENDING_REJECT_MAP_KEY {
                 return;
             }
         }
@@ -808,12 +844,19 @@ pub(crate) fn mark_pending_reject(ctx: &mut Context) {
 /// - `bool` - `true` when `try_handle_sync` already decided to reject with `425 Too Early`.
 #[inline(always)]
 pub(crate) fn take_pending_reject(ctx: &mut Context) -> bool {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return false;
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_PENDING_REJECT_MAP_KEY)
-        .is_some()
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let present: bool = attrs
+            .keys()
+            .any(|k: &String| k.as_str() == ATTR_PENDING_REJECT_MAP_KEY);
+        if !present {
+            return false;
+        }
+    }
+    attrs.remove(ATTR_PENDING_REJECT_MAP_KEY).is_some()
 }
 
 /// Maps an [`EarlyDataDecision`] to its canonical `Early-Data-Status` diagnostic header value.

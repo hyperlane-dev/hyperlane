@@ -886,4 +886,56 @@ fn test_early_data_large_maps_and_vary_ows_coverage() {
         non_root_pref_eng.evaluate(&req_slash),
         EarlyDataDecision::AllowedSafe
     );
+
+    assert_eq!(path_mix_byte(b"/a", 2), b'a');
+    let mut empty_vary_only: Response = Response::default();
+    assert!(apply_response_headers(&mut empty_vary_only, true, None));
+    let mut sm_no_pending: Context = Context::default();
+    sm_no_pending.set_attribute("other", 1u8);
+    assert!(!take_pending_reject(&mut sm_no_pending));
+
+    let mut req_exact_miss: Request = Request::default();
+    req_exact_miss.set_path("/ixxxx0".to_owned());
+    set_req_header(&mut req_exact_miss, HEADER_EARLY_DATA, "1");
+    assert_eq!(
+        many_eng.evaluate(&req_exact_miss),
+        EarlyDataDecision::RejectedTooEarly
+    );
+
+    let mode1_eng: EarlyDataEngine = EarlyDataEngine::try_new(
+        EarlyDataConfig::default()
+            .with_vary_policy(EarlyDataVaryPolicy::Always)
+            .with_emit_status_header(false),
+    )
+    .unwrap();
+    let mut mode1_ctx: Context = Context::default();
+    assert_eq!(mode1_eng.handle_response(&mut mode1_ctx), Status::Continue);
+    assert_eq!(mode1_eng.metrics().get_vary_injected(), 1);
+
+    let mode2_disabled_vary: EarlyDataEngine = EarlyDataEngine::try_new(
+        EarlyDataConfig::default()
+            .with_vary_policy(EarlyDataVaryPolicy::Disabled)
+            .with_emit_status_header(true),
+    )
+    .unwrap();
+    let mut mode2_ctx: Context = Context::default();
+    assert_eq!(
+        mode2_disabled_vary.handle_response(&mut mode2_ctx),
+        Status::Continue
+    );
+
+    let mode2_bypass: EarlyDataEngine = EarlyDataEngine::try_new(
+        EarlyDataConfig::default()
+            .with_vary_policy(EarlyDataVaryPolicy::Always)
+            .with_emit_status_header(false)
+            .with_path_rule(EarlyDataPathRule::exact_bypass("/bp")),
+    )
+    .unwrap();
+    let mut bp_ctx: Context = Context::default();
+    bp_ctx.get_mut_request().set_path("/bp".to_owned());
+    assert_eq!(
+        mode2_bypass.handle_request_sync(&mut bp_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(mode2_bypass.handle_response(&mut bp_ctx), Status::Continue);
 }

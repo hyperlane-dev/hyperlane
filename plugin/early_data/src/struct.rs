@@ -107,7 +107,9 @@ pub(crate) struct CompiledPathRules {
     pub(crate) has_bypass_rules: bool,
     /// Whether an exact rule exists for `"/"`.
     pub(crate) has_root_exact: bool,
-    /// 256-bit second-byte prefilter mask for non-root exact rules.
+    /// Minimum normalized length across non-root exact rules.
+    pub(crate) exact_min_len: usize,
+    /// 256-bit mixed prefilter mask for non-root exact rules.
     pub(crate) exact_byte_mask: [u64; 4],
     /// 64-bit length bitmask prefilter for non-root exact rules.
     pub(crate) exact_len_mask: u64,
@@ -117,7 +119,9 @@ pub(crate) struct CompiledPathRules {
     pub(crate) exact_map: Option<HashMapXxHash3_64<String, EarlyDataPathAction>>,
     /// Whether a catch-all `"/"` prefix rule exists.
     pub(crate) has_root_prefix: bool,
-    /// 256-bit second-byte prefilter mask for non-root prefix rules.
+    /// Minimum normalized length across non-root prefix rules.
+    pub(crate) prefix_min_len: usize,
+    /// 256-bit mixed prefilter mask for non-root prefix rules.
     pub(crate) prefix_byte_mask: [u64; 4],
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefixes: Box<[CompiledPrefixRule]>,
@@ -139,6 +143,8 @@ pub(crate) struct EarlyDataEngineInner {
     pub(crate) vary_policy: EarlyDataVaryPolicy,
     /// Emits `Early-Data-Status` response header when `true`.
     pub(crate) emit_status_header: bool,
+    /// Precomputed response dispatch mode (`0` = noop, `1` = unconditional `Vary: Early-Data`, `2` = general).
+    pub(crate) response_fast_mode: u8,
     /// `Content-Type` header string for `425 Too Early` responses.
     pub(crate) content_type: &'static str,
     /// Optional `Retry-After` decimal string for HTTP/2 and HTTP/3 fallback responses.

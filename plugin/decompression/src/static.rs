@@ -14,4 +14,12 @@ thread_local! {
     /// Worker-local reusable 8 KiB decompression chunk buffer eliminating per-request stack zeroing.
     pub(crate) static DECODE_SCRATCH_BUF: RefCell<Box<[u8; DECODE_CHUNK_BYTES]>> =
         RefCell::new(Box::new([0u8; DECODE_CHUNK_BYTES]));
+
+    /// Worker-local reusable raw-deflate inflate state eliminating per-request ~40 KiB allocations.
+    pub(crate) static TLS_DECOMPRESS_RAW: RefCell<Decompress> =
+        RefCell::new(Decompress::new(false));
+
+    /// Worker-local reusable zlib-wrapped inflate state eliminating per-request ~40 KiB allocations.
+    pub(crate) static TLS_DECOMPRESS_ZLIB: RefCell<Decompress> =
+        RefCell::new(Decompress::new(true));
 }

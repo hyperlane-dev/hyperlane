@@ -598,6 +598,29 @@ pub(crate) fn build_410_wire(
     Arc::from(wire)
 }
 
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum normalized byte length across guarded non-root entries.
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[min_len - 1])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
 /// Inserts or updates a [`Context`] attribute slot from an [`ArcAnySendSync`] reference,
 /// skipping atomic refcount churn when `Arc::ptr_eq` matches on keep-alive connections.
 ///
@@ -617,9 +640,12 @@ pub(crate) fn set_context_attr_reusing_slot_ref(
     let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
     } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let key_len: usize = map_key.len();
         attrs
             .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.len() == key_len && k.as_str() == map_key
+            })
             .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
     } else {
         attrs.get_mut(map_key)
@@ -647,7 +673,10 @@ pub(crate) fn remove_context_attr_if_present(ctx: &mut Context, map_key: &str) {
         return;
     }
     if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
-        let present: bool = attrs.keys().any(|k: &String| k.as_str() == map_key);
+        let key_len: usize = map_key.len();
+        let present: bool = attrs
+            .keys()
+            .any(|k: &String| k.len() == key_len && k.as_str() == map_key);
         if !present {
             return;
         }
@@ -673,9 +702,12 @@ pub(crate) fn set_context_attr_reusing_slot(
     let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
     } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let key_len: usize = map_key.len();
         attrs
             .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.len() == key_len && k.as_str() == map_key
+            })
             .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
     } else {
         attrs.get_mut(map_key)
@@ -705,10 +737,9 @@ pub(crate) fn find_deprecation_attrs_pair(
         let mut matched: Option<MatchedRuleSlot> = None;
         let mut dynamic: Option<ArcAnySendSync> = None;
         for (k, v) in attrs.iter() {
-            let ks: &str = k.as_str();
-            if ks == ATTR_MAP_KEY_MATCH {
+            if k.as_str() == ATTR_MAP_KEY_MATCH {
                 matched = v.downcast_ref::<MatchedRuleSlot>().copied();
-            } else if ks == ATTR_MAP_KEY_DYNAMIC {
+            } else if k.as_str() == ATTR_MAP_KEY_DYNAMIC {
                 dynamic = Some(Arc::clone(v));
             }
         }
@@ -967,6 +998,27 @@ pub(crate) fn apply_lifecycle_headers(
     let mut link_set: bool = false;
     let mut skipped: u64 = 0;
     let headers: &mut HashMapXxHash3_64<String, VecDeque<String>> = response.get_mut_headers();
+    if headers.is_empty() {
+        if let Some(dep) = deprecation_header {
+            let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+            dq.push_back(dep.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(HEADER_DEPRECATION.to_owned(), dq);
+            dep_set = true;
+        }
+        if let Some(sun) = sunset_header {
+            let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+            dq.push_back(sun.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(HEADER_SUNSET.to_owned(), dq);
+            sun_set = true;
+        }
+        if let Some(link) = link_header {
+            let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+            dq.push_back(link.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(HEADER_LINK.to_owned(), dq);
+            link_set = true;
+        }
+        return (dep_set, sun_set, link_set, skipped);
+    }
     if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
         let mut found_mask: u8 = 0;
         let mut dep_has_ci: bool = false;

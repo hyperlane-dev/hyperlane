@@ -295,24 +295,80 @@ pub(crate) fn seed_chacha20_rng() -> ChaCha20Rng {
 /// - `[u8; CSP_NONCE_LEN]` - Fixed 24-byte ASCII Base64URL nonce.
 #[inline(always)]
 pub(crate) fn encode_base64url_16(input: &[u8; NONCE_RAW_BYTES]) -> [u8; CSP_NONCE_LEN] {
-    let mut out: [u8; CSP_NONCE_LEN] = [BASE64_PAD; CSP_NONCE_LEN];
-    let mut i: usize = 0;
-    let mut o: usize = 0;
-    while i < 15 {
-        let b0: usize = usize::from(input[i]);
-        let b1: usize = usize::from(input[i + 1]);
-        let b2: usize = usize::from(input[i + 2]);
-        out[o] = BASE64URL_ALPHABET[b0 >> 2];
-        out[o + 1] = BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
-        out[o + 2] = BASE64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)];
-        out[o + 3] = BASE64URL_ALPHABET[b2 & 0x3F];
-        i += 3;
-        o += 4;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut out: MaybeUninit<[u8; CSP_NONCE_LEN]> = MaybeUninit::uninit();
+        unsafe {
+            let v: uint8x16_t = vld1q_u8(input.as_ptr());
+            let shuf: uint8x16_t =
+                vld1q_u8([1u8, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10].as_ptr());
+            let paired: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(v, shuf));
+            let even_mask: uint16x8_t = vld1q_u16(
+                [
+                    0xFC00u16, 0x0FC0, 0xFC00, 0x0FC0, 0xFC00, 0x0FC0, 0xFC00, 0x0FC0,
+                ]
+                .as_ptr(),
+            );
+            let odd_mask: uint16x8_t = vld1q_u16(
+                [
+                    0x03F0u16, 0x003F, 0x03F0, 0x003F, 0x03F0, 0x003F, 0x03F0, 0x003F,
+                ]
+                .as_ptr(),
+            );
+            let even_shift: int16x8_t = vld1q_s16([-10i16, -6, -10, -6, -10, -6, -10, -6].as_ptr());
+            let odd_shift: int16x8_t = vld1q_s16([4i16, 8, 4, 8, 4, 8, 4, 8].as_ptr());
+            let even: uint8x16_t =
+                vreinterpretq_u8_u16(vshlq_u16(vandq_u16(paired, even_mask), even_shift));
+            let odd: uint8x16_t =
+                vreinterpretq_u8_u16(vshlq_u16(vandq_u16(paired, odd_mask), odd_shift));
+            let indices: uint8x16_t = vorrq_u8(even, odd);
+            let lut_ptr: *const u8 = BASE64URL_ALPHABET.as_ptr();
+            let lut: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lut_ptr),
+                vld1q_u8(lut_ptr.add(16)),
+                vld1q_u8(lut_ptr.add(32)),
+                vld1q_u8(lut_ptr.add(48)),
+            );
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            vst1q_u8(dst, vqtbl4q_u8(lut, indices));
+            let b12: usize = usize::from(input[12]);
+            let b13: usize = usize::from(input[13]);
+            let b14: usize = usize::from(input[14]);
+            let b15: usize = usize::from(input[15]);
+            dst.add(16).write(BASE64URL_ALPHABET[b12 >> 2]);
+            dst.add(17)
+                .write(BASE64URL_ALPHABET[((b12 & 0x03) << 4) | (b13 >> 4)]);
+            dst.add(18)
+                .write(BASE64URL_ALPHABET[((b13 & 0x0F) << 2) | (b14 >> 6)]);
+            dst.add(19).write(BASE64URL_ALPHABET[b14 & 0x3F]);
+            dst.add(20).write(BASE64URL_ALPHABET[b15 >> 2]);
+            dst.add(21).write(BASE64URL_ALPHABET[(b15 & 0x03) << 4]);
+            dst.add(22).write(BASE64_PAD);
+            dst.add(23).write(BASE64_PAD);
+            out.assume_init()
+        }
     }
-    let last: usize = usize::from(input[15]);
-    out[20] = BASE64URL_ALPHABET[last >> 2];
-    out[21] = BASE64URL_ALPHABET[(last & 0x03) << 4];
-    out
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut out: [u8; CSP_NONCE_LEN] = [BASE64_PAD; CSP_NONCE_LEN];
+        let mut i: usize = 0;
+        let mut o: usize = 0;
+        while i < 15 {
+            let b0: usize = usize::from(input[i]);
+            let b1: usize = usize::from(input[i + 1]);
+            let b2: usize = usize::from(input[i + 2]);
+            out[o] = BASE64URL_ALPHABET[b0 >> 2];
+            out[o + 1] = BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
+            out[o + 2] = BASE64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)];
+            out[o + 3] = BASE64URL_ALPHABET[b2 & 0x3F];
+            i += 3;
+            o += 4;
+        }
+        let last: usize = usize::from(input[15]);
+        out[20] = BASE64URL_ALPHABET[last >> 2];
+        out[21] = BASE64URL_ALPHABET[(last & 0x03) << 4];
+        out
+    }
 }
 
 /// Draws 16 cryptographic random bytes from the thread-local [`ChaCha20Rng`] without syscalls or heap allocation.
@@ -423,13 +479,22 @@ pub(crate) fn normalize_path(raw: &str) -> Result<String, CspConfigError> {
 /// - `bool` - `true` when `path` equals `prefix` or starts with `prefix/` (or `prefix == "/"`).
 #[inline(always)]
 pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
+    let pb: &[u8] = prefix.as_bytes();
+    let plen: usize = pb.len();
+    if plen == 1 {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        return rest.is_empty() || rest.starts_with('/');
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() < plen {
+        return false;
     }
-    false
+    if bytes.len() > plen && bytes[plen] != b'/' {
+        return false;
+    }
+    if bytes[plen - 1] != pb[plen - 1] {
+        return false;
+    }
+    &bytes[..plen] == pb
 }
 
 /// Appends a static directive segment into `current` with a `; ` separator when needed.
@@ -631,7 +696,7 @@ pub(crate) fn find_attr_ref<'a>(
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter() {
-            if k == map_key {
+            if k.as_str() == map_key {
                 return Some(v);
             }
         }
@@ -687,7 +752,7 @@ pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySend
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, slot) in attrs.iter_mut() {
-            if k == map_key {
+            if k.as_str() == map_key {
                 *slot = value;
                 return;
             }
@@ -720,7 +785,7 @@ pub(crate) fn request_header_back<'a>(
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter() {
-            if k == lower_key {
+            if k.as_str() == lower_key {
                 return vals.back().map(String::as_str);
             }
         }
@@ -755,17 +820,37 @@ pub(crate) fn write_compiled_policy_into_string(
         return;
     }
     let nonce_val: CspNonce = nonce.unwrap_or_else(CspNonce::generate);
-    let nonce_str: &str = nonce_val.as_str();
-    let last_idx: usize = compiled.segments.len() - 1;
-    dst.clear();
-    if dst.capacity() < compiled.exact_capacity {
-        dst.reserve(compiled.exact_capacity - dst.capacity());
-    }
-    for (idx, seg) in compiled.segments.iter().enumerate() {
-        dst.push_str(seg);
-        if idx < last_idx {
-            dst.push_str(nonce_str);
+    let nonce_bytes: &[u8] = nonce_val.as_str().as_bytes();
+    let total: usize = compiled.exact_capacity;
+    // SAFETY: Every segment and Base64URL nonce byte is valid UTF-8 and total matches `exact_capacity`.
+    unsafe {
+        let vec: &mut Vec<u8> = dst.as_mut_vec();
+        vec.clear();
+        if vec.capacity() < total {
+            vec.reserve(total);
         }
+        let mut cursor: *mut u8 = vec.as_mut_ptr();
+        if compiled.segments.len() == 2 {
+            let s0: &[u8] = compiled.segments[0].as_bytes();
+            let s1: &[u8] = compiled.segments[1].as_bytes();
+            copy_nonoverlapping(s0.as_ptr(), cursor, s0.len());
+            cursor = cursor.add(s0.len());
+            copy_nonoverlapping(nonce_bytes.as_ptr(), cursor, CSP_NONCE_LEN);
+            cursor = cursor.add(CSP_NONCE_LEN);
+            copy_nonoverlapping(s1.as_ptr(), cursor, s1.len());
+        } else {
+            let last_idx: usize = compiled.segments.len() - 1;
+            for (idx, seg) in compiled.segments.iter().enumerate() {
+                let slen: usize = seg.len();
+                copy_nonoverlapping(seg.as_ptr(), cursor, slen);
+                cursor = cursor.add(slen);
+                if idx < last_idx {
+                    copy_nonoverlapping(nonce_bytes.as_ptr(), cursor, CSP_NONCE_LEN);
+                    cursor = cursor.add(CSP_NONCE_LEN);
+                }
+            }
+        }
+        vec.set_len(total);
     }
 }
 
@@ -789,16 +874,25 @@ pub(crate) fn build_compiled_policy_string(
         return compiled.segments[0].clone();
     }
     let nonce_val: CspNonce = nonce.unwrap_or_else(CspNonce::generate);
-    let nonce_str: &str = nonce_val.as_str();
+    let nonce_bytes: &[u8] = nonce_val.as_str().as_bytes();
     let last_idx: usize = compiled.segments.len() - 1;
-    let mut out: String = String::with_capacity(compiled.exact_capacity);
-    for (idx, seg) in compiled.segments.iter().enumerate() {
-        out.push_str(seg);
-        if idx < last_idx {
-            out.push_str(nonce_str);
+    let total: usize = compiled.exact_capacity;
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    // SAFETY: Every segment and Base64URL nonce byte is valid UTF-8 and total matches `exact_capacity`.
+    unsafe {
+        let mut cursor: *mut u8 = out.as_mut_ptr();
+        for (idx, seg) in compiled.segments.iter().enumerate() {
+            let slen: usize = seg.len();
+            copy_nonoverlapping(seg.as_ptr(), cursor, slen);
+            cursor = cursor.add(slen);
+            if idx < last_idx {
+                copy_nonoverlapping(nonce_bytes.as_ptr(), cursor, CSP_NONCE_LEN);
+                cursor = cursor.add(CSP_NONCE_LEN);
+            }
         }
+        out.set_len(total);
+        String::from_utf8_unchecked(out)
     }
-    out
 }
 
 /// Writes a [`CompiledCspPolicy`] directly into an existing header value queue in place.
@@ -875,7 +969,7 @@ pub(crate) fn set_compiled_policy_header(
 pub(crate) fn matches_content_type_str(first: &str, filter: CspContentTypeFilter) -> bool {
     let bytes: &[u8] = first.as_bytes().trim_ascii_start();
     let html_len: usize = MIME_TEXT_HTML.len();
-    if bytes.len() >= html_len {
+    if bytes.len() >= html_len && (bytes[0] | 0x20) == b't' {
         // SAFETY: `bytes.len() >= 9 > 8`.
         let head: u64 = unsafe { read_unaligned(bytes.as_ptr().cast::<u64>()) };
         let mismatch: u64 = ((head | CASE_FOLD_U64) ^ PACKED_TEXT_HTM)
@@ -892,13 +986,18 @@ pub(crate) fn matches_content_type_str(first: &str, filter: CspContentTypeFilter
     }
     let media_type: &str = first.split(';').next().map_or(first, str::trim);
     if filter == CspContentTypeFilter::HtmlOnly {
-        media_type.eq_ignore_ascii_case(MIME_XHTML)
+        media_type.len() == MIME_XHTML.len() && media_type.eq_ignore_ascii_case(MIME_XHTML)
     } else {
-        media_type.eq_ignore_ascii_case(MIME_XHTML)
-            || media_type.eq_ignore_ascii_case(MIME_APP_JS)
-            || media_type.eq_ignore_ascii_case(MIME_TEXT_JS)
-            || media_type.eq_ignore_ascii_case(MIME_IMAGE_SVG)
-            || media_type.eq_ignore_ascii_case(MIME_APP_PDF)
+        match media_type.len() {
+            13 => media_type.eq_ignore_ascii_case(MIME_IMAGE_SVG),
+            15 => {
+                media_type.eq_ignore_ascii_case(MIME_TEXT_JS)
+                    || media_type.eq_ignore_ascii_case(MIME_APP_PDF)
+            }
+            21 => media_type.eq_ignore_ascii_case(MIME_XHTML),
+            22 => media_type.eq_ignore_ascii_case(MIME_APP_JS),
+            _ => false,
+        }
     }
 }
 

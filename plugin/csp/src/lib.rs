@@ -27,12 +27,11 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
-use std::{
-    arch::aarch64::{
-        uint32x4_t, vaddq_u32, veorq_u32, vextq_u32, vld1q_u32, vorrq_u32, vshlq_n_u32,
-        vshrq_n_u32, vst1q_u32,
-    },
-    ptr::copy_nonoverlapping,
+use std::arch::aarch64::{
+    int16x8_t, uint8x16_t, uint8x16x4_t, uint16x8_t, uint32x4_t, vaddq_u32, vandq_u16, veorq_u32,
+    vextq_u32, vld1q_s16, vld1q_u8, vld1q_u16, vld1q_u32, vorrq_u8, vorrq_u32, vqtbl1q_u8,
+    vqtbl4q_u8, vreinterpretq_u8_u16, vreinterpretq_u16_u8, vshlq_n_u32, vshlq_u16, vshrq_n_u32,
+    vst1q_u8, vst1q_u32,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -47,8 +46,8 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
-    mem::take,
-    ptr::read_unaligned,
+    mem::{MaybeUninit, take},
+    ptr::{copy_nonoverlapping, read_unaligned},
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,

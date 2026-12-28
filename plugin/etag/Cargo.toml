@@ -16,4 +16,5 @@ publish = true
 [dependencies]
 hyperlane = { workspace = true }
 
+twox-hash = { workspace = true }
 lombok-macros = { workspace = true }

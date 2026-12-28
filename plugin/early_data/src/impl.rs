@@ -380,9 +380,11 @@ impl CompiledPathRules {
         let mut prefix_entries: Vec<CompiledPrefixRule> = Vec::new();
         let mut has_bypass_rules: bool = false;
         let mut has_root_exact: bool = false;
+        let mut exact_min_len: usize = usize::MAX;
         let mut exact_byte_mask: [u64; 4] = [0u64; 4];
         let mut exact_len_mask: u64 = 0;
         let mut has_root_prefix: bool = false;
+        let mut prefix_min_len: usize = usize::MAX;
         let mut prefix_byte_mask: [u64; 4] = [0u64; 4];
         for rule in rules {
             let action: EarlyDataPathAction = rule.get_action();
@@ -396,7 +398,9 @@ impl CompiledPathRules {
                     if bytes.len() == 1 {
                         has_root_exact = true;
                     } else {
-                        bitset_set(&mut exact_byte_mask, bytes[1]);
+                        if bytes.len() < exact_min_len {
+                            exact_min_len = bytes.len();
+                        }
                         exact_len_mask |= len_mask_bit(bytes.len());
                     }
                     exact_entries.push((normalized, action));
@@ -406,14 +410,26 @@ impl CompiledPathRules {
                     let bytes: &[u8] = normalized.as_bytes();
                     if bytes.len() == 1 {
                         has_root_prefix = true;
-                    } else {
-                        bitset_set(&mut prefix_byte_mask, bytes[1]);
+                    } else if bytes.len() < prefix_min_len {
+                        prefix_min_len = bytes.len();
                     }
                     prefix_entries.push(CompiledPrefixRule {
                         prefix: normalized,
                         action,
                     });
                 }
+            }
+        }
+        for (normalized, _) in &exact_entries {
+            let bytes: &[u8] = normalized.as_bytes();
+            if bytes.len() > 1 {
+                bitset_set(&mut exact_byte_mask, path_mix_byte(bytes, exact_min_len));
+            }
+        }
+        for rule in &prefix_entries {
+            let bytes: &[u8] = rule.prefix.as_bytes();
+            if bytes.len() > 1 {
+                bitset_set(&mut prefix_byte_mask, path_mix_byte(bytes, prefix_min_len));
             }
         }
         prefix_entries.sort_by(|a: &CompiledPrefixRule, b: &CompiledPrefixRule| {
@@ -438,11 +454,13 @@ impl CompiledPathRules {
             has_rules,
             has_bypass_rules,
             has_root_exact,
+            exact_min_len,
             exact_byte_mask,
             exact_len_mask,
             exact_small,
             exact_map,
             has_root_prefix,
+            prefix_min_len,
             prefix_byte_mask,
             prefixes,
         })
@@ -464,11 +482,13 @@ impl CompiledPathRules {
         let Self {
             has_rules,
             has_root_exact,
+            exact_min_len,
             exact_byte_mask,
             exact_len_mask,
             exact_small,
             exact_map,
             has_root_prefix,
+            prefix_min_len,
             prefix_byte_mask,
             prefixes,
             ..
@@ -481,7 +501,8 @@ impl CompiledPathRules {
         let exact_possible: bool = if len <= 1 {
             *has_root_exact
         } else {
-            (*exact_len_mask & len_mask_bit(len)) != 0 && bitset_contains(exact_byte_mask, bytes[1])
+            (*exact_len_mask & len_mask_bit(len)) != 0
+                && bitset_contains(exact_byte_mask, path_mix_byte(bytes, *exact_min_len))
         };
         if exact_possible {
             if let Some(map) = exact_map {
@@ -496,8 +517,9 @@ impl CompiledPathRules {
                 }
             }
         }
-        let prefix_possible: bool =
-            *has_root_prefix || (len > 1 && bitset_contains(prefix_byte_mask, bytes[1]));
+        let prefix_possible: bool = *has_root_prefix
+            || (len >= *prefix_min_len
+                && bitset_contains(prefix_byte_mask, path_mix_byte(bytes, *prefix_min_len)));
         if prefix_possible {
             for rule in prefixes.iter() {
                 if path_matches_prefix(path, rule.prefix.as_str()) {
@@ -554,6 +576,18 @@ impl EarlyDataEngine {
             emit_status_header,
             &[],
         );
+        let vary_policy: EarlyDataVaryPolicy = config.get_vary_policy();
+        let response_fast_mode: u8 =
+            if vary_policy == EarlyDataVaryPolicy::Disabled && !emit_status_header {
+                0
+            } else if vary_policy == EarlyDataVaryPolicy::Always
+                && !emit_status_header
+                && !path_rules.has_bypass_rules
+            {
+                1
+            } else {
+                2
+            };
         let telemetry: Box<[EarlyDataTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| EarlyDataTelemetryStripe::default()));
         Ok(Self {
@@ -563,8 +597,9 @@ impl EarlyDataEngine {
                 path_rules,
                 reject_safe_with_query: config.get_reject_safe_with_query(),
                 reject_malformed_header: config.get_reject_malformed_header(),
-                vary_policy: config.get_vary_policy(),
+                vary_policy,
                 emit_status_header,
+                response_fast_mode,
                 content_type,
                 retry_after_str,
                 rejected_body,
@@ -605,7 +640,8 @@ impl EarlyDataEngine {
     /// # Returns
     ///
     /// - `EarlyDataDecision` - RFC 8470 admission or rejection decision.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn evaluate(&self, request: &Request) -> EarlyDataDecision {
         let Self { inner } = self;
         if !inner.path_rules.has_bypass_rules {
@@ -832,9 +868,20 @@ impl EarlyDataEngine {
     /// # Returns
     ///
     /// - `Status` - Always `Status::Continue`.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn handle_response(&self, ctx: &mut Context) -> Status {
         let Self { inner } = self;
+        match inner.response_fast_mode {
+            0 => return Status::Continue,
+            1 => {
+                if inject_vary_early_data(ctx.get_mut_response()) {
+                    let _: u64 = self.stripe().vary_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                return Status::Continue;
+            }
+            _ => {}
+        }
         let decision: EarlyDataDecision =
             get_decision_attr(ctx).unwrap_or(EarlyDataDecision::NotEarlyData);
         let should_vary: bool = if decision == EarlyDataDecision::Bypassed {

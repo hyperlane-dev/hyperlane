@@ -1402,5 +1402,201 @@ fn decompression_wire_responses_h1_head_h2_and_global_plugin_hook() {
             take_pending_reject(&mut ctx_large),
             Some(DecompressionRejectReason::ZipBomb)
         );
+
+        assert!(parse_gzip_header(&[0x00u8; 20]).is_none());
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x08, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x08, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x08, 0x04, 0, 0, 0, 0, 0, 0, 0xFF, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x08, 0x08, 0, 0, 0, 0, 0, 0, b'a', b'b', 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x08, 0x10, 0, 0, 0, 0, 0, 0, b'c', b'd', 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+        assert!(
+            parse_gzip_header(&[
+                0x1F, 0x8B, 0x08, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_none()
+        );
+
+        let base_gz: Vec<u8> = encode_gzip(b"hello-world");
+        let raw_deflate: &[u8] = &base_gz[10..base_gz.len() - 8];
+        let trailer: &[u8] = &base_gz[base_gz.len() - 8..];
+        let mut with_opts: Vec<u8> = vec![0x1F, 0x8B, 0x08, 0x1C, 0, 0, 0, 0, 0, 0];
+        with_opts.extend_from_slice(&[2, 0, b'x', b'y']);
+        with_opts.extend_from_slice(b"name.txt\0");
+        with_opts.extend_from_slice(b"comment\0");
+        with_opts.extend_from_slice(raw_deflate);
+        with_opts.extend_from_slice(trailer);
+        assert_eq!(decompress_gzip(&with_opts, 1024).unwrap(), b"hello-world");
+
+        let mut with_fhcrc: Vec<u8> = vec![0x1F, 0x8B, 0x08, 0x02, 0, 0, 0, 0, 0, 0];
+        let mut hcrc: Crc = Crc::new();
+        hcrc.update(&with_fhcrc);
+        let crc16: u16 = (hcrc.sum() & 0xFFFF) as u16;
+        with_fhcrc.extend_from_slice(&crc16.to_le_bytes());
+        with_fhcrc.extend_from_slice(raw_deflate);
+        with_fhcrc.extend_from_slice(trailer);
+        assert_eq!(decompress_gzip(&with_fhcrc, 1024).unwrap(), b"hello-world");
+        assert_eq!(
+            decompress_gzip(&with_fhcrc, 4),
+            Err(DecompressionRejectReason::ZipBomb)
+        );
+        let mut bad_fhcrc: Vec<u8> = with_fhcrc.clone();
+        bad_fhcrc[10] ^= 0xFF;
+        assert_eq!(
+            decompress_gzip(&bad_fhcrc, 1024),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+
+        let exact_probe_ok: &[u8] = &[
+            0x00, 0x02, 0x00, 0xFD, 0xFF, b'a', b'b', 0x01, 0x00, 0x00, 0xFF, 0xFF,
+        ];
+        let mut dec_exact: Decompress = Decompress::new(false);
+        assert_eq!(
+            inflate_reusable_bounded(&mut dec_exact, false, exact_probe_ok, 2, 2)
+                .unwrap()
+                .0,
+            b"ab"
+        );
+        let exact_probe_err: &[u8] = &[0x00, 0x02, 0x00, 0xFD, 0xFF, b'a', b'b', 0x06];
+        assert_eq!(
+            inflate_reusable_bounded(&mut dec_exact, false, exact_probe_err, 2, 2),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+
+        let mut ce_two_hdrs: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ce_two_hdrs.insert(
+            "Content-Encoding".to_owned(),
+            VecDeque::from(["gzip".to_owned()]),
+        );
+        let _: Option<VecDeque<String>> = ce_two_hdrs.insert(
+            "content-encoding".to_owned(),
+            VecDeque::from(["deflate".to_owned()]),
+        );
+        let mut ctx_mixed_both: Context = make_ctx(
+            Method::Post,
+            "/upload",
+            &[
+                ("content-encoding", "gzip"),
+                ("Content-Encoding", "identity"),
+            ],
+            encode_gzip(b"both"),
+            HttpVersion::Http1_1,
+        );
+        assert_eq!(
+            eng_large_ex.evaluate_request(&mut ctx_mixed_both),
+            DecompressionDecision::Decompressed
+        );
+        assert!(parse_content_encoding_chain(&ce_two_hdrs, 2, (true, true, true, true)).is_ok());
+
+        let mut multi_gz: Vec<u8> = encode_gzip(b"part1-");
+        multi_gz.extend_from_slice(&encode_gzip(b"part2"));
+        assert_eq!(decompress_gzip(&multi_gz, 1024).unwrap(), b"part1-");
+        assert_eq!(
+            decompress_gzip(&multi_gz, 4),
+            Err(DecompressionRejectReason::ZipBomb)
+        );
+
+        let mut bad_crc: Vec<u8> = base_gz.clone();
+        let bad_crc_idx: usize = bad_crc.len() - 8;
+        bad_crc[bad_crc_idx] ^= 0xFF;
+        assert_eq!(
+            decompress_gzip(&bad_crc, 1024),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+        let mut bad_isize: Vec<u8> = base_gz.clone();
+        let bad_isize_idx: usize = bad_isize.len() - 1;
+        bad_isize[bad_isize_idx] ^= 0x01;
+        assert_eq!(
+            decompress_gzip(&bad_isize, 1024),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+
+        assert_eq!(decompress_gzip(&base_gz, 11).unwrap(), b"hello-world");
+        let big_payload: Vec<u8> = vec![b'A'; 1024];
+        let big_gz: Vec<u8> = encode_gzip(&big_payload);
+        let mut big_bad_hint: Vec<u8> = big_gz.clone();
+        let len_big: usize = big_bad_hint.len();
+        big_bad_hint[len_big - 4..].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decompress_gzip(&big_bad_hint, 2048),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+        let mut dec_test: Decompress = Decompress::new(false);
+        assert_eq!(
+            inflate_reusable_bounded(&mut dec_test, false, &[], 0, 0),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+        assert_eq!(
+            inflate_reusable_bounded(&mut dec_test, false, &[0xFF, 0xFF], 0, 0),
+            Err(DecompressionRejectReason::CorruptPayload)
+        );
+
+        let mut ce_multi: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ce_multi.insert(
+            CONTENT_ENCODING.to_owned(),
+            VecDeque::from(["gzip".to_owned(), "deflate".to_owned()]),
+        );
+        assert!(parse_content_encoding_chain(&ce_multi, 2, (true, true, true, true)).is_ok());
+        let mut ce_bad_ci: RequestHeaders = RequestHeaders::default();
+        let _: Option<VecDeque<String>> = ce_bad_ci.insert(
+            "Content-Encoding".to_owned(),
+            VecDeque::from(["unknown-codec".to_owned()]),
+        );
+        assert_eq!(
+            parse_content_encoding_chain(&ce_bad_ci, 2, (true, true, true, true)),
+            Err(DecompressionRejectReason::UnsupportedEncoding)
+        );
+
+        let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+        for i in 0..20usize {
+            let _: Option<VecDeque<String>> =
+                big_hdrs.insert(format!("x-h-{i}"), VecDeque::from(["1".to_owned()]));
+        }
+        let _: Option<VecDeque<String>> =
+            big_hdrs.insert(CONTENT_LENGTH.to_owned(), VecDeque::from(["9".to_owned()]));
+        rewrite_decompressed_headers_fast(&mut big_hdrs, 42, true);
+        assert_eq!(
+            big_hdrs
+                .get(CONTENT_LENGTH)
+                .and_then(|v: &VecDeque<String>| v.front())
+                .map(String::as_str),
+            Some("42")
+        );
     });
 }

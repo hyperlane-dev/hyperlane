@@ -32,6 +32,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     io::{self, Read},
+    mem::MaybeUninit,
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
@@ -55,7 +56,7 @@ use std::arch::x86_64::{
 
 use {
     brotli::Decompressor,
-    flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder},
+    flate2::{self, Crc, Decompress, DecompressError, FlushDecompress, read::GzDecoder},
     hyperlane::{
         ArcAnySendSync, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Context, HashSetXxHash3_64,
         HashSetXxHash3_64Factory, HttpStatus, Method, Request, RequestHeaders, Response,
