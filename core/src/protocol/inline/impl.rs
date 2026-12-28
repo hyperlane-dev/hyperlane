@@ -664,8 +664,7 @@ impl<'a> InlineRequestFuture<'a> {
                     let stream_addr: usize = stream.addr();
                     let ctx_addr: usize = ctx.addr();
                     let slot: *mut u8 = storage.as_mut_bytes_ptr();
-                    let slot_len: usize = InlineStorage::<INLINE_FUTURE_WORDS>::capacity_bytes();
-                    match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                    match (*start)(stream_addr, ctx_addr, slot, cx) {
                         InlineStartOutcome::Ready(status) => status.is_reject(),
                         InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
                             *state = InlinePollState::Inline { poll_fn, drop_fn };

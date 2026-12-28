@@ -79,13 +79,35 @@ where
     R::new(stream, ctx).await.handle(stream, ctx).await
 }
 
+/// Outlined cold path boxing and polling a hook future that exceeds inline storage capacity.
+///
+/// # Arguments
+///
+/// - `F` - The oversized concrete future to box and start.
+/// - `&mut task::Context<'_>` - The current task waker context.
+///
+/// # Returns
+///
+/// - `InlineStartOutcome` - Ready status when completed synchronously, or boxed pending handle.
+#[cold]
+#[inline(never)]
+fn start_boxed_future<F>(future: F, cx: &mut task::Context<'_>) -> InlineStartOutcome
+where
+    F: Future<Output = Status> + Send + 'static,
+{
+    let mut boxed: FutureBox<Status> = Box::pin(future);
+    match boxed.as_mut().poll(cx) {
+        Poll::Ready(status) => InlineStartOutcome::Ready(status),
+        Poll::Pending => InlineStartOutcome::PendingBoxed(boxed),
+    }
+}
+
 /// Places a concrete sendable future into the stack slot when it fits and polls it once.
 ///
 /// # Arguments
 ///
 /// - `F` - The concrete future to store and start.
 /// - `*mut u8` - The destination inline storage pointer.
-/// - `usize` - The size in bytes of the destination inline storage.
 /// - `&mut task::Context<'_>` - The current task waker context.
 ///
 /// # Returns
@@ -95,15 +117,16 @@ where
 fn start_inline_future<F>(
     future: F,
     slot: *mut u8,
-    slot_len: usize,
     cx: &mut task::Context<'_>,
 ) -> InlineStartOutcome
 where
     F: Future<Output = Status> + Send + 'static,
 {
-    if InlineStorage::<INLINE_FUTURE_WORDS>::fits_in_bytes::<F>(slot_len) {
+    if InlineStorage::<INLINE_FUTURE_WORDS>::fits_in_bytes::<F>(
+        InlineStorage::<INLINE_FUTURE_WORDS>::capacity_bytes(),
+    ) {
         let dst: RawPtr<F> = RawPtr::from_ptr(slot.cast::<F>());
-        // SAFETY: `slot` is `usize`-aligned with at least `slot_len >= size_of::<F>()` bytes.
+        // SAFETY: `slot` is `usize`-aligned with at least `capacity_bytes() >= size_of::<F>()` bytes.
         let guard: InlineDropGuard<F> = unsafe {
             dst.write(future);
             InlineDropGuard::new(dst)
@@ -123,11 +146,7 @@ where
             }
         }
     } else {
-        let mut boxed: FutureBox<Status> = Box::pin(future);
-        match boxed.as_mut().poll(cx) {
-            Poll::Ready(status) => InlineStartOutcome::Ready(status),
-            Poll::Pending => InlineStartOutcome::PendingBoxed(boxed),
-        }
+        start_boxed_future(future, cx)
     }
 }
 
@@ -138,7 +157,6 @@ where
 /// - `usize` - The memory address of the active `&mut Stream`.
 /// - `usize` - The memory address of the active `&mut Context`.
 /// - `*mut u8` - The destination inline storage pointer.
-/// - `usize` - The byte capacity of the inline storage.
 /// - `&mut task::Context<'_>` - The current task waker context.
 ///
 /// # Returns
@@ -148,7 +166,6 @@ pub(crate) fn inline_start_hook<R>(
     stream_addr: usize,
     ctx_addr: usize,
     slot: *mut u8,
-    slot_len: usize,
     cx: &mut task::Context<'_>,
 ) -> InlineStartOutcome
 where
@@ -159,10 +176,5 @@ where
     if let Some(status) = R::try_handle_sync(stream, ctx) {
         return InlineStartOutcome::Ready(status);
     }
-    start_inline_future(
-        execute_server_hook::<R>(stream_addr, ctx_addr),
-        slot,
-        slot_len,
-        cx,
-    )
+    start_inline_future(execute_server_hook::<R>(stream_addr, ctx_addr), slot, cx)
 }

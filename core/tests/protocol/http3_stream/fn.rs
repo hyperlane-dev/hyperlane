@@ -1358,8 +1358,15 @@ async fn h3_direct_transport_and_guard_full_coverage() {
             wire_slab: BytesMut::new(),
         };
         st.release();
+        assert_eq!(st.pending_wire.capacity(), 0);
         assert_eq!(st.pending_head.capacity(), 0);
         assert_eq!(st.pending_chunks_start, H3_PENDING_CHUNKS_EMPTY);
+        st.pending_wire = Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 16);
+        st.release();
+        assert_eq!(st.pending_wire.capacity(), 0);
+        st.pending_head = Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 16);
+        st.release();
+        assert_eq!(st.pending_head.capacity(), 0);
         let (ss2, _cr2): (H3QuicSendStream, quinn::RecvStream) =
             open_pair(&cl_conn, &srv_conn).await;
         st.pending_chunks = [Bytes::from_static(b"b"), Bytes::new()];

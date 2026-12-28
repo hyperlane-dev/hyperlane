@@ -2110,35 +2110,26 @@ impl Request {
         self.get_querys().len()
     }
 
-    /// Looks up a header value list case-insensitively without allocating when
-    /// the key is already lowercase or fits in the stack buffer.
+    /// Outlined slow path lowercasing a mixed-case header lookup key on the stack or heap.
     ///
     /// # Arguments
     ///
-    /// - `&str` - The header name to look up.
+    /// - `&str` - The header name containing at least one ASCII uppercase byte.
+    /// - `usize` - Byte offset of the first ASCII uppercase character.
     ///
     /// # Returns
     ///
     /// - `Option<&VecDeque<String>>` - Reference to the stored values, if present.
-    #[inline(always)]
-    fn get_header_ref(&self, key: &str) -> Option<&VecDeque<String>> {
+    #[cold]
+    #[inline(never)]
+    fn get_header_ref_mixed_case(
+        &self,
+        key: &str,
+        first_upper: usize,
+    ) -> Option<&VecDeque<String>> {
         let headers: &RequestHeaders = self.get_headers();
-        if headers.is_empty() {
-            return None;
-        }
         let bytes: &[u8] = key.as_bytes();
         let len: usize = bytes.len();
-        if len == 0 {
-            return headers.get(key);
-        }
-        let first_upper: usize = if bytes[0].is_ascii_uppercase() {
-            0
-        } else {
-            let Some(pos) = bytes.iter().position(|byte: &u8| byte.is_ascii_uppercase()) else {
-                return headers.get(key);
-            };
-            pos
-        };
         if len <= STACK_HEADER_KEY_LIMIT {
             let mut stack_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
                 [const { MaybeUninit::uninit() }; STACK_HEADER_KEY_LIMIT];
@@ -2161,6 +2152,37 @@ impl Request {
             return headers.get(lower);
         }
         headers.get(&key.to_ascii_lowercase())
+    }
+
+    /// Looks up a header value list case-insensitively without allocating when
+    /// the key is already lowercase or fits in the stack buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The header name to look up.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&VecDeque<String>>` - Reference to the stored values, if present.
+    #[inline(always)]
+    fn get_header_ref(&self, key: &str) -> Option<&VecDeque<String>> {
+        let headers: &RequestHeaders = self.get_headers();
+        if headers.is_empty() {
+            return None;
+        }
+        let bytes: &[u8] = key.as_bytes();
+        if bytes.is_empty() {
+            return headers.get(key);
+        }
+        let first_upper: usize = if bytes[0].is_ascii_uppercase() {
+            0
+        } else {
+            let Some(pos) = bytes.iter().position(|byte: &u8| byte.is_ascii_uppercase()) else {
+                return headers.get(key);
+            };
+            pos
+        };
+        self.get_header_ref_mixed_case(key, first_upper)
     }
 
     /// Tries to retrieve the value of a request header by its key.

@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-accept-language-redirect"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation RFC 9110 §12.5.4 and BCP 47 Accept-Language weighted quality locale negotiation and automatic localized URL prefix/subdomain redirect middleware plugin for Hyperlane featuring 16B NEON/SSE2/SWAR header, BCP 47 tag, cookie, and query-param parsers, fixed-point u16 quality tie-breaking, anti-redirect-loop detection with 256-bit first-byte prefilter masks, query-string preservation, Vary and Content-Language and sticky Set-Cookie response stamping, Redirect/RewriteHeaderOnly/MonitorOnly modes, frozen HTTP/1.1 301/302/307/308 full and HEAD wire frames with H2/H3 fallback, keep-alive summary slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "i18n", "accept-language", "redirect", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -67,6 +67,18 @@ impl H3DirectState {
         }
     }
 
+    /// Outlined cold path trimming oversized HTTP/3 staging buffers on stream release.
+    #[cold]
+    #[inline(never)]
+    fn trim_oversized_buffers(&mut self) {
+        if self.get_pending_wire().capacity() > MAX_POOLED_BUFFER_CAPACITY {
+            self.set_pending_wire(Vec::new());
+        }
+        if self.get_pending_head().capacity() > MAX_POOLED_BUFFER_CAPACITY {
+            self.set_pending_head(Vec::new());
+        }
+    }
+
     /// Cleans up stream handles and trims oversized buffers before returning state to the pool.
     ///
     /// # Arguments
@@ -81,16 +93,15 @@ impl H3DirectState {
         if !retain_conn {
             let _: Option<H3QuicSendStream> = self.get_mut_send_stream().take();
         }
-        if self.get_pending_wire().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-            self.set_pending_wire(Vec::new());
-        } else {
-            self.get_mut_pending_wire().clear();
+        let max_cap: usize = self
+            .get_pending_wire()
+            .capacity()
+            .max(self.get_pending_head().capacity());
+        if max_cap > MAX_POOLED_BUFFER_CAPACITY {
+            self.trim_oversized_buffers();
         }
-        if self.get_pending_head().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-            self.set_pending_head(Vec::new());
-        } else {
-            self.get_mut_pending_head().clear();
-        }
+        self.get_mut_pending_wire().clear();
+        self.get_mut_pending_head().clear();
         self.set_pending_wire_offset(0);
         self.set_direct_inflight(false);
         self.set_direct_complete(false);
@@ -107,6 +118,8 @@ impl H3DirectState {
     }
 
     /// Resets the underlying QUIC send stream with `H3_INTERNAL_ERROR`.
+    #[cold]
+    #[inline(never)]
     pub(super) fn reset(&mut self) {
         if let Some(stream) = self.get_mut_send_stream().as_mut() {
             stream.reset(VarInt::from_u32(H3_INTERNAL_ERROR));
@@ -123,6 +136,8 @@ impl H3DirectState {
     /// # Returns
     ///
     /// - `io::Error` - The wrapped framing error.
+    #[cold]
+    #[inline(never)]
     pub(super) fn fail(&mut self, message: &str) -> io::Error {
         self.set_failed(true);
         self.reset();

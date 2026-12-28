@@ -711,25 +711,43 @@ impl H2DirectState {
         self.set_registered_send(false);
     }
 
+    /// Outlined cold path trimming oversized staging buffers on stream release.
+    #[cold]
+    #[inline(never)]
+    fn trim_oversized_buffers(&mut self) {
+        if self.get_pending_head().capacity() > MAX_POOLED_BUFFER_CAPACITY {
+            self.set_pending_head(Vec::new());
+        }
+        if self.get_pending_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
+            self.set_pending_body(Vec::new());
+        }
+        if self.get_mut_hpack_scratch().capacity() > H2_HPACK_SCRATCH_MAX_CAP {
+            self.set_hpack_scratch(Vec::new());
+        }
+    }
+
     /// Cleans up stream registration and trims oversized buffers before returning state to the pool.
     #[inline(always)]
     pub(crate) fn release(&mut self) {
         if !self.get_finished() {
             self.reset();
         }
-        if self.get_pending_head().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-            self.set_pending_head(Vec::new());
-        } else if !self.get_pending_head().is_empty() {
+        let max_pending_cap: usize = self
+            .get_pending_head()
+            .capacity()
+            .max(self.get_pending_body().capacity());
+        let scratch_cap: usize = self.get_mut_hpack_scratch().capacity();
+        if (max_pending_cap > MAX_POOLED_BUFFER_CAPACITY) | (scratch_cap > H2_HPACK_SCRATCH_MAX_CAP)
+        {
+            self.trim_oversized_buffers();
+        }
+        if !self.get_pending_head().is_empty() {
             self.get_mut_pending_head().clear();
         }
-        if self.get_pending_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-            self.set_pending_body(Vec::new());
-        } else if !self.get_pending_body().is_empty() {
+        if !self.get_pending_body().is_empty() {
             self.get_mut_pending_body().clear();
         }
-        if self.get_mut_hpack_scratch().capacity() > H2_HPACK_SCRATCH_MAX_CAP {
-            self.set_hpack_scratch(Vec::new());
-        } else if !self.get_mut_hpack_scratch().is_empty() {
+        if !self.get_mut_hpack_scratch().is_empty() {
             self.get_mut_hpack_scratch().clear();
         }
         self.set_pending_body_offset(0);
@@ -738,6 +756,8 @@ impl H2DirectState {
     }
 
     /// Emits `RST_STREAM(INTERNAL_ERROR)` and removes any active send registration for this stream.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn reset(&mut self) {
         let stream_id: u32 = self.get_stream_id();
         let registered: bool = self.get_registered_send();
@@ -764,6 +784,8 @@ impl H2DirectState {
     /// # Returns
     ///
     /// - `io::Error` - Wrapped framing error.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fail(&mut self, message: &str) -> io::Error {
         self.set_failed(true);
         self.reset();
