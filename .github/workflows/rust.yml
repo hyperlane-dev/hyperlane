@@ -603,6 +603,7 @@ jobs:
             "hyperlane-plugin-static-files"
             "hyperlane-plugin-sticky-session"
             "hyperlane-plugin-strict-origin-check"
+            "hyperlane-plugin-subresource-integrity"
             "hyperlane-plugin-surrogate-control"
             "hyperlane-plugin-tenant"
             "hyperlane-plugin-timeout"

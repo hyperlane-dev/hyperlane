@@ -50,14 +50,20 @@ pub(crate) const TENANT_REJECT_CODE_UNKNOWN: u8 = 2;
 /// Keep-alive reject slot code for suspended tenant (`403`).
 pub(crate) const TENANT_REJECT_CODE_SUSPENDED: u8 = 3;
 
-/// Low-nibble 16-byte exact lookup table for `[a-zA-Z0-9_-]` NEON `vqtbl1q_u8` validation.
-#[cfg(target_arch = "aarch64")]
+/// Low-nibble 16-byte exact lookup table for `[a-zA-Z0-9_-]` NEON/SSSE3 validation.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const TENANT_NIBBLE_LO: [u8; 16] = [
     0x2A, 0x3E, 0x3E, 0x3E, 0x3E, 0x3E, 0x3E, 0x3E, 0x3E, 0x3E, 0x3C, 0x14, 0x14, 0x15, 0x14, 0x1C,
 ];
 
-/// High-nibble 16-byte exact lookup table for `[a-zA-Z0-9_-]` NEON `vqtbl1q_u8` validation.
-#[cfg(target_arch = "aarch64")]
+/// High-nibble 16-byte exact lookup table for `[a-zA-Z0-9_-]` NEON/SSSE3 validation.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const TENANT_NIBBLE_HI: [u8; 16] = [
     0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];

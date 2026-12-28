@@ -1111,6 +1111,31 @@ fn sse_wave14_swar_and_last_event_id_branch_coverage() {
         find_line_break(b"0123456789abcdef0123\n456789abcdef0123456"),
         Some(20)
     );
+    assert_eq!(
+        find_line_break(b"01234\n6789abcdef0123456789abcdef01234567"),
+        Some(5)
+    );
+    assert_eq!(
+        find_line_break(b"0123456789abcdef0123456789abcdef012345\n7"),
+        Some(38)
+    );
+    assert_eq!(
+        find_line_break(b"0123456789abcdef0123456789abcdef01234567"),
+        None
+    );
+    assert_eq!(
+        find_line_break(b"0123456789abcdef0123456789ab\ncde"),
+        Some(28)
+    );
+    assert_eq!(find_line_break(b"0123456789abcdef0123456789abcdef"), None);
+    assert_eq!(
+        find_line_break(b"0123456789abcdef0123456789abcdef012\n456789abcdef01"),
+        Some(35)
+    );
+    assert_eq!(
+        find_line_break(b"0123456789abcdef0123456789abcdef0123456789abcdef01"),
+        None
+    );
     let mut big_digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
         [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
     assert_eq!(

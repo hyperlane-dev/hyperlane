@@ -535,4 +535,288 @@ fn test_shadow_wave10_simd_tail_and_slot_reuse() {
     ctx.set_attribute("k2", "2".to_owned());
     ctx.set_attribute("k3", "3".to_owned());
     put_shadow_decision(&mut ctx, rec);
+
+    assert_eq!(len_mask_bit(100), 1u64);
+    let mut big_ctx: Context = Context::default();
+    for i in 0..24usize {
+        big_ctx.set_attribute(format!("bk{i}"), i);
+    }
+    assert!(ShadowPlugin::decision(&big_ctx).is_none());
+    put_shadow_decision(&mut big_ctx, rec);
+    assert_eq!(ShadowPlugin::decision(&big_ctx), Some(rec));
+
+    let mut cfg_big: ShadowConfig = ShadowConfig::default();
+    cfg_big
+        .set_mode(ShadowMode::Active)
+        .set_sample_bps(MAX_SAMPLE_BPS)
+        .set_sampling_strategy(ShadowSamplingStrategy::DeterministicHeader(
+            "x-sample-hdr".to_owned(),
+        ))
+        .set_include_prefixes(vec!["/".to_owned(), "/api".to_owned()])
+        .set_exclude_paths(vec!["/".to_owned(), "/api/ex".to_owned()])
+        .set_exclude_prefixes(vec!["/".to_owned()])
+        .set_required_headers(vec![("x-req-only".to_owned(), Some("ok".to_owned()))]);
+    let eng_root_ex: ShadowEngine = ShadowEngine::compile(cfg_big).unwrap();
+    let mut ctx_r: Context = make_ctx(Method::Get, "/api/a", &[], &[], &[]);
+    assert_eq!(
+        eng_root_ex.evaluate(&mut ctx_r),
+        ShadowDecision::SkippedRoute
+    );
+    let mut ctx_r1: Context = make_ctx(Method::Get, "/", &[], &[], &[]);
+    assert_eq!(
+        eng_root_ex.evaluate(&mut ctx_r1),
+        ShadowDecision::SkippedRoute
+    );
+
+    let mut cfg_scan: ShadowConfig = ShadowConfig::default();
+    cfg_scan
+        .set_mode(ShadowMode::Active)
+        .set_sample_bps(MAX_SAMPLE_BPS)
+        .set_sampling_strategy(ShadowSamplingStrategy::DeterministicHeader(
+            "x-sample-hdr".to_owned(),
+        ))
+        .set_include_prefixes(vec!["/api".to_owned()])
+        .set_exclude_paths(vec!["/api/exact".to_owned()])
+        .set_exclude_prefixes(vec!["/api/skip".to_owned()])
+        .set_required_headers(vec![("x-req-only".to_owned(), Some("ok".to_owned()))]);
+    let eng_scan: ShadowEngine = ShadowEngine::compile(cfg_scan).unwrap();
+    let mut ctx_small_ci: Context = make_ctx(
+        Method::Get,
+        "/api/ok",
+        &[
+            ("X-Req-Only", "ok"),
+            ("X-Sample-Hdr", "u1"),
+            ("X-Request-Id", "c1"),
+            ("X-Shadow-Target", "t"),
+        ],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_small_ci),
+        ShadowDecision::Mirrored
+    );
+    let mut ctx_small_bad_req: Context =
+        make_ctx(Method::Get, "/api/ok", &[("x-req-only", "nope")], &[], &[]);
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_small_bad_req),
+        ShadowDecision::SkippedHeader
+    );
+    let mut ctx_small_mark: Context = make_ctx(
+        Method::Get,
+        "/api/ok",
+        &[("X-Shadow-Traffic", "true")],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_small_mark),
+        ShadowDecision::SkippedLoop
+    );
+    let mut ctx_short_path: Context = make_ctx(Method::Get, "/a", &[], &[], &[]);
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_short_path),
+        ShadowDecision::SkippedRoute
+    );
+    let mut ctx_same_b1: Context = make_ctx(Method::Get, "/abc/def", &[], &[], &[]);
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_same_b1),
+        ShadowDecision::SkippedRoute
+    );
+    let mut ctx_ex_len: Context = make_ctx(Method::Get, "/api/other", &[], &[], &[]);
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_ex_len),
+        ShadowDecision::SkippedHeader
+    );
+
+    let mut big_hdrs: Vec<(String, String)> = (0..22usize)
+        .map(|i: usize| (format!("x-pad-hdr-{i:02}"), format!("v{i}")))
+        .collect();
+    big_hdrs.push(("X-Req-Only".to_owned(), "ok".to_owned()));
+    big_hdrs.push(("X-Sample-Hdr".to_owned(), "u2".to_owned()));
+    big_hdrs.push(("X-Request-Id".to_owned(), "c2".to_owned()));
+    let mut ctx_big_hdr: Context = Context::default();
+    ctx_big_hdr
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/api/big".to_owned());
+    for (k, v) in &big_hdrs {
+        let _: Option<VecDeque<String>> = ctx_big_hdr
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(k.clone(), VecDeque::from([v.clone()]));
+    }
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_big_hdr),
+        ShadowDecision::Mirrored
+    );
+    let _: Option<VecDeque<String>> = ctx_big_hdr.get_mut_request().get_mut_headers().insert(
+        "X-Shadow-Traffic".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_big_hdr),
+        ShadowDecision::SkippedLoop
+    );
+
+    let mut cfg_noreq: ShadowConfig = ShadowConfig::default();
+    cfg_noreq
+        .set_mode(ShadowMode::Active)
+        .set_sample_bps(MAX_SAMPLE_BPS);
+    let eng_noreq: ShadowEngine = ShadowEngine::compile(cfg_noreq).unwrap();
+    let mut ctx_big_noreq: Context = Context::default();
+    ctx_big_noreq
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/ok".to_owned());
+    for i in 0..22usize {
+        let _: Option<VecDeque<String>> = ctx_big_noreq
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-p-{i:02}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert_eq!(
+        eng_noreq.evaluate(&mut ctx_big_noreq),
+        ShadowDecision::Mirrored
+    );
+
+    let mut big_querys: RequestQuerys = RequestQuerys::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            big_querys.insert(format!("q{i:02}"), VecDeque::from([format!("v{i}")]));
+    }
+    let qstr: String = serialize_query(&big_querys);
+    assert!(qstr.contains("q00=v0"));
+    assert!(qstr.contains("q19=v19"));
+    let mut one_query: RequestQuerys = RequestQuerys::default();
+    let _: Option<VecDeque<String>> =
+        one_query.insert("only".to_owned(), VecDeque::from([String::new()]));
+    assert_eq!(serialize_query(&one_query), "only");
+
+    assert!(!matches_segment_prefix("/a", "/api/v1"));
+    let empty_ctx_dec: Context = Context::default();
+    assert!(ShadowPlugin::decision(&empty_ctx_dec).is_none());
+    let mut no_dec_small: Context = Context::default();
+    no_dec_small.set_attribute("unrelated", 1u8);
+    assert!(ShadowPlugin::decision(&no_dec_small).is_none());
+
+    let mut small_ci_hdrs: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> =
+        small_ci_hdrs.insert("X-Test-Hdr".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(
+        find_header_value_ci(&small_ci_hdrs, "x-test-hdr"),
+        Some("v")
+    );
+    assert_eq!(find_header_value_ci(&small_ci_hdrs, "x-diff-hdr"), None);
+    let mut big_ci_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..22usize {
+        let _: Option<VecDeque<String>> =
+            big_ci_hdrs.insert(format!("x-bh-{i:02}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> =
+        big_ci_hdrs.insert("x-lower-hit".to_owned(), VecDeque::from(["ok".to_owned()]));
+    assert_eq!(
+        find_header_value_ci(&big_ci_hdrs, "x-lower-hit"),
+        Some("ok")
+    );
+
+    let mut cfg_set_ex: ShadowConfig = ShadowConfig::default();
+    let mut many_ex: Vec<String> = (0..10usize)
+        .map(|i: usize| format!("/api/ex-{i:02}"))
+        .collect();
+    many_ex.push("/api/ex-99".to_owned());
+    cfg_set_ex
+        .set_mode(ShadowMode::Active)
+        .set_sample_bps(MAX_SAMPLE_BPS)
+        .set_exclude_paths(many_ex)
+        .set_exclude_prefixes(vec!["/zzz".to_owned()]);
+    let eng_set_ex: ShadowEngine = ShadowEngine::compile(cfg_set_ex).unwrap();
+    let mut ctx_set_miss: Context = make_ctx(Method::Get, "/api/ex-88", &[], &[], &[]);
+    let _: Option<VecDeque<String>> = ctx_set_miss
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(String::new(), VecDeque::from(["empty-name".to_owned()]));
+    let _: Option<VecDeque<String>> = ctx_set_miss.get_mut_request().get_mut_headers().insert(
+        "x-not-stripped1".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_set_miss.get_mut_request().get_mut_headers().insert(
+        "z-other-1234567".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    assert_eq!(
+        eng_set_ex.evaluate(&mut ctx_set_miss),
+        ShadowDecision::Mirrored
+    );
+
+    let mut ctx_empty_vals: Context = Context::default();
+    ctx_empty_vals
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/api/ok".to_owned());
+    let _: Option<VecDeque<String>> = ctx_empty_vals
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-shadow-traffic".to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = ctx_empty_vals
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-req-only".to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = ctx_empty_vals
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-other-10".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = ctx_empty_vals
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-other-12ab".to_owned(), VecDeque::from(["v".to_owned()]));
+    let _: Option<VecDeque<String>> = ctx_empty_vals.get_mut_request().get_mut_headers().insert(
+        "x-other-16abcdef".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = ctx_empty_vals
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-request-id".to_owned(), VecDeque::from(["c".to_owned()]));
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_empty_vals),
+        ShadowDecision::SkippedHeader
+    );
+    let mut ctx_lower_ok: Context = make_ctx(
+        Method::Get,
+        "/api/ok",
+        &[
+            ("x-req-only", "ok"),
+            ("x-sample-hdr", "u1"),
+            ("x-request-id", "c1"),
+        ],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_lower_ok),
+        ShadowDecision::Mirrored
+    );
+    let mut ctx_lower_mark: Context = make_ctx(
+        Method::Get,
+        "/api/ok",
+        &[("x-shadow-traffic", "true")],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_lower_mark),
+        ShadowDecision::SkippedLoop
+    );
+    let mut ctx_no_sample_match: Context = make_ctx(
+        Method::Get,
+        "/api/ok",
+        &[("x-req-only", "ok"), ("x-other-hdr1", "1")],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        eng_scan.evaluate(&mut ctx_no_sample_match),
+        ShadowDecision::Mirrored
+    );
 }

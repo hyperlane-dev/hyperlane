@@ -53,8 +53,6 @@ pub(crate) enum TenantRejectKind {
 pub(crate) enum SyncTenantOutcome {
     /// Path is exempt from tenant enforcement.
     Exempt,
-    /// Matched a prebuilt static active [`TenantContext`] without allocation.
-    Prebuilt(ArcAnySendSync),
     /// Resolved a dynamic active [`TenantContext`] via custom resolver or open mode.
     Dynamic(TenantContext),
     /// Request must be rejected asynchronously with prebuilt error wire bytes.

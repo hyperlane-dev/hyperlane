@@ -438,10 +438,7 @@ impl InMemorySessionStore {
     fn try_purge_if_full(&self) {
         let Self { inner } = self;
         if inner.count.load(Ordering::Relaxed) >= inner.max_sessions
-            && inner
-                .purging
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
+            && !inner.purging.swap(true, Ordering::Acquire)
         {
             let _: usize = self.purge_expired();
             inner.purging.store(false, Ordering::Release);
@@ -731,7 +728,8 @@ impl SessionPlugin {
     #[inline]
     pub fn generate_session_id() -> String {
         let buf: [u8; 32] = generate_session_id_bytes();
-        from_utf8(&buf).unwrap_or_default().to_owned()
+        // SAFETY: `generate_session_id_bytes` emits only lowercase ASCII hex bytes.
+        unsafe { from_utf8_unchecked(&buf) }.to_owned()
     }
 
     /// Signs `session_id` with `secret` into `"<session_id>.<hex_hmac>"`.
@@ -750,7 +748,8 @@ impl SessionPlugin {
         let mut out: String = String::with_capacity(session_id.len() + 1 + hex.len());
         out.push_str(session_id);
         out.push(COOKIE_SIG_DELIMITER);
-        out.push_str(from_utf8(&hex).unwrap_or_default());
+        // SAFETY: `encode_hex_32_stack` emits only lowercase ASCII hex bytes.
+        out.push_str(unsafe { from_utf8_unchecked(&hex) });
         out
     }
 
@@ -1150,6 +1149,46 @@ impl SessionPlugin {
         Self::install_handle(ctx, "", None, None, false)
     }
 
+    /// Resets or installs a loaded [`SessionHandle`] in `ctx` in place without cloning/dropping an extra `Arc`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Request context.
+    /// - `&str` - Session identifier slice.
+    /// - `Option<String>` - Optional already-owned session identifier for overflow fallback.
+    /// - `Arc<HashMap<String, String>>` - Loaded session map.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn install_loaded_in_place(
+        ctx: &mut Context,
+        sid: &str,
+        owned_sid: Option<String>,
+        values: Arc<HashMap<String, String>>,
+    ) {
+        if let Some(slot) =
+            find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_SESSION_HANDLE_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<SessionHandle>()
+            && let Some(inner_mut) = Arc::get_mut(&mut existing.inner)
+            && let Ok(state) = inner_mut.state.get_mut()
+        {
+            if let Some(id_owned) = owned_sid {
+                state.id = id_owned;
+            } else if state.id.as_str() != sid {
+                state.id.clear();
+                state.id.push_str(sid);
+            }
+            state.previous_id = None;
+            state.values = values;
+            state.existed = true;
+            state.dirty = false;
+            state.destroyed = false;
+            *inner_mut.dirty.get_mut() = false;
+            return;
+        }
+        let _: SessionHandle = Self::install_handle(ctx, sid, owned_sid, Some(values), true);
+    }
+
     /// Synchronously loads or resets the [`SessionHandle`] into `ctx` without cloning an extra return handle.
     ///
     /// # Arguments
@@ -1185,8 +1224,7 @@ impl SessionPlugin {
             let sid_ref: &str = unsafe {
                 from_utf8_unchecked(from_raw_parts(sid_stack.as_ptr().cast::<u8>(), sid_len))
             };
-            let _: SessionHandle =
-                Self::install_handle(ctx, sid_ref, owned_sid, Some(values), true);
+            Self::install_loaded_in_place(ctx, sid_ref, owned_sid, values);
             return;
         }
         Self::install_anonymous_in_place(ctx);

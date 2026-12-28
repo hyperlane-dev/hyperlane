@@ -80,6 +80,10 @@ pub struct TenantPlugin {
     pub(crate) exempt_prefixes: Box<[String]>,
     /// Contiguous small static tenant IDs (`len <= TENANT_SMALL_MAX`) packed for single-cache-line scanning.
     pub(crate) tenants_small_ids: Box<[Box<str>]>,
+    /// 64-bit length prefilter bitmask over `tenants_small_ids` (`1 << (len - 1)` for `len <= 64`).
+    pub(crate) tenants_small_len_mask: u64,
+    /// 64-bit folded first-byte prefilter bitmask over `tenants_small_ids` (`1 << (b0 & 63)`).
+    pub(crate) tenants_small_first_mask: u64,
     /// Parallel small static tenant metadata aligned with `tenants_small_ids`.
     pub(crate) tenants_small_vals: Box<[SmallTenantVal]>,
     /// `XxHash3_64` static tenant directory (used when count `> TENANT_SMALL_MAX`).

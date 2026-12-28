@@ -1110,7 +1110,7 @@ impl StickySessionEngine {
         }
     }
 
-    /// Evaluates one incoming request at timestamp `now_unix_secs`, returning the summary and response-phase plan.
+    /// Evaluates one incoming request at timestamp `now_unix_secs` without allocating heap strings.
     ///
     /// # Arguments
     ///
@@ -1120,36 +1120,35 @@ impl StickySessionEngine {
     ///
     /// # Returns
     ///
-    /// - `(StickySessionSummary, PendingStickyResponsePlan)` - Summary and response instructions.
+    /// - `EvaluatedSticky` - Zero-allocation evaluation summary and response instructions.
     #[inline]
     pub(crate) fn evaluate_at(
         &self,
         req: &Request,
         peer_addr: Option<SocketAddr>,
         now_unix_secs: u64,
-    ) -> (StickySessionSummary, PendingStickyResponsePlan) {
+    ) -> EvaluatedSticky {
         let Self { inner } = self;
         let stripe: &StickyTelemetryStripe = &inner.telemetry[current_stripe_idx()];
         let _: u64 = stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled || self.is_path_excluded(req.get_path()) {
             let _: u64 = stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            let summary: StickySessionSummary = StickySessionSummary {
+            return EvaluatedSticky {
                 action: StickySessionAction::Bypassed,
                 failover_reason: StickyFailoverReason::None,
-                backend_id: String::new(),
+                backend_idx: None,
                 expires_at_unix_secs: 0,
                 cookie_issued: false,
                 key_rotated: false,
                 monitor_only: inner.monitor_only,
+                plan: PendingStickyResponsePlan {
+                    bypassed: true,
+                    emit_cookie: false,
+                    backend_idx: 0,
+                    exp_unix_secs: 0,
+                    action: StickySessionAction::Bypassed,
+                },
             };
-            let plan: PendingStickyResponsePlan = PendingStickyResponsePlan {
-                bypassed: true,
-                emit_cookie: false,
-                backend_idx: 0,
-                exp_unix_secs: 0,
-                action: StickySessionAction::Bypassed,
-            };
-            return (summary, plan);
         }
         let fb_header_name: Option<&str> = match inner.fallback {
             CompiledAffinityFallback::Header(ref name) => Some(name.as_str()),
@@ -1188,23 +1187,23 @@ impl StickySessionEngine {
                             let _: u64 =
                                 stripe.monitor_observations.fetch_add(1, Ordering::Relaxed);
                         }
-                        let summary: StickySessionSummary = StickySessionSummary {
+                        let idx_u16: u16 = backend_idx as u16;
+                        return EvaluatedSticky {
                             action,
                             failover_reason: StickyFailoverReason::None,
-                            backend_id: inner.backends[backend_idx].id.as_ref().to_owned(),
+                            backend_idx: Some(idx_u16),
                             expires_at_unix_secs: final_exp,
                             cookie_issued: emit_cookie,
                             key_rotated: false,
                             monitor_only: inner.monitor_only,
+                            plan: PendingStickyResponsePlan {
+                                bypassed: false,
+                                emit_cookie,
+                                backend_idx: idx_u16,
+                                exp_unix_secs: final_exp,
+                                action,
+                            },
                         };
-                        let plan: PendingStickyResponsePlan = PendingStickyResponsePlan {
-                            bypassed: false,
-                            emit_cookie,
-                            backend_idx: backend_idx as u16,
-                            exp_unix_secs: final_exp,
-                            action,
-                        };
-                        return (summary, plan);
                     }
                     failover_reason = if !healthy {
                         StickyFailoverReason::BackendUnhealthy
@@ -1228,23 +1227,23 @@ impl StickySessionEngine {
                         }
                         let new_exp: u64 = now_unix_secs.saturating_add(inner.ttl_secs);
                         let emit_cookie: bool = !inner.monitor_only;
-                        let summary: StickySessionSummary = StickySessionSummary {
+                        let idx_u16: u16 = backend_idx as u16;
+                        return EvaluatedSticky {
                             action: StickySessionAction::Rotated,
                             failover_reason: StickyFailoverReason::None,
-                            backend_id: inner.backends[backend_idx].id.as_ref().to_owned(),
+                            backend_idx: Some(idx_u16),
                             expires_at_unix_secs: new_exp,
                             cookie_issued: emit_cookie,
                             key_rotated: true,
                             monitor_only: inner.monitor_only,
+                            plan: PendingStickyResponsePlan {
+                                bypassed: false,
+                                emit_cookie,
+                                backend_idx: idx_u16,
+                                exp_unix_secs: new_exp,
+                                action: StickySessionAction::Rotated,
+                            },
                         };
-                        let plan: PendingStickyResponsePlan = PendingStickyResponsePlan {
-                            bypassed: false,
-                            emit_cookie,
-                            backend_idx: backend_idx as u16,
-                            exp_unix_secs: new_exp,
-                            action: StickySessionAction::Rotated,
-                        };
-                        return (summary, plan);
                     }
                     failover_reason = if !healthy {
                         StickyFailoverReason::BackendUnhealthy
@@ -1271,23 +1270,22 @@ impl StickySessionEngine {
             if inner.monitor_only {
                 let _: u64 = stripe.monitor_observations.fetch_add(1, Ordering::Relaxed);
             }
-            let summary: StickySessionSummary = StickySessionSummary {
+            return EvaluatedSticky {
                 action: StickySessionAction::NoHealthyBackend,
                 failover_reason: StickyFailoverReason::PoolExhausted,
-                backend_id: String::new(),
+                backend_idx: None,
                 expires_at_unix_secs: 0,
                 cookie_issued: false,
                 key_rotated: false,
                 monitor_only: inner.monitor_only,
+                plan: PendingStickyResponsePlan {
+                    bypassed: false,
+                    emit_cookie: false,
+                    backend_idx: 0,
+                    exp_unix_secs: 0,
+                    action: StickySessionAction::NoHealthyBackend,
+                },
             };
-            let plan: PendingStickyResponsePlan = PendingStickyResponsePlan {
-                bypassed: false,
-                emit_cookie: false,
-                backend_idx: 0,
-                exp_unix_secs: 0,
-                action: StickySessionAction::NoHealthyBackend,
-            };
-            return (summary, plan);
         };
         let is_failover: bool = failover_reason != StickyFailoverReason::None;
         let action: StickySessionAction = if is_failover {
@@ -1302,23 +1300,23 @@ impl StickySessionEngine {
         }
         let new_exp: u64 = now_unix_secs.saturating_add(inner.ttl_secs);
         let emit_cookie: bool = !inner.monitor_only;
-        let summary: StickySessionSummary = StickySessionSummary {
+        let idx_u16: u16 = selected_idx as u16;
+        EvaluatedSticky {
             action,
             failover_reason,
-            backend_id: inner.backends[selected_idx].id.as_ref().to_owned(),
+            backend_idx: Some(idx_u16),
             expires_at_unix_secs: new_exp,
             cookie_issued: emit_cookie,
             key_rotated: false,
             monitor_only: inner.monitor_only,
-        };
-        let plan: PendingStickyResponsePlan = PendingStickyResponsePlan {
-            bypassed: false,
-            emit_cookie,
-            backend_idx: selected_idx as u16,
-            exp_unix_secs: new_exp,
-            action,
-        };
-        (summary, plan)
+            plan: PendingStickyResponsePlan {
+                bypassed: false,
+                emit_cookie,
+                backend_idx: idx_u16,
+                exp_unix_secs: new_exp,
+                action,
+            },
+        }
     }
 
     /// Evaluates one standalone [`Request`] at the current wall-clock time without mutating any [`Context`].
@@ -1332,9 +1330,20 @@ impl StickySessionEngine {
     ///
     /// - `StickySessionSummary` - Affinity evaluation summary.
     pub fn evaluate(&self, req: &Request, peer_addr: Option<SocketAddr>) -> StickySessionSummary {
-        let (summary, _): (StickySessionSummary, PendingStickyResponsePlan) =
-            self.evaluate_at(req, peer_addr, current_unix_secs());
-        summary
+        let Self { inner } = self;
+        let eval: EvaluatedSticky = self.evaluate_at(req, peer_addr, current_unix_secs());
+        let backend_id: String = eval.backend_idx.map_or_else(String::new, |idx: u16| {
+            inner.backends[usize::from(idx)].id.as_ref().to_owned()
+        });
+        StickySessionSummary {
+            action: eval.action,
+            failover_reason: eval.failover_reason,
+            backend_id,
+            expires_at_unix_secs: eval.expires_at_unix_secs,
+            cookie_issued: eval.cookie_issued,
+            key_rotated: eval.key_rotated,
+            monitor_only: eval.monitor_only,
+        }
     }
 
     /// Runs the request phase on `ctx` with an explicit peer address and Unix timestamp `now_unix_secs`.
@@ -1352,21 +1361,22 @@ impl StickySessionEngine {
         now_unix_secs: u64,
     ) {
         let Self { inner } = self;
-        let (summary, plan): (StickySessionSummary, PendingStickyResponsePlan) =
-            self.evaluate_at(ctx.get_request(), peer_addr, now_unix_secs);
-        if !plan.bypassed
+        let eval: EvaluatedSticky = self.evaluate_at(ctx.get_request(), peer_addr, now_unix_secs);
+        let backend_id: &str = eval
+            .backend_idx
+            .map_or("", |idx: u16| inner.backends[usize::from(idx)].id.as_ref());
+        if !eval.plan.bypassed
             && !inner.monitor_only
             && inner.inject_upstream_header
-            && !summary.get_backend_id().is_empty()
+            && !backend_id.is_empty()
         {
             set_request_header_value(
                 ctx.get_mut_request(),
                 inner.upstream_header_lower.as_ref(),
-                summary.get_backend_id(),
+                backend_id,
             );
         }
-        stash_summary(ctx, summary);
-        stash_response_plan(ctx, plan);
+        stash_evaluated_in_place(ctx, eval, backend_id);
     }
 
     /// Runs the request phase on `ctx` using the peer address from `stream` and current wall-clock time.
@@ -1540,7 +1550,7 @@ impl StickySessionPlugin {
     /// - `Option<StickySessionSummary>` - Cloned summary if present.
     #[inline]
     pub fn summary(ctx: &Context) -> Option<StickySessionSummary> {
-        ctx.try_get_attribute::<StickySessionSummary, _>(STICKY_SESSION_ATTR)
+        find_summary_ref(ctx).cloned()
     }
 
     /// Returns the aggregated [`StickySessionStats`] of the global engine, if initialized.

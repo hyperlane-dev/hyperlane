@@ -25,14 +25,20 @@ pub(crate) fn system_time_to_secs(now: SystemTime) -> u64 {
         .map_or(0, |d: Duration| d.as_secs())
 }
 
-/// Returns the current Unix timestamp in whole seconds.
+/// Returns the current Unix timestamp in whole seconds using a monotonic anchor clock.
 ///
 /// # Returns
 ///
 /// - `u64` - Seconds since Unix epoch.
 #[inline(always)]
 pub(crate) fn current_unix_secs() -> u64 {
-    system_time_to_secs(SystemTime::now())
+    let anchor: &StickyClockAnchor = STICKY_CLOCK_ANCHOR.get_or_init(|| StickyClockAnchor {
+        instant: Instant::now(),
+        unix_secs: system_time_to_secs(SystemTime::now()),
+    });
+    anchor
+        .unix_secs
+        .wrapping_add(anchor.instant.elapsed().as_secs())
 }
 
 /// Applies one SplitMix64 avalanche step to `x`.
@@ -82,7 +88,139 @@ pub(crate) fn wyhash64(bytes: &[u8]) -> u64 {
     splitmix64(h)
 }
 
-/// Compresses one 64-byte FIPS 180-4 SHA-256 message block into `state`.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using ARMv8 hardware `sha2` instructions.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running 256-bit SHA-256 state.
+/// - `&[u8; 64]` - 64-byte input message block.
+#[inline(always)]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+/// Compresses the single padded outer HMAC-SHA256 block directly from 8 native-endian inner state words.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running outer SHA-256 state initialized to `outer_state`.
+/// - `&[u32; 8]` - Eight native-endian inner SHA-256 digest words.
+#[inline(always)]
+pub(crate) fn sha256_compress_outer_words(state: &mut [u32; 8], inner_words: &[u32; 8]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut m0: uint32x4_t = vld1q_u32(inner_words.as_ptr());
+        let mut m1: uint32x4_t = vld1q_u32(inner_words.as_ptr().add(4));
+        let mut m2: uint32x4_t = vld1q_u32(m2_arr.as_ptr());
+        let mut m3: uint32x4_t = vld1q_u32(m3_arr.as_ptr());
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+/// Compresses one 64-byte FIPS 180-4 SHA-256 message block into `state` using unrolled scalar arithmetic.
 ///
 /// # Arguments
 ///
@@ -91,12 +229,11 @@ pub(crate) fn wyhash64(bytes: &[u8]) -> u64 {
 #[inline]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w: [u32; 64] = [0u32; 64];
-    let mut i: usize = 0;
-    while i < 16 {
-        let off: usize = i * 4;
-        w[i] = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        i += 1;
+    let (words, _): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();
+    for (slot, word) in w[..16].iter_mut().zip(words.iter()) {
+        *slot = u32::from_be_bytes(*word);
     }
+    let mut i: usize = 16;
     while i < 64 {
         let s0: u32 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
         let s1: u32 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
@@ -146,24 +283,58 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// Finishes a SHA-256 digest starting from `init_state` with `prefix_bytes` already hashed before `msg`.
+/// Converts eight native-endian SHA-256 state words into a 32-byte big-endian digest without zero-init.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Final SHA-256 state words.
+///
+/// # Returns
+///
+/// - `Sha256Digest` - 32-byte big-endian digest.
+#[inline(always)]
+pub(crate) fn sha256_words_to_bytes(state: &[u32; 8]) -> Sha256Digest {
+    let mut out: MaybeUninit<Sha256Digest> = MaybeUninit::uninit();
+    let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    unsafe {
+        ptr.cast::<[u8; 4]>().write(state[0].to_be_bytes());
+        ptr.add(4).cast::<[u8; 4]>().write(state[1].to_be_bytes());
+        ptr.add(8).cast::<[u8; 4]>().write(state[2].to_be_bytes());
+        ptr.add(12).cast::<[u8; 4]>().write(state[3].to_be_bytes());
+        ptr.add(16).cast::<[u8; 4]>().write(state[4].to_be_bytes());
+        ptr.add(20).cast::<[u8; 4]>().write(state[5].to_be_bytes());
+        ptr.add(24).cast::<[u8; 4]>().write(state[6].to_be_bytes());
+        ptr.add(28).cast::<[u8; 4]>().write(state[7].to_be_bytes());
+        out.assume_init()
+    }
+}
+
+/// Finishes a SHA-256 digest starting from `state` with `prefix_bytes` already absorbed, returning words.
 ///
 /// # Arguments
 ///
 /// - `[u32; 8]` - Starting 256-bit SHA-256 state.
-/// - `u64` - Number of message bytes already compressed into `init_state`.
+/// - `u64` - Number of message bytes already compressed into `state`.
 /// - `&[u8]` - Remaining message bytes to hash and finalize.
 ///
 /// # Returns
 ///
-/// - `Sha256Digest` - Final 32-byte SHA-256 digest.
+/// - `[u32; 8]` - Final native-endian SHA-256 state words.
 #[inline]
-pub(crate) fn sha256_finalize_from_state(
+pub(crate) fn sha256_finalize_words_from_state(
     mut state: [u32; 8],
     prefix_bytes: u64,
     msg: &[u8],
-) -> Sha256Digest {
+) -> [u32; 8] {
     let total_bits: u64 = prefix_bytes.wrapping_add(msg.len() as u64).wrapping_mul(8);
+    if msg.len() < 56 {
+        let mut pad: [u8; 64] = [0u8; 64];
+        pad[..msg.len()].copy_from_slice(msg);
+        pad[msg.len()] = 0x80;
+        pad[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        sha256_compress(&mut state, &pad);
+        return state;
+    }
     let (blocks, rem): (&[[u8; 64]], &[u8]) = msg.as_chunks::<64>();
     for block in blocks {
         sha256_compress(&mut state, block);
@@ -178,13 +349,7 @@ pub(crate) fn sha256_finalize_from_state(
     }
     pad[56..64].copy_from_slice(&total_bits.to_be_bytes());
     sha256_compress(&mut state, &pad);
-    let mut out: Sha256Digest = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 8 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
-        i += 1;
-    }
-    out
+    state
 }
 
 /// Computes a standard FIPS 180-4 SHA-256 digest over `data`.
@@ -198,7 +363,8 @@ pub(crate) fn sha256_finalize_from_state(
 /// - `Sha256Digest` - 32-byte SHA-256 digest.
 #[inline]
 pub(crate) fn sha256(data: &[u8]) -> Sha256Digest {
-    sha256_finalize_from_state(SHA256_INIT, 0, data)
+    let words: [u32; 8] = sha256_finalize_words_from_state(SHA256_INIT, 0, data);
+    sha256_words_to_bytes(&words)
 }
 
 /// Precomputes HMAC-SHA256 inner and outer SHA-256 midstates for `key`.
@@ -248,8 +414,20 @@ pub(crate) fn build_hmac_midstate(key: &[u8]) -> HmacSha256Midstate {
 /// - `Sha256Digest` - 32-byte HMAC-SHA256 tag.
 #[inline]
 pub(crate) fn hmac_sha256_with_midstate(midstate: &HmacSha256Midstate, msg: &[u8]) -> Sha256Digest {
-    let inner_digest: Sha256Digest = sha256_finalize_from_state(midstate.inner_state, 64, msg);
-    sha256_finalize_from_state(midstate.outer_state, 64, &inner_digest)
+    let inner_words: [u32; 8] = sha256_finalize_words_from_state(midstate.inner_state, 64, msg);
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+    {
+        let mut outer_state: [u32; 8] = midstate.outer_state;
+        sha256_compress_outer_words(&mut outer_state, &inner_words);
+        sha256_words_to_bytes(&outer_state)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        let inner_digest: Sha256Digest = sha256_words_to_bytes(&inner_words);
+        let outer_words: [u32; 8] =
+            sha256_finalize_words_from_state(midstate.outer_state, 64, &inner_digest);
+        sha256_words_to_bytes(&outer_words)
+    }
 }
 
 /// Compares two 32-byte HMAC digests in constant time using 16-byte SIMD XOR accumulation.
@@ -322,7 +500,7 @@ pub(crate) fn constant_time_eq_32(a: &Sha256Digest, b: &Sha256Digest) -> bool {
     }
 }
 
-/// Encodes a 32-byte digest into a 43-byte unpadded RFC 4648 Base64URL stack buffer.
+/// Encodes a 32-byte digest into a 43-byte unpadded RFC 4648 Base64URL stack buffer using NEON SIMD on `aarch64`.
 ///
 /// # Arguments
 ///
@@ -333,26 +511,95 @@ pub(crate) fn constant_time_eq_32(a: &Sha256Digest, b: &Sha256Digest) -> bool {
 /// - `HmacB64UrlBuf` - 43-byte Base64URL ASCII array.
 #[inline]
 pub(crate) fn encode_b64url_32(digest: &Sha256Digest) -> HmacB64UrlBuf {
-    let mut out: HmacB64UrlBuf = [0u8; HMAC_B64URL_LEN];
-    let mut i: usize = 0;
-    let mut o: usize = 0;
-    while i < 30 {
-        let b0: usize = usize::from(digest[i]);
-        let b1: usize = usize::from(digest[i + 1]);
-        let b2: usize = usize::from(digest[i + 2]);
-        out[o] = B64URL_ALPHABET[b0 >> 2];
-        out[o + 1] = B64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
-        out[o + 2] = B64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)];
-        out[o + 3] = B64URL_ALPHABET[b2 & 0x3F];
-        i += 3;
-        o += 4;
+    let mut out: MaybeUninit<HmacB64UrlBuf> = MaybeUninit::uninit();
+    let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let src: *const u8 = digest.as_ptr();
+        let shuf: uint8x16_t = vld1q_u8(B64URL_SHUFFLE_NEON.as_ptr());
+        let lut_ptr: *const u8 = B64URL_ALPHABET.as_ptr();
+        let tbl: uint8x16x4_t = uint8x16x4_t(
+            vld1q_u8(lut_ptr),
+            vld1q_u8(lut_ptr.add(16)),
+            vld1q_u8(lut_ptr.add(32)),
+            vld1q_u8(lut_ptr.add(48)),
+        );
+        let mask_a: uint32x4_t = vdupq_n_u32(0x0000_003F);
+        let mask_b: uint32x4_t = vdupq_n_u32(0x0000_3F00);
+        let mask_c: uint32x4_t = vdupq_n_u32(0x003F_0000);
+        let mask_d: uint32x4_t = vdupq_n_u32(0x3F00_0000);
+        let w0: uint32x4_t = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(src), shuf));
+        let idx0: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(
+            vorrq_u32(
+                vandq_u32(vshrq_n_u32::<18>(w0), mask_a),
+                vandq_u32(vshrq_n_u32::<4>(w0), mask_b),
+            ),
+            vorrq_u32(
+                vandq_u32(vshlq_n_u32::<10>(w0), mask_c),
+                vandq_u32(vshlq_n_u32::<24>(w0), mask_d),
+            ),
+        ));
+        vst1q_u8(dst, vqtbl4q_u8(tbl, idx0));
+        let w1: uint32x4_t = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(src.add(12)), shuf));
+        let idx1: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(
+            vorrq_u32(
+                vandq_u32(vshrq_n_u32::<18>(w1), mask_a),
+                vandq_u32(vshrq_n_u32::<4>(w1), mask_b),
+            ),
+            vorrq_u32(
+                vandq_u32(vshlq_n_u32::<10>(w1), mask_c),
+                vandq_u32(vshlq_n_u32::<24>(w1), mask_d),
+            ),
+        ));
+        vst1q_u8(dst.add(16), vqtbl4q_u8(tbl, idx1));
+        let mut i: usize = 24;
+        let mut o: usize = 32;
+        while i < 30 {
+            let b0: usize = usize::from(digest[i]);
+            let b1: usize = usize::from(digest[i + 1]);
+            let b2: usize = usize::from(digest[i + 2]);
+            dst.add(o).write(B64URL_ALPHABET[b0 >> 2]);
+            dst.add(o + 1)
+                .write(B64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]);
+            dst.add(o + 2)
+                .write(B64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)]);
+            dst.add(o + 3).write(B64URL_ALPHABET[b2 & 0x3F]);
+            i += 3;
+            o += 4;
+        }
+        let last0: usize = usize::from(digest[30]);
+        let last1: usize = usize::from(digest[31]);
+        dst.add(40).write(B64URL_ALPHABET[last0 >> 2]);
+        dst.add(41)
+            .write(B64URL_ALPHABET[((last0 & 0x03) << 4) | (last1 >> 4)]);
+        dst.add(42).write(B64URL_ALPHABET[(last1 & 0x0F) << 2]);
+        out.assume_init()
     }
-    let last0: usize = usize::from(digest[30]);
-    let last1: usize = usize::from(digest[31]);
-    out[40] = B64URL_ALPHABET[last0 >> 2];
-    out[41] = B64URL_ALPHABET[((last0 & 0x03) << 4) | (last1 >> 4)];
-    out[42] = B64URL_ALPHABET[(last1 & 0x0F) << 2];
-    out
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        let mut i: usize = 0;
+        let mut o: usize = 0;
+        while i < 30 {
+            let b0: usize = usize::from(digest[i]);
+            let b1: usize = usize::from(digest[i + 1]);
+            let b2: usize = usize::from(digest[i + 2]);
+            dst.add(o).write(B64URL_ALPHABET[b0 >> 2]);
+            dst.add(o + 1)
+                .write(B64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]);
+            dst.add(o + 2)
+                .write(B64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)]);
+            dst.add(o + 3).write(B64URL_ALPHABET[b2 & 0x3F]);
+            i += 3;
+            o += 4;
+        }
+        let last0: usize = usize::from(digest[30]);
+        let last1: usize = usize::from(digest[31]);
+        dst.add(40).write(B64URL_ALPHABET[last0 >> 2]);
+        dst.add(41)
+            .write(B64URL_ALPHABET[((last0 & 0x03) << 4) | (last1 >> 4)]);
+        dst.add(42).write(B64URL_ALPHABET[(last1 & 0x0F) << 2]);
+        out.assume_init()
+    }
 }
 
 /// Decodes a 43-byte unpadded RFC 4648 Base64URL string into a 32-byte digest.
@@ -1077,34 +1324,24 @@ pub(crate) fn format_set_cookie_header(
     let digest: Sha256Digest = hmac_sha256_with_midstate(primary_hmac, msg);
     let sig_b64: HmacB64UrlBuf = encode_b64url_32(&digest);
     let total: usize = cookie_name.len() + 1 + msg.len() + 1 + HMAC_B64URL_LEN + attrs.len();
-    if total <= SET_COOKIE_STACK_CAP {
-        let mut stack: [MaybeUninit<u8>; SET_COOKIE_STACK_CAP] =
-            [const { MaybeUninit::uninit() }; SET_COOKIE_STACK_CAP];
-        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-        unsafe {
-            let mut off: usize = 0;
-            copy_nonoverlapping(cookie_name.as_ptr(), dst.add(off), cookie_name.len());
-            off += cookie_name.len();
-            dst.add(off).write(BYTE_EQUALS);
-            off += 1;
-            copy_nonoverlapping(msg.as_ptr(), dst.add(off), msg.len());
-            off += msg.len();
-            dst.add(off).write(BYTE_DOT);
-            off += 1;
-            copy_nonoverlapping(sig_b64.as_ptr(), dst.add(off), HMAC_B64URL_LEN);
-            off += HMAC_B64URL_LEN;
-            copy_nonoverlapping(attrs.as_ptr(), dst.add(off), attrs.len());
-            return from_utf8_unchecked(from_raw_parts(dst.cast_const(), total)).to_owned();
-        }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let dst: *mut u8 = out.as_mut_ptr();
+    unsafe {
+        let mut off: usize = 0;
+        copy_nonoverlapping(cookie_name.as_ptr(), dst.add(off), cookie_name.len());
+        off += cookie_name.len();
+        dst.add(off).write(BYTE_EQUALS);
+        off += 1;
+        copy_nonoverlapping(msg.as_ptr(), dst.add(off), msg.len());
+        off += msg.len();
+        dst.add(off).write(BYTE_DOT);
+        off += 1;
+        copy_nonoverlapping(sig_b64.as_ptr(), dst.add(off), HMAC_B64URL_LEN);
+        off += HMAC_B64URL_LEN;
+        copy_nonoverlapping(attrs.as_ptr(), dst.add(off), attrs.len());
+        out.set_len(total);
+        String::from_utf8_unchecked(out)
     }
-    let mut out: String = String::with_capacity(total);
-    out.push_str(cookie_name);
-    out.push('=');
-    out.push_str(unsafe { from_utf8_unchecked(msg) });
-    out.push('.');
-    out.push_str(unsafe { from_utf8_unchecked(&sig_b64) });
-    out.push_str(attrs);
-    out
 }
 
 /// Formats a standalone signed sticky cookie value `<backend>.<exp>.<sig>` using a stack buffer.
@@ -1197,7 +1434,7 @@ pub(crate) fn merge_vary_cookie(resp: &mut Response) -> bool {
     true
 }
 
-/// Inserts or updates a single request header key without duplicating values.
+/// Inserts or updates a single request header key reusing existing `String` capacity on keep-alive connections.
 ///
 /// # Arguments
 ///
@@ -1208,6 +1445,14 @@ pub(crate) fn merge_vary_cookie(resp: &mut Response) -> bool {
 pub(crate) fn set_request_header_value(req: &mut Request, key_lower: &str, value: &str) {
     let headers: &mut RequestHeaders = req.get_mut_headers();
     if let Some(vals) = headers.get_mut(key_lower) {
+        if vals.len() == 1 {
+            let first: &mut String = &mut vals[0];
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            return;
+        }
         vals.clear();
         vals.push_back(value.to_owned());
         return;
@@ -1217,78 +1462,152 @@ pub(crate) fn set_request_header_value(req: &mut Request, key_lower: &str, value
     let _: Option<VecDeque<String>> = headers.insert(key_lower.to_owned(), dq);
 }
 
-/// Stashes [`StickySessionSummary`] into `ctx` under [`STICKY_SESSION_ATTR`], reusing any unique slot on keep-alive connections.
+/// Borrows the stashed [`StickySessionSummary`] from `ctx` avoiding SipHash and key formatting on compact maps.
 ///
 /// # Arguments
 ///
-/// - `&mut Context` - Active request context.
-/// - `StickySessionSummary` - Computed affinity summary.
-#[inline]
-pub(crate) fn stash_summary(ctx: &mut Context, summary: StickySessionSummary) {
-    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if !attrs.is_empty() {
-        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-            let mut found: Option<&mut ArcAnySendSync> = None;
-            for (k, v) in attrs.iter_mut() {
-                if k == ATTR_MAP_KEY_SUMMARY {
-                    found = Some(v);
-                    break;
-                }
-            }
-            found
-        } else {
-            attrs.get_mut(ATTR_MAP_KEY_SUMMARY)
-        };
-        if let Some(slot) = slot_opt {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<StickySessionSummary>()
-            {
-                *existing = summary;
-                return;
-            }
-            *slot = Arc::new(summary);
-            return;
-        }
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<&StickySessionSummary>` - Borrowed summary reference if present.
+#[inline(always)]
+pub(crate) fn find_summary_ref(ctx: &Context) -> Option<&StickySessionSummary> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(summary));
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut found: Option<&ArcAnySendSync> = None;
+        for (k, v) in attrs {
+            if k == ATTR_MAP_KEY_SUMMARY {
+                found = Some(v);
+                break;
+            }
+        }
+        found?
+    } else {
+        attrs.get(ATTR_MAP_KEY_SUMMARY)?
+    };
+    slot.downcast_ref::<StickySessionSummary>()
 }
 
-/// Stashes [`PendingStickyResponsePlan`] into `ctx`, reusing any unique slot on keep-alive connections.
+/// Stashes both [`StickySessionSummary`] and [`PendingStickyResponsePlan`] in a single pass with zero keep-alive allocation.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `PendingStickyResponsePlan` - Compact response-phase instructions.
+/// - `EvaluatedSticky` - Zero-allocation request evaluation result.
+/// - `&str` - Borrowed selected backend identifier (empty when bypassed or pool exhausted).
 #[inline]
-pub(crate) fn stash_response_plan(ctx: &mut Context, plan: PendingStickyResponsePlan) {
+pub(crate) fn stash_evaluated_in_place(ctx: &mut Context, eval: EvaluatedSticky, backend_id: &str) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let mut summary_updated: bool = false;
+    let mut plan_updated: bool = false;
     if !attrs.is_empty() {
-        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-            let mut found: Option<&mut ArcAnySendSync> = None;
-            for (k, v) in attrs.iter_mut() {
-                if k == ATTR_MAP_KEY_RESPONSE_PLAN {
-                    found = Some(v);
-                    break;
+        if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            for (k, slot) in attrs.iter_mut() {
+                if k == ATTR_MAP_KEY_SUMMARY {
+                    if let Some(any_mut) = Arc::get_mut(slot)
+                        && let Some(existing) = any_mut.downcast_mut::<StickySessionSummary>()
+                    {
+                        existing.action = eval.action;
+                        existing.failover_reason = eval.failover_reason;
+                        if existing.backend_id.as_str() != backend_id {
+                            existing.backend_id.clear();
+                            existing.backend_id.push_str(backend_id);
+                        }
+                        existing.expires_at_unix_secs = eval.expires_at_unix_secs;
+                        existing.cookie_issued = eval.cookie_issued;
+                        existing.key_rotated = eval.key_rotated;
+                        existing.monitor_only = eval.monitor_only;
+                    } else {
+                        *slot = Arc::new(StickySessionSummary {
+                            action: eval.action,
+                            failover_reason: eval.failover_reason,
+                            backend_id: backend_id.to_owned(),
+                            expires_at_unix_secs: eval.expires_at_unix_secs,
+                            cookie_issued: eval.cookie_issued,
+                            key_rotated: eval.key_rotated,
+                            monitor_only: eval.monitor_only,
+                        });
+                    }
+                    summary_updated = true;
+                    if plan_updated {
+                        return;
+                    }
+                } else if k == ATTR_MAP_KEY_RESPONSE_PLAN {
+                    if let Some(any_mut) = Arc::get_mut(slot)
+                        && let Some(existing) = any_mut.downcast_mut::<PendingStickyResponsePlan>()
+                    {
+                        *existing = eval.plan;
+                    } else {
+                        *slot = Arc::new(eval.plan);
+                    }
+                    plan_updated = true;
+                    if summary_updated {
+                        return;
+                    }
                 }
             }
-            found
         } else {
-            attrs.get_mut(ATTR_MAP_KEY_RESPONSE_PLAN)
-        };
-        if let Some(slot) = slot_opt {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<PendingStickyResponsePlan>()
-            {
-                *existing = plan;
-                return;
+            if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_SUMMARY) {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<StickySessionSummary>()
+                {
+                    existing.action = eval.action;
+                    existing.failover_reason = eval.failover_reason;
+                    if existing.backend_id.as_str() != backend_id {
+                        existing.backend_id.clear();
+                        existing.backend_id.push_str(backend_id);
+                    }
+                    existing.expires_at_unix_secs = eval.expires_at_unix_secs;
+                    existing.cookie_issued = eval.cookie_issued;
+                    existing.key_rotated = eval.key_rotated;
+                    existing.monitor_only = eval.monitor_only;
+                } else {
+                    *slot = Arc::new(StickySessionSummary {
+                        action: eval.action,
+                        failover_reason: eval.failover_reason,
+                        backend_id: backend_id.to_owned(),
+                        expires_at_unix_secs: eval.expires_at_unix_secs,
+                        cookie_issued: eval.cookie_issued,
+                        key_rotated: eval.key_rotated,
+                        monitor_only: eval.monitor_only,
+                    });
+                }
+                summary_updated = true;
             }
-            *slot = Arc::new(plan);
-            return;
+            if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_RESPONSE_PLAN) {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<PendingStickyResponsePlan>()
+                {
+                    *existing = eval.plan;
+                } else {
+                    *slot = Arc::new(eval.plan);
+                }
+                plan_updated = true;
+            }
         }
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_MAP_KEY_RESPONSE_PLAN.to_owned(), Arc::new(plan));
+    if !summary_updated {
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ATTR_MAP_KEY_SUMMARY.to_owned(),
+            Arc::new(StickySessionSummary {
+                action: eval.action,
+                failover_reason: eval.failover_reason,
+                backend_id: backend_id.to_owned(),
+                expires_at_unix_secs: eval.expires_at_unix_secs,
+                cookie_issued: eval.cookie_issued,
+                key_rotated: eval.key_rotated,
+                monitor_only: eval.monitor_only,
+            }),
+        );
+    }
+    if !plan_updated {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_MAP_KEY_RESPONSE_PLAN.to_owned(), Arc::new(eval.plan));
+    }
 }
 
 /// Reads the stashed [`PendingStickyResponsePlan`] from `ctx` without cloning heap data.

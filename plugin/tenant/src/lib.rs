@@ -23,10 +23,17 @@ pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8, vqtbl1q_u8, vshrq_n_u8,
+    uint8x8_t, uint8x16_t, vandq_u8, vcombine_u8, vdupq_n_u8, vld1_u8, vld1q_u8, vminvq_u8,
+    vqtbl1q_u8, vshrq_n_u8,
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{
+    __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+};
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
 use std::arch::x86_64::{
     __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
     _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
@@ -34,6 +41,10 @@ use std::arch::x86_64::{
 
 use std::{
     collections::{HashMap, VecDeque},
+    mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
+    slice::from_raw_parts,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU8, Ordering},

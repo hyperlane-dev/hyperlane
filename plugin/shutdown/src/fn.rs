@@ -7,16 +7,7 @@ use super::*;
 /// - `usize` - Shard index in `0..SHUTDOWN_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn shutdown_shard_index() -> usize {
-    LOCAL_SHUTDOWN_SHARD.with(|cell: &Cell<usize>| {
-        let idx: usize = cell.get();
-        if idx < SHUTDOWN_SHARD_COUNT {
-            return idx;
-        }
-        let assigned: usize =
-            NEXT_SHUTDOWN_SHARD.fetch_add(1, Ordering::Relaxed) & (SHUTDOWN_SHARD_COUNT - 1);
-        cell.set(assigned);
-        assigned
-    })
+    LOCAL_SHUTDOWN_SHARD.with(|idx: &usize| *idx)
 }
 
 /// Issues a `SeqCst` fence and wakes graceful-drain waiters once a shard drains to zero during shutdown.
@@ -31,49 +22,74 @@ pub(crate) fn notify_drained_cold(core: &ShutdownCore) {
     core.drained_notify.notify_waiters();
 }
 
-/// Handles cold-path [`ShutdownGuard`] drops when shutdown is active or the coordinator has been dropped.
+/// Handles cold-path [`ShutdownGuard`] drops after `fetch_sub(1)` when shutdown is active or the coordinator dropped.
 ///
 /// # Arguments
 ///
 /// - `NonNull<ShutdownShard>` - Pointer to the intrusively reference-counted shard.
+/// - `usize` - Shard state word observed immediately prior to decrementing the in-flight count.
 #[cold]
 #[inline(never)]
-pub(crate) fn drop_guard_cold(shard: NonNull<ShutdownShard>) {
-    // SAFETY: Caller still holds 1 in-flight count on `shard`, preventing deallocation until `fetch_sub(1)`.
-    let core: Arc<ShutdownCore> = unsafe { Arc::clone(&shard.as_ref().core) };
-    let prev: usize = unsafe { shard.as_ref().state.fetch_sub(1, Ordering::Release) };
-    if (prev & (SHUTDOWN_BIT | IN_FLIGHT_MASK)) == (SHUTDOWN_BIT | 1) {
-        notify_drained_cold(&core);
+pub(crate) fn drop_guard_cold(shard: NonNull<ShutdownShard>, prev: usize) {
+    if (prev & IN_FLIGHT_MASK) != 1 {
+        return;
     }
-    if (prev & (COORDINATOR_ALIVE_BIT | IN_FLIGHT_MASK)) == 1 {
-        fence(Ordering::Acquire);
-        // SAFETY: Coordinator cleared `COORDINATOR_ALIVE_BIT` and this drop released the final guard.
+    fence(Ordering::Acquire);
+    // SAFETY: Either `DRAIN_OWNER_BIT` pins the arena (`SHUTDOWN_BIT != 0`) or coordinator dropped
+    // while `IN_FLIGHT_MASK >= 1` and left this shard's `live_owners` reference intact.
+    let shard_ref: &ShutdownShard = unsafe { shard.as_ref() };
+    let arena_ptr: NonNull<ShutdownArena> = shard_ref.arena;
+    let arena: &ShutdownArena = unsafe { arena_ptr.as_ref() };
+    let mut coord_gone: bool = (prev & COORDINATOR_ALIVE_BIT) == 0;
+    if (prev & SHUTDOWN_BIT) != 0 {
+        notify_drained_cold(&arena.core);
+        let after: usize = shard_ref
+            .state
+            .fetch_and(!DRAIN_OWNER_BIT, Ordering::AcqRel);
+        coord_gone = (after & COORDINATOR_ALIVE_BIT) == 0;
+    }
+    if coord_gone && arena.live_owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // SAFETY: Coordinator released all other shard owners and this is the final reference to `arena_ptr`.
         unsafe {
-            let _: Box<ShutdownShard> = Box::from_raw(shard.as_ptr());
+            let _: Box<ShutdownArena> = Box::from_raw(arena_ptr.as_ptr());
         }
     }
 }
 
-/// Allocates a cache-line-aligned intrusive [`ShutdownShard`] pointer initialized with `initial_state`.
+/// Allocates a single contiguous [`ShutdownArena`] containing `core` and all 32 cache-aligned shards.
 ///
 /// # Arguments
 ///
-/// - `usize` - Initial packed atomic shard state (must include [`COORDINATOR_ALIVE_BIT`]).
-/// - `Arc<ShutdownCore>` - Shared coordinator core handle.
+/// - `ShutdownCore` - Initialized cold coordinator metadata and callback list.
+/// - `usize` - Base atomic state bits written to every shard (must include [`COORDINATOR_ALIVE_BIT`]).
+/// - `usize` - Initial carried in-flight count placed in shard 0.
 ///
 /// # Returns
 ///
-/// - `NonNull<ShutdownShard>` - Owned intrusive shard pointer.
+/// - `NonNull<ShutdownArena>` - Owned intrusive arena pointer with every shard linked back to it.
 #[inline]
-pub(crate) fn alloc_shutdown_shard(
-    initial_state: usize,
-    core: Arc<ShutdownCore>,
-) -> NonNull<ShutdownShard> {
-    let boxed: Box<ShutdownShard> = Box::new(ShutdownShard {
-        state: AtomicUsize::new(initial_state),
+pub(crate) fn alloc_shutdown_arena(
+    core: ShutdownCore,
+    base_bits: usize,
+    initial_in_flight: usize,
+) -> NonNull<ShutdownArena> {
+    let mut boxed: Box<ShutdownArena> = Box::new(ShutdownArena {
         core,
+        live_owners: AtomicUsize::new(SHUTDOWN_SHARD_COUNT),
+        shards: from_fn(|idx: usize| ShutdownShard {
+            state: AtomicUsize::new(if idx == 0 {
+                base_bits | initial_in_flight
+            } else {
+                base_bits
+            }),
+            arena: NonNull::dangling(),
+        }),
     });
-    // SAFETY: `Box::into_raw` always returns a non-null heap pointer.
+    let arena_ptr: NonNull<ShutdownArena> = NonNull::from(boxed.as_mut());
+    for shard in &mut boxed.shards {
+        shard.arena = arena_ptr;
+    }
+    // SAFETY: `Box::into_non_null` preserves the heap address referenced by `arena_ptr`.
     Box::into_non_null(boxed)
 }
 

@@ -157,16 +157,40 @@ pub(crate) struct ShadowEngineInner {
     pub(crate) allowed_methods: u16,
     /// Segment-bounded included path prefixes.
     pub(crate) include_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root include prefixes.
+    pub(crate) include_mask: [u64; 4],
+    /// Whether root `"/"` is present in `include_prefixes`.
+    pub(crate) include_has_root: bool,
+    /// Minimum byte length among `include_prefixes` (`usize::MAX` when empty).
+    pub(crate) include_min_len: usize,
     /// Linear small exact excluded path table.
     pub(crate) exclude_small: Box<[String]>,
     /// Optional `XxHash3_64` exact excluded path set when count exceeds [`EXCLUDE_SET_THRESHOLD`].
     pub(crate) exclude_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of exact excluded paths.
+    pub(crate) exclude_exact_mask: [u64; 4],
+    /// Minimum byte length among exact excluded paths (`usize::MAX` when empty).
+    pub(crate) exclude_exact_min_len: usize,
+    /// Maximum byte length among exact excluded paths (`0` when empty).
+    pub(crate) exclude_exact_max_len: usize,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root excluded prefixes.
+    pub(crate) exclude_prefix_mask: [u64; 4],
+    /// Whether root `"/"` is present in `exclude_prefixes`.
+    pub(crate) exclude_prefix_has_root: bool,
+    /// Minimum byte length among `exclude_prefixes` (`usize::MAX` when empty).
+    pub(crate) exclude_prefix_min_len: usize,
     /// Required header filter rules `(lowercase_name, optional_exact_value)`.
     pub(crate) required_headers: Box<[CompiledHeaderFilter]>,
     /// Lowercase header names stripped before mirroring.
     pub(crate) strip_headers: Box<[String]>,
+    /// 64-bit length prefilter mask covering `strip_headers`, `target_header`, and `correlation_header`.
+    pub(crate) strip_len_mask: u64,
+    /// 64-bit folded first-byte mask covering `strip_headers`, `target_header`, and `correlation_header`.
+    pub(crate) strip_first_mask: u64,
+    /// 64-bit length mask covering `marker_header`, optional sampling header, `source_correlation_header`, and single required header.
+    pub(crate) hot_hdr_len_mask: u64,
     /// Custom `(name, value)` headers injected onto mirrored requests.
     pub(crate) inject_headers: Box<[(String, String)]>,
     /// Lowercase marker header name for loop prevention and stamping.
