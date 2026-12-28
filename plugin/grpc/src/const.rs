@@ -173,3 +173,12 @@ pub(crate) const TIMEOUT_UNIT_NANOS: u8 = b'n';
 
 /// Inline storage capacity in 8-byte words (`128` bytes) for [`crate::InlineGrpcFuture`].
 pub(crate) const GRPC_INLINE_FUT_WORDS: usize = 16;
+
+/// SWAR low-bit lane constant for 8-byte ASCII safety checks.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane constant for 8-byte ASCII safety checks.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// Precomputed SWAR broadcast of ASCII `'%'` (`0x25`) across all 8 lanes.
+pub(crate) const SWAR_PERCENT_BROADCAST: u64 = SWAR_LO_ONES * (ASCII_PERCENT as u64);

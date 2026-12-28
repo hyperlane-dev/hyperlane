@@ -631,8 +631,7 @@ impl GracefulDrainEngine {
             Box::new(from_fn(|_: usize| GracefulDrainTelemetryStripe::default()));
         let inner: GracefulDrainEngineInner = GracefulDrainEngineInner {
             lifecycle: DrainLifecycleState {
-                phase: AtomicU8::new(PHASE_SERVING),
-                epoch: AtomicU64::new(0),
+                phase_epoch: AtomicU64::new(pack_phase_epoch(PHASE_SERVING, 0)),
                 deadline_ns: AtomicU64::new(0),
             },
             origin: Instant::now(),
@@ -680,43 +679,61 @@ impl GracefulDrainEngine {
         Self::compile(GracefulDrainConfig::from_preset(preset))
     }
 
+    /// Attempts an atomic `SoftDraining -> HardDraining` escalation, returning the resulting `(phase, epoch)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Observed packed `phase_epoch` word.
+    ///
+    /// # Returns
+    ///
+    /// - `PhaseAndEpoch` - Resulting `(phase, epoch)` after attempting atomic escalation.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn try_escalate_soft_drain_packed(&self, observed: u64) -> PhaseAndEpoch {
+        let Self { inner } = self;
+        let next_epoch: u64 = (observed >> PACKED_EPOCH_SHIFT).wrapping_add(1);
+        let next_packed: u64 = pack_phase_epoch(PHASE_HARD_DRAINING, next_epoch);
+        match inner.lifecycle.phase_epoch.compare_exchange(
+            observed,
+            next_packed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                inner.lifecycle.deadline_ns.store(0, Ordering::Release);
+                (DrainPhase::HardDraining, next_epoch)
+            }
+            Err(actual) => (
+                phase_from_u8((actual & PACKED_PHASE_MASK) as u8),
+                actual >> PACKED_EPOCH_SHIFT,
+            ),
+        }
+    }
+
     /// Attempts an atomic `SoftDraining -> HardDraining` escalation, returning the resulting phase.
     ///
     /// # Returns
     ///
     /// - `DrainPhase` - Resulting phase after attempting atomic escalation.
+    #[cfg(test)]
     pub(crate) fn try_escalate_soft_drain(&self) -> DrainPhase {
-        let Self { inner } = self;
-        let result: Result<u8, u8> = inner.lifecycle.phase.compare_exchange(
-            PHASE_SOFT_DRAINING,
-            PHASE_HARD_DRAINING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        match result {
-            Ok(_) => {
-                inner.lifecycle.deadline_ns.store(0, Ordering::Release);
-                let _: u64 = inner.lifecycle.epoch.fetch_add(1, Ordering::AcqRel);
-                DrainPhase::HardDraining
-            }
-            Err(actual) => phase_from_u8(actual),
-        }
+        let expected: u64 = pack_phase_epoch(PHASE_SOFT_DRAINING, self.epoch());
+        self.try_escalate_soft_drain_packed(expected).0
     }
 
-    /// Reads the active [`DrainPhase`] and monotonic epoch, automatically escalating expired soft drains.
+    /// Reads the active [`DrainPhase`] and monotonic epoch in a single atomic load, auto-escalating expired soft drains.
     ///
     /// # Returns
     ///
     /// - `PhaseAndEpoch` - Effective `(phase, epoch)` snapshot.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn effective_phase_and_epoch(&self) -> PhaseAndEpoch {
         let Self { inner } = self;
-        let raw_phase: u8 = inner.lifecycle.phase.load(Ordering::Acquire);
+        let packed: u64 = inner.lifecycle.phase_epoch.load(Ordering::Acquire);
+        let raw_phase: u8 = (packed & PACKED_PHASE_MASK) as u8;
         if raw_phase == PHASE_SERVING {
-            return (
-                DrainPhase::Serving,
-                inner.lifecycle.epoch.load(Ordering::Relaxed),
-            );
+            return (DrainPhase::Serving, packed >> PACKED_EPOCH_SHIFT);
         }
         if raw_phase == PHASE_SOFT_DRAINING {
             let deadline: u64 = inner.lifecycle.deadline_ns.load(Ordering::Acquire);
@@ -724,15 +741,11 @@ impl GracefulDrainEngine {
                 let elapsed: u64 =
                     inner.origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
                 if elapsed >= deadline {
-                    let escalated: DrainPhase = self.try_escalate_soft_drain();
-                    return (escalated, inner.lifecycle.epoch.load(Ordering::Acquire));
+                    return self.try_escalate_soft_drain_packed(packed);
                 }
             }
         }
-        (
-            phase_from_u8(raw_phase),
-            inner.lifecycle.epoch.load(Ordering::Acquire),
-        )
+        (phase_from_u8(raw_phase), packed >> PACKED_EPOCH_SHIFT)
     }
 
     /// Returns the active [`DrainPhase`], auto-escalating an expired soft drain when configured.
@@ -756,7 +769,7 @@ impl GracefulDrainEngine {
     #[inline]
     pub fn epoch(&self) -> u64 {
         let Self { inner } = self;
-        inner.lifecycle.epoch.load(Ordering::Acquire)
+        inner.lifecycle.phase_epoch.load(Ordering::Acquire) >> PACKED_EPOCH_SHIFT
     }
 
     /// Returns `true` whenever the engine is in `SoftDraining`, `HardDraining`, or `Drained` phase.
@@ -768,7 +781,8 @@ impl GracefulDrainEngine {
     #[inline]
     pub fn is_draining(&self) -> bool {
         let Self { inner } = self;
-        inner.lifecycle.phase.load(Ordering::Acquire) != PHASE_SERVING
+        ((inner.lifecycle.phase_epoch.load(Ordering::Acquire) & PACKED_PHASE_MASK) as u8)
+            != PHASE_SERVING
     }
 
     /// Transitions the engine into [`DrainPhase::SoftDraining`] using the configured default soft-drain window.
@@ -815,11 +829,16 @@ impl GracefulDrainEngine {
             .lifecycle
             .deadline_ns
             .store(deadline, Ordering::Release);
-        inner
-            .lifecycle
-            .phase
-            .store(PHASE_SOFT_DRAINING, Ordering::Release);
-        inner.lifecycle.epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let mut next_epoch: u64 = 0;
+        let _: Result<u64, u64> = inner.lifecycle.phase_epoch.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur: u64| {
+                next_epoch = (cur >> PACKED_EPOCH_SHIFT).wrapping_add(1);
+                Some(pack_phase_epoch(PHASE_SOFT_DRAINING, next_epoch))
+            },
+        );
+        next_epoch
     }
 
     /// Immediately transitions the engine into [`DrainPhase::HardDraining`] (`503` rejection of non-exempt traffic).
@@ -861,11 +880,17 @@ impl GracefulDrainEngine {
     pub(crate) fn set_phase_direct(&self, phase: DrainPhase) -> u64 {
         let Self { inner } = self;
         inner.lifecycle.deadline_ns.store(0, Ordering::Release);
-        inner
-            .lifecycle
-            .phase
-            .store(phase_to_u8(phase), Ordering::Release);
-        inner.lifecycle.epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let phase_u8: u8 = phase_to_u8(phase);
+        let mut next_epoch: u64 = 0;
+        let _: Result<u64, u64> = inner.lifecycle.phase_epoch.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur: u64| {
+                next_epoch = (cur >> PACKED_EPOCH_SHIFT).wrapping_add(1);
+                Some(pack_phase_epoch(phase_u8, next_epoch))
+            },
+        );
+        next_epoch
     }
 
     /// Computes the current total number of active in-flight requests across all 32 atomic stripes.
@@ -994,42 +1019,28 @@ impl GracefulDrainEngine {
         constant_time_eq(actual.as_bytes(), expected_token.as_ref())
     }
 
-    /// Synchronously evaluates one incoming request against the active drain lifecycle state.
+    /// Outlined cold path evaluating drain exemptions, bypass tokens, soft drain, and hard rejections.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request context.
+    /// - `&GracefulDrainTelemetryStripe` - Calling thread telemetry stripe.
+    /// - `DrainPhase` - Active non-serving drain phase.
+    /// - `u64` - Active monotonic epoch.
     ///
     /// # Returns
     ///
     /// - `GracefulDrainSummary` - Recorded per-request drain summary.
-    #[inline]
-    pub fn process_request_sync(&self, ctx: &mut Context) -> GracefulDrainSummary {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn process_request_draining_cold(
+        &self,
+        ctx: &mut Context,
+        stripe: &GracefulDrainTelemetryStripe,
+        phase: DrainPhase,
+        epoch: u64,
+    ) -> GracefulDrainSummary {
         let Self { inner } = self;
-        if !inner.enabled {
-            return GracefulDrainSummary {
-                phase: DrainPhase::Serving,
-                outcome: DrainOutcome::Disabled,
-                connection_close_applied: false,
-                in_flight_tracked: false,
-                epoch: 0,
-            };
-        }
-        let stripe: &GracefulDrainTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
-        let (phase, epoch): PhaseAndEpoch = self.effective_phase_and_epoch();
-        if phase == DrainPhase::Serving {
-            let _: u64 = stripe.requests_serving.fetch_add(1, Ordering::Relaxed);
-            let _: u64 = stripe.in_flight_entered.fetch_add(1, Ordering::Relaxed);
-            let summary: GracefulDrainSummary = GracefulDrainSummary {
-                phase: DrainPhase::Serving,
-                outcome: DrainOutcome::Serving,
-                connection_close_applied: false,
-                in_flight_tracked: true,
-                epoch,
-            };
-            write_summary_reusing_slot(ctx, summary);
-            return summary;
-        }
         let method_exempt: bool = inner.exempt_methods_mask != 0
             && (inner.exempt_methods_mask & method_bit(ctx.get_request().get_method())) != 0;
         let path_exempt: bool =
@@ -1106,6 +1117,45 @@ impl GracefulDrainEngine {
         summary
     }
 
+    /// Synchronously evaluates one incoming request against the active drain lifecycle state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `GracefulDrainSummary` - Recorded per-request drain summary.
+    #[inline]
+    pub fn process_request_sync(&self, ctx: &mut Context) -> GracefulDrainSummary {
+        let Self { inner } = self;
+        if !inner.enabled {
+            return GracefulDrainSummary {
+                phase: DrainPhase::Serving,
+                outcome: DrainOutcome::Disabled,
+                connection_close_applied: false,
+                in_flight_tracked: false,
+                epoch: 0,
+            };
+        }
+        let stripe: &GracefulDrainTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
+        let (phase, epoch): PhaseAndEpoch = self.effective_phase_and_epoch();
+        if phase == DrainPhase::Serving {
+            let _: u64 = stripe.requests_serving.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = stripe.in_flight_entered.fetch_add(1, Ordering::Relaxed);
+            let summary: GracefulDrainSummary = GracefulDrainSummary {
+                phase: DrainPhase::Serving,
+                outcome: DrainOutcome::Serving,
+                connection_close_applied: false,
+                in_flight_tracked: true,
+                epoch,
+            };
+            write_summary_reusing_slot(ctx, summary);
+            return summary;
+        }
+        self.process_request_draining_cold(ctx, stripe, phase, epoch)
+    }
+
     /// Synchronously finalizes in-flight accounting and stamps drain response headers (`Connection: close`, `X-Drain-State`, `X-Graceful-Drain`).
     ///
     /// # Arguments
@@ -1122,41 +1172,40 @@ impl GracefulDrainEngine {
             return None;
         }
         let (live_phase, _): PhaseAndEpoch = self.effective_phase_and_epoch();
-        let is_http1_1: bool = ctx.get_request().get_version().is_http1_1();
+        let can_apply_close: bool =
+            inner.soft_drain_add_connection_close && ctx.get_request().get_version().is_http1_1();
+        let live_draining: bool = live_phase.is_draining();
+        let (summary, was_tracked): (GracefulDrainSummary, bool) =
+            finalize_summary_in_place(ctx, can_apply_close, live_draining)?;
         let stripe: &GracefulDrainTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
-        let mut summary: GracefulDrainSummary = read_summary_fast(ctx)?;
-        if summary.in_flight_tracked {
+        if was_tracked {
             let _: u64 = stripe.in_flight_exited.fetch_add(1, Ordering::Relaxed);
-            summary.in_flight_tracked = false;
         }
-        let draining_now: bool = summary.phase.is_draining() || live_phase.is_draining();
-        let applied_close: bool =
-            inner.soft_drain_add_connection_close && is_http1_1 && draining_now;
-        if applied_close {
-            summary.connection_close_applied = true;
-        }
-        write_summary_reusing_slot(ctx, summary);
-        let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+        let applied_close: bool = can_apply_close && (summary.phase.is_draining() || live_draining);
+        let mut pairs: [(&str, &str); 3] = [("", ""); 3];
+        let mut count: usize = 0;
         if applied_close {
             let _: u64 = stripe
                 .connection_close_emitted
                 .fetch_add(1, Ordering::Relaxed);
-            set_resp_header_in_place(resp_headers, CONNECTION, VALUE_CONNECTION_CLOSE);
+            pairs[count] = (CONNECTION, VALUE_CONNECTION_CLOSE);
+            count += 1;
         }
         if inner.emit_drain_state_header {
-            let state_phase: DrainPhase = if live_phase.is_draining() {
+            let state_phase: DrainPhase = if live_draining {
                 live_phase
             } else {
                 summary.phase
             };
-            set_resp_header_in_place(resp_headers, HEADER_X_DRAIN_STATE, state_phase.as_str());
+            pairs[count] = (HEADER_X_DRAIN_STATE, state_phase.as_str());
+            count += 1;
         }
         if inner.emit_diagnostic_header {
-            set_resp_header_in_place(
-                resp_headers,
-                HEADER_X_GRACEFUL_DRAIN,
-                summary.outcome.as_str(),
-            );
+            pairs[count] = (HEADER_X_GRACEFUL_DRAIN, summary.outcome.as_str());
+            count += 1;
+        }
+        if count > 0 {
+            write_drain_response_headers(ctx.get_mut_response().get_mut_headers(), &pairs[..count]);
         }
         Some(summary)
     }

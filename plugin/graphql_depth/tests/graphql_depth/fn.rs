@@ -1278,4 +1278,65 @@ fn test_remaining_edge_branches_for_full_coverage() {
         GraphQlDepthDecision::Allowed
     );
     assert!(!path_eng.inner.matches_path("/xxxxxxx"));
+    let ws32_query: String = format!("{}{{ a }}", " ".repeat(36));
+    assert_eq!(eng.analyze_query(&ws32_query).get_violation(), None);
+    let big_escaped_ok: Vec<u8> = format!(
+        "{{\"query\":\"{}\\n{{ a }}\"}}",
+        " ".repeat(QUERY_DECODE_STACK_CAP + 32)
+    )
+    .into_bytes();
+    assert_eq!(
+        eng.analyze_json_payload(&big_escaped_ok).get_violation(),
+        None
+    );
+    let big_escaped_bad: Vec<u8> = format!(
+        "{{\"query\":\"{}\\x\"}}",
+        " ".repeat(QUERY_DECODE_STACK_CAP + 32)
+    )
+    .into_bytes();
+    assert_eq!(
+        eng.analyze_json_payload(&big_escaped_bad).get_violation(),
+        Some(GraphQlDepthViolation::MalformedQuery)
+    );
+    assert_eq!(
+        lenient_eng
+            .analyze_json_payload(&big_escaped_bad)
+            .get_violation(),
+        None
+    );
+    let mut dummy_unesc: Vec<u8> = Vec::new();
+    assert!(!unescape_json_into(b"abc\\", &mut dummy_unesc));
+    assert!(unescape_json_into(b"a\"b", &mut dummy_unesc));
+    let mut non_json_16_ctx: Context =
+        build_post_context("/graphql", Some("application/xml1"), b"{ a }");
+    assert_eq!(
+        eng.evaluate_request(&mut non_json_16_ctx).get_decision(),
+        GraphQlDepthDecision::Skipped
+    );
+    let mut hdr_small: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        hdr_small.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = hdr_small.insert(
+        "x-same-len-15ch".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    write_depth_response_headers(&mut hdr_small, "1", "2", "0", "allowed");
+    upsert_response_header_fast(&mut hdr_small, "x-graphql-violation", "v1");
+    upsert_response_header_fast(&mut hdr_small, "x-graphql-violation", "v2");
+    hdr_small.get_mut("x-graphql-violation").unwrap().clear();
+    upsert_response_header_fast(&mut hdr_small, "x-graphql-violation", "v3");
+    let mut hdr_big: ResponseHeaders = ResponseHeaders::default();
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            hdr_big.insert(format!("x-pad-{idx}"), VecDeque::from(["v".to_owned()]));
+    }
+    write_depth_response_headers(&mut hdr_big, "2", "4", "0", "allowed");
+    write_depth_response_headers(&mut hdr_big, "2", "4", "0", "allowed");
+    hdr_big
+        .get_mut(HEADER_X_GRAPHQL_COMPLEXITY)
+        .unwrap()
+        .clear();
+    write_depth_response_headers(&mut hdr_big, "9", "10", "1", "monitored");
+    upsert_response_header_fast(&mut hdr_big, "x-graphql-violation", "big");
+    upsert_response_header_fast(&mut hdr_big, "x-graphql-violation", "big2");
 }

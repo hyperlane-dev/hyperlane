@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-blue-green"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Lock-free zero-downtime Blue/Green deployment router and traffic cutover governor middleware plugin for Hyperlane featuring atomic slot switching and cooldown-guarded instant cutover/rollback, gradual basis-point ramp/drain via deterministic XxHash3_64 sticky cohort hashing, SIMD/SWAR header and preview-cookie parsing with constant-time preview-token validation and O(1) DIR-16 IPv4 plus binary-search IPv6 trusted-CIDR anti-spoofing, automatic rolling-window 5xx error-rate rollback, 256-bit prefiltered segment-bounded per-route pins, downstream X-Target-Pool and X-Deployment-Color injection, response X-Served-By-Slot and precompiled sticky Set-Cookie stamping, Vary merging, monitor-only audit mode, keep-alive summary slot reuse, zero-future synchronous hooks (-176 / -84), five enterprise presets, and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "blue-green", "deployment", "routing", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

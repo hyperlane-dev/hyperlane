@@ -762,9 +762,20 @@ fn wave17_grpc_headers_encoding_and_large_len_coverage() {
     let mut small_r: GrpcRouter = GrpcRouter::new();
     small_r.register("", |p: Vec<u8>| async move { Ok(p) });
     small_r.register("/a.B/foo", |p: Vec<u8>| async move { Ok(p) });
+    small_r.register("/a.B/longer-path-x", |p: Vec<u8>| async move { Ok(p) });
     assert!(small_r.has_method(""));
     assert!(!small_r.has_method("/a.B/foz"));
     assert!(!small_r.has_method("/a.B/xoo"));
+    assert!(!small_r.has_method("/a.B/xxo"));
+    assert!(!small_r.has_method("/a.B/longer-path-o"));
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout(" 100m"),
+        Some(Duration::from_millis(100))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("100m "),
+        Some(Duration::from_millis(100))
+    );
 
     let mut big_r: GrpcRouter = GrpcRouter::new();
     for idx in 0..18usize {

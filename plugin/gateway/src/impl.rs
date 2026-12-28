@@ -771,12 +771,12 @@ impl GatewayRuntime {
         }
         if let Some(index) = segment_routes {
             let seg: &str = first_path_segment(path);
-            if !seg.is_empty()
-                && (route_first_mask[(seg.as_bytes()[0] >> 6) as usize]
-                    & (1u64 << (seg.as_bytes()[0] & 63)))
-                    != 0
-                && let Some(candidates) = index.get(seg)
-            {
+            let seg_may_match: bool = !seg.is_empty()
+                && (!*has_root_route
+                    || (route_first_mask[(seg.as_bytes()[0] >> 6) as usize]
+                        & (1u64 << (seg.as_bytes()[0] & 63)))
+                        != 0);
+            if seg_may_match && let Some(candidates) = index.get(seg) {
                 for &idx in candidates.iter() {
                     let compiled: &CompiledRoute = &routes[idx];
                     if !compiled.is_single_segment
@@ -967,18 +967,17 @@ impl GatewayRuntime {
                 continue;
             }
             if let Some(last) = values.back() {
-                if name_len == HEADER_X_FORWARDED_FOR.len()
-                    && name.eq_ignore_ascii_case(HEADER_X_FORWARDED_FOR)
-                {
-                    existing_xff = Some(last.as_str());
-                } else if name_len == HEADER_X_FORWARDED_HOST.len()
-                    && name.eq_ignore_ascii_case(HEADER_X_FORWARDED_HOST)
-                {
-                    has_xfh = true;
-                } else if name_len == HEADER_X_FORWARDED_PROTO.len()
-                    && name.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO)
-                {
-                    has_xfp = true;
+                match name_len {
+                    15 if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_FOR) => {
+                        existing_xff = Some(last.as_str());
+                    }
+                    16 if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_HOST) => {
+                        has_xfh = true;
+                    }
+                    17 if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) => {
+                        has_xfp = true;
+                    }
+                    _ => {}
                 }
                 builder.header(name.as_str(), last.as_str());
             }

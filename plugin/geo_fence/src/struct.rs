@@ -307,6 +307,26 @@ pub(crate) struct CompiledPathExclusions {
     pub(crate) prefixes: Box<[Box<str>]>,
 }
 
+/// Zero-allocation borrowed summary payload passed to [`stash_summary_fields_in_place`].
+pub(crate) struct GeoSummaryDraft<'a> {
+    /// Resolved country code.
+    pub(crate) country: Option<[u8; 2]>,
+    /// Resolved continent.
+    pub(crate) continent: Option<GeoContinent>,
+    /// Resolved ASN.
+    pub(crate) asn: Option<u32>,
+    /// Borrowed region slice.
+    pub(crate) region: Option<&'a str>,
+    /// Whether peer proxy was trusted.
+    pub(crate) trusted_proxy: bool,
+    /// Final geo-fence outcome.
+    pub(crate) outcome: GeoFenceOutcome,
+    /// Borrowed matched policy name.
+    pub(crate) policy_name: &'a str,
+    /// Whether a route rule matched.
+    pub(crate) matched_route_rule: bool,
+}
+
 /// Immutable compiled state backing [`GeoFencePlugin`].
 pub(crate) struct GeoFencePluginInner {
     /// Default compiled perimeter policy.
@@ -319,6 +339,8 @@ pub(crate) struct GeoFencePluginInner {
     pub(crate) continent_header: Box<str>,
     /// Lowercased ASN header name.
     pub(crate) asn_header: Box<str>,
+    /// 64-bit folded length mask (`1 << (len & 63)`) of all configured geo header names for 1-cycle small-map filtering.
+    pub(crate) geo_header_len_mask: u64,
     /// Compiled DIR-16 IPv4 + IPv6 trusted-proxy CIDR gate.
     pub(crate) trusted_proxies: CompiledTrustedProxies,
     /// Compiled segment-bounded route override rules sorted longest-prefix first.

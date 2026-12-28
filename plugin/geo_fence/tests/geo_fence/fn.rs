@@ -1294,4 +1294,50 @@ fn test_geo_fence_full_branch_edge_cases() {
         GeoFencePlugin::summary(&c4).unwrap().get_outcome(),
         GeoFenceOutcome::Allowed
     );
+    assert!(!is_vchar_ascii_simd(b"abcdefgh "));
+    assert!(!is_vchar_ascii_simd(b"abcdefgh\x7f"));
+    let mut c_reg: Context = Context::default();
+    c_reg.get_mut_request().set_path("/ok".to_owned());
+    let _: Option<VecDeque<String>> = c_reg
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("cf-ipcountry".to_owned(), VecDeque::new());
+    assert_eq!(
+        small_excl.evaluate_request(&mut c_reg, None),
+        Status::Continue
+    );
+    let _: Option<VecDeque<String>> = c_reg.get_mut_request().get_mut_headers().insert(
+        "x-geo-region".to_owned(),
+        VecDeque::from(["us-east-1".to_owned()]),
+    );
+    assert_eq!(
+        small_excl.evaluate_request(&mut c_reg, None),
+        Status::Continue
+    );
+    let _: Option<VecDeque<String>> = c_reg.get_mut_request().get_mut_headers().insert(
+        "x-geo-region".to_owned(),
+        VecDeque::from(["eu-west-1".to_owned()]),
+    );
+    assert_eq!(
+        small_excl.evaluate_request(&mut c_reg, None),
+        Status::Continue
+    );
+    assert_eq!(
+        GeoFencePlugin::summary(&c_reg).unwrap().get_region(),
+        "eu-west-1"
+    );
+    let _: Option<VecDeque<String>> = c_reg
+        .get_mut_request()
+        .get_mut_headers()
+        .remove("x-geo-region");
+    assert_eq!(
+        small_excl.evaluate_request(&mut c_reg, None),
+        Status::Continue
+    );
+    assert!(
+        GeoFencePlugin::summary(&c_reg)
+            .unwrap()
+            .try_get_region()
+            .is_none()
+    );
 }

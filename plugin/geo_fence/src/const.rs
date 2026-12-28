@@ -295,6 +295,15 @@ pub(crate) const ERR_INVALID_POLICY_NAME: &str = "invalid geo-fence policy name:
 pub(crate) const ERR_ALREADY_INITIALIZED: &str =
     "hyperlane-plugin-geo-fence has already been initialized";
 
+/// Stack buffer capacity for zero-allocation `policy_name` copy in response hook.
+pub(crate) const POLICY_NAME_STACK_CAP: usize = 128;
+
+/// SWAR low-bit lane constant for 8-byte ASCII range validation.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane constant for 8-byte ASCII range validation.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
 /// Debug struct label for [`crate::GeoFencePlugin`].
 pub(crate) const DEBUG_PLUGIN_NAME: &str = "GeoFencePlugin";
 

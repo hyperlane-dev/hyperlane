@@ -88,3 +88,9 @@ pub(crate) const WIRE_HEADER_CONTENT_LENGTH: &str = "\r\ncontent-length: ";
 
 /// Prebuilt HTTP/1.1 wire `Cache-Control: no-store` header and header terminator.
 pub(crate) const WIRE_HEADER_TAIL: &str = "\r\ncache-control: no-store\r\n\r\n";
+
+/// SWAR low-bit lane constant for 8-byte delimiter scanning.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane constant for 8-byte delimiter scanning.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;

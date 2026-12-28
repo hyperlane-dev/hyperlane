@@ -192,7 +192,11 @@ pub(crate) fn compute_variant_point_prefixed(
     subject: &str,
     total_weight: u32,
 ) -> u32 {
-    (hash_prefix_and_subject(variant_prefix, subject) % u64::from(total_weight)) as u32
+    let hash: u64 = hash_prefix_and_subject(variant_prefix, subject);
+    if total_weight == ROLLOUT_BASIS_POINTS {
+        return (hash % u64::from(ROLLOUT_BASIS_POINTS)) as u32;
+    }
+    (hash % u64::from(total_weight)) as u32
 }
 
 /// Normalizes a path prefix into canonical leading-slash, no-trailing-slash form.
@@ -241,6 +245,107 @@ pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.starts_with('/')
 }
 
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte SIMD, 8-byte SWAR, and scalar tail.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+            let eq: uint8x16_t = vceqq_u8(tail, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            return None;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is baseline on x86_64 and every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+            let tail_start: usize = len - 16;
+            let tail: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(tail, vneedle));
+            if mask != 0 {
+                return Some(tail_start + (mask.trailing_zeros() as usize));
+            }
+            return None;
+        }
+    }
+    let mut idx: usize = 0;
+    if len >= 8 {
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let xored: u64 = word ^ spread;
+            let hit: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if hit != 0 {
+                return Some(idx + ((hit.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Looks up the last value of `lower_key` on `request` without allocating.
 ///
 /// # Arguments
@@ -258,13 +363,15 @@ pub(crate) fn get_request_header_back_ref<'a>(
     lower_key: &str,
 ) -> Option<&'a str> {
     let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
-    let len: usize = headers.len();
-    if len == 0 {
+    if headers.is_empty() {
         return None;
     }
-    if len == 1 {
+    let key_len: usize = lower_key.len();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (name, values) in headers {
-            if name.len() == lower_key.len() && name.eq_ignore_ascii_case(lower_key) {
+            if name.len() == key_len
+                && (name.as_bytes() == lower_key.as_bytes() || name.eq_ignore_ascii_case(lower_key))
+            {
                 return values.back().map(String::as_str);
             }
         }
@@ -273,7 +380,6 @@ pub(crate) fn get_request_header_back_ref<'a>(
     if let Some(values) = headers.get(lower_key) {
         return values.back().map(String::as_str);
     }
-    let key_len: usize = lower_key.len();
     for (name, values) in headers {
         if name.len() == key_len && name.eq_ignore_ascii_case(lower_key) {
             return values.back().map(String::as_str);
@@ -301,7 +407,7 @@ pub(crate) fn get_request_query_ref<'a>(request: &'a Request, name: &str) -> Opt
         .map(String::as_str)
 }
 
-/// Extracts a named cookie value from an HTTP `Cookie` header without heap allocation.
+/// Extracts a named cookie value from an HTTP `Cookie` header without heap allocation using SIMD/SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -313,15 +419,23 @@ pub(crate) fn get_request_query_ref<'a>(request: &'a Request, name: &str) -> Opt
 /// - `Option<&'a str>` - Trimmed non-empty cookie value when found.
 #[inline]
 pub(crate) fn find_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
-    for part in cookie_header.split(';') {
-        if let Some((raw_name, raw_val)) = part.split_once('=')
-            && raw_name.trim() == target_name
-        {
-            let value: &str = raw_val.trim();
-            if !value.is_empty() {
-                return Some(value);
+    let mut rest: &'a str = cookie_header;
+    let target_bytes: &[u8] = target_name.as_bytes();
+    while !rest.is_empty() {
+        let (part, next): (&'a str, &'a str) = match find_byte_simd(rest.as_bytes(), b';') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, ""),
+        };
+        if let Some(eq_pos) = find_byte_simd(part.as_bytes(), b'=') {
+            let raw_name: &str = part[..eq_pos].trim();
+            if raw_name.as_bytes() == target_bytes {
+                let value: &'a str = part[eq_pos + 1..].trim();
+                if !value.is_empty() {
+                    return Some(value);
+                }
             }
         }
+        rest = next;
     }
     None
 }
@@ -616,6 +730,8 @@ pub(crate) fn format_response_header_stack<'a>(
 /// # Returns
 ///
 /// - `String` - Formatted response header value (empty when no flags are configured).
+#[cold]
+#[inline(never)]
 pub(crate) fn format_response_header(evaluations: &FeatureFlagEvaluations) -> String {
     let entries: &[FlagEvaluation] = evaluations.get_entries().as_slice();
     if entries.is_empty() {

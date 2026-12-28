@@ -34,7 +34,7 @@ use std::{
     fmt::{self, Display, Formatter},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread_local,
     time::Instant,

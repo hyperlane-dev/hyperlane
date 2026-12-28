@@ -232,6 +232,17 @@ pub(crate) fn is_valid_header_value_bytes(bytes: &[u8]) -> bool {
             }
         }
     }
+    if len >= 8 {
+        let word: u64 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let bad_hi: u64 = word & SWAR_HI_BITS;
+        let bad_lo: u64 = word.wrapping_sub(SWAR_LO_ONES * 0x20u64) & SWAR_HI_BITS;
+        let bad_del: u64 = word.wrapping_add(SWAR_LO_ONES) & SWAR_HI_BITS;
+        if ((bad_hi | bad_lo) | bad_del) == 0 {
+            idx = 8;
+        }
+    }
     while idx < len {
         let byte: u8 = bytes[idx];
         if !((0x20..=0x7E).contains(&byte) || byte == BYTE_TAB) {
@@ -1246,6 +1257,38 @@ pub(crate) fn build_frozen_reject_wires(
     (full_wire, head_wire)
 }
 
+/// Sets a single compile-time-validated header value on a mutable [`Response`], reusing slot capacity.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Active HTTP response.
+/// - `&str` - Compile-time-validated response header name.
+/// - `&str` - Prevalidated ASCII header value.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_response_header_reused(resp: &mut Response, key: &str, value: &str) {
+    if key.len() == CONTENT_LENGTH.len() && key.eq_ignore_ascii_case(CONTENT_LENGTH) {
+        return;
+    }
+    let headers: &mut ResponseHeaders = resp.get_mut_headers();
+    if let Some(existing) = headers.get_mut(key) {
+        if existing.len() == 1 {
+            let slot: &mut String = &mut existing[0];
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
+            return;
+        }
+        existing.clear();
+        existing.push_back(value.to_owned());
+        return;
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(key.to_owned(), vals);
+}
+
 /// Sets a single header value on a mutable Hyperlane [`Request`] under pre-lowercased `lower_key`, reusing slot capacity.
 ///
 /// # Arguments
@@ -1341,11 +1384,14 @@ pub(crate) fn store_geo_lookup(ctx: &mut Context, lookup: GeoLookup) {
     } else {
         attrs.get_mut(ATTR_GEO_INFO_MAP_KEY)
     };
-    if let Some(slot) = slot_opt
-        && let Some(any_mut) = Arc::get_mut(slot)
-        && let Some(existing) = any_mut.downcast_mut::<GeoLookup>()
-    {
-        *existing = lookup;
+    if let Some(slot) = slot_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<GeoLookup>()
+        {
+            *existing = lookup;
+            return;
+        }
+        *slot = Arc::new(lookup);
         return;
     }
     let _: Option<ArcAnySendSync> =

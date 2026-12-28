@@ -174,6 +174,32 @@ impl GrpcFrame {
         }
     }
 
+    /// Outlined cold path encoding a compressed gRPC frame into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Uncompressed message payload bytes.
+    /// - `Compress` - Non-identity compression algorithm.
+    /// - `&mut Vec<u8>` - Destination wire buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), GrpcError>` - `Ok(())` on success, or [`GrpcStatus::ResourceExhausted`] on length overflow.
+    #[cold]
+    #[inline(never)]
+    fn encode_compressed_into_cold(
+        payload: &[u8],
+        encoding: Compress,
+        out: &mut Vec<u8>,
+    ) -> Result<(), GrpcError> {
+        let header_pos: usize = out.len();
+        out.reserve(GRPC_FRAME_HEADER_LEN + payload.len().min(GRPC_DECOMPRESS_BUF_SIZE));
+        out.extend_from_slice(&[1u8, 0u8, 0u8, 0u8, 0u8]);
+        let _: bool = encoding.encode_into(payload, out);
+        let compressed_len: usize = out.len().saturating_sub(header_pos + GRPC_FRAME_HEADER_LEN);
+        finalize_compressed_frame(out, header_pos, compressed_len)
+    }
+
     /// Encodes this frame directly into `out` in the 5-byte gRPC Length-Prefixed-Message wire format.
     ///
     /// # Arguments
@@ -192,7 +218,9 @@ impl GrpcFrame {
             let len_bytes: [u8; 4] = len_u32.to_be_bytes();
             let old_len: usize = out.len();
             let total_add: usize = GRPC_FRAME_HEADER_LEN + payload.len();
-            out.reserve(total_add);
+            if out.capacity() - old_len < total_add {
+                out.reserve(total_add);
+            }
             unsafe {
                 let dst: *mut u8 = out.as_mut_ptr().add(old_len);
                 dst.write(0u8);
@@ -203,12 +231,7 @@ impl GrpcFrame {
             }
             return Ok(());
         }
-        let header_pos: usize = out.len();
-        out.reserve(GRPC_FRAME_HEADER_LEN + payload.len().min(GRPC_DECOMPRESS_BUF_SIZE));
-        out.extend_from_slice(&[1u8, 0u8, 0u8, 0u8, 0u8]);
-        let _: bool = encoding.encode_into(payload, out);
-        let compressed_len: usize = out.len().saturating_sub(header_pos + GRPC_FRAME_HEADER_LEN);
-        finalize_compressed_frame(out, header_pos, compressed_len)
+        Self::encode_compressed_into_cold(payload, encoding, out)
     }
 
     /// Encodes this frame into the 5-byte gRPC Length-Prefixed-Message wire format.
@@ -288,6 +311,29 @@ impl GrpcFrame {
                 body_end,
             ));
         }
+        Self::decode_compressed_frame_cold(frame_slice, encoding, max_message_size, body_end)
+    }
+
+    /// Outlined cold path decompressing a flagged gRPC frame enforcing gzip trailer and size caps.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Compressed payload bytes.
+    /// - `Compress` - Negotiated `grpc-encoding` coding.
+    /// - `usize` - Maximum allowed decompressed payload size.
+    /// - `usize` - Consumed wire byte length for this frame.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Self, usize), GrpcError>` - Decoded compressed frame and consumed length.
+    #[cold]
+    #[inline(never)]
+    fn decode_compressed_frame_cold(
+        frame_slice: &[u8],
+        encoding: Compress,
+        max_message_size: usize,
+        body_end: usize,
+    ) -> Result<(Self, usize), GrpcError> {
         if matches!(encoding, Compress::Unknown) {
             return Err(GrpcError::new(
                 GrpcStatus::Unimplemented,
@@ -479,6 +525,7 @@ impl Default for GrpcRouter {
     fn default() -> Self {
         Self {
             small_methods: Vec::new(),
+            small_len_mask: 0,
             methods: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             interceptors: Vec::new(),
         }
@@ -520,21 +567,25 @@ impl GrpcRouter {
     fn register_inner(&mut self, path_str: String, boxed: FastGrpcHandler) {
         let Self {
             small_methods,
+            small_len_mask,
             methods,
             ..
         } = self;
         methods.insert(path_str.clone(), Arc::clone(&boxed));
         if methods.len() <= GRPC_SMALL_METHODS_LIMIT {
-            if let Some((_, slot)) = small_methods
+            *small_len_mask |= 1u64 << ((path_str.len() & 63) as u32);
+            let last_byte: u8 = path_str.as_bytes().last().copied().unwrap_or(0);
+            if let Some((_, _, slot)) = small_methods
                 .iter_mut()
-                .find(|(existing, _): &&mut (String, FastGrpcHandler)| existing == &path_str)
+                .find(|(_, existing, _): &&mut (u8, String, FastGrpcHandler)| existing == &path_str)
             {
                 *slot = boxed;
             } else {
-                small_methods.push((path_str, boxed));
+                small_methods.push((last_byte, path_str, boxed));
             }
         } else {
             small_methods.clear();
+            *small_len_mask = 0;
         }
     }
 
@@ -574,19 +625,19 @@ impl GrpcRouter {
     fn find_handler(&self, path: &str) -> Option<&FastGrpcHandler> {
         let Self {
             small_methods,
+            small_len_mask,
             methods,
             ..
         } = self;
         if !small_methods.is_empty() {
             let pbytes: &[u8] = path.as_bytes();
             let plen: usize = pbytes.len();
+            if (*small_len_mask & (1u64 << ((plen & 63) as u32))) == 0 {
+                return None;
+            }
             let last: u8 = if plen > 0 { pbytes[plen - 1] } else { 0 };
-            for (registered, handler) in small_methods {
-                let rbytes: &[u8] = registered.as_bytes();
-                if rbytes.len() == plen
-                    && (plen == 0 || rbytes[plen - 1] == last)
-                    && rbytes == pbytes
-                {
+            for (r_last, registered, handler) in small_methods {
+                if *r_last == last && registered.len() == plen && registered.as_bytes() == pbytes {
                     return Some(handler);
                 }
             }
@@ -701,17 +752,24 @@ impl GrpcPlugin {
     /// - `Option<Duration>` - Parsed timeout duration, or `None` when malformed.
     #[inline]
     pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
-        let bytes: &[u8] = raw.trim_ascii().as_bytes();
-        let len: usize = bytes.len();
+        let mut bytes: &[u8] = raw.as_bytes();
+        let mut len: usize = bytes.len();
+        if len == 0 {
+            return None;
+        }
+        if bytes[0] <= b' ' || bytes[len - 1] <= b' ' {
+            bytes = raw.trim_ascii().as_bytes();
+            len = bytes.len();
+        }
         if !(2..=9).contains(&len) {
             return None;
         }
         let unit: u8 = bytes[len - 1];
-        let digits: &[u8] = &bytes[..len - 1];
         let mut value: u32 = 0;
         let mut i: usize = 0;
-        while i < digits.len() {
-            let d: u8 = digits[i].wrapping_sub(ASCII_ZERO);
+        let digit_len: usize = len - 1;
+        while i < digit_len {
+            let d: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
             if d > 9 {
                 return None;
             }
@@ -833,8 +891,13 @@ impl GrpcPlugin {
     #[inline]
     pub fn is_grpc_content_type(content_type: &str) -> bool {
         let mut bytes: &[u8] = content_type.as_bytes();
-        while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
-            bytes = &bytes[1..];
+        if bytes.is_empty() {
+            return false;
+        }
+        if bytes[0] <= b' ' {
+            while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
+                bytes = &bytes[1..];
+            }
         }
         if bytes.len() < 16 {
             return false;
@@ -979,7 +1042,7 @@ impl ServerHook for GrpcHook {
             && matches!(config.get_compression(), Compress::Unknown);
         if can_fast_wire {
             let mut stack: [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP] =
-                [MaybeUninit::uninit(); GRPC_WIRE_STACK_CAP];
+                [const { MaybeUninit::uninit() }; GRPC_WIRE_STACK_CAP];
             if let Some(wire_slice) =
                 format_http11_grpc_wire_stack(status.code_str(), &wire_body, &mut stack)
             {

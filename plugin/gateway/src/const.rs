@@ -146,10 +146,8 @@ pub(crate) const PACKED_KEEP_HEAD: u64 = u64::from_le_bytes(*b"keep-ali");
 /// Packed little-endian lowercase `"ve"` suffix of `"keep-alive"`.
 pub(crate) const PACKED_KEEP_TAIL: u16 = u16::from_le_bytes(*b"ve");
 
-/// SWAR low-bit lane constant for 8-byte byte scanning on non-SIMD targets.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+/// SWAR low-bit lane constant for 8-byte byte scanning.
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
-/// SWAR high-bit lane constant for 8-byte byte scanning on non-SIMD targets.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+/// SWAR high-bit lane constant for 8-byte byte scanning.
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;

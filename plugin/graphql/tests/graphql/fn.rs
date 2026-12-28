@@ -1021,4 +1021,8 @@ fn graphql_wave17_coverage_edges() {
     let (lm_st, lm_body): (HttpStatus, Vec<u8>) = large_gql.handle_http_request(&lm_req);
     assert_eq!(lm_st, HttpStatus::Ok);
     assert_eq!(lm_body, br#"{"data":{"m17":17}}"#);
+    assert_eq!(skip_ws_comma_run(b"", 0), 0);
+    assert_eq!(skip_ws_comma_run(b" ", 0), 1);
+    assert_eq!(skip_ws_comma_run(b"  ", 0), 2);
+    assert_eq!(skip_ws_comma_run(b"a", 1), 1);
 }

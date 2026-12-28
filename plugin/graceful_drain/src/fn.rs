@@ -285,6 +285,21 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff_wide == 0 && diff_tail == 0
 }
 
+/// Packs `(phase, epoch)` into a single 64-bit atomic word `(epoch << 2) | (phase & 3)`.
+///
+/// # Arguments
+///
+/// - `u8` - Phase discriminant (`0..=3`).
+/// - `u64` - Monotonic transition epoch.
+///
+/// # Returns
+///
+/// - `u64` - Packed `(phase, epoch)` word.
+#[inline(always)]
+pub(crate) const fn pack_phase_epoch(phase: u8, epoch: u64) -> u64 {
+    (epoch << PACKED_EPOCH_SHIFT) | (phase as u64 & PACKED_PHASE_MASK)
+}
+
 /// Looks up the most recent value for a lowercase header name without hashing small request maps.
 ///
 /// # Arguments
@@ -300,7 +315,10 @@ pub(crate) fn find_req_header_back<'a>(
     headers: &'a RequestHeaders,
     lower_key: &str,
 ) -> Option<&'a str> {
-    if headers.len() <= SMALL_MAP_CAP_LIMIT {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let key_len: usize = lower_key.len();
         for (k, values) in headers.iter() {
             if k.len() == key_len && k.eq_ignore_ascii_case(lower_key) {
@@ -321,9 +339,25 @@ pub(crate) fn find_req_header_back<'a>(
 /// - `&mut ResponseHeaders` - Destination response headers map.
 /// - `&str` - Canonical lowercase header name.
 /// - `&str` - Pre-frozen header value string.
+#[cfg(test)]
 #[inline]
 pub(crate) fn set_resp_header_in_place(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    if let Some(values) = headers.get_mut(name) {
+    let existing: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nlen: usize = name.len();
+        let mut hit: Option<&mut VecDeque<String>> = None;
+        for (k, v) in headers.iter_mut() {
+            if k.len() == nlen && k.as_str() == name {
+                hit = Some(v);
+                break;
+            }
+        }
+        hit
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(values) = existing {
         if values.len() == 1 && values[0].as_str() == value {
             return;
         }
@@ -334,6 +368,62 @@ pub(crate) fn set_resp_header_in_place(headers: &mut ResponseHeaders, name: &str
     let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
     deque.push_back(value.to_owned());
     let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+}
+
+/// Stamps up to 3 drain response headers in a single pass on compact maps, reusing slot buffers in place.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Destination response headers map.
+/// - `&[(&str, &str)]` - Canonical lowercase `(name, value)` pairs (`len <= 3`).
+#[inline]
+pub(crate) fn write_drain_response_headers(headers: &mut ResponseHeaders, pairs: &[(&str, &str)]) {
+    let mut found_mask: u8 = 0;
+    if !headers.is_empty() {
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            for (k, values) in headers.iter_mut() {
+                let ks: &str = k.as_str();
+                for (idx, &(name, value)) in pairs.iter().enumerate() {
+                    let bit: u8 = 1u8 << idx;
+                    if (found_mask & bit) == 0 && ks.len() == name.len() && ks == name {
+                        found_mask |= bit;
+                        if values.len() == 1 {
+                            if values[0].as_str() != value {
+                                values[0].clear();
+                                values[0].push_str(value);
+                            }
+                        } else {
+                            values.clear();
+                            values.push_back(value.to_owned());
+                        }
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (idx, &(name, value)) in pairs.iter().enumerate() {
+                if let Some(values) = headers.get_mut(name) {
+                    found_mask |= 1u8 << idx;
+                    if values.len() == 1 {
+                        if values[0].as_str() != value {
+                            values[0].clear();
+                            values[0].push_str(value);
+                        }
+                    } else {
+                        values.clear();
+                        values.push_back(value.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for (idx, &(name, value)) in pairs.iter().enumerate() {
+        if (found_mask & (1u8 << idx)) == 0 {
+            let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+            deque.push_back(value.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+        }
+    }
 }
 
 /// Finds a mutable attribute slot by key using linear scan on small maps to avoid SipHash overhead.
@@ -351,7 +441,10 @@ pub(crate) fn find_attr_slot_mut<'a>(
     attrs: &'a mut HashMap<String, ArcAnySendSync>,
     key: &str,
 ) -> Option<&'a mut ArcAnySendSync> {
-    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter_mut() {
             if k.as_str() == key {
                 return Some(v);
@@ -360,6 +453,47 @@ pub(crate) fn find_attr_slot_mut<'a>(
         return None;
     }
     attrs.get_mut(key)
+}
+
+/// Updates the stored [`GracefulDrainSummary`] in `ctx` in a single map lookup during response finalization.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `bool` - Whether `Connection: close` is applicable when draining.
+/// - `bool` - Whether the live engine phase is currently draining.
+///
+/// # Returns
+///
+/// - `Option<(GracefulDrainSummary, bool)>` - `(updated_summary, was_in_flight_tracked)` when present.
+#[inline]
+pub(crate) fn finalize_summary_in_place(
+    ctx: &mut Context,
+    can_apply_close: bool,
+    live_draining: bool,
+) -> Option<(GracefulDrainSummary, bool)> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync = find_attr_slot_mut(attrs, ATTR_SUMMARY_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<GracefulDrainSummary>()
+    {
+        let was_tracked: bool = existing.in_flight_tracked;
+        existing.in_flight_tracked = false;
+        let draining_now: bool = existing.phase.is_draining() || live_draining;
+        if can_apply_close && draining_now {
+            existing.connection_close_applied = true;
+        }
+        return Some((*existing, was_tracked));
+    }
+    let mut copied: GracefulDrainSummary = *slot.downcast_ref::<GracefulDrainSummary>()?;
+    let was_tracked: bool = copied.in_flight_tracked;
+    copied.in_flight_tracked = false;
+    let draining_now: bool = copied.phase.is_draining() || live_draining;
+    if can_apply_close && draining_now {
+        copied.connection_close_applied = true;
+    }
+    *slot = Arc::new(copied);
+    Some((copied, was_tracked))
 }
 
 /// Writes or reuses the per-request [`GracefulDrainSummary`] in `ctx` with zero keep-alive allocation.
@@ -397,7 +531,10 @@ pub(crate) fn write_summary_reusing_slot(ctx: &mut Context, summary: GracefulDra
 #[inline]
 pub(crate) fn read_summary_fast(ctx: &Context) -> Option<GracefulDrainSummary> {
     let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
-    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter() {
             if k.as_str() == ATTR_SUMMARY_MAP_KEY {
                 return v.downcast_ref::<GracefulDrainSummary>().copied();

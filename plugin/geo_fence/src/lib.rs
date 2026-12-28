@@ -47,6 +47,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::{FromStr, from_utf8_unchecked},
     sync::{

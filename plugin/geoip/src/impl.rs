@@ -1057,8 +1057,6 @@ impl GeoIpEngineInner {
             return false;
         }
         let mut wrote: bool = false;
-        let mut resp_pairs: [(&str, &str); 4] = [("", ""); 4];
-        let mut resp_count: usize = 0;
         if let Some(country) = rec.country_str() {
             if *enrich_request_headers {
                 set_request_header_lower_reused(
@@ -1068,8 +1066,11 @@ impl GeoIpEngineInner {
                 );
             }
             if *enrich_response_headers {
-                resp_pairs[resp_count] = (country_header.as_str(), country);
-                resp_count += 1;
+                set_response_header_reused(
+                    ctx.get_mut_response(),
+                    country_header.as_str(),
+                    country,
+                );
             }
             wrote = true;
         }
@@ -1082,8 +1083,11 @@ impl GeoIpEngineInner {
                 );
             }
             if *enrich_response_headers {
-                resp_pairs[resp_count] = (continent_header.as_str(), continent);
-                resp_count += 1;
+                set_response_header_reused(
+                    ctx.get_mut_response(),
+                    continent_header.as_str(),
+                    continent,
+                );
             }
             wrote = true;
         }
@@ -1099,8 +1103,7 @@ impl GeoIpEngineInner {
                 );
             }
             if *enrich_response_headers {
-                resp_pairs[resp_count] = (asn_header.as_str(), asn_str);
-                resp_count += 1;
+                set_response_header_reused(ctx.get_mut_response(), asn_header.as_str(), asn_str);
             }
             wrote = true;
         }
@@ -1115,14 +1118,13 @@ impl GeoIpEngineInner {
                 );
             }
             if *enrich_response_headers {
-                resp_pairs[resp_count] = (flags_header.as_str(), flags_str);
-                resp_count += 1;
+                set_response_header_reused(
+                    ctx.get_mut_response(),
+                    flags_header.as_str(),
+                    flags_str,
+                );
             }
             wrote = true;
-        }
-        if resp_count > 0 {
-            ctx.get_mut_response()
-                .set_headers_batch(&resp_pairs[..resp_count]);
         }
         wrote
     }
