@@ -7,10 +7,13 @@ fn build_test_tls_server_config(cert_path: &str, key_path: &str, alpn: &[u8]) ->
     }
     let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_file(key_path).unwrap();
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13, &TLS12];
-    let mut cfg: ServerConfig = ServerConfig::builder_with_protocol_versions(versions)
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut cfg: ServerConfig =
+        ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
     cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg
 }
@@ -114,6 +117,9 @@ async fn client_config_resolve_and_transport_cover_all_branches() {
     .unwrap();
     assert!(build_client_config(&bad_der.display().to_string(), ALPN_HTTP1).is_err());
     assert!(build_client_config(&certs.ca(), ALPN_HTTP1).is_ok());
+    assert!(build_tls_client_config_with_versions(Vec::new(), ALPN_HTTP1, &[]).is_err());
+    let _: String = format!("{RingCryptoProvider:?}");
+    assert!(map_random_result(Err(Unspecified)).is_err());
     assert!(
         open_quic_connecting(
             "/nonexistent/ca.pem",

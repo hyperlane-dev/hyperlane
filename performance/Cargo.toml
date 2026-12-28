@@ -42,6 +42,7 @@ hyperlane = { workspace = true }
 h2 = { workspace = true }
 h3 = { workspace = true }
 http = { workspace = true }
+ring = { workspace = true }
 bytes = { workspace = true }
 quinn = { workspace = true }
 serde = { workspace = true }
@@ -52,4 +53,5 @@ h3-quinn = { workspace = true }
 toml_edit = { workspace = true }
 serde_json = { workspace = true }
 tokio-rustls = { workspace = true }
+rustls-webpki = { workspace = true }
 rustls-pki-types = { workspace = true }

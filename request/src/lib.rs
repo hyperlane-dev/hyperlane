@@ -88,10 +88,30 @@ use {
         PATCH, POINT_U8, POST, PUT, QUERY_U8, ROOT_PATH_U8, SET_COOKIE, TRACE, ZERO_STR_U8,
         tokio::{self, time::error::Elapsed},
     },
-    rustls::client::Resumption,
-    rustls_pki_types::{CertificateDer, pem::PemObject},
+    ring::{
+        error::Unspecified,
+        rand::{self, SystemRandom},
+    },
+    rustls::{
+        DEFAULT_VERSIONS, SignatureScheme, SupportedProtocolVersion,
+        client::Resumption,
+        crypto::{
+            self, CryptoProvider, GetRandomFailed, KeyProvider, WebPkiSupportedAlgorithms,
+            ring::{DEFAULT_CIPHER_SUITES, DEFAULT_KX_GROUPS, sign::any_supported_type},
+        },
+        sign::SigningKey,
+    },
+    rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     serde::de::DeserializeOwned,
     serde_json::from_slice,
+    webpki::ring::{
+        ECDSA_P256_SHA256, ECDSA_P256_SHA384, ECDSA_P384_SHA256, ECDSA_P384_SHA384, ED25519,
+        RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+        RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+        RSA_PKCS1_2048_8192_SHA512, RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+        RSA_PSS_2048_8192_SHA256_LEGACY_KEY, RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+    },
 };
 
 #[cfg(target_arch = "aarch64")]

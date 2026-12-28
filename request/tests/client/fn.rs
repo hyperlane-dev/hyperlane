@@ -40,6 +40,11 @@ fn test_tls_config_cache_default_h2_hit_cap_and_invalid_der() {
     assert!(add_pem_certs_to_store(&mut store, bad_der_pem).is_err());
     let mut slot: Option<Arc<CachedRootStore>> = None;
     assert!(add_pem_certs_to_cached_store(&mut slot, bad_der_pem).is_err());
+    assert!(try_build_client_config(RootCertStore::empty(), &[], false).is_err());
+    let _: String = format!("{RingCryptoProvider:?}");
+    assert!(map_random_result(Err(Unspecified)).is_err());
+    let mut rnd_buf: [u8; 8] = [0u8; 8];
+    assert!(crypto::SecureRandom::fill(&RingCryptoProvider, &mut rnd_buf).is_ok());
 }
 
 #[test]

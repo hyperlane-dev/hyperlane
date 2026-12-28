@@ -81,22 +81,55 @@ pub(crate) fn keep_certificate(
     certificate.ok()
 }
 
-/// Builds the server configuration the TLS protocols terminate with.
+/// Maps a `ring` random-fill result into rustls's [`GetRandomFailed`] error.
+///
+/// # Arguments
+///
+/// - `Result<(), Unspecified>` - Outcome of filling bytes from `ring::rand::SystemRandom`.
+///
+/// # Returns
+///
+/// - `Result<(), GetRandomFailed>` - `Ok(())` on success, or `Err(GetRandomFailed)` on failure.
+pub(crate) fn map_random_result(result: Result<(), Unspecified>) -> Result<(), GetRandomFailed> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) => Err(GetRandomFailed),
+    }
+}
+
+/// Builds a `ring`-backed rustls [`CryptoProvider`] without invoking deprecated process-default helpers.
+///
+/// # Returns
+///
+/// - `CryptoProvider` - Ring-backed TLS cryptographic provider.
+pub(crate) fn ring_crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: DEFAULT_CIPHER_SUITES.to_vec(),
+        kx_groups: DEFAULT_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: RING_SUPPORTED_SIG_ALGS,
+        secure_random: &RingCryptoProvider,
+        key_provider: &RingCryptoProvider,
+    }
+}
+
+/// Builds the rustls server configuration with explicit TLS protocol versions.
 ///
 /// # Arguments
 ///
 /// - `&str` - The path of the certificate chain.
 /// - `&str` - The path of the private key.
 /// - `&[u8]` - The ALPN identifier to advertise.
+/// - `&[&'static SupportedProtocolVersion]` - Allowed TLS protocol versions.
 ///
 /// # Returns
 ///
-/// - `Result<ServerConfig, String>` - The configuration, or the reason it could
+/// - `Result<ServerConfig, String>` - The server configuration, or the reason it could
 ///   not be built.
-pub(crate) fn build_server_config(
+pub(crate) fn build_server_config_with_versions(
     certificate_path: &str,
     key_path: &str,
     alpn: &[u8],
+    versions: &[&'static SupportedProtocolVersion],
 ) -> Result<ServerConfig, String> {
     let certificates: Vec<CertificateDer<'static>> =
         match CertificateDer::pem_file_iter(certificate_path) {
@@ -107,13 +140,36 @@ pub(crate) fn build_server_config(
         Ok(key) => key,
         Err(error) => return Err(format!("cannot read {key_path}: {error}")),
     };
-    let versions: &[&'static SupportedProtocolVersion] = &[&TLS13, &TLS12];
-    let mut config: ServerConfig = ServerConfig::builder_with_protocol_versions(versions)
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)
-        .map_err(|error: Error| error.to_string())?;
+    let mut config: ServerConfig =
+        ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_protocol_versions(versions)
+            .map_err(|error: Error| error.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .map_err(|error: Error| error.to_string())?;
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(config)
+}
+
+/// Builds the rustls server configuration from PEM files on disk.
+///
+/// # Arguments
+///
+/// - `&str` - The path of the certificate chain.
+/// - `&str` - The path of the private key.
+/// - `&[u8]` - The ALPN identifier to advertise.
+///
+/// # Returns
+///
+/// - `Result<ServerConfig, String>` - The server configuration, or the reason it could
+///   not be built.
+pub(crate) fn build_server_config(
+    certificate_path: &str,
+    key_path: &str,
+    alpn: &[u8],
+) -> Result<ServerConfig, String> {
+    let versions: &[&'static SupportedProtocolVersion] = &[&TLS13, &TLS12];
+    build_server_config_with_versions(certificate_path, key_path, alpn, versions)
 }
 
 /// Finds the end of the first line of a request.

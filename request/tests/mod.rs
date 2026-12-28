@@ -26,7 +26,6 @@ use http_type::{
     },
 };
 use rustls::ServerConfig;
-use rustls_pki_types::PrivateKeyDer;
 use serde::{Deserialize, Serializer, ser};
 use serde_json::{Value, json, to_string};
 use tokio_rustls::{TlsAcceptor, server};

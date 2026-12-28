@@ -1,5 +1,65 @@
 use super::*;
 
+/// Maps a `ring` random-fill result into rustls's [`GetRandomFailed`] error.
+///
+/// # Arguments
+///
+/// - `Result<(), Unspecified>` - Outcome of filling bytes from `ring::rand::SystemRandom`.
+///
+/// # Returns
+///
+/// - `Result<(), GetRandomFailed>` - `Ok(())` on success, or `Err(GetRandomFailed)` on failure.
+pub(crate) fn map_random_result(result: Result<(), Unspecified>) -> Result<(), GetRandomFailed> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) => Err(GetRandomFailed),
+    }
+}
+
+/// Builds a `ring`-backed rustls [`CryptoProvider`] without invoking deprecated process-default helpers.
+///
+/// # Returns
+///
+/// - `CryptoProvider` - Ring-backed TLS cryptographic provider.
+pub(crate) fn ring_crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: DEFAULT_CIPHER_SUITES.to_vec(),
+        kx_groups: DEFAULT_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: RING_SUPPORTED_SIG_ALGS,
+        secure_random: &RingCryptoProvider,
+        key_provider: &RingCryptoProvider,
+    }
+}
+
+/// Assembles a TLS client configuration from parsed root certificates and explicit protocol versions.
+///
+/// # Arguments
+///
+/// - `Vec<CertificateDer<'static>>` - The parsed certificate authority entries.
+/// - `&[u8]` - The ALPN identifier to advertise.
+/// - `&[&'static SupportedProtocolVersion]` - Allowed TLS protocol versions.
+///
+/// # Returns
+///
+/// - `Result<ClientConfig, Error>` - The TLS client configuration, or the TLS error.
+pub(crate) fn build_tls_client_config_with_versions(
+    certificates: Vec<CertificateDer<'static>>,
+    alpn: &[u8],
+    versions: &[&'static SupportedProtocolVersion],
+) -> Result<ClientConfig, Error> {
+    let mut roots: RootCertStore = RootCertStore::empty();
+    for certificate in certificates {
+        roots.add(certificate)?;
+    }
+    let mut config: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_protocol_versions(versions)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Ok(config)
+}
+
 /// Assembles a TLS client configuration from parsed root certificates.
 ///
 /// # Arguments
@@ -14,16 +74,8 @@ fn build_tls_client_config(
     certificates: Vec<CertificateDer<'static>>,
     alpn: &[u8],
 ) -> Result<ClientConfig, Error> {
-    let mut roots: RootCertStore = RootCertStore::empty();
-    for certificate in certificates {
-        roots.add(certificate)?;
-    }
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13, &TLS12];
-    let mut config: ClientConfig = ClientConfig::builder_with_protocol_versions(versions)
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Ok(config)
+    build_tls_client_config_with_versions(certificates, alpn, versions)
 }
 
 /// Builds the client configuration the secure protocols negotiate with.

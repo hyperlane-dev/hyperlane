@@ -94,14 +94,15 @@ use {
             UnboundKey,
         },
         error::Unspecified,
+        rand::{self, SystemRandom},
     },
     rustls::{
-        self, CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, SupportedCipherSuite,
-        SupportedProtocolVersion,
+        self, CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, SignatureScheme,
+        SupportedCipherSuite, SupportedProtocolVersion,
         crypto::{
-            CryptoProvider,
+            self, CryptoProvider, GetRandomFailed, KeyProvider, WebPkiSupportedAlgorithms,
             ring::{
-                Ticketer,
+                DEFAULT_CIPHER_SUITES, DEFAULT_KX_GROUPS, Ticketer,
                 cipher_suite::{
                     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
                     TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
@@ -110,6 +111,7 @@ use {
                     TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, TLS13_AES_128_GCM_SHA256,
                     TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
                 },
+                sign::any_supported_type,
             },
         },
         kernel::KernelConnection,
@@ -118,6 +120,7 @@ use {
             pem::{self, PemObject},
         },
         server::{ServerConnectionData, ServerSessionMemoryCache, UnbufferedServerConnection},
+        sign::SigningKey,
         unbuffered::{
             AppDataRecord, ConnectionState, EncodeError, EncodeTlsData, EncryptError, ReadTraffic,
             UnbufferedStatus, WriteTraffic,
@@ -136,6 +139,14 @@ use {
         },
         task::{JoinError, JoinHandle, spawn_blocking},
         time::{Instant, Sleep, error::Elapsed, sleep, sleep_until, timeout},
+    },
+    webpki::ring::{
+        ECDSA_P256_SHA256, ECDSA_P256_SHA384, ECDSA_P384_SHA256, ECDSA_P384_SHA384, ED25519,
+        RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+        RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+        RSA_PKCS1_2048_8192_SHA512, RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+        RSA_PSS_2048_8192_SHA256_LEGACY_KEY, RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
     },
 };
 

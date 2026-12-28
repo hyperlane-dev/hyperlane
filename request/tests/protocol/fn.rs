@@ -11,10 +11,13 @@ fn build_test_tls_acceptor(alpn: Vec<Vec<u8>>) -> TlsAcceptor {
         .map(|item: Result<CertificateDer<'static>, _>| item.unwrap())
         .collect();
     let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY).unwrap();
-    let mut cfg: ServerConfig = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut cfg: ServerConfig =
+        ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
     cfg.alpn_protocols = alpn;
     TlsAcceptor::from(Arc::new(cfg))
 }

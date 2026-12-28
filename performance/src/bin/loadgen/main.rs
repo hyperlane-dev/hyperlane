@@ -39,12 +39,21 @@ use http::{
     header::{ACCEPT, HOST, HeaderName, USER_AGENT},
 };
 use quinn::{self, Connecting, ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
+use ring::{
+    error::Unspecified,
+    rand::{self, SystemRandom},
+};
 use rustls::{
-    self, ClientConfig, Error, RootCertStore, SupportedProtocolVersion,
+    self, ClientConfig, Error, RootCertStore, SignatureScheme, SupportedProtocolVersion,
+    crypto::{
+        self, CryptoProvider, GetRandomFailed, KeyProvider, WebPkiSupportedAlgorithms,
+        ring::{DEFAULT_CIPHER_SUITES, DEFAULT_KX_GROUPS, sign::any_supported_type},
+    },
     pki_types::{
-        CertificateDer, ServerName,
+        CertificateDer, PrivateKeyDer, ServerName,
         pem::{PemObject, ReadIter},
     },
+    sign::SigningKey,
     version::{TLS12, TLS13},
 };
 use tokio::{
@@ -56,6 +65,14 @@ use tokio::{
     time::sleep,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use webpki::ring::{
+    ECDSA_P256_SHA256, ECDSA_P256_SHA384, ECDSA_P384_SHA256, ECDSA_P384_SHA384, ED25519,
+    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+    RSA_PKCS1_2048_8192_SHA512, RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+    RSA_PSS_2048_8192_SHA256_LEGACY_KEY, RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+    RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+};
 
 #[cfg(test)]
 use std::{
@@ -75,7 +92,7 @@ use {
     http::header::CONTENT_LENGTH,
     hyperlane_performance::CertificateGenerator,
     quinn::{TransportConfig, VarInt, crypto::rustls::QuicServerConfig},
-    rustls::{ServerConfig, pki_types::PrivateKeyDer},
+    rustls::ServerConfig,
     tokio::{io::ReadBuf, net::TcpListener, task::JoinError},
     tokio_rustls::TlsAcceptor,
 };

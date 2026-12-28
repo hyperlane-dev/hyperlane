@@ -37,9 +37,12 @@ fn build_in_memory_proto_pair(
     let ca: CertificateDer<'static> =
         CertificateDer::from_pem_file(proto_test_fixture("ca.pem")).unwrap();
     roots.add(ca).unwrap();
-    let mut cl_tls: ClientConfig = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cl_tls: ClientConfig =
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     cl_tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic_cl: QuicClientConfig = QuicClientConfig::try_from(Arc::new(cl_tls)).unwrap();
     let mut cl_transport: TransportConfig = TransportConfig::default();
@@ -1060,9 +1063,12 @@ async fn test_h3_proto_endpoint_live_edge_cases() {
     let ca: CertificateDer<'static> =
         CertificateDer::from_pem_file(proto_test_fixture("ca.pem")).unwrap();
     roots.add(ca).unwrap();
-    let mut cl_tls: ClientConfig = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cl_tls: ClientConfig =
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     cl_tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic_cl_proto: QuicClientConfig =
         QuicClientConfig::try_from(Arc::new(cl_tls.clone())).unwrap();

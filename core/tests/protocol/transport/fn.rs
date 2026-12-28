@@ -37,7 +37,9 @@ fn build_test_server_tls(alpn: Vec<Vec<u8>>, max_early_data: u32) -> Arc<rustls:
         let key: PrivateKeyDer<'static> =
             PrivateKeyDer::from_pem_file(tls_fixture("leaf.key")).unwrap();
         let mut cfg: rustls::ServerConfig =
-            rustls::ServerConfig::builder_with_protocol_versions(&[&TLS13])
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+                .with_protocol_versions(&[&TLS13])
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(chain, key)
                 .unwrap();
@@ -62,9 +64,12 @@ fn build_test_client_tls(alpn: Vec<Vec<u8>>, enable_early_data: bool) -> Arc<Cli
     let mut roots: RootCertStore = RootCertStore::empty();
     let ca: CertificateDer<'static> = CertificateDer::from_pem_file(tls_fixture("ca.pem")).unwrap();
     roots.add(ca).unwrap();
-    let mut cfg: ClientConfig = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg: ClientConfig =
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     cfg.alpn_protocols = alpn;
     cfg.enable_early_data = enable_early_data;
     Arc::new(cfg)
@@ -1585,8 +1590,7 @@ fn tls13_direct_engine_full_coverage() {
     let mut cx: task::Context<'_> = task::Context::from_waker(waker);
     assert!(build_tls13_cipher_raw(&AES_128_GCM, &[0u8; 3], &[0u8; 12], 0).is_err());
     assert!(build_tls13_cipher_raw(&AES_128_GCM, &[0u8; 16], &[0u8; 4], 0).is_err());
-    let mut provider256: CryptoProvider =
-        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    let mut provider256: CryptoProvider = ring_crypto_provider();
     provider256.cipher_suites = vec![TLS13_AES_256_GCM_SHA384];
     let chain: Vec<CertificateDer<'static>> =
         CertificateDer::pem_file_iter(tls_fixture("leaf-chain.pem"))
@@ -1618,8 +1622,7 @@ fn tls13_direct_engine_full_coverage() {
         Poll::Ready(Ok(()))
     ));
     assert_eq!(rb256.filled(), b"aes256-ok");
-    let mut provider_cc: CryptoProvider =
-        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    let mut provider_cc: CryptoProvider = ring_crypto_provider();
     provider_cc.cipher_suites = vec![TLS13_CHACHA20_POLY1305_SHA256];
     let mut cfg_cc: rustls::ServerConfig =
         rustls::ServerConfig::builder_with_provider(Arc::new(provider_cc))
@@ -2291,7 +2294,9 @@ fn tls13_direct_engine_full_coverage() {
         CertificateDer::from_pem_file(tls_fixture("ca.pem")).unwrap();
     tls12_roots.add(tls12_ca).unwrap();
     let tls12_cl: Arc<ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder_with_protocol_versions(&[&TLS12])
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_protocol_versions(&[&TLS12])
+            .unwrap()
             .with_root_certificates(tls12_roots)
             .with_no_client_auth(),
     );
@@ -2309,8 +2314,7 @@ fn tls13_direct_engine_full_coverage() {
             .unwrap();
     let key_chacha: PrivateKeyDer<'static> =
         PrivateKeyDer::from_pem_file(tls_fixture("leaf.key")).unwrap();
-    let mut chacha_provider: CryptoProvider =
-        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    let mut chacha_provider: CryptoProvider = ring_crypto_provider();
     chacha_provider.cipher_suites = vec![TLS13_CHACHA20_POLY1305_SHA256];
     let mut chacha_srv: rustls::ServerConfig =
         rustls::ServerConfig::builder_with_provider(Arc::new(chacha_provider.clone()))

@@ -3,9 +3,12 @@ use super::*;
 fn quic_client_config(alpn: &[u8]) -> quinn::ClientConfig {
     let mut roots: RootCertStore = RootCertStore::empty();
     install_trusted_ca(&mut roots);
-    let mut config: ClientConfig = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![alpn.to_vec()];
     quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(config)

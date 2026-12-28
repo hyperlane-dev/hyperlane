@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.133.0"
+version = "24.134.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -193,13 +193,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.133.0" }
-http-type = { path = "type", version = "24.133.0" }
-hyperlane-core = { path = "core", version = "24.133.0" }
-http-request = { path = "request", version = "24.133.0" }
-http-compress = { path = "compress", version = "24.133.0" }
-http-constant = { path = "constant", version = "24.133.0" }
-hyperlane-macros = { path = "macros", version = "24.133.0" }
+hyperlane = { path = ".", version = "24.134.0" }
+http-type = { path = "type", version = "24.134.0" }
+hyperlane-core = { path = "core", version = "24.134.0" }
+http-request = { path = "request", version = "24.134.0" }
+http-compress = { path = "compress", version = "24.134.0" }
+http-constant = { path = "constant", version = "24.134.0" }
+hyperlane-macros = { path = "macros", version = "24.134.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"
@@ -207,9 +207,9 @@ hex = "0.4.3"
 url = "2.5.9"
 http = "1.6.0"
 log = "0.4.35"
-brotli = "9.1.5"
+brotli = "9.1.6"
 bytes = "1.12.2"
-libc = "0.2.191"
+libc = "0.2.192"
 quote = "1.0.47"
 regex = "1.13.2"
 ring = "0.17.14"
@@ -217,41 +217,45 @@ futures = "0.3.34"
 h3-quinn = "0.0.12"
 io-uring = "0.7.17"
 twox-hash = "2.1.5"
-inventory = "0.3.25"
-thiserror = "2.0.21"
-toml_edit = "0.25.21"
+inventory = "0.3.29"
+thiserror = "2.0.27"
+toml_edit = "0.25.22"
 crate-cli = "17.118.0"
 serde-xml-rs = "0.8.2"
 serde_json = "1.0.157"
-proc-macro2 = "1.0.107"
+proc-macro2 = "1.0.113"
 webpki-roots = "1.0.12"
 color-output = "17.118.0"
 raw-ptr-cast = "17.118.0"
 lombok-macros = "17.118.0"
 serde_urlencoded = "0.7.1"
 tokio-broadcast = "17.118.0"
-syn = { version = "3.0.10", features = ["full"] }
+syn = { version = "3.0.12", features = ["full"] }
 socket2 = { version = "0.6.7", features = ["all"] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 serde = { version = "1.0.230", features = ["derive"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
-notify = { version = "9.0.0", default-features = false, features = [
+notify = { version = "9.0.1", default-features = false, features = [
     "macos_fsevent",
 ] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = [
     "ring",
     "tls12",
 ] }
-rustls = { version = "0.23.48", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
     "std",
     "ring",
     "tls12",
+] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = [
+    "std",
+    "ring",
 ] }
 quinn-proto = { version = "0.11.19", default-features = false, features = [
     "log",
     "rustls-ring",
 ] }
-flate2 = { version = "1.1.11", default-features = false, features = [
+flate2 = { version = "1.2.0", default-features = false, features = [
     "zlib-rs",
     "runtime_detection",
 ] }
@@ -260,7 +264,7 @@ quinn = { version = "0.11.12", default-features = false, features = [
     "rustls-ring",
     "runtime-tokio",
 ] }
-quinn-udp = { version = "0.5.16", default-features = false, features = [
+quinn-udp = { version = "0.6.3", default-features = false, features = [
     "log",
     "tracing",
     "fast-apple-datapath",
