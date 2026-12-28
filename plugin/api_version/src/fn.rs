@@ -929,6 +929,80 @@ pub(crate) fn append_response_header_unique(
     }
 }
 
+/// Merges pre-computed `Vary` tokens into an existing `Vary` value queue in a single pass.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing `Vary` header value queue.
+/// - `&[String]` - Individual `Vary` tokens required by active extraction strategies.
+/// - `&str` - Pre-formatted joined `Vary` header value when the existing value is empty.
+#[inline(always)]
+pub(crate) fn merge_vary_values_in_place(
+    existing_vals: &mut VecDeque<String>,
+    tokens: &[String],
+    joined: &str,
+) {
+    let Some(first) = existing_vals.front_mut() else {
+        existing_vals.push_back(joined.to_owned());
+        return;
+    };
+    let trimmed_first: &str = first.trim();
+    if trimmed_first == "*" || trimmed_first.eq_ignore_ascii_case(joined) {
+        return;
+    }
+    if trimmed_first.is_empty() {
+        first.clear();
+        first.push_str(joined);
+        return;
+    }
+    if tokens.len() <= 64 {
+        let mut seen_mask: u64 = 0;
+        let all_mask: u64 = if tokens.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << tokens.len()) - 1
+        };
+        for part in first.split(',') {
+            let trimmed: &str = part.trim();
+            if trimmed == "*" {
+                return;
+            }
+            for (idx, token) in tokens.iter().enumerate() {
+                let bit: u64 = 1u64 << idx;
+                if (seen_mask & bit) == 0 && trimmed.eq_ignore_ascii_case(token) {
+                    seen_mask |= bit;
+                    break;
+                }
+            }
+        }
+        if seen_mask == all_mask {
+            return;
+        }
+        if seen_mask == 0 {
+            first.reserve(COMMA_SPACE.len() + joined.len());
+            first.push_str(COMMA_SPACE);
+            first.push_str(joined);
+            return;
+        }
+        for (idx, token) in tokens.iter().enumerate() {
+            if ((seen_mask >> idx) & 1) == 0 {
+                first.push_str(COMMA_SPACE);
+                first.push_str(token);
+            }
+        }
+        return;
+    }
+    for token in tokens {
+        let present: bool = first
+            .split(',')
+            .any(|part: &str| part.trim().eq_ignore_ascii_case(token));
+        if !present {
+            first.push_str(COMMA_SPACE);
+            first.push_str(token);
+        }
+    }
+}
+
 /// Merges pre-computed `Vary` tokens into `headers` without duplicating existing entries.
 ///
 /// # Arguments
@@ -948,24 +1022,8 @@ pub(crate) fn merge_vary_header(headers: &mut ResponseHeaders, tokens: &[String]
     } else {
         headers.get_mut(VARY)
     };
-    if let Some(existing_vals) = existing_opt
-        && let Some(first) = existing_vals.front_mut()
-    {
-        let trimmed_first: &str = first.trim();
-        if trimmed_first == "*" || trimmed_first.eq_ignore_ascii_case(joined) {
-            return;
-        }
-        for token in tokens {
-            let present: bool = first
-                .split(',')
-                .any(|part: &str| part.trim().eq_ignore_ascii_case(token));
-            if !present {
-                if !first.is_empty() {
-                    first.push_str(COMMA_SPACE);
-                }
-                first.push_str(token);
-            }
-        }
+    if let Some(existing_vals) = existing_opt {
+        merge_vary_values_in_place(existing_vals, tokens, joined);
         return;
     }
     set_response_header(headers, VARY, joined);

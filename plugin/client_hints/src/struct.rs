@@ -161,6 +161,54 @@ pub(crate) struct ClientHintsTelemetryStripe {
     pub(crate) path_overridden: AtomicU64,
 }
 
+/// Zero-allocation stack-backed representation of parsed incoming RFC 8942 Client Hints.
+pub(crate) struct StackClientHints {
+    /// Stack byte arena storing short hint strings without heap allocation.
+    pub(crate) str_buf: [MaybeUninit<u8>; 128],
+    /// Active byte count written into `str_buf`.
+    pub(crate) str_len: usize,
+    /// Lazy heap spillover only when total hint string bytes exceed `256`.
+    pub(crate) str_overflow: Option<Vec<u8>>,
+    /// `(start, len)` span for `Sec-CH-UA`.
+    pub(crate) ua: Option<(usize, usize)>,
+    /// Parsed `Sec-CH-UA-Mobile` boolean.
+    pub(crate) mobile: Option<bool>,
+    /// `(start, len)` span for `Sec-CH-UA-Platform`.
+    pub(crate) platform: Option<(usize, usize)>,
+    /// `(start, len)` span for `Sec-CH-UA-Platform-Version`.
+    pub(crate) platform_version: Option<(usize, usize)>,
+    /// `(start, len)` span for `Sec-CH-UA-Arch`.
+    pub(crate) arch: Option<(usize, usize)>,
+    /// `(start, len)` span for `Sec-CH-UA-Bitness`.
+    pub(crate) bitness: Option<(usize, usize)>,
+    /// `(start, len)` span for `Sec-CH-UA-Model`.
+    pub(crate) model: Option<(usize, usize)>,
+    /// `(start, len)` span for `Sec-CH-UA-Full-Version-List`.
+    pub(crate) full_version_list: Option<(usize, usize)>,
+    /// Parsed `Sec-CH-Prefers-Color-Scheme`.
+    pub(crate) prefers_color_scheme: Option<ColorSchemePreference>,
+    /// Parsed `Sec-CH-Prefers-Reduced-Motion`.
+    pub(crate) prefers_reduced_motion: Option<ReducedMotionPreference>,
+    /// Parsed `DPR`.
+    pub(crate) dpr: Option<f32>,
+    /// Parsed `Width`.
+    pub(crate) width: Option<u32>,
+    /// Parsed `Viewport-Width`.
+    pub(crate) viewport_width: Option<u32>,
+    /// Parsed `Device-Memory`.
+    pub(crate) device_memory_gb: Option<f32>,
+    /// Parsed `Save-Data`.
+    pub(crate) save_data: bool,
+    /// Parsed `RTT`.
+    pub(crate) rtt_ms: Option<u32>,
+    /// Parsed `Downlink`.
+    pub(crate) downlink_mbps: Option<f32>,
+    /// Parsed `ECT`.
+    pub(crate) ect: Option<EffectiveConnectionType>,
+    /// Total recognized hints parsed in this pass.
+    pub(crate) hint_count: usize,
+}
+
 /// Precompiled frozen response-header bundle for either the default policy or a path rule.
 pub(crate) struct CompiledHintPolicy {
     /// When `true`, skips all Client Hints response header and `Vary` mutations.

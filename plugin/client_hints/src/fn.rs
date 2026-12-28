@@ -545,37 +545,6 @@ pub(crate) fn assign_opt_str_reuse(slot: &mut Option<String>, val: &str) {
     }
 }
 
-/// Resets scalar fields of `snapshot` while preserving allocated `String` capacities for keep-alive reuse.
-///
-/// # Arguments
-///
-/// - `&mut ClientHintsSnapshot` - Target snapshot to prepare for in-place parsing.
-/// - `u8` - Bitmask of string fields written during the current parse (`0..7`).
-#[inline(always)]
-pub(crate) fn clear_unseen_snapshot_strings(snapshot: &mut ClientHintsSnapshot, seen_mask: u8) {
-    if (seen_mask & (1 << 0)) == 0 {
-        snapshot.ua = None;
-    }
-    if (seen_mask & (1 << 1)) == 0 {
-        snapshot.platform = None;
-    }
-    if (seen_mask & (1 << 2)) == 0 {
-        snapshot.platform_version = None;
-    }
-    if (seen_mask & (1 << 3)) == 0 {
-        snapshot.arch = None;
-    }
-    if (seen_mask & (1 << 4)) == 0 {
-        snapshot.bitness = None;
-    }
-    if (seen_mask & (1 << 5)) == 0 {
-        snapshot.model = None;
-    }
-    if (seen_mask & (1 << 6)) == 0 {
-        snapshot.full_version_list = None;
-    }
-}
-
 /// Overwrites an existing `VecDeque<String>` header value slot in place without reallocating when unchanged.
 ///
 /// # Arguments
@@ -660,18 +629,28 @@ pub(crate) fn merge_vary_values_single_pass(
         if seen_mask == all_mask {
             return false;
         }
+        let mut add_len: usize = 0;
+        for (i, token) in vary_tokens.iter().enumerate() {
+            if ((seen_mask >> i) & 1) == 0 {
+                add_len += COMMA_SPACE.len() + token.len();
+            }
+        }
+        last.reserve(add_len);
+        for (i, token) in vary_tokens.iter().enumerate() {
+            if ((seen_mask >> i) & 1) == 0 {
+                last.push_str(COMMA_SPACE);
+                last.push_str(token);
+            }
+        }
+        return true;
     }
     let mut stack_buf: [MaybeUninit<u8>; VARY_MERGE_STACK_CAP] =
         [MaybeUninit::uninit(); VARY_MERGE_STACK_CAP];
     let mut stack_len: usize = 0;
     let mut overflow: Option<String> = None;
     let mut appended_any: bool = false;
-    for (i, token) in vary_tokens.iter().enumerate() {
-        if use_bitmask {
-            if ((seen_mask >> i) & 1) != 0 {
-                continue;
-            }
-        } else if vary_contains_token_simd(existing, token.as_bytes()) {
+    for token in vary_tokens.iter() {
+        if vary_contains_token_simd(existing, token.as_bytes()) {
             continue;
         }
         let tok_bytes: &[u8] = token.as_bytes();
@@ -845,14 +824,219 @@ pub(crate) fn compile_hint_policy(
     })
 }
 
+/// Constructs an empty uninitialized [`StackClientHints`] accumulator on the stack.
+///
+/// # Returns
+///
+/// - `StackClientHints` - Empty zero-allocation hint accumulator.
+#[inline(always)]
+pub(crate) fn new_stack_client_hints() -> StackClientHints {
+    StackClientHints {
+        str_buf: [const { MaybeUninit::uninit() }; 128],
+        str_len: 0,
+        str_overflow: None,
+        ua: None,
+        mobile: None,
+        platform: None,
+        platform_version: None,
+        arch: None,
+        bitness: None,
+        model: None,
+        full_version_list: None,
+        prefers_color_scheme: None,
+        prefers_reduced_motion: None,
+        dpr: None,
+        width: None,
+        viewport_width: None,
+        device_memory_gb: None,
+        save_data: false,
+        rtt_ms: None,
+        downlink_mbps: None,
+        ect: None,
+        hint_count: 0,
+    }
+}
+
+/// Appends a UTF-8 hint string into `hints`'s stack arena, spilling lazily only above `256` bytes.
+///
+/// # Arguments
+///
+/// - `&mut StackClientHints` - Target hint accumulator.
+/// - `&str` - Non-empty UTF-8 slice to record.
+///
+/// # Returns
+///
+/// - `(usize, usize)` - `(start, len)` span inside the arena.
+#[inline(always)]
+pub(crate) fn push_stack_hint_str(hints: &mut StackClientHints, val: &str) -> (usize, usize) {
+    let bytes: &[u8] = val.as_bytes();
+    let add: usize = bytes.len();
+    if let Some(vec) = hints.str_overflow.as_mut() {
+        let start: usize = vec.len();
+        vec.extend_from_slice(bytes);
+        return (start, add);
+    }
+    let start: usize = hints.str_len;
+    if start + add <= 128 {
+        let dst: *mut u8 = hints.str_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `start + add <= 128` and `bytes` does not overlap `str_buf`.
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr(), dst.add(start), add);
+        }
+        hints.str_len = start + add;
+        return (start, add);
+    }
+    let mut vec: Vec<u8> = Vec::with_capacity(start + add + 64);
+    // SAFETY: `0..start` bytes in `str_buf` were initialized previously.
+    let prefix: &[u8] = unsafe { from_raw_parts(hints.str_buf.as_ptr().cast::<u8>(), start) };
+    vec.extend_from_slice(prefix);
+    vec.extend_from_slice(bytes);
+    hints.str_overflow = Some(vec);
+    (start, add)
+}
+
+/// Copies stack-accumulated hints into `target`, reusing existing `String` heap capacities in place.
+///
+/// # Arguments
+///
+/// - `&mut ClientHintsSnapshot` - Destination snapshot updated in place.
+/// - `&StackClientHints` - Single-pass parsed hint accumulator.
+#[inline(always)]
+pub(crate) fn copy_stack_into_snapshot(target: &mut ClientHintsSnapshot, src: &StackClientHints) {
+    let arena: &[u8] = match src.str_overflow.as_deref() {
+        Some(vec) => vec,
+        // SAFETY: `0..src.str_len` bytes of `str_buf` contain valid UTF-8 written by `push_stack_hint_str`.
+        None => unsafe { from_raw_parts(src.str_buf.as_ptr().cast::<u8>(), src.str_len) },
+    };
+    match src.ua {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.ua, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.ua = None,
+    }
+    target.mobile = src.mobile;
+    match src.platform {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.platform, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.platform = None,
+    }
+    match src.platform_version {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.platform_version, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.platform_version = None,
+    }
+    match src.arch {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.arch, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.arch = None,
+    }
+    match src.bitness {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.bitness, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.bitness = None,
+    }
+    match src.model {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.model, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.model = None,
+    }
+    match src.full_version_list {
+        Some((s, l)) => {
+            // SAFETY: Every span was written from a valid `&str` in `push_stack_hint_str`.
+            assign_opt_str_reuse(&mut target.full_version_list, unsafe {
+                from_utf8_unchecked(&arena[s..s + l])
+            });
+        }
+        None => target.full_version_list = None,
+    }
+    target.prefers_color_scheme = src.prefers_color_scheme;
+    target.prefers_reduced_motion = src.prefers_reduced_motion;
+    target.dpr = src.dpr;
+    target.width = src.width;
+    target.viewport_width = src.viewport_width;
+    target.device_memory_gb = src.device_memory_gb;
+    target.save_data = src.save_data;
+    target.rtt_ms = src.rtt_ms;
+    target.downlink_mbps = src.downlink_mbps;
+    target.ect = src.ect;
+    target.hint_count = src.hint_count;
+}
+
+/// Writes `parsed` into `ctx`'s keep-alive snapshot slot in a single map lookup with zero sentinel traffic.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&StackClientHints` - Single-pass parsed hint accumulator.
+/// - `bool` - When `true`, creates a new map entry if absent; when `false`, only clears an existing keep-alive slot.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_stack_snapshot_in_place(
+    ctx: &mut Context,
+    parsed: &StackClientHints,
+    insert_if_missing: bool,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_SNAPSHOT_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_SNAPSHOT_MAP_KEY)
+    };
+    if let Some(slot) = existing_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<ClientHintsSnapshot>()
+        {
+            copy_stack_into_snapshot(existing, parsed);
+            return;
+        }
+        let mut fresh: ClientHintsSnapshot = ClientHintsSnapshot::default();
+        copy_stack_into_snapshot(&mut fresh, parsed);
+        *slot = Arc::new(fresh);
+        return;
+    }
+    if insert_if_missing {
+        let mut fresh: ClientHintsSnapshot = ClientHintsSnapshot::default();
+        copy_stack_into_snapshot(&mut fresh, parsed);
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), Arc::new(fresh));
+    }
+}
+
 /// Stores an existing [`ArcAnySendSync`] snapshot slot inside `ctx`, reusing the key when present.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `ArcAnySendSync` - Snapshot attribute handle.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cfg(test)]
 pub(crate) fn put_snapshot_attr_arc(ctx: &mut Context, value: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
@@ -875,8 +1059,7 @@ pub(crate) fn put_snapshot_attr_arc(ctx: &mut Context, value: ArcAnySendSync) {
 ///
 /// - `&mut Context` - Active request context.
 /// - `ClientHintsSnapshot` - Parsed incoming client hints snapshot.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[cfg(test)]
 pub(crate) fn put_snapshot_attr(ctx: &mut Context, snapshot: ClientHintsSnapshot) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let existing_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {

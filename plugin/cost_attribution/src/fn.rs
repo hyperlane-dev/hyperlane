@@ -389,6 +389,24 @@ pub(crate) fn extract_header_value<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_name.len();
+        for (name, values) in headers.iter() {
+            if name.len() == target_len
+                && (name.as_str() == lower_name || name.eq_ignore_ascii_case(lower_name))
+                && let Some(first) = values.front()
+            {
+                let trimmed: &str = first.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+        return None;
+    }
     if let Some(values) = headers.get(lower_name)
         && let Some(first) = values.front()
     {
@@ -409,6 +427,59 @@ pub(crate) fn extract_header_value<'a>(
         }
     }
     None
+}
+
+/// Extracts both a target lowercase header and `Content-Length` in a single pass on compact request header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Pre-lowercased tenant header name.
+/// - `usize` - Buffered request body byte length.
+///
+/// # Returns
+///
+/// - `(Option<&'a str>, u64)` - `(tenant_header_value, accounted_ingress_bytes)`.
+#[inline]
+pub(crate) fn extract_tenant_header_and_ingress<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+    body_len: usize,
+) -> (Option<&'a str>, u64) {
+    let actual: u64 = body_len as u64;
+    if headers.is_empty() {
+        return (None, actual);
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target_len: usize = lower_name.len();
+        let cl_len: usize = CONTENT_LENGTH.len();
+        let mut tenant_val: Option<&'a str> = None;
+        let mut ingress: u64 = actual;
+        for (name, values) in headers.iter() {
+            let nlen: usize = name.len();
+            if tenant_val.is_none()
+                && nlen == target_len
+                && (name.as_str() == lower_name || name.eq_ignore_ascii_case(lower_name))
+                && let Some(first) = values.front()
+            {
+                let trimmed: &str = first.trim();
+                if !trimmed.is_empty() {
+                    tenant_val = Some(trimmed);
+                }
+            }
+            if nlen == cl_len
+                && (name.as_str() == CONTENT_LENGTH || name.eq_ignore_ascii_case(CONTENT_LENGTH))
+                && let Some(first) = values.front()
+                && let Ok(parsed) = first.trim().parse::<u64>()
+            {
+                ingress = ingress.max(parsed);
+            }
+        }
+        return (tenant_val, ingress);
+    }
+    let tenant_val: Option<&'a str> = extract_header_value(headers, lower_name);
+    let ingress: u64 = extract_request_ingress_bytes(headers, body_len);
+    (tenant_val, ingress)
 }
 
 /// Extracts the trimmed value of `cookie_name` from incoming `Cookie` request headers.
@@ -649,7 +720,112 @@ pub(crate) fn read_slot_tenant_name(slot: &TenantLedgerSlot) -> String {
     unsafe { from_utf8_unchecked(&raw[..stored_len]) }.to_owned()
 }
 
-/// Stores [`CostAttributionSummary`] on `ctx` under [`COST_ATTRIBUTION_ATTR`], reusing the attribute slot across keep-alive requests.
+/// Copies validated tenant bytes into a fixed inline stack buffer.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Validated tenant identifier bytes (`<= MAX_TENANT_ID_LEN`).
+///
+/// # Returns
+///
+/// - `([u8; MAX_TENANT_ID_LEN], u8)` - Inline byte buffer and active byte length.
+#[inline(always)]
+pub(crate) fn pack_tenant_inline(bytes: &[u8]) -> ([u8; MAX_TENANT_ID_LEN], u8) {
+    let mut buf: [u8; MAX_TENANT_ID_LEN] = [0u8; MAX_TENANT_ID_LEN];
+    let len: usize = bytes.len().min(MAX_TENANT_ID_LEN);
+    // SAFETY: `len <= MAX_TENANT_ID_LEN` and `bytes` does not overlap `buf`.
+    unsafe {
+        copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), len);
+    }
+    (buf, len as u8)
+}
+
+/// Borrows the inline validated tenant identifier stored inside [`RequestCostState`].
+///
+/// # Arguments
+///
+/// - `&RequestCostState` - Staged request cost state.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed ASCII tenant identifier slice.
+#[inline(always)]
+pub(crate) fn state_tenant_str(state: &RequestCostState) -> &str {
+    let len: usize = usize::from(state.tenant_len);
+    // SAFETY: Every stored tenant passed `validate_tenant_id`, guaranteeing valid ASCII UTF-8.
+    unsafe { from_utf8_unchecked(&state.tenant_buf[..len]) }
+}
+
+/// Overwrites `dst` in place reusing its heap capacity whenever contents differ.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination owned string.
+/// - `&str` - Replacement slice.
+#[inline(always)]
+pub(crate) fn assign_str_reusing(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+/// Finds a mutable attribute slot by `map_key`, avoiding SipHash on compact attribute maps (`cap <= 16`).
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted attribute key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot if present.
+#[inline(always)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Borrows the [`CostAttributionSummary`] stored on `ctx` without SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&'a Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&'a CostAttributionSummary>` - Borrowed summary reference if present.
+#[inline(always)]
+pub(crate) fn find_summary_ref<'a>(ctx: &'a Context) -> Option<&'a CostAttributionSummary> {
+    let attrs: &'a HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_SUMMARY_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)
+    } else {
+        attrs.get(ATTR_SUMMARY_MAP_KEY)
+    };
+    slot_opt.and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CostAttributionSummary>())
+}
+
+/// Updates [`CostAttributionSummary`] on `ctx` in place reusing `Arc` and `String` capacities across keep-alive requests.
 ///
 /// # Arguments
 ///
@@ -657,10 +833,107 @@ pub(crate) fn read_slot_tenant_name(slot: &TenantLedgerSlot) -> String {
 /// - `CostAttributionSummary` - Summary value to record.
 #[inline]
 pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, summary: CostAttributionSummary) {
-    let _: &mut Context = ctx.set_attribute(COST_ATTRIBUTION_ATTR, summary);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_SUMMARY_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<CostAttributionSummary>()
+        {
+            *existing = summary;
+            return;
+        }
+        *slot = Arc::new(summary);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(summary));
 }
 
-/// Records per-request metering state on `ctx` for handoff from request hook (`-163`) to response hook (`-3`).
+/// Updates [`CostAttributionSummary`] fields in place on `ctx` from borrowed slices with zero `String` reallocation on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Tenant identifier slice.
+/// - `&str` - Route tier label slice.
+/// - `CostAttributionDecision` - Computed decision.
+/// - `(u64, u64, u64, u64, u64, u64)` - `(request_cost_units, tenant_total_units, ingress_bytes, egress_bytes, compute_ms, status_weight_bps)`.
+/// - `(bool, bool, bool, bool)` - `(soft_budget_warned, blocked, monitor_only, bypassed)`.
+#[inline]
+pub(crate) fn write_summary_fields_in_place(
+    ctx: &mut Context,
+    tenant: &str,
+    route_tier: &str,
+    decision: CostAttributionDecision,
+    nums: (u64, u64, u64, u64, u64, u64),
+    flags: (bool, bool, bool, bool),
+) {
+    let (req_cost, total_units, ingress, egress, compute_ms, weight_bps): (
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) = nums;
+    let (soft_warned, blocked, monitor_only, bypassed): (bool, bool, bool, bool) = flags;
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_SUMMARY_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<CostAttributionSummary>()
+        {
+            assign_str_reusing(&mut existing.tenant, tenant);
+            assign_str_reusing(&mut existing.route_tier, route_tier);
+            existing.decision = decision;
+            existing.request_cost_units = req_cost;
+            existing.tenant_total_units = total_units;
+            existing.ingress_bytes = ingress;
+            existing.egress_bytes = egress;
+            existing.compute_ms = compute_ms;
+            existing.status_weight_bps = weight_bps;
+            existing.soft_budget_warned = soft_warned;
+            existing.blocked = blocked;
+            existing.monitor_only = monitor_only;
+            existing.bypassed = bypassed;
+            return;
+        }
+        *slot = Arc::new(CostAttributionSummary {
+            decision,
+            tenant: tenant.to_owned(),
+            route_tier: route_tier.to_owned(),
+            request_cost_units: req_cost,
+            tenant_total_units: total_units,
+            ingress_bytes: ingress,
+            egress_bytes: egress,
+            compute_ms,
+            status_weight_bps: weight_bps,
+            soft_budget_warned: soft_warned,
+            blocked,
+            monitor_only,
+            bypassed,
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_SUMMARY_MAP_KEY.to_owned(),
+        Arc::new(CostAttributionSummary {
+            decision,
+            tenant: tenant.to_owned(),
+            route_tier: route_tier.to_owned(),
+            request_cost_units: req_cost,
+            tenant_total_units: total_units,
+            ingress_bytes: ingress,
+            egress_bytes: egress,
+            compute_ms,
+            status_weight_bps: weight_bps,
+            soft_budget_warned: soft_warned,
+            blocked,
+            monitor_only,
+            bypassed,
+        }),
+    );
+}
+
+/// Records per-request metering state on `ctx`, mutating any existing keep-alive `Arc` slot in place.
 ///
 /// # Arguments
 ///
@@ -668,10 +941,22 @@ pub(crate) fn set_summary_attr_reusing_slot(ctx: &mut Context, summary: CostAttr
 /// - `RequestCostState` - Captured request ingress metadata and start timestamp.
 #[inline]
 pub(crate) fn set_request_cost_state(ctx: &mut Context, state: RequestCostState) {
-    let _: &mut Context = ctx.set_attribute(REQUEST_STATE_ATTR, state);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_REQUEST_STATE_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<RequestCostState>()
+        {
+            *existing = state;
+            return;
+        }
+        *slot = Arc::new(state);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_REQUEST_STATE_MAP_KEY.to_owned(), Arc::new(state));
 }
 
-/// Removes and returns any staged [`RequestCostState`] stored on `ctx`.
+/// Consumes any active staged [`RequestCostState`] on `ctx` in place without removing the keep-alive map entry.
 ///
 /// # Arguments
 ///
@@ -679,13 +964,27 @@ pub(crate) fn set_request_cost_state(ctx: &mut Context, state: RequestCostState)
 ///
 /// # Returns
 ///
-/// - `Option<RequestCostState>` - Staged request state if present.
+/// - `Option<RequestCostState>` - Active staged request state if present.
 #[inline]
 pub(crate) fn take_request_cost_state(ctx: &mut Context) -> Option<RequestCostState> {
-    let state: Option<RequestCostState> =
-        ctx.try_get_attribute::<RequestCostState, _>(REQUEST_STATE_ATTR);
-    if state.is_some() {
-        let _: &mut Context = ctx.remove_attribute(REQUEST_STATE_ATTR);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let slot: &mut ArcAnySendSync = find_attr_slot_mut(attrs, ATTR_REQUEST_STATE_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<RequestCostState>()
+    {
+        if !existing.active {
+            return None;
+        }
+        let copy: RequestCostState = *existing;
+        existing.active = false;
+        return Some(copy);
     }
-    state
+    let copied: Option<RequestCostState> = slot
+        .downcast_ref::<RequestCostState>()
+        .filter(|s: &&RequestCostState| s.active)
+        .copied();
+    if copied.is_some() {
+        let _: Option<ArcAnySendSync> = attrs.remove(ATTR_REQUEST_STATE_MAP_KEY);
+    }
+    copied
 }

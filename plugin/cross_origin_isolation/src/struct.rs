@@ -143,6 +143,8 @@ pub(crate) struct MatchedPolicySlot {
 pub(crate) struct CrossOriginIsolationTelemetryStripe {
     /// Total requests evaluated.
     pub(crate) requests_evaluated: AtomicU64,
+    /// Total default-policy full-header responses (coalesces up to 6 hot-path atomics into 1).
+    pub(crate) default_full_hits: AtomicU64,
     /// Total responses processed.
     pub(crate) responses_processed: AtomicU64,
     /// Total COOP headers injected.
@@ -183,6 +185,10 @@ pub(crate) struct CompiledPolicy {
     pub(crate) has_document_headers: bool,
     /// Whether all headers are disabled (`Disabled` fast path).
     pub(crate) is_empty: bool,
+    /// Pre-packed `(header_name, header_value)` list for single-loop empty-response injection.
+    pub(crate) all_headers: Box<[(&'static str, Box<str>)]>,
+    /// Number of `-Report-Only` headers enabled on this policy (`0`, `1`, or `2`).
+    pub(crate) report_only_count: u64,
     /// Pre-allocated `Context` attribute handle cloned in O(1) atomic increment without heap allocation.
     pub(crate) slot_attr: ArcAnySendSync,
 }

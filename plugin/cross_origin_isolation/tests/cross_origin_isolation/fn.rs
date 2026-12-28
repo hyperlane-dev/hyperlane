@@ -857,4 +857,170 @@ async fn test_global_plugin_lifecycle_and_hooks() {
         )
         .is_err()
     );
+
+    let full_all_pol: CrossOriginIsolationPolicy =
+        CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::StrictSabIsolation)
+            .with_coop_report_only(CoopPolicy::SameOrigin)
+            .with_coep_report_only(CoepPolicy::RequireCorp);
+    let override_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(full_all_pol.clone())
+            .with_exact_rule("/ov-all", full_all_pol.clone())
+            .with_exact_rule(
+                "/ov-corp",
+                CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::Disabled)
+                    .with_corp(CorpPolicy::SameOrigin),
+            )
+            .with_exact_rule(
+                "/ov-html-no-corp",
+                CrossOriginIsolationPolicy::from_preset(CrossOriginIsolationPreset::Disabled)
+                    .with_coop(CoopPolicy::SameOrigin)
+                    .with_only_on_html(true),
+            )
+            .with_exact_rule(
+                "/ov-html-corp",
+                CrossOriginIsolationPolicy::from_preset(
+                    CrossOriginIsolationPreset::StrictSabIsolation,
+                )
+                .with_only_on_html(true),
+            ),
+    )
+    .unwrap();
+    let mut c_def_empty: Context = make_ctx("/def");
+    assert_eq!(override_eng.apply_response(&mut c_def_empty), 6);
+    c_def_empty.get_mut_response().get_mut_headers().clear();
+    assert_eq!(override_eng.apply_response(&mut c_def_empty), 6);
+    c_def_empty.get_mut_response().get_mut_headers().clear();
+    c_def_empty.get_mut_response().set_header("x-seed", "1");
+    assert_eq!(override_eng.apply_response(&mut c_def_empty), 6);
+    assert!(override_eng.metrics().get_report_only_injected() >= 2);
+    let mut c_ov_all: Context = make_ctx("/ov-all");
+    assert_eq!(override_eng.apply_response(&mut c_ov_all), 6);
+    let mut c_ov_corp: Context = make_ctx("/ov-corp");
+    assert_eq!(override_eng.apply_response(&mut c_ov_corp), 1);
+    let mut c_ov_html_nc: Context = make_ctx("/ov-html-no-corp");
+    assert_eq!(override_eng.apply_response(&mut c_ov_html_nc), 0);
+    let mut c_ov_html_c: Context = make_ctx("/ov-html-corp");
+    assert_eq!(override_eng.apply_response(&mut c_ov_html_c), 1);
+
+    let mut c_ov_ne_seed: Context = make_ctx("/ov-all");
+    c_ov_ne_seed.get_mut_response().set_header("x-seed", "1");
+    assert_eq!(override_eng.apply_response(&mut c_ov_ne_seed), 6);
+    let mut c_ov_ne_partial: Context = make_ctx("/ov-all");
+    c_ov_ne_partial
+        .get_mut_response()
+        .set_header(HEADER_COOP, "same-origin");
+    assert_eq!(override_eng.apply_response(&mut c_ov_ne_partial), 6);
+    let mut c_ov_html_ne: Context = make_ctx("/ov-html-corp");
+    c_ov_html_ne.get_mut_response().set_header("x-seed", "1");
+    assert_eq!(override_eng.apply_response(&mut c_ov_html_ne), 1);
+    let mut c_ov_html_ne_corp: Context = make_ctx("/ov-html-corp");
+    c_ov_html_ne_corp
+        .get_mut_response()
+        .set_header(HEADER_CORP, "same-origin");
+    assert_eq!(override_eng.apply_response(&mut c_ov_html_ne_corp), 1);
+
+    let mut c_def_ne_partial: Context = make_ctx("/def");
+    c_def_ne_partial
+        .get_mut_response()
+        .set_header(HEADER_COOP, "same-origin");
+    assert_eq!(override_eng.apply_response(&mut c_def_ne_partial), 6);
+    let def_html_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(false)
+            .with_default_policy(
+                CrossOriginIsolationPolicy::from_preset(
+                    CrossOriginIsolationPreset::StrictSabIsolation,
+                )
+                .with_only_on_html(true),
+            ),
+    )
+    .unwrap();
+    let mut c_def_html_corp: Context = make_ctx("/def");
+    c_def_html_corp
+        .get_mut_response()
+        .set_header(HEADER_CORP, "same-origin");
+    assert_eq!(def_html_eng.apply_response(&mut c_def_html_corp), 1);
+
+    let mut lg_full_ne: Context = make_ctx("/def");
+    lg_full_ne.get_mut_response().set_header("x-seed", "1");
+    lg_full_ne.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(override_eng.apply_response(&mut lg_full_ne), 6);
+    let mut lg_html_skip: Context = make_ctx("/ov-html-corp");
+    lg_html_skip.get_mut_response().set_header("x-seed", "1");
+    lg_html_skip
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(override_eng.apply_response(&mut lg_html_skip), 1);
+    let mut lg_no_docs: Context = make_ctx("/ov-corp");
+    lg_no_docs.get_mut_response().set_header("x-seed", "1");
+    lg_no_docs.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(override_eng.apply_response(&mut lg_no_docs), 1);
+    let mut lg_empty_pol_ne: Context = make_ctx("/x");
+    lg_empty_pol_ne.get_mut_response().set_header("x-seed", "1");
+    lg_empty_pol_ne
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(empty_pol_eng.apply_response(&mut lg_empty_pol_ne), 1);
+    let mut lg_oac_only_ne: Context = make_ctx("/x");
+    lg_oac_only_ne.get_mut_response().set_header("x-seed", "1");
+    lg_oac_only_ne
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(oac_only_eng.apply_response(&mut lg_oac_only_ne), 1);
+    assert!(empty_pol_eng.metrics().get_report_only_injected() >= 1);
+    assert!(corp_only_eng.metrics().get_corp_injected() >= 1);
+    assert!(oac_only_eng.metrics().get_oac_injected() >= 1);
+
+    let mut c_corp_only_seed: Context = make_ctx("/x");
+    c_corp_only_seed
+        .get_mut_response()
+        .set_header("x-seed", "1");
+    assert_eq!(corp_only_eng.apply_response(&mut c_corp_only_seed), 1);
+    let mut c_corp_only_existing: Context = make_ctx("/x");
+    c_corp_only_existing
+        .get_mut_response()
+        .set_header(HEADER_CORP, "same-origin");
+    assert_eq!(corp_only_eng.apply_response(&mut c_corp_only_existing), 1);
+    let mut c_def_with_coep: Context = make_ctx("/def");
+    c_def_with_coep
+        .get_mut_response()
+        .set_header(HEADER_COEP, "require-corp");
+    assert_eq!(override_eng.apply_response(&mut c_def_with_coep), 6);
+    let mut c_no_oac_partial: Context = make_ctx("/x");
+    c_no_oac_partial
+        .get_mut_response()
+        .set_header(HEADER_COOP, "same-origin");
+    assert_eq!(empty_pol_eng.apply_response(&mut c_no_oac_partial), 1);
+
+    let skip_all_eng: CrossOriginIsolationEngine = CrossOriginIsolationEngine::compile(
+        CrossOriginIsolationConfig::default()
+            .with_skip_if_present(true)
+            .with_default_policy(full_all_pol),
+    )
+    .unwrap();
+    let mut lg_skip_all: Context = make_ctx("/def");
+    lg_skip_all
+        .get_mut_response()
+        .set_header(HEADER_CORP, "same-origin")
+        .set_header(HEADER_COOP, "same-origin")
+        .set_header(HEADER_COEP, "require-corp")
+        .set_header(HEADER_ORIGIN_AGENT_CLUSTER, "?1")
+        .set_header(HEADER_COOP_REPORT_ONLY, "same-origin")
+        .set_header(HEADER_COEP_REPORT_ONLY, "require-corp");
+    lg_skip_all.get_mut_response().get_mut_headers().reserve(32);
+    assert_eq!(skip_all_eng.apply_response(&mut lg_skip_all), 0);
+
+    let mut sm_skip_partial: Context = make_ctx("/def");
+    sm_skip_partial
+        .get_mut_response()
+        .set_header(HEADER_CORP, "same-origin");
+    assert_eq!(skip_all_eng.apply_response(&mut sm_skip_partial), 5);
+    assert!(skip_all_eng.metrics().get_skipped_present() >= 1);
+    skip_all_eng.reset_metrics();
+    assert_eq!(skip_all_eng.metrics().get_responses_processed(), 0);
 }

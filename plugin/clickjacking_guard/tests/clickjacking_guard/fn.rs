@@ -1686,4 +1686,225 @@ fn test_clickjacking_guard_r80_coverage_edges() {
     );
     assert_eq!(scan_with_csp.content_type, Some("text/html"));
     assert_eq!(scan_with_csp.existing_csp, Some("default-src 'self'"));
+
+    let empty_hdrs: ResponseHeaders = ResponseHeaders::default();
+    let empty_scan: ScannedResponseHeaders<'_> =
+        scan_response_headers_single_pass(&empty_hdrs, true, true, None);
+    assert!(empty_scan.content_type.is_none());
+    let mut empty_xfo_sm: Response = Response::default();
+    let _: Option<VecDeque<String>> = empty_xfo_sm.get_mut_headers().insert(
+        X_FRAME_OPTIONS.to_owned(),
+        VecDeque::from(["DENY".to_owned()]),
+    );
+    let scan_xfo_only: ScannedResponseHeaders<'_> =
+        scan_response_headers_single_pass(empty_xfo_sm.get_headers(), false, true, None);
+    assert!(scan_xfo_only.has_xfo);
+    let mut empty_xfo_dq_sm: Response = Response::default();
+    let _: Option<VecDeque<String>> = empty_xfo_dq_sm
+        .get_mut_headers()
+        .insert(X_FRAME_OPTIONS.to_owned(), VecDeque::new());
+    let scan_xfo_empty: ScannedResponseHeaders<'_> =
+        scan_response_headers_single_pass(empty_xfo_dq_sm.get_headers(), false, true, None);
+    assert!(!scan_xfo_empty.has_xfo);
+    let scan_no_xfo: ScannedResponseHeaders<'_> =
+        scan_response_headers_single_pass(empty_xfo_dq_sm.get_headers(), false, false, None);
+    assert!(!scan_no_xfo.has_xfo);
+    let mut empty_resp_set: Response = Response::default();
+    set_response_header_in_place(&mut empty_resp_set, X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    set_response_header_in_place(&mut empty_resp_set, X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    set_response_header_in_place(
+        &mut empty_resp_set,
+        X_FRAME_OPTIONS,
+        X_FRAME_OPTIONS_SAMEORIGIN,
+    );
+    set_response_header_in_place(&mut empty_resp_set, "x-fresh-small", "val");
+
+    let html_only_eng: ClickjackingGuardEngine = ClickjackingGuardEngine::compile(
+        ClickjackingGuardConfig::from_preset(ClickjackingGuardPreset::StrictDeny)
+            .with_html_only(true)
+            .with_monitor_only(true),
+    )
+    .unwrap();
+    let mut c_html_empty: Context = make_ctx("/p", &[(HEADER_SEC_FETCH_DEST, "iframe")]);
+    assert!(html_only_eng.process_request_sync(&mut c_html_empty));
+    let _: ClickjackingGuardSummary = html_only_eng.process_response_sync(&mut c_html_empty);
+    let mut c_html_non_mon: Context = make_ctx("/p", &[]);
+    let _: ClickjackingGuardSummary = html_only_eng.process_response_sync(&mut c_html_non_mon);
+
+    let sm_eng: ClickjackingGuardEngine = ClickjackingGuardEngine::compile(
+        ClickjackingGuardConfig::from_preset(ClickjackingGuardPreset::StrictDeny)
+            .with_html_only(false)
+            .with_overwrite_existing(true)
+            .with_report_to("csp-ep")
+            .with_emit_diagnostic_header(true),
+    )
+    .unwrap();
+    let mut c_sm_xfo: Context = make_ctx("/p", &[]);
+    c_sm_xfo
+        .get_mut_response()
+        .set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY)
+        .set_header(CONTENT_SECURITY_POLICY, "");
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_sm_xfo);
+    let mut c_sm_xfo2: Context = make_ctx("/p", &[]);
+    let _: Option<VecDeque<String>> = c_sm_xfo2
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(X_FRAME_OPTIONS.to_owned(), VecDeque::new());
+    c_sm_xfo2
+        .get_mut_response()
+        .set_header(CONTENT_SECURITY_POLICY, "default-src 'self';");
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_sm_xfo2);
+    let mut c_sm_xfo3: Context = make_ctx("/p", &[]);
+    c_sm_xfo3
+        .get_mut_response()
+        .set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_SAMEORIGIN)
+        .set_header(
+            CONTENT_SECURITY_POLICY,
+            "default-src 'self'; report-to existing; frame-ancestors 'self'",
+        );
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_sm_xfo3);
+    let mut c_sm_big_csp: Context = make_ctx("/p", &[]);
+    let huge_csp: String = format!(
+        "default-src {}; frame-ancestors 'self'",
+        "https://a.example.com ".repeat(60)
+    );
+    c_sm_big_csp
+        .get_mut_response()
+        .set_header(CONTENT_SECURITY_POLICY, huge_csp);
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_sm_big_csp);
+    let mut c_sm_ci: Context = make_ctx("/p", &[]);
+    c_sm_ci
+        .get_mut_response()
+        .set_header("X-Frame-Options", X_FRAME_OPTIONS_SAMEORIGIN)
+        .set_header("Content-Security-Policy", "default-src 'self'")
+        .set_header("x-fifteen-bytes", "1")
+        .set_header("x-twenty-three-byte-hdr", "1");
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_sm_ci);
+    let mut c_sm_no_csp_val: Context = make_ctx("/p", &[]);
+    let _: Option<VecDeque<String>> = c_sm_no_csp_val
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(CONTENT_SECURITY_POLICY.to_owned(), VecDeque::new());
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_sm_no_csp_val);
+
+    let sm_no_ow_eng: ClickjackingGuardEngine = ClickjackingGuardEngine::compile(
+        ClickjackingGuardConfig::from_preset(ClickjackingGuardPreset::StrictDeny)
+            .with_html_only(false)
+            .with_overwrite_existing(false)
+            .with_monitor_only(true),
+    )
+    .unwrap();
+    let mut c_sm_now: Context = make_ctx("/p", &[(HEADER_SEC_FETCH_DEST, "iframe")]);
+    assert!(sm_no_ow_eng.process_request_sync(&mut c_sm_now));
+    c_sm_now
+        .get_mut_response()
+        .set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_SAMEORIGIN)
+        .set_header(CONTENT_SECURITY_POLICY, "frame-ancestors 'self'");
+    let _: ClickjackingGuardSummary = sm_no_ow_eng.process_response_sync(&mut c_sm_now);
+    let mut c_sm_now_mon_add: Context = make_ctx("/p", &[(HEADER_SEC_FETCH_DEST, "iframe")]);
+    assert!(sm_no_ow_eng.process_request_sync(&mut c_sm_now_mon_add));
+    c_sm_now_mon_add
+        .get_mut_response()
+        .set_header("x-seed", "1");
+    let _: ClickjackingGuardSummary = sm_no_ow_eng.process_response_sync(&mut c_sm_now_mon_add);
+
+    let mut c_lg_ow: Context = make_ctx("/p", &[]);
+    c_lg_ow
+        .get_mut_response()
+        .set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_SAMEORIGIN)
+        .set_header(CONTENT_SECURITY_POLICY, "default-src 'self'");
+    c_lg_ow.get_mut_response().get_mut_headers().reserve(32);
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_lg_ow);
+    let mut c_lg_huge: Context = make_ctx("/p", &[]);
+    let huge_csp2: String = format!(
+        "default-src {}; frame-ancestors 'self'",
+        "https://b.example.com ".repeat(60)
+    );
+    c_lg_huge
+        .get_mut_response()
+        .set_header(CONTENT_SECURITY_POLICY, huge_csp2);
+    c_lg_huge.get_mut_response().get_mut_headers().reserve(32);
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_lg_huge);
+    let mut c_lg_has_rt: Context = make_ctx("/p", &[]);
+    c_lg_has_rt
+        .get_mut_response()
+        .set_header(CONTENT_SECURITY_POLICY, "default-src 'self'; report-to ep");
+    c_lg_has_rt.get_mut_response().get_mut_headers().reserve(32);
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_lg_has_rt);
+    let mut c_lg_mon_add: Context = make_ctx("/p", &[(HEADER_SEC_FETCH_DEST, "iframe")]);
+    assert!(sm_no_ow_eng.process_request_sync(&mut c_lg_mon_add));
+    c_lg_mon_add.get_mut_response().set_header("x-seed", "1");
+    c_lg_mon_add
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    let _: ClickjackingGuardSummary = sm_no_ow_eng.process_response_sync(&mut c_lg_mon_add);
+    let mut c_lg_no_rt_merge: Context = make_ctx("/p", &[]);
+    c_lg_no_rt_merge
+        .get_mut_response()
+        .set_header(CONTENT_SECURITY_POLICY, "default-src 'self'");
+    c_lg_no_rt_merge
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    let _: ClickjackingGuardSummary = sm_no_ow_eng.process_response_sync(&mut c_lg_no_rt_merge);
+    let csp_only_eng: ClickjackingGuardEngine = ClickjackingGuardEngine::compile(
+        ClickjackingGuardConfig::default()
+            .with_html_only(false)
+            .with_emit_x_frame_options(false)
+            .with_emit_csp_frame_ancestors(true),
+    )
+    .unwrap();
+    let mut c_lg_csp_only: Context = make_ctx("/p", &[]);
+    c_lg_csp_only.get_mut_response().set_header("x-seed", "1");
+    c_lg_csp_only
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    let _: ClickjackingGuardSummary = csp_only_eng.process_response_sync(&mut c_lg_csp_only);
+    let mut c_sm_no_emit_hdrs: Context = make_ctx("/p", &[]);
+    c_sm_no_emit_hdrs
+        .get_mut_response()
+        .set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY)
+        .set_header(CONTENT_SECURITY_POLICY, "default-src 'self'");
+    let no_emit_eng_pre: ClickjackingGuardEngine = ClickjackingGuardEngine::compile(
+        ClickjackingGuardConfig::default()
+            .with_html_only(false)
+            .with_emit_x_frame_options(false)
+            .with_emit_csp_frame_ancestors(false),
+    )
+    .unwrap();
+    let _: ClickjackingGuardSummary = no_emit_eng_pre.process_response_sync(&mut c_sm_no_emit_hdrs);
+    let mut c_lg_empty_add: Context = make_ctx("/p", &[]);
+    c_lg_empty_add.get_mut_response().set_header("x-seed", "1");
+    c_lg_empty_add
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    let _: ClickjackingGuardSummary = sm_eng.process_response_sync(&mut c_lg_empty_add);
+    let mut c_lg_now: Context = make_ctx("/p", &[(HEADER_SEC_FETCH_DEST, "iframe")]);
+    assert!(sm_no_ow_eng.process_request_sync(&mut c_lg_now));
+    c_lg_now
+        .get_mut_response()
+        .set_header(X_FRAME_OPTIONS, X_FRAME_OPTIONS_SAMEORIGIN)
+        .set_header(CONTENT_SECURITY_POLICY, "frame-ancestors 'self'");
+    c_lg_now.get_mut_response().get_mut_headers().reserve(32);
+    let _: ClickjackingGuardSummary = sm_no_ow_eng.process_response_sync(&mut c_lg_now);
+    let mut c_lg_no_emit: Context = make_ctx("/p", &[]);
+    c_lg_no_emit.get_mut_response().set_header("x-seed", "1");
+    c_lg_no_emit
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    let no_emit_eng: ClickjackingGuardEngine = ClickjackingGuardEngine::compile(
+        ClickjackingGuardConfig::default()
+            .with_html_only(false)
+            .with_emit_x_frame_options(false)
+            .with_emit_csp_frame_ancestors(false),
+    )
+    .unwrap();
+    let _: ClickjackingGuardSummary = no_emit_eng.process_response_sync(&mut c_lg_no_emit);
+    let mut c_sm_no_emit: Context = make_ctx("/p", &[]);
+    c_sm_no_emit.get_mut_response().set_header("x-seed", "1");
+    let _: ClickjackingGuardSummary = no_emit_eng.process_response_sync(&mut c_sm_no_emit);
 }

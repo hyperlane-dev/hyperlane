@@ -1541,4 +1541,144 @@ fn test_api_version_r80_coverage_edges() {
         many_ex_eng.evaluate_request(&mut ctx_miss_set),
         ApiVersionDecision::Allowed(_)
     ));
+
+    let empty_batch_eng: ApiVersionEngine = ApiVersionEngine::compile(
+        ApiVersionConfig::default()
+            .with_response_version_header(None)
+            .with_emit_vary(false)
+            .with_strategies(vec![VersionSource::Header])
+            .with_policy(ApiVersionPolicy::new("v1", VersionLifecycle::Active)),
+    )
+    .unwrap();
+    let mut ctx_eb: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_eb, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        empty_batch_eng.evaluate_request(&mut ctx_eb),
+        ApiVersionDecision::Allowed(_)
+    ));
+    assert!(empty_batch_eng.apply_response(&mut ctx_eb));
+    ctx_eb.get_mut_response().set_header(VARY, "Origin");
+    ctx_eb
+        .get_mut_response()
+        .set_header(LINK_HEADER, "<https://a>; rel=\"successor-version\"");
+    ctx_eb.get_mut_response().set_header(SUNSET_HEADER, "old");
+    ctx_eb
+        .get_mut_response()
+        .set_header(DEPRECATION_HEADER, "old");
+    assert!(empty_batch_eng.apply_response(&mut ctx_eb));
+
+    let dep_eng: ApiVersionEngine = ApiVersionEngine::compile(
+        ApiVersionConfig::default()
+            .with_strategies(vec![VersionSource::Header])
+            .with_emit_vary(true)
+            .with_policy(ApiVersionPolicy::new(
+                "v1",
+                VersionLifecycle::Deprecated {
+                    deprecation_ts: Some(1_700_000_000),
+                    sunset_http_date: Some("Wed, 11 Nov 2026 11:11:11 GMT".to_owned()),
+                    successor_link: Some("https://docs.example.com/v2".to_owned()),
+                },
+            )),
+    )
+    .unwrap();
+    let mut ctx_sm_upd: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_sm_upd, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        dep_eng.evaluate_request(&mut ctx_sm_upd),
+        ApiVersionDecision::Allowed(_)
+    ));
+    let _: Option<VecDeque<String>> = ctx_sm_upd
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(DEFAULT_RESPONSE_VERSION_HEADER.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = ctx_sm_upd
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(SUNSET_HEADER.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = ctx_sm_upd
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(DEPRECATION_HEADER.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = ctx_sm_upd
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(VARY.to_owned(), VecDeque::new());
+    ctx_sm_upd.get_mut_response().set_header(
+        LINK_HEADER,
+        "<https://docs.example.com/v2>; rel=\"successor-version\"",
+    );
+    assert!(dep_eng.apply_response(&mut ctx_sm_upd));
+    assert!(dep_eng.apply_response(&mut ctx_sm_upd));
+    ctx_sm_upd
+        .get_mut_response()
+        .set_header(DEFAULT_RESPONSE_VERSION_HEADER, "v0")
+        .set_header(SUNSET_HEADER, "old")
+        .set_header(DEPRECATION_HEADER, "old")
+        .set_header(LINK_HEADER, "<https://other>; rel=\"alternate\"")
+        .set_header(VARY, "Origin")
+        .set_header("x-other-headr", "1")
+        .set_header("host", "example.com")
+        .set_header("server", "hyperlane")
+        .set_header("x-eleven-ch", "1");
+    assert!(dep_eng.apply_response(&mut ctx_sm_upd));
+
+    let mut ctx_lg_all: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_lg_all, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        dep_eng.evaluate_request(&mut ctx_lg_all),
+        ApiVersionDecision::Allowed(_)
+    ));
+    ctx_lg_all.get_mut_response().set_header("x-seed", "1");
+    ctx_lg_all.get_mut_response().get_mut_headers().reserve(32);
+    assert!(dep_eng.apply_response(&mut ctx_lg_all));
+
+    let mut ctx_lg_none: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_lg_none, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        empty_batch_eng.evaluate_request(&mut ctx_lg_none),
+        ApiVersionDecision::Allowed(_)
+    ));
+    ctx_lg_none.get_mut_response().set_header("x-seed", "1");
+    ctx_lg_none.get_mut_response().get_mut_headers().reserve(32);
+    assert!(empty_batch_eng.apply_response(&mut ctx_lg_none));
+
+    let mut hdrs_fn: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> = hdrs_fn.insert("x-t".to_owned(), VecDeque::new());
+    set_response_header(&mut hdrs_fn, "x-t", "a");
+    set_response_header(&mut hdrs_fn, "x-t", "a");
+    let mut hdrs_empty_app: ResponseHeaders = ResponseHeaders::default();
+    append_response_header_unique(&mut hdrs_empty_app, LINK_HEADER, "l1");
+    append_response_header_unique(&mut hdrs_empty_app, LINK_HEADER, "l1");
+    append_response_header_unique(&mut hdrs_empty_app, LINK_HEADER, "l2");
+    let mut hdrs_big_app: ResponseHeaders = ResponseHeaders::default();
+    hdrs_big_app.reserve(32);
+    hdrs_big_app.insert("x-seed".to_owned(), VecDeque::from(["1".to_owned()]));
+    append_response_header_unique(&mut hdrs_big_app, LINK_HEADER, "l1");
+    append_response_header_unique(&mut hdrs_big_app, LINK_HEADER, "l1");
+
+    let mut hdrs_v_empty: ResponseHeaders = ResponseHeaders::default();
+    let vtoks: Vec<String> = vec!["Api-Version".to_owned(), "Accept".to_owned()];
+    merge_vary_header(&mut hdrs_v_empty, &vtoks, "Api-Version, Accept");
+    let mut hdrs_v_sm: ResponseHeaders = ResponseHeaders::default();
+    hdrs_v_sm.insert(VARY.to_owned(), VecDeque::from(["Accept".to_owned()]));
+    merge_vary_header(&mut hdrs_v_sm, &vtoks, "Api-Version, Accept");
+    let mut hdrs_v_sm_miss: ResponseHeaders = ResponseHeaders::default();
+    hdrs_v_sm_miss.insert("x-seed".to_owned(), VecDeque::from(["1".to_owned()]));
+    merge_vary_header(&mut hdrs_v_sm_miss, &vtoks, "Api-Version, Accept");
+    let mut hdrs_v_lg: ResponseHeaders = ResponseHeaders::default();
+    hdrs_v_lg.reserve(32);
+    hdrs_v_lg.insert("x-seed".to_owned(), VecDeque::from(["1".to_owned()]));
+    merge_vary_header(&mut hdrs_v_lg, &vtoks, "Api-Version, Accept");
+    merge_vary_header(&mut hdrs_v_lg, &vtoks, "Api-Version, Accept");
+
+    let toks_64: Vec<String> = (0..64usize).map(|i: usize| format!("X-V-{i}")).collect();
+    let mut dq_64: VecDeque<String> = VecDeque::from(["X-V-0".to_owned()]);
+    merge_vary_values_in_place(&mut dq_64, &toks_64, "J");
+    let mut dq_star: VecDeque<String> = VecDeque::from(["Origin, *".to_owned()]);
+    merge_vary_values_in_place(&mut dq_star, &vtoks, "Api-Version, Accept");
+    let toks_65: Vec<String> = (0..65usize).map(|i: usize| format!("X-V-{i}")).collect();
+    let mut dq_65: VecDeque<String> = VecDeque::from(["X-V-0".to_owned()]);
+    merge_vary_values_in_place(&mut dq_65, &toks_65, "J");
+    let mut dq_all: VecDeque<String> = VecDeque::from(["Accept, Api-Version".to_owned()]);
+    merge_vary_values_in_place(&mut dq_all, &vtoks, "Api-Version, Accept");
 }

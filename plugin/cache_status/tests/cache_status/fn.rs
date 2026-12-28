@@ -916,4 +916,312 @@ fn test_cache_status_r80_coverage_edges() {
         Arc::new(CacheStatusContext::default()),
     );
     assert!(eng.process_request(&mut ctx_unrecorded));
+
+    let mut sb: StackCacheStatusBuf = StackCacheStatusBuf::new();
+    for _ in 0..515usize {
+        sb.push_byte(b'a');
+    }
+    assert_eq!(sb.as_str().len(), 515);
+
+    let mut empty_resp: Response = Response::default();
+    set_response_header_single(&mut empty_resp, CACHE_STATUS_HEADER, "edge; hit");
+    let mut empty_val_sm: Response = Response::default();
+    let _: Option<VecDeque<String>> = empty_val_sm
+        .get_mut_headers()
+        .insert(CACHE_STATUS_HEADER.to_owned(), VecDeque::new());
+    set_response_header_single(&mut empty_val_sm, CACHE_STATUS_HEADER, "edge; hit");
+
+    let one_rule_eng: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::new("edge").add_path_rule(CacheStatusPathRule::disabled("/priv")),
+    )
+    .unwrap();
+    let mut c_r1_hit: Context = Context::default();
+    c_r1_hit.get_mut_request().set_path("/priv/x".to_owned());
+    assert!(!one_rule_eng.apply_response(&mut c_r1_hit));
+    let mut c_r1_miss: Context = Context::default();
+    c_r1_miss.get_mut_request().set_path("/pub/x".to_owned());
+    assert!(one_rule_eng.apply_response(&mut c_r1_miss));
+
+    let mut ctx_big_req: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big_req.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(eng.process_request(&mut ctx_big_req));
+    CacheStatusPlugin::record_hit(&mut ctx_big_req, Some(30));
+    CacheStatusPlugin::record_hit(&mut ctx_big_req, Some(60));
+    assert!(eng.process_request(&mut ctx_big_req));
+    let shared_rec: ArcAnySendSync = Arc::new({
+        let mut s: CacheStatusContext = CacheStatusContext::hit();
+        s.set_recorded(true);
+        s
+    });
+    let _keep_rec: ArcAnySendSync = Arc::clone(&shared_rec);
+    let mut ctx_shared_rec: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_shared_rec
+        .get_mut_attributes()
+        .insert(CACHE_STATUS_ATTR_MAP_KEY.to_owned(), shared_rec);
+    assert!(eng.process_request(&mut ctx_shared_rec));
+    let shared_unrec: ArcAnySendSync = Arc::new(CacheStatusContext::default());
+    let _keep_unrec: ArcAnySendSync = Arc::clone(&shared_unrec);
+    let mut ctx_shared_unrec: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_shared_unrec
+        .get_mut_attributes()
+        .insert(CACHE_STATUS_ATTR_MAP_KEY.to_owned(), shared_unrec);
+    assert!(eng.process_request(&mut ctx_shared_unrec));
+    CacheStatusPlugin::record_hit(&mut ctx_shared_unrec, Some(10));
+    let mut ctx_wrong_ty: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_wrong_ty
+        .get_mut_attributes()
+        .insert(CACHE_STATUS_ATTR_MAP_KEY.to_owned(), Arc::new(7u64));
+    assert!(eng.process_request(&mut ctx_wrong_ty));
+    CacheStatusPlugin::record_hit(&mut ctx_wrong_ty, None);
+
+    let hit_eng: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::from_preset("edge", CacheStatusPreset::EdgeHit)
+            .with_preserve_upstream(true)
+            .with_auto_derive_from_headers(true),
+    )
+    .unwrap();
+    let mut c_hit_empty: Context = Context::default();
+    c_hit_empty.get_mut_response().set_status_code(200);
+    assert!(hit_eng.apply_response(&mut c_hit_empty));
+    let mut c_hit_other: Context = Context::default();
+    c_hit_other
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header("x-seed", "1");
+    assert!(hit_eng.apply_response(&mut c_hit_other));
+    let mut c_up_clean: Context = Context::default();
+    c_up_clean
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "origin; hit");
+    assert!(hit_eng.apply_response(&mut c_up_clean));
+    let mut c_up_ws: Context = Context::default();
+    c_up_ws
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "  origin; hit  ");
+    assert!(hit_eng.apply_response(&mut c_up_ws));
+    let mut c_up_long: Context = Context::default();
+    let long_up: String = format!("{}; hit", "o".repeat(140));
+    c_up_long
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, long_up);
+    assert!(hit_eng.apply_response(&mut c_up_long));
+    let mut c_up_multi: Context = Context::default();
+    c_up_multi.get_mut_response().set_status_code(200);
+    let mut up_dq: VecDeque<String> = VecDeque::new();
+    up_dq.push_back("".to_owned());
+    up_dq.push_back("origin; hit".to_owned());
+    let _: Option<VecDeque<String>> = c_up_multi
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(CACHE_STATUS_HEADER.to_owned(), up_dq);
+    assert!(hit_eng.apply_response(&mut c_up_multi));
+    let mut c_up_multi_blank: Context = Context::default();
+    c_up_multi_blank.get_mut_response().set_status_code(200);
+    let mut up_dq_blank: VecDeque<String> = VecDeque::new();
+    up_dq_blank.push_back(" ".to_owned());
+    up_dq_blank.push_back(" ".to_owned());
+    let _: Option<VecDeque<String>> = c_up_multi_blank
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(CACHE_STATUS_HEADER.to_owned(), up_dq_blank);
+    assert!(hit_eng.apply_response(&mut c_up_multi_blank));
+    let mut c_up_ci: Context = Context::default();
+    c_up_ci
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header("Cache-Status", "origin; hit");
+    assert!(hit_eng.apply_response(&mut c_up_ci));
+    let mut c_up_lg: Context = Context::default();
+    c_up_lg
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "origin; hit");
+    c_up_lg.get_mut_response().get_mut_headers().reserve(32);
+    assert!(hit_eng.apply_response(&mut c_up_lg));
+    let mut c_up_empty_val: Context = Context::default();
+    c_up_empty_val.get_mut_response().set_status_code(200);
+    let _: Option<VecDeque<String>> = c_up_empty_val
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    c_up_empty_val
+        .get_mut_response()
+        .set_header("x-3", "1")
+        .set_header("x-77777", "1")
+        .set_header("x-twelve-chr", "1")
+        .set_header("x-thirteen-ch", "1");
+    assert!(hit_eng.apply_response(&mut c_up_empty_val));
+
+    let mut c_der_hit: Context = Context::default();
+    c_der_hit
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(X_CACHE_HEADER, "HIT")
+        .set_header(AGE_HEADER, "12")
+        .set_header(CACHE_CONTROL_HEADER, "public, max-age=60");
+    assert!(hit_eng.apply_response(&mut c_der_hit));
+    let mut c_der_up: Context = Context::default();
+    c_der_up
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "origin; hit")
+        .set_header(X_CACHE_HEADER, "HIT");
+    assert!(hit_eng.apply_response(&mut c_der_up));
+
+    let mut hit_fwd_def: CacheStatusContext = CacheStatusContext::hit();
+    let _: &mut CacheStatusContext = hit_fwd_def.set_fwd(Some(CacheForwardReason::Miss));
+    let hit_fwd_eng: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::new("edge")
+            .with_default_status(hit_fwd_def)
+            .with_preserve_upstream(true),
+    )
+    .unwrap();
+    let mut c_hf1: Context = Context::default();
+    c_hf1.get_mut_response().set_status_code(200);
+    assert!(hit_fwd_eng.apply_response(&mut c_hf1));
+    let mut c_hf2: Context = Context::default();
+    c_hf2
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header("x-seed", "1");
+    assert!(hit_fwd_eng.apply_response(&mut c_hf2));
+    let mut c_hf3: Context = Context::default();
+    c_hf3
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "origin; hit");
+    assert!(hit_fwd_eng.apply_response(&mut c_hf3));
+    let mut c_hf4: Context = Context::default();
+    c_hf4
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, " origin; hit ");
+    assert!(hit_fwd_eng.apply_response(&mut c_hf4));
+
+    let no_hit_eng: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::new("edge")
+            .with_default_status(CacheStatusContext::default())
+            .with_preserve_upstream(false)
+            .with_auto_derive_from_headers(false),
+    )
+    .unwrap();
+    let mut c_nh1: Context = Context::default();
+    c_nh1.get_mut_response().set_status_code(200);
+    assert!(no_hit_eng.apply_response(&mut c_nh1));
+    let mut c_nh2: Context = Context::default();
+    c_nh2
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header("x-seed", "1");
+    assert!(no_hit_eng.apply_response(&mut c_nh2));
+    let mut c_nh_up: Context = Context::default();
+    c_nh_up
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "origin; hit");
+    let no_hit_pres: CacheStatusEngine = CacheStatusEngine::compile(
+        CacheStatusConfig::new("edge")
+            .with_default_status(CacheStatusContext::default())
+            .with_preserve_upstream(true),
+    )
+    .unwrap();
+    assert!(no_hit_pres.apply_response(&mut c_nh_up));
+    let mut c_nh_exp: Context = Context::default();
+    c_nh_exp
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header("x-seed", "1");
+    let mut exp_hf: CacheStatusContext = CacheStatusContext::hit();
+    let _: &mut CacheStatusContext = exp_hf.set_fwd(Some(CacheForwardReason::Miss));
+    CacheStatusPlugin::record_status(&mut c_nh_exp, exp_hf);
+    assert!(no_hit_eng.apply_response(&mut c_nh_exp));
+    let mut c_rec_hit_empty: Context = Context::default();
+    c_rec_hit_empty.get_mut_response().set_status_code(200);
+    CacheStatusPlugin::record_hit(&mut c_rec_hit_empty, Some(42));
+    assert!(hit_eng.apply_response(&mut c_rec_hit_empty));
+
+    let mut c_dup_hdrs: Context = Context::default();
+    c_dup_hdrs.get_mut_response().set_status_code(200);
+    let h_dup: &mut ResponseHeaders = c_dup_hdrs.get_mut_response().get_mut_headers();
+    let _: Option<VecDeque<String>> =
+        h_dup.insert("age".to_owned(), VecDeque::from(["10".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        h_dup.insert("Age".to_owned(), VecDeque::from(["20".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        h_dup.insert("x-cache".to_owned(), VecDeque::from(["HIT".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        h_dup.insert("X-Cache".to_owned(), VecDeque::from(["MISS".to_owned()]));
+    let _: Option<VecDeque<String>> = h_dup.insert(
+        "cache-control".to_owned(),
+        VecDeque::from(["max-age=60".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = h_dup.insert(
+        "Cache-Control".to_owned(),
+        VecDeque::from(["max-age=30".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = h_dup.insert(
+        "cache-status".to_owned(),
+        VecDeque::from(["origin; hit".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = h_dup.insert(
+        "Cache-Status".to_owned(),
+        VecDeque::from(["edge1; hit".to_owned()]),
+    );
+    assert!(hit_eng.apply_response(&mut c_dup_hdrs));
+
+    let mut c_raw_ci: Context = Context::default();
+    c_raw_ci.get_mut_response().set_status_code(200);
+    let _: Option<VecDeque<String>> = c_raw_ci.get_mut_response().get_mut_headers().insert(
+        "Cache-Status".to_owned(),
+        VecDeque::from(["origin; hit".to_owned()]),
+    );
+    assert!(hit_eng.apply_response(&mut c_raw_ci));
+
+    let mut c_single_blank_up: Context = Context::default();
+    c_single_blank_up.get_mut_response().set_status_code(200);
+    c_single_blank_up
+        .get_mut_response()
+        .set_header(CACHE_STATUS_HEADER, "   ");
+    assert!(hit_eng.apply_response(&mut c_single_blank_up));
+
+    let mut c_only_age: Context = Context::default();
+    c_only_age
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(AGE_HEADER, "15");
+    assert!(hit_eng.apply_response(&mut c_only_age));
+
+    let mut c_only_cc: Context = Context::default();
+    c_only_cc
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL_HEADER, "public, max-age=10");
+    assert!(hit_eng.apply_response(&mut c_only_cc));
+
+    let mut c_exp_with_up: Context = Context::default();
+    c_exp_with_up
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_STATUS_HEADER, "origin; hit")
+        .set_header(AGE_HEADER, "10")
+        .set_header(CACHE_CONTROL_HEADER, "max-age=60");
+    CacheStatusPlugin::record_hit(&mut c_exp_with_up, Some(5));
+    assert!(hit_eng.apply_response(&mut c_exp_with_up));
+
+    let mut c_fwd_only: Context = Context::default();
+    c_fwd_only.get_mut_response().set_status_code(200);
+    let mut fwd_ctx: CacheStatusContext = CacheStatusContext::default();
+    let _: &mut CacheStatusContext = fwd_ctx.set_fwd(Some(CacheForwardReason::Miss));
+    CacheStatusPlugin::record_status(&mut c_fwd_only, fwd_ctx);
+    assert!(hit_eng.apply_response(&mut c_fwd_only));
+
+    let mut c_plain_rec: Context = Context::default();
+    c_plain_rec.get_mut_response().set_status_code(200);
+    CacheStatusPlugin::record_status(&mut c_plain_rec, CacheStatusContext::default());
+    assert!(hit_eng.apply_response(&mut c_plain_rec));
 }

@@ -862,10 +862,10 @@ impl ContentNegotiationEngine {
         if !any_failed {
             stripe.matched_total.fetch_add(1, Ordering::Relaxed);
             if all_default_top {
-                set_attr_reusing_slot(
+                set_attr_reusing_slot_ref(
                     ctx,
                     NEGOTIATION_ATTR_MAP_KEY,
-                    Arc::clone(&profile.default_matched_arc),
+                    &profile.default_matched_arc,
                 );
                 return Ok(Status::Continue);
             }
@@ -877,7 +877,7 @@ impl ContentNegotiationEngine {
                     .filter(|(_, q): &(usize, u16)| *q == MAX_QUALITY_VALUE)
                     .map(|(idx, _): (usize, u16)| idx);
                 if let Some(idx) = single_hit {
-                    set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::clone(&arcs[idx]));
+                    set_attr_reusing_slot_ref(ctx, NEGOTIATION_ATTR_MAP_KEY, &arcs[idx]);
                     return Ok(Status::Continue);
                 }
             }
@@ -886,7 +886,7 @@ impl ContentNegotiationEngine {
                     (media_match, enc_match)
             {
                 let slot_idx: usize = m_idx * profile.encodings.len() + e_idx;
-                set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::clone(&arcs[slot_idx]));
+                set_attr_reusing_slot_ref(ctx, NEGOTIATION_ATTR_MAP_KEY, &arcs[slot_idx]);
                 return Ok(Status::Continue);
             }
             let draft: NegotiationDraft<'_> = NegotiationDraft {
@@ -1053,30 +1053,188 @@ impl ContentNegotiationEngine {
     ///
     /// - `&mut Context` - Active request/response context.
     pub fn apply_response_headers(&self, ctx: &mut Context) {
-        let attr: Option<ArcAnySendSync> =
-            find_attr_ref(ctx.get_attributes(), NEGOTIATION_ATTR_MAP_KEY).cloned();
-        let Some(result) = attr
-            .as_ref()
-            .and_then(|a: &ArcAnySendSync| a.downcast_ref::<NegotiationResult>())
-        else {
-            return;
-        };
+        let mut stack_buf: [MaybeUninit<u8>; 256] = [const { MaybeUninit::uninit() }; 256];
+        let mut stack_len: usize = 0;
+        let mut vary_span: Option<(usize, usize)> = None;
+        let mut media_span: Option<(usize, usize)> = None;
+        let mut lang_span: Option<(usize, usize)> = None;
+        let vary_mask: u8;
+        let mut fallback_vals: Option<(Option<String>, Option<String>, Option<String>)> = None;
+        {
+            let Some(attr_ref) = find_attr_ref(ctx.get_attributes(), NEGOTIATION_ATTR_MAP_KEY)
+            else {
+                return;
+            };
+            let Some(result) = attr_ref.downcast_ref::<NegotiationResult>() else {
+                return;
+            };
+            vary_mask = result.get_vary_mask();
+            let v_opt: Option<&str> = result.vary_header.as_deref();
+            let m_opt: Option<&str> = if result.set_content_type {
+                result.media_type.as_deref()
+            } else {
+                None
+            };
+            let l_opt: Option<&str> = if result.set_content_language {
+                result.language.as_deref()
+            } else {
+                None
+            };
+            let total_needed: usize =
+                v_opt.map_or(0, str::len) + m_opt.map_or(0, str::len) + l_opt.map_or(0, str::len);
+            if total_needed <= 256 {
+                let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+                if let Some(v) = v_opt {
+                    let vb: &[u8] = v.as_bytes();
+                    // SAFETY: `total_needed <= 256`, non-overlapping valid UTF-8.
+                    unsafe {
+                        copy_nonoverlapping(vb.as_ptr(), dst.add(stack_len), vb.len());
+                    }
+                    vary_span = Some((stack_len, vb.len()));
+                    stack_len += vb.len();
+                }
+                if let Some(m) = m_opt {
+                    let mb: &[u8] = m.as_bytes();
+                    // SAFETY: `total_needed <= 256`, non-overlapping valid UTF-8.
+                    unsafe {
+                        copy_nonoverlapping(mb.as_ptr(), dst.add(stack_len), mb.len());
+                    }
+                    media_span = Some((stack_len, mb.len()));
+                    stack_len += mb.len();
+                }
+                if let Some(l) = l_opt {
+                    let lb: &[u8] = l.as_bytes();
+                    // SAFETY: `total_needed <= 256`, non-overlapping valid UTF-8.
+                    unsafe {
+                        copy_nonoverlapping(lb.as_ptr(), dst.add(stack_len), lb.len());
+                    }
+                    lang_span = Some((stack_len, lb.len()));
+                    stack_len += lb.len();
+                }
+            } else {
+                fallback_vals = Some((
+                    v_opt.map(str::to_owned),
+                    m_opt.map(str::to_owned),
+                    l_opt.map(str::to_owned),
+                ));
+            }
+        }
+        // SAFETY: `0..stack_len` contains exclusively valid UTF-8 slices copied above.
+        let arena: &[u8] = unsafe { from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len) };
+        let (vary_opt, media_opt, lang_opt): (Option<&str>, Option<&str>, Option<&str>) =
+            if let Some((ref v, ref m, ref l)) = fallback_vals {
+                (v.as_deref(), m.as_deref(), l.as_deref())
+            } else {
+                let vary_s: Option<&str> = vary_span.map(|(s, l): (usize, usize)| {
+                    // SAFETY: Every span was copied from a valid `&str`.
+                    unsafe { from_utf8_unchecked(&arena[s..s + l]) }
+                });
+                let media_s: Option<&str> = media_span.map(|(s, l): (usize, usize)| {
+                    // SAFETY: Every span was copied from a valid `&str`.
+                    unsafe { from_utf8_unchecked(&arena[s..s + l]) }
+                });
+                let lang_s: Option<&str> = lang_span.map(|(s, l): (usize, usize)| {
+                    // SAFETY: Every span was copied from a valid `&str`.
+                    unsafe { from_utf8_unchecked(&arena[s..s + l]) }
+                });
+                (vary_s, media_s, lang_s)
+            };
         let Self { inner } = self;
         let response: &mut Response = ctx.get_mut_response();
+        if response.get_headers().is_empty() {
+            let mut batch: [(&str, &str); 3] = [("", ""); 3];
+            let mut batch_len: usize = 0;
+            if let Some(vary_val) = vary_opt {
+                batch[batch_len] = (VARY, vary_val);
+                batch_len += 1;
+            }
+            if let Some(media) = media_opt {
+                batch[batch_len] = (CONTENT_TYPE, media);
+                batch_len += 1;
+            }
+            if let Some(lang) = lang_opt {
+                batch[batch_len] = (CONTENT_LANGUAGE, lang);
+                batch_len += 1;
+            }
+            if batch_len > 0 {
+                let headers: &mut ResponseHeaders = response.get_mut_headers();
+                headers.reserve(batch_len);
+                for &(name, val) in &batch[..batch_len] {
+                    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                    dq.push_back(val.to_owned());
+                    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), dq);
+                }
+                let stripe: &NegotiationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+                stripe.vary_injected_total.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut found_mask: u8 = 0;
+            let mut modified: bool = false;
+            for (k, vals) in headers.iter_mut() {
+                let klen: usize = k.len();
+                let ks: &str = k.as_str();
+                if klen == 4 && ks == VARY {
+                    found_mask |= 1;
+                    if let Some(vary_val) = vary_opt {
+                        merge_vary_deque_in_place(vals, vary_mask, vary_val);
+                        modified = true;
+                    }
+                } else if klen == 12 && ks == CONTENT_TYPE {
+                    found_mask |= 2;
+                } else if klen == 16 && ks == CONTENT_LANGUAGE {
+                    found_mask |= 4;
+                }
+            }
+            let mut missing: [(&str, &str); 3] = [("", ""); 3];
+            let mut missing_len: usize = 0;
+            if (found_mask & 1) == 0
+                && let Some(vary_val) = vary_opt
+            {
+                missing[missing_len] = (VARY, vary_val);
+                missing_len += 1;
+            }
+            if (found_mask & 2) == 0
+                && let Some(media) = media_opt
+            {
+                missing[missing_len] = (CONTENT_TYPE, media);
+                missing_len += 1;
+            }
+            if (found_mask & 4) == 0
+                && let Some(lang) = lang_opt
+            {
+                missing[missing_len] = (CONTENT_LANGUAGE, lang);
+                missing_len += 1;
+            }
+            if missing_len > 0 {
+                headers.reserve(missing_len);
+                for &(name, val) in &missing[..missing_len] {
+                    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                    dq.push_back(val.to_owned());
+                    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), dq);
+                }
+                modified = true;
+            }
+            if modified {
+                let stripe: &NegotiationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+                stripe.vary_injected_total.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let mut modified: bool = false;
-        if let Some(vary_val) = result.try_get_vary_header() {
-            merge_response_vary(response, result.get_vary_mask(), vary_val);
+        if let Some(vary_val) = vary_opt {
+            merge_response_vary(response, vary_mask, vary_val);
             modified = true;
         }
-        if result.get_set_content_type()
-            && let Some(media) = result.try_get_media_type()
+        if let Some(media) = media_opt
             && response.get_headers().get(CONTENT_TYPE).is_none()
         {
             response.set_header(CONTENT_TYPE, media);
             modified = true;
         }
-        if result.get_set_content_language()
-            && let Some(lang) = result.try_get_language()
+        if let Some(lang) = lang_opt
             && response.get_headers().get(CONTENT_LANGUAGE).is_none()
         {
             response.set_header(CONTENT_LANGUAGE, lang);

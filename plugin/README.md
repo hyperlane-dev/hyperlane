@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**139 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**140 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (139)
+## Official Plugins (140)
 
 | Crate                                                                                       | Path                                  | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                        |
 | :------------------------------------------------------------------------------------------ | :------------------------------------ | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-json-depth-guard`](./json_depth_guard/README.md)                         | `plugin/json_depth_guard`             | `-184` / `-92`          | Zero-DOM streaming SIMD RFC 8259 JSON depth (256-level 32B bitset), key/array/string/payload & dup-key DoS guard, route overrides, `monitor_only`, frozen `400`/`413`/`422` & stats |
 | [`hyperlane-plugin-query-limit-guard`](./query_limit_guard/README.md)                       | `plugin/query_limit_guard`            | `-183` / `-91`          | Zero-alloc OWASP query-string & HPP DoS guard, SIMD CTL/`%XX` scan, stack 64-slot `XxHash3_64` dup table, nesting/forbidden/required rules, frozen `400`/`414`/`422` & stats        |
 | [`hyperlane-plugin-subresource-integrity`](./subresource_integrity/README.md)               | `plugin/subresource_integrity`        | `-182` / `-90`          | Zero-alloc W3C Subresource Integrity (`sha256`/`sha384`/`sha512`) & `Integrity-Policy` guard, SIMD Base64, 64-shard `XxHash3_64` cache, frozen `400`/`403`/`422` wire & telemetry   |
 | [`hyperlane-plugin-cross-origin-resource-policy`](./cross_origin_resource_policy/README.md) | `plugin/cross_origin_resource_policy` | `-181` / `-89`          | Zero-alloc Fetch/WHATWG `Cross-Origin-Resource-Policy`, `Sec-Fetch-Site`/`Origin`/`Referer`/`Host` & `Mode`/`Dest`, 256-bit path overrides, allowlists, `Vary`, frozen `403`/`400`  |

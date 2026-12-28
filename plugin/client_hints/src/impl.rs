@@ -754,33 +754,23 @@ impl ClientHintsEngine {
         })
     }
 
-    /// Parses all recognized RFC 8942 Client Hint headers from `request` into `snapshot`, reusing existing string allocations.
+    /// Parses all recognized RFC 8942 Client Hint headers from `request` into `parsed` without returning by value.
     ///
     /// # Arguments
     ///
     /// - `&Request` - Incoming HTTP request.
-    /// - `&mut ClientHintsSnapshot` - Destination snapshot updated in place.
+    /// - `&mut StackClientHints` - Destination stack-backed client hints accumulator.
     #[inline]
-    pub(crate) fn parse_request_into(&self, request: &Request, snapshot: &mut ClientHintsSnapshot) {
-        snapshot.mobile = None;
-        snapshot.prefers_color_scheme = None;
-        snapshot.prefers_reduced_motion = None;
-        snapshot.dpr = None;
-        snapshot.width = None;
-        snapshot.viewport_width = None;
-        snapshot.device_memory_gb = None;
-        snapshot.save_data = false;
-        snapshot.rtt_ms = None;
-        snapshot.downlink_mbps = None;
-        snapshot.ect = None;
-        snapshot.hint_count = 0;
+    pub(crate) fn parse_request_stack_into(
+        &self,
+        request: &Request,
+        parsed: &mut StackClientHints,
+    ) {
         let headers: &RequestHeaders = request.get_headers();
         if headers.is_empty() {
-            clear_unseen_snapshot_strings(snapshot, 0);
             return;
         }
         let mut count: usize = 0;
-        let mut seen_str_mask: u8 = 0;
         for (name, values) in headers.iter() {
             let name_len: usize = name.len();
             if name_len >= 64 || ((HINT_LEN_MASK >> name_len) & 1) == 0 {
@@ -797,30 +787,30 @@ impl ClientHintsEngine {
                 3 => {
                     if ks == REQ_DPR {
                         if let Some(dpr) = parse_f32_ascii(val) {
-                            snapshot.dpr = Some(dpr);
+                            parsed.dpr = Some(dpr);
                             count += 1;
                         }
                     } else if ks == REQ_RTT {
                         if let Some(rtt) = parse_u32_ascii(val) {
-                            snapshot.rtt_ms = Some(rtt);
+                            parsed.rtt_ms = Some(rtt);
                             count += 1;
                         }
                     } else if ks == REQ_ECT
                         && let Some(ect) = EffectiveConnectionType::parse(val)
                     {
-                        snapshot.ect = Some(ect);
+                        parsed.ect = Some(ect);
                         count += 1;
                     }
                 }
                 5 if ks == REQ_WIDTH => {
                     if let Some(width) = parse_u32_ascii(val) {
-                        snapshot.width = Some(width);
+                        parsed.width = Some(width);
                         count += 1;
                     }
                 }
                 8 if ks == REQ_DOWNLINK => {
                     if let Some(dl) = parse_f32_ascii(val) {
-                        snapshot.downlink_mbps = Some(dl);
+                        parsed.downlink_mbps = Some(dl);
                         count += 1;
                     }
                 }
@@ -828,33 +818,31 @@ impl ClientHintsEngine {
                     if ks == REQ_SEC_CH_UA {
                         let trimmed: &str = val.trim_ascii();
                         if !trimmed.is_empty() {
-                            assign_opt_str_reuse(&mut snapshot.ua, trimmed);
-                            seen_str_mask |= 1 << 0;
+                            parsed.ua = Some(push_stack_hint_str(parsed, trimmed));
                             count += 1;
                         }
                     } else if ks == REQ_SAVE_DATA && val.trim_ascii().eq_ignore_ascii_case(VALUE_ON)
                     {
-                        snapshot.save_data = true;
+                        parsed.save_data = true;
                         count += 1;
                     }
                 }
                 13 if ks == REQ_DEVICE_MEMORY => {
                     if let Some(mem) = parse_f32_ascii(val) {
-                        snapshot.device_memory_gb = Some(mem);
+                        parsed.device_memory_gb = Some(mem);
                         count += 1;
                     }
                 }
                 14 => {
                     if ks == REQ_VIEWPORT_WIDTH {
                         if let Some(vw) = parse_u32_ascii(val) {
-                            snapshot.viewport_width = Some(vw);
+                            parsed.viewport_width = Some(vw);
                             count += 1;
                         }
                     } else if ks == REQ_SEC_CH_UA_ARCH {
                         let unquoted: &str = unquote_sf_string(val);
                         if !unquoted.is_empty() {
-                            assign_opt_str_reuse(&mut snapshot.arch, unquoted);
-                            seen_str_mask |= 1 << 3;
+                            parsed.arch = Some(push_stack_hint_str(parsed, unquoted));
                             count += 1;
                         }
                     }
@@ -862,38 +850,34 @@ impl ClientHintsEngine {
                 15 if ks == REQ_SEC_CH_UA_MODEL => {
                     let unquoted: &str = unquote_sf_string(val);
                     if !unquoted.is_empty() {
-                        assign_opt_str_reuse(&mut snapshot.model, unquoted);
-                        seen_str_mask |= 1 << 5;
+                        parsed.model = Some(push_stack_hint_str(parsed, unquoted));
                         count += 1;
                     }
                 }
                 16 if ks == REQ_SEC_CH_UA_MOBILE => {
                     if let Some(is_mobile) = parse_sf_bool(val) {
-                        snapshot.mobile = Some(is_mobile);
+                        parsed.mobile = Some(is_mobile);
                         count += 1;
                     }
                 }
                 17 if ks == REQ_SEC_CH_UA_BITNESS => {
                     let unquoted: &str = unquote_sf_string(val);
                     if !unquoted.is_empty() {
-                        assign_opt_str_reuse(&mut snapshot.bitness, unquoted);
-                        seen_str_mask |= 1 << 4;
+                        parsed.bitness = Some(push_stack_hint_str(parsed, unquoted));
                         count += 1;
                     }
                 }
                 18 if ks == REQ_SEC_CH_UA_PLATFORM => {
                     let unquoted: &str = unquote_sf_string(val);
                     if !unquoted.is_empty() {
-                        assign_opt_str_reuse(&mut snapshot.platform, unquoted);
-                        seen_str_mask |= 1 << 1;
+                        parsed.platform = Some(push_stack_hint_str(parsed, unquoted));
                         count += 1;
                     }
                 }
                 26 if ks == REQ_SEC_CH_UA_PLATFORM_VERSION => {
                     let unquoted: &str = unquote_sf_string(val);
                     if !unquoted.is_empty() {
-                        assign_opt_str_reuse(&mut snapshot.platform_version, unquoted);
-                        seen_str_mask |= 1 << 2;
+                        parsed.platform_version = Some(push_stack_hint_str(parsed, unquoted));
                         count += 1;
                     }
                 }
@@ -901,28 +885,26 @@ impl ClientHintsEngine {
                     if ks == REQ_SEC_CH_UA_FULL_VERSION_LIST {
                         let trimmed: &str = val.trim_ascii();
                         if !trimmed.is_empty() {
-                            assign_opt_str_reuse(&mut snapshot.full_version_list, trimmed);
-                            seen_str_mask |= 1 << 6;
+                            parsed.full_version_list = Some(push_stack_hint_str(parsed, trimmed));
                             count += 1;
                         }
                     } else if ks == REQ_SEC_CH_PREFERS_COLOR_SCHEME
                         && let Some(scheme) = parse_color_scheme(val)
                     {
-                        snapshot.prefers_color_scheme = Some(scheme);
+                        parsed.prefers_color_scheme = Some(scheme);
                         count += 1;
                     }
                 }
                 29 if ks == REQ_SEC_CH_PREFERS_REDUCED_MOTION => {
                     if let Some(motion) = parse_reduced_motion(val) {
-                        snapshot.prefers_reduced_motion = Some(motion);
+                        parsed.prefers_reduced_motion = Some(motion);
                         count += 1;
                     }
                 }
                 _ => {}
             }
         }
-        clear_unseen_snapshot_strings(snapshot, seen_str_mask);
-        snapshot.hint_count = count;
+        parsed.hint_count = count;
     }
 
     /// Parses all recognized RFC 8942 Client Hint headers from `request` into a typed [`ClientHintsSnapshot`].
@@ -935,8 +917,12 @@ impl ClientHintsEngine {
     ///
     /// - `ClientHintsSnapshot` - Parsed client hints snapshot.
     pub fn parse_request(&self, request: &Request) -> ClientHintsSnapshot {
+        let mut parsed: StackClientHints = new_stack_client_hints();
+        self.parse_request_stack_into(request, &mut parsed);
         let mut snapshot: ClientHintsSnapshot = ClientHintsSnapshot::default();
-        self.parse_request_into(request, &mut snapshot);
+        if parsed.hint_count > 0 {
+            copy_stack_into_snapshot(&mut snapshot, &parsed);
+        }
         snapshot
     }
 
@@ -953,64 +939,19 @@ impl ClientHintsEngine {
         if !inner.parse_request_hints || ctx.get_request().get_headers().is_empty() {
             return;
         }
-        let has_candidate: bool = ctx.get_request().get_headers().keys().any(|name: &String| {
-            let len: usize = name.len();
-            if len >= 64 || ((HINT_LEN_MASK >> len) & 1) == 0 {
-                return false;
+        let mut parsed: StackClientHints = new_stack_client_hints();
+        self.parse_request_stack_into(ctx.get_request(), &mut parsed);
+        if parsed.hint_count == 0 {
+            if !ctx.get_attributes().is_empty() {
+                store_stack_snapshot_in_place(ctx, &parsed, false);
             }
-            let off: u8 = name.as_bytes()[0].wrapping_sub(b'a');
-            off < 26 && ((HINT_FIRST_BYTE_MASK >> off) & 1) != 0
-        });
-        if !has_candidate {
-            return;
-        }
-        let taken_opt: Option<ArcAnySendSync> = {
-            let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-            let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
-                None
-            } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-                attrs
-                    .iter_mut()
-                    .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
-                        k.as_str() == ATTR_SNAPSHOT_MAP_KEY
-                    })
-                    .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
-            } else {
-                attrs.get_mut(ATTR_SNAPSHOT_MAP_KEY)
-            };
-            existing.map(|slot: &mut ArcAnySendSync| {
-                let sentinel: &ArcAnySendSync = EMPTY_ATTR_SENTINEL.get_or_init(|| Arc::new(()));
-                replace(slot, Arc::clone(sentinel))
-            })
-        };
-        if let Some(mut slot_arc) = taken_opt {
-            if let Some(any_mut) = Arc::get_mut(&mut slot_arc)
-                && let Some(existing) = any_mut.downcast_mut::<ClientHintsSnapshot>()
-            {
-                let req_ref: &Request = ctx.get_request();
-                self.parse_request_into(req_ref, existing);
-                let cnt: usize = existing.get_hint_count();
-                let sd: bool = existing.get_save_data();
-                put_snapshot_attr_arc(ctx, slot_arc);
-                if cnt > 0 {
-                    stripe.hints_parsed.fetch_add(1, Ordering::Relaxed);
-                    if sd {
-                        stripe.save_data_requests.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                return;
-            }
-            put_snapshot_attr_arc(ctx, slot_arc);
-        }
-        let snapshot: ClientHintsSnapshot = self.parse_request(ctx.get_request());
-        if snapshot.is_empty() {
             return;
         }
         stripe.hints_parsed.fetch_add(1, Ordering::Relaxed);
-        if snapshot.get_save_data() {
+        if parsed.save_data {
             stripe.save_data_requests.fetch_add(1, Ordering::Relaxed);
         }
-        put_snapshot_attr(ctx, snapshot);
+        store_stack_snapshot_in_place(ctx, &parsed, true);
     }
 
     /// Injects frozen `Accept-CH`, `Critical-CH`, `Accept-CH-Lifetime`, and deduplicated `Vary` headers onto `ctx`'s response.
@@ -1084,7 +1025,13 @@ impl ClientHintsEngine {
                 stripe.vary_merged.fetch_add(1, Ordering::Relaxed);
             }
             if batch_len > 0 {
-                response.set_headers_batch(&batch[..batch_len]);
+                let headers: &mut ResponseHeaders = response.get_mut_headers();
+                headers.reserve(batch_len);
+                for &(name, val) in &batch[..batch_len] {
+                    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                    dq.push_back(val.to_owned());
+                    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), dq);
+                }
             }
             return;
         }

@@ -1189,4 +1189,93 @@ async fn test_plugin_lifecycle_and_server_hooks_end_to_end() {
         .set_header(CONTENT_TYPE, "c")
         .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, "d");
     assert_eq!(skip_full_eng.apply_response(&mut sm_skip_415), 0);
+
+    let utf8_none_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::from_preset(ContentTypeGuardPreset::JsonApiStrict),
+    )
+    .unwrap();
+    let mut c_utf8_spaced: Context = make_ctx(
+        Method::Post,
+        "/api",
+        Some("application/json; charset=utf-8"),
+    );
+    assert!(utf8_none_eng.evaluate_request(&mut c_utf8_spaced).is_ok());
+    let mut c_utf8_compact: Context =
+        make_ctx(Method::Post, "/api", Some("application/json;charset=utf-8"));
+    assert!(utf8_none_eng.evaluate_request(&mut c_utf8_compact).is_ok());
+
+    let req_cs_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default().with_default_policy(
+            ContentTypeGuardPolicy::default()
+                .with_allowed_types(["application/json"])
+                .with_required_charset("utf-8"),
+        ),
+    )
+    .unwrap();
+    let mut c_req_spaced: Context = make_ctx(
+        Method::Post,
+        "/api",
+        Some("application/json; charset=utf-8"),
+    );
+    assert!(req_cs_eng.evaluate_request(&mut c_req_spaced).is_ok());
+    let mut c_req_compact: Context =
+        make_ctx(Method::Post, "/api", Some("application/json;charset=utf-8"));
+    assert!(req_cs_eng.evaluate_request(&mut c_req_compact).is_ok());
+
+    let no_nosniff_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default()
+            .with_default_policy(ContentTypeGuardPolicy::default().with_emit_nosniff(false)),
+    )
+    .unwrap();
+    let mut c_empty_zero: Context = make_ctx(Method::Get, "/z", None);
+    assert_eq!(no_nosniff_eng.apply_response(&mut c_empty_zero), 0);
+
+    let mut lg_200_nonempty: Context = make_ctx(Method::Get, "/z", None);
+    let _: &mut Response = lg_200_nonempty.get_mut_response().set_header("x-seed", "1");
+    lg_200_nonempty
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(full_415_eng.apply_response(&mut lg_200_nonempty), 2);
+    let mut lg_415_nonempty: Context = make_ctx(Method::Post, "/z", None);
+    let _: &mut Response = lg_415_nonempty
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header("x-seed", "1");
+    lg_415_nonempty
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(full_415_eng.apply_response(&mut lg_415_nonempty), 4);
+    let mut lg_415_nopatch_ne: Context = make_ctx(Method::Post, "/z", None);
+    let _: &mut Response = lg_415_nopatch_ne
+        .get_mut_response()
+        .set_status_code(HttpStatus::UnsupportedMediaType.code())
+        .set_header("x-seed", "1");
+    lg_415_nopatch_ne
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    assert_eq!(route_eng.apply_response(&mut lg_415_nopatch_ne), 2);
+
+    let wild_cs_eng: ContentTypeGuardEngine = ContentTypeGuardEngine::compile(
+        ContentTypeGuardConfig::default().with_default_policy(
+            ContentTypeGuardPolicy::default()
+                .with_allowed_types(["application/*"])
+                .with_required_charset("utf-8"),
+        ),
+    )
+    .unwrap();
+    let mut c_wild_cs: Context = make_ctx(
+        Method::Post,
+        "/api",
+        Some("application/json; charset=utf-8"),
+    );
+    assert!(wild_cs_eng.evaluate_request(&mut c_wild_cs).is_ok());
+
+    let mut c_present_all: Context = make_ctx(Method::Get, "/api", None);
+    let _: &mut Response = c_present_all
+        .get_mut_response()
+        .set_header(HEADER_X_CONTENT_TYPE_OPTIONS, VALUE_NOSNIFF);
+    assert_eq!(utf8_none_eng.apply_response(&mut c_present_all), 0);
 }

@@ -1546,4 +1546,167 @@ fn test_clear_site_data_r80_coverage_edges() {
         VecDeque::from(["localhost".to_owned()]),
     );
     assert!(!is_request_secure_context(&req_no_lh, false, false));
+
+    assert_eq!(
+        existing_clear_site_data_header_ref(&ResponseHeaders::default()),
+        None
+    );
+    let mut big_attr_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_attr_ctx.set_attribute(format!("k_{i}"), i);
+    }
+    assert_eq!(
+        find_clear_attrs_pair(big_attr_ctx.get_attributes()),
+        (None, None)
+    );
+    let mut long_rule: ClearSiteDataPathRule = ClearSiteDataPathRule::exact(
+        "/custom-long",
+        ClearSiteDataMethodMask::post(),
+        ClearSiteDataDirectives::empty(),
+    );
+    for i in 0..8usize {
+        long_rule = long_rule.with_custom_token(format!("customTokenName{i:02}LongVal"));
+    }
+    let short_rule: ClearSiteDataPathRule = ClearSiteDataPathRule::exact(
+        "/custom-short",
+        ClearSiteDataMethodMask::post(),
+        ClearSiteDataDirectives::empty(),
+    )
+    .with_custom_token("customShortToken");
+    let custom_cfg: ClearSiteDataConfig = ClearSiteDataConfig::builder()
+        .with_header_mode(ClearSiteDataHeaderMode::Append)
+        .with_only_on_https(false)
+        .with_rule(long_rule)
+        .with_rule(short_rule)
+        .with_rule(ClearSiteDataPathRule::exact(
+            "/wild",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::full_reset(),
+        ));
+    let custom_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(custom_cfg).unwrap();
+    let mut c_long_empty: Context = make_https_context(Method::Post, "/custom-long", 200);
+    assert_eq!(
+        custom_eng.process_request_sync(&mut c_long_empty),
+        Status::Continue
+    );
+    assert_eq!(
+        custom_eng.process_response_sync(&mut c_long_empty),
+        Status::Continue
+    );
+    let mut c_long_nonempty: Context = make_https_context(Method::Post, "/custom-long", 200);
+    let _: &mut Response = c_long_nonempty
+        .get_mut_response()
+        .set_header("x-other", "1");
+    assert_eq!(
+        custom_eng.process_request_sync(&mut c_long_nonempty),
+        Status::Continue
+    );
+    assert_eq!(
+        custom_eng.process_response_sync(&mut c_long_nonempty),
+        Status::Continue
+    );
+    let mut c_short_nonempty: Context = make_https_context(Method::Post, "/custom-short", 200);
+    let _: &mut Response = c_short_nonempty
+        .get_mut_response()
+        .set_header("x-other", "1");
+    assert_eq!(
+        custom_eng.process_request_sync(&mut c_short_nonempty),
+        Status::Continue
+    );
+    assert_eq!(
+        custom_eng.process_response_sync(&mut c_short_nonempty),
+        Status::Continue
+    );
+    let mut c_wild_nonempty: Context = make_https_context(Method::Post, "/wild", 200);
+    let _: &mut Response = c_wild_nonempty
+        .get_mut_response()
+        .set_header("x-other", "1");
+    assert_eq!(
+        custom_eng.process_request_sync(&mut c_wild_nonempty),
+        Status::Continue
+    );
+    assert_eq!(
+        custom_eng.process_response_sync(&mut c_wild_nonempty),
+        Status::Continue
+    );
+    let rep_cfg: ClearSiteDataConfig = ClearSiteDataConfig::builder()
+        .with_header_mode(ClearSiteDataHeaderMode::Replace)
+        .with_skip_if_present(false)
+        .with_only_on_https(false)
+        .with_rule(
+            ClearSiteDataPathRule::exact(
+                "/rep-short",
+                ClearSiteDataMethodMask::post(),
+                ClearSiteDataDirectives::empty(),
+            )
+            .with_custom_token("customShortToken"),
+        )
+        .with_rule(ClearSiteDataPathRule::exact(
+            "/rep-static",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ));
+    let rep_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(rep_cfg).unwrap();
+    let mut c_rep_short: Context = make_https_context(Method::Post, "/rep-short", 200);
+    let _: &mut Response = c_rep_short.get_mut_response().set_header("x-other", "1");
+    assert_eq!(
+        rep_eng.process_request_sync(&mut c_rep_short),
+        Status::Continue
+    );
+    assert_eq!(
+        rep_eng.process_response_sync(&mut c_rep_short),
+        Status::Continue
+    );
+    let mut c_rep_static: Context = make_https_context(Method::Post, "/rep-static", 200);
+    let _: &mut Response = c_rep_static.get_mut_response().set_header("x-other", "1");
+    assert_eq!(
+        rep_eng.process_request_sync(&mut c_rep_static),
+        Status::Continue
+    );
+    assert_eq!(
+        rep_eng.process_response_sync(&mut c_rep_static),
+        Status::Continue
+    );
+    let mut same_len_attr_ctx: Context = Context::default();
+    let fake_key: String = "x".repeat(ATTR_DYNAMIC_MAP_KEY.len());
+    let _: Option<ArcAnySendSync> = same_len_attr_ctx
+        .get_mut_attributes()
+        .insert(fake_key, Arc::new(1u8));
+    assert_eq!(
+        find_clear_attrs_pair(same_len_attr_ctx.get_attributes()),
+        (None, None)
+    );
+    let mut c_append_existing: Context = make_https_context(Method::Post, "/custom-short", 200);
+    let _: &mut Response = c_append_existing
+        .get_mut_response()
+        .set_header(HEADER_CLEAR_SITE_DATA, HEADER_VALUE_LOGOUT);
+    assert_eq!(
+        custom_eng.process_request_sync(&mut c_append_existing),
+        Status::Continue
+    );
+    assert_eq!(
+        custom_eng.process_response_sync(&mut c_append_existing),
+        Status::Continue
+    );
+    let skip_eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(
+        ClearSiteDataConfig::builder()
+            .with_skip_if_present(true)
+            .with_only_on_https(false)
+            .with_rule(ClearSiteDataPathRule::exact(
+                "/skip-miss",
+                ClearSiteDataMethodMask::post(),
+                ClearSiteDataDirectives::logout(),
+            )),
+    )
+    .unwrap();
+    let mut c_skip_miss: Context = make_https_context(Method::Post, "/skip-miss", 200);
+    let _: &mut Response = c_skip_miss.get_mut_response().set_header("x-other", "1");
+    assert_eq!(
+        skip_eng.process_request_sync(&mut c_skip_miss),
+        Status::Continue
+    );
+    assert_eq!(
+        skip_eng.process_response_sync(&mut c_skip_miss),
+        Status::Continue
+    );
 }

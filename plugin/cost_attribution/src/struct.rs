@@ -389,12 +389,16 @@ pub(crate) struct CompiledTenantExtractor {
 }
 
 /// Pre-allocated per-request state bridged from request hook (`-163`) to response hook (`-3`).
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct RequestCostState {
+    /// Whether this keep-alive slot holds an active in-flight request state.
+    pub(crate) active: bool,
     /// Monotonic timestamp captured at request ingress for wall-clock compute-ms metering.
     pub(crate) started_at: Instant,
-    /// Validated tenant identifier for this request.
-    pub(crate) tenant: String,
+    /// Inline fixed-size validated tenant identifier bytes (zero heap allocation).
+    pub(crate) tenant_buf: [u8; MAX_TENANT_ID_LEN],
+    /// Active byte length in `tenant_buf` (`0..=MAX_TENANT_ID_LEN`).
+    pub(crate) tenant_len: u8,
     /// Pre-computed non-zero 64-bit FNV-1a hash of `tenant`.
     pub(crate) tenant_hash: u64,
     /// Accounted incoming request byte count.
