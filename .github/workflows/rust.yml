@@ -567,6 +567,7 @@ jobs:
             "hyperlane-plugin-openapi"
             "hyperlane-plugin-origin-shield"
             "hyperlane-plugin-path-traversal-guard"
+            "hyperlane-plugin-payload-encrypt"
             "hyperlane-plugin-permissions-policy"
             "hyperlane-plugin-priority-hints"
             "hyperlane-plugin-problem-details"

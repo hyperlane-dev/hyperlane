@@ -660,7 +660,7 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
     }
 }
 
-/// Borrows the last value of lowercase header `name` inside `headers` without allocating.
+/// Borrows the last value of lowercase header `name` inside `headers` without allocating or hashing on compact maps.
 ///
 /// # Arguments
 ///
@@ -670,8 +670,20 @@ pub(crate) fn method_to_bit(method: &Method) -> u16 {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn last_header_value<'a>(headers: &'a RequestHeaders, name: &str) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == name {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
     headers
         .get(name)
         .and_then(|vals: &VecDeque<String>| vals.back())
@@ -716,7 +728,7 @@ pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> O
     None
 }
 
-/// Inserts or replaces a single lowercase request header on `request`, reusing keep-alive map/string slots.
+/// Inserts or replaces a single lowercase request header on `request`, reusing keep-alive map/string slots without hashing on compact maps.
 ///
 /// # Arguments
 ///
@@ -727,7 +739,17 @@ pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> O
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_request_header(request: &mut Request, lower_name: &str, value: &str) {
     let headers: &mut RequestHeaders = request.get_mut_headers();
-    if let Some(vals) = headers.get_mut(lower_name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == lower_name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(lower_name)
+    };
+    if let Some(vals) = existing_opt {
         if vals.len() == 1 {
             let first: &mut String = &mut vals[0];
             if first.as_str() != value {
@@ -743,6 +765,126 @@ pub(crate) fn set_request_header(request: &mut Request, lower_name: &str, value:
     let mut values: VecDeque<String> = VecDeque::with_capacity(1);
     values.push_back(value.to_owned());
     let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), values);
+}
+
+/// Fused single-pass emitter for `Content-Language` and `Vary: Accept-Language` on compact response maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing Hyperlane response.
+/// - `Option<&str>` - Resolved BCP-47 locale tag when `set_content_language` is enabled.
+/// - `bool` - Whether `Vary: Accept-Language` should be merged.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one response header was inserted or updated.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn apply_i18n_response_headers(
+    response: &mut Response,
+    content_language: Option<&str>,
+    inject_vary: bool,
+) -> bool {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        match (content_language, inject_vary) {
+            (Some(tag), true) => {
+                response.set_headers_batch(&[
+                    (CONTENT_LANGUAGE, tag),
+                    (VARY, VARY_ACCEPT_LANGUAGE_TOKEN),
+                ]);
+                return true;
+            }
+            (Some(tag), false) => {
+                response.set_header(CONTENT_LANGUAGE, tag);
+                return true;
+            }
+            (None, true) => {
+                response.set_header(VARY, VARY_ACCEPT_LANGUAGE_TOKEN);
+                return true;
+            }
+            (None, false) => return false,
+        }
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut has_cl: bool = content_language.is_none();
+        let mut vary_handled: bool = !inject_vary;
+        let mut vary_modified: bool = false;
+        for (k, vals) in headers.iter_mut() {
+            if !has_cl && k.as_str() == CONTENT_LANGUAGE {
+                has_cl = true;
+            } else if !vary_handled && k.as_str() == VARY {
+                vary_handled = true;
+                if let Some(current) = vals.back_mut() {
+                    let trimmed: &str = current.trim();
+                    if trimmed.is_empty() {
+                        current.clear();
+                        current.push_str(VARY_ACCEPT_LANGUAGE_TOKEN);
+                        vals.truncate(1);
+                        vary_modified = true;
+                    } else {
+                        let already_present: bool = trimmed.split(',').any(|token: &str| {
+                            let tok: &str = token.trim();
+                            tok == WILDCARD_TOKEN
+                                || tok.eq_ignore_ascii_case(VARY_ACCEPT_LANGUAGE_TOKEN)
+                        });
+                        if !already_present {
+                            if trimmed.len() == current.len() {
+                                current.push_str(VARY_SEPARATOR);
+                                current.push_str(VARY_ACCEPT_LANGUAGE_TOKEN);
+                            } else {
+                                let merged_len: usize = trimmed.len()
+                                    + VARY_SEPARATOR.len()
+                                    + VARY_ACCEPT_LANGUAGE_TOKEN.len();
+                                let mut merged: String = String::with_capacity(merged_len);
+                                merged.push_str(trimmed);
+                                merged.push_str(VARY_SEPARATOR);
+                                merged.push_str(VARY_ACCEPT_LANGUAGE_TOKEN);
+                                *current = merged;
+                            }
+                            if vals.len() > 1 {
+                                let last: String = vals.pop_back().unwrap_or_default();
+                                vals.clear();
+                                vals.push_back(last);
+                            }
+                            vary_modified = true;
+                        }
+                    }
+                } else {
+                    vals.push_back(VARY_ACCEPT_LANGUAGE_TOKEN.to_owned());
+                    vary_modified = true;
+                }
+            }
+        }
+        let need_cl: bool = !has_cl;
+        let need_vary: bool = !vary_handled;
+        if let (true, Some(tag), true) = (need_cl, content_language, need_vary) {
+            response
+                .set_headers_batch(&[(CONTENT_LANGUAGE, tag), (VARY, VARY_ACCEPT_LANGUAGE_TOKEN)]);
+            return true;
+        }
+        let mut modified: bool = vary_modified;
+        if let (true, Some(tag)) = (need_cl, content_language) {
+            response.set_header(CONTENT_LANGUAGE, tag);
+            modified = true;
+        }
+        if need_vary {
+            response.set_header(VARY, VARY_ACCEPT_LANGUAGE_TOKEN);
+            modified = true;
+        }
+        return modified;
+    }
+    let mut modified: bool = false;
+    if let Some(tag) = content_language
+        && !response.get_headers().contains_key(CONTENT_LANGUAGE)
+    {
+        response.set_header(CONTENT_LANGUAGE, tag);
+        modified = true;
+    }
+    if inject_vary && merge_vary_accept_language(response) {
+        modified = true;
+    }
+    modified
 }
 
 /// Merges `Accept-Language` into the response `Vary` header without allocating on no-ops or short headers.
@@ -864,7 +1006,7 @@ pub(crate) fn format_template_args(template: &str, args: &[(&str, &str)]) -> Str
     out
 }
 
-/// Stores a shared `Arc<ResolvedLocale>` inside `ctx` attributes under [`ATTR_I18N_LOCALE`], reusing any keep-alive key slot.
+/// Stores a shared `Arc<ResolvedLocale>` inside `ctx` attributes under [`ATTR_I18N_LOCALE`], reusing any keep-alive key slot without hashing on compact maps.
 ///
 /// # Arguments
 ///
@@ -874,14 +1016,67 @@ pub(crate) fn format_template_args(template: &str, args: &[(&str, &str)]) -> Str
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_resolved_locale_arc(ctx: &mut Context, val: ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(ATTR_I18N_LOCALE) {
-        *slot = val;
+    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_I18N_LOCALE)
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
+    } else {
+        attrs.get_mut(ATTR_I18N_LOCALE)
+    };
+    if let Some(slot) = slot_opt {
+        if !Arc::ptr_eq(slot, &val) {
+            *slot = val;
+        }
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(ATTR_I18N_LOCALE.to_owned(), val);
     }
 }
 
-/// Reads the previously stored [`ResolvedLocale`] from `ctx` attributes, if present.
+/// Copies the resolved locale's canonical BCP-47 tag into a stack buffer with zero `Arc` refcount churn and zero SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane context.
+/// - `&'a mut [MaybeUninit<u8>; MAX_BCP47_TAG_BYTES]` - Uninitialized stack buffer receiving the tag bytes.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed canonical locale tag slice when [`ResolvedLocale`] is present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn read_resolved_locale_tag_stack<'a>(
+    ctx: &Context,
+    buf: &'a mut [MaybeUninit<u8>; MAX_BCP47_TAG_BYTES],
+) -> Option<&'a str> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_I18N_LOCALE)
+            .map(|(_, s): (&String, &ArcAnySendSync)| s)?
+    } else {
+        attrs.get(ATTR_I18N_LOCALE)?
+    };
+    let resolved: &ResolvedLocale = slot.downcast_ref::<ResolvedLocale>()?;
+    let bytes: &[u8] = resolved.get_tag().as_bytes();
+    let len: usize = bytes.len();
+    // SAFETY: Compiled canonical BCP-47 tags are strictly `<= MAX_BCP47_TAG_BYTES` and valid UTF-8.
+    unsafe {
+        copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), len);
+        Some(from_utf8_unchecked(from_raw_parts(
+            buf.as_ptr().cast::<u8>(),
+            len,
+        )))
+    }
+}
+
+/// Reads the previously stored [`ResolvedLocale`] from `ctx` attributes without hashing on compact maps.
 ///
 /// # Arguments
 ///
@@ -892,8 +1087,57 @@ pub(crate) fn store_resolved_locale_arc(ctx: &mut Context, val: ArcAnySendSync) 
 /// - `Option<ResolvedLocale>` - Cloned resolved locale, if present.
 #[inline(always)]
 pub(crate) fn read_resolved_locale(ctx: &Context) -> Option<ResolvedLocale> {
-    ctx.get_attributes()
-        .get(ATTR_I18N_LOCALE)
-        .and_then(|any: &ArcAnySendSync| any.downcast_ref::<ResolvedLocale>())
-        .cloned()
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_I18N_LOCALE)
+            .map(|(_, s): (&String, &ArcAnySendSync)| s)?
+    } else {
+        attrs.get(ATTR_I18N_LOCALE)?
+    };
+    slot.downcast_ref::<ResolvedLocale>().cloned()
+}
+
+/// Marks `byte` inside a 256-bit four-word prefilter mask.
+///
+/// # Arguments
+///
+/// - `&mut [u64; 4]` - Target 256-bit mask.
+/// - `u8` - Byte value to set.
+#[inline(always)]
+pub(crate) fn mask256_set(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+/// Tests whether `byte` is present in a 256-bit four-word prefilter mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - Prebuilt 256-bit mask.
+/// - `u8` - Candidate byte value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the bit for `byte` is set.
+#[inline(always)]
+pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
+/// Maps a byte length into its saturating 64-bit length mask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
 }

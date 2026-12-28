@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-payload-encrypt"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Enterprise zero-dependency application-layer HTTP payload AEAD encryption and decryption middleware plugin for Hyperlane implementing pure-Rust RFC 8439 ChaCha20-Poly1305 with zero-allocation AAD binding (HTTP method, path, and optional tenant header), active-plus-grace key-id (kid) rotation rings, SIMD/SWAR X-Payload-Enc and X-Payload-Nonce envelope parsing, Binary and Base64URL wire modes, 32-shard cache-line-aligned sliding-window replay-nonce protection, strict ciphertext size caps, segment-bounded protected and exempt route rules with 256-bit prefilter masks, RequireEncrypted/Opportunistic/EncryptResponseOnly/MonitorOnly modes, pre-frozen HTTP/1.1 400/401/413/422 full and HEAD wire frames with HTTP/2 and HTTP/3 fallback, keep-alive summary slot reuse, zero-future synchronous hooks (-177 / -85), five enterprise presets, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "aead", "chacha20-poly1305", "encryption", "hyperlane"]
+categories = ["cryptography", "network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

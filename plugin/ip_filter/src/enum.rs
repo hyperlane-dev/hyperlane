@@ -68,7 +68,7 @@ pub(crate) enum V4CidrIndex {
         /// Inclusive upper bounds (unused lanes padded with `0`).
         his: [u32; CIDR_V4_INLINE_LIMIT],
     },
-    /// Large table indexed by 256-bit `/8` full-block bitmap and CSR `/8` radix buckets.
+    /// Large table indexed by 256-bit `/8` full/non-empty bitmaps and CSR `/8` radix buckets.
     Radix(Box<V4CidrCsr>),
 }
 

@@ -145,3 +145,15 @@ pub(crate) const FP_SECRET2: u64 = 0x8ebc_6af0_9c88_c6e3;
 
 /// Fourth wyhash secret constant used for zero-allocation 64-bit request fingerprinting.
 pub(crate) const FP_SECRET3: u64 = 0x5899_65cc_7537_4cc3;
+
+/// SWAR constant with the lowest bit set in every byte lane of a `u64`.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR constant with the highest bit set in every byte lane of a `u64`.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR constant repeating `0x20` across all 8 lanes of a `u64` for `< 0x20` control detection.
+pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR constant repeating `0x7F` across all 8 lanes of a `u64` for DEL detection.
+pub(crate) const SWAR_DEL_BROADCAST: u64 = 0x7F7F_7F7F_7F7F_7F7F;

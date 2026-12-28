@@ -294,6 +294,9 @@ async fn test_logger_subproc_file_and_sink_backpressure() {
         }
     }
     assert!(LoggerPlugin::dropped_count() > after_log_drops);
+    let no_sink_writer_cfg: LoggerConfig = LoggerConfig::new(LevelFilter::Info).with_console(false);
+    LoggerPlugin::log_http_access(&no_sink_writer_cfg, &Method::Get, "/short-nosink", 200, 1);
+    LoggerPlugin::log_http_access(&no_sink_writer_cfg, &Method::Get, &big_path, 200, 1);
     LoggerPlugin.flush();
     assert!(flushes.load(Ordering::Relaxed) >= 1usize);
     let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;

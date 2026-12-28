@@ -371,6 +371,32 @@ pub(crate) fn is_wire_safe_value_bytes(bytes: &[u8], allow_tab: bool) -> bool {
             }
         }
     }
+    if (8..16).contains(&len) {
+        let w0: u64 = u64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1: u64 = u64::from_ne_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        let del0: u64 = w0 ^ SWAR_DEL_BROADCAST;
+        let bad0: u64 = ((w0.wrapping_sub(SWAR_SPACE_BROADCAST) & !w0 & SWAR_HI_BITS)
+            | (del0.wrapping_sub(SWAR_LO_ONES) & !del0 & SWAR_HI_BITS))
+            | (w0 & SWAR_HI_BITS);
+        let del1: u64 = w1 ^ SWAR_DEL_BROADCAST;
+        let bad1: u64 = ((w1.wrapping_sub(SWAR_SPACE_BROADCAST) & !w1 & SWAR_HI_BITS)
+            | (del1.wrapping_sub(SWAR_LO_ONES) & !del1 & SWAR_HI_BITS))
+            | (w1 & SWAR_HI_BITS);
+        if (bad0 | bad1) == 0 {
+            return true;
+        }
+    }
     while i < len {
         let b: u8 = bytes[i];
         if (b < 0x20 && !(allow_tab && b == b'\t')) || b == 0x7F {
@@ -398,6 +424,39 @@ pub(crate) fn is_wire_safe_header(name: &str, val: &str) -> bool {
             .bytes()
             .all(|b: u8| b > 0x20 && b < 0x7F && b != ASCII_COLON)
         && is_wire_safe_value_bytes(val.as_bytes(), true)
+}
+
+/// Cold fallback serializing replayed responses through [`Response::build`] when special framing headers are present.
+///
+/// # Arguments
+///
+/// - `usize` - HTTP status code.
+/// - `&[(String, String)]` - Preserved response headers.
+/// - `&[u8]` - Response body bytes.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Complete HTTP/1.1 wire buffer including `Idempotent-Replayed: true`.
+#[cold]
+#[inline(never)]
+pub(crate) fn build_replayed_wire_fallback(
+    status_code: usize,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut replay_resp: Response = Response::default();
+    replay_resp.set_status_code(status_code);
+    for (name, val) in headers {
+        if !(name.len() == HEADER_IDEMPOTENT_REPLAYED.len()
+            && name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED))
+        {
+            replay_resp.set_header(name, val);
+        }
+    }
+    replay_resp
+        .set_header(HEADER_IDEMPOTENT_REPLAYED, HEADER_VALUE_REPLAYED_TRUE)
+        .set_body(body);
+    replay_resp.build()
 }
 
 /// Pre-serializes a cached idempotent HTTP/1.1 response directly into one buffer without intermediate `Response` allocation.
@@ -463,19 +522,7 @@ pub(crate) fn build_replayed_wire(
         extra_headers_bytes += nlen + 1 + val.len() + WIRE_CRLF.len();
     }
     if !can_fast_path {
-        let mut replay_resp: Response = Response::default();
-        replay_resp.set_status_code(status_code);
-        for (name, val) in headers {
-            if !(name.len() == HEADER_IDEMPOTENT_REPLAYED.len()
-                && name.eq_ignore_ascii_case(HEADER_IDEMPOTENT_REPLAYED))
-            {
-                replay_resp.set_header(name, val);
-            }
-        }
-        replay_resp
-            .set_header(HEADER_IDEMPOTENT_REPLAYED, HEADER_VALUE_REPLAYED_TRUE)
-            .set_body(body);
-        return replay_resp.build();
+        return build_replayed_wire_fallback(status_code, headers, body);
     }
     let phrase: &str = HttpStatus::phrase_ref(status_code);
     let mut code_buf: [MaybeUninit<u8>; DEC_STACK_BUF_LEN] =

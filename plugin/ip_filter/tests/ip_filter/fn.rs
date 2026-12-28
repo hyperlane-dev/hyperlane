@@ -933,18 +933,83 @@ fn test_ip_filter_wave10_slot_reuse_and_large_attrs() {
         Some(IpAddr::from_str("2001:db8::1").unwrap())
     );
 
+    let mut empty_hdrs_chk: RequestHeaders = RequestHeaders::default();
+    assert!(find_header_values(&empty_hdrs_chk, "x-a").is_none());
+    empty_hdrs_chk.insert("x-a".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(find_header_values(&empty_hdrs_chk, "x-a").is_some());
+    assert!(find_header_values(&empty_hdrs_chk, "x-b").is_none());
+
     let mut large_hdrs: RequestHeaders = RequestHeaders::default();
     for i in 0..24usize {
         large_hdrs.insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
     }
     assert!(find_header_values(&large_hdrs, "x-h-3").is_some());
     assert!(find_header_values(&large_hdrs, "x-missing").is_none());
+    let large_trusted_on: CompiledIpFilter = CompiledIpFilter::compile(
+        IpFilterConfig::default()
+            .with_trusted_proxies(["10.0.0.0/8"])
+            .unwrap(),
+    );
+    let large_trusted_off: CompiledIpFilter = CompiledIpFilter::compile(
+        IpFilterConfig::default()
+            .with_trusted_proxies(["10.0.0.0/8"])
+            .unwrap()
+            .with_trust_forwarded_header(false)
+            .with_trust_x_real_ip(false),
+    );
+    large_hdrs.insert(
+        X_REAL_IP.to_owned(),
+        VecDeque::from(["203.0.113.55".to_owned()]),
+    );
+    let proxy_peer_lg: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    assert_eq!(
+        large_trusted_on
+            .resolve_client_ip(proxy_peer_lg, &large_hdrs)
+            .unwrap()
+            .get_ip(),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))
+    );
+    assert_eq!(
+        large_trusted_off
+            .resolve_client_ip(proxy_peer_lg, &large_hdrs)
+            .unwrap()
+            .get_ip(),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+    );
 
     let trusted: CidrTable = CidrTable::from_nets(&[IpNet::parse("10.0.0.0/8").unwrap()]);
     let xff_ws: VecDeque<String> = VecDeque::from(["  203.0.113.5  , ,  10.0.0.1  ".to_owned()]);
     assert_eq!(
         peel_xff_right_to_left(&xff_ws, &trusted, 4),
         Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+    );
+    let xff_multi: VecDeque<String> =
+        VecDeque::from(["203.0.113.9".to_owned(), "10.0.0.2".to_owned()]);
+    assert_eq!(
+        peel_xff_right_to_left(&xff_multi, &trusted, 4),
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
+    );
+    let xff_single_v4: VecDeque<String> = VecDeque::from(["203.0.113.8".to_owned()]);
+    assert_eq!(
+        peel_xff_right_to_left(&xff_single_v4, &trusted, 4),
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)))
+    );
+    let xff_single_bad: VecDeque<String> = VecDeque::from(["123.abc.def".to_owned()]);
+    assert_eq!(peel_xff_right_to_left(&xff_single_bad, &trusted, 4), None);
+    let xff_single_v6: VecDeque<String> = VecDeque::from(["2001:db8::1".to_owned()]);
+    assert_eq!(
+        peel_xff_right_to_left(&xff_single_v6, &trusted, 4),
+        Some(IpAddr::from_str("2001:db8::1").unwrap())
+    );
+    let xff_single_short: VecDeque<String> = VecDeque::from(["::1".to_owned()]);
+    assert_eq!(
+        peel_xff_right_to_left(&xff_single_short, &trusted, 4),
+        Some(IpAddr::from_str("::1").unwrap())
+    );
+    let xff_single_nondigit: VecDeque<String> = VecDeque::from(["fe80::1".to_owned()]);
+    assert_eq!(
+        peel_xff_right_to_left(&xff_single_nondigit, &trusted, 4),
+        Some(IpAddr::from_str("fe80::1").unwrap())
     );
 
     assert_eq!(

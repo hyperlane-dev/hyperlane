@@ -486,10 +486,13 @@ impl LoggerPlugin {
                 None
             };
         let level: LevelFilter = config.get_level();
+        let access_active: bool = level >= LevelFilter::Info
+            && (config.get_console() || config.sink.is_some() || config.get_file().is_some());
         set_logger(&LoggerPlugin)
             .map_err(|_: SetLoggerError| ERROR_LOGGER_ALREADY_INSTALLED.to_owned())?;
         let _: Result<(), Option<SyncSender<WriterCommand>>> = WRITER_TX.set(writer_tx);
         let _: Result<(), LoggerConfig> = CONFIG.set(config);
+        ACCESS_LOG_ACTIVE.store(access_active, Ordering::Release);
         set_max_level(level);
         Ok(())
     }
@@ -635,13 +638,48 @@ impl LoggerPlugin {
             WRITER_TX.get().and_then(Option::as_ref);
         let target: &str = module_path!();
         if let Some(tx) = writer_tx {
-            let cap: usize = 64 + path.len();
-            let mut line: String = String::with_capacity(cap);
-            format_http_access_into(format, method, path, status, elapsed, target, &mut line);
-            if let Some(custom_sink) = sink {
-                custom_sink.write_record(LevelFilter::Info, &line);
-            }
-            line.push('\n');
+            let mut stack_buf: [MaybeUninit<u8>; ACCESS_LOG_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; ACCESS_LOG_STACK_CAP];
+            let line: String = if let Some(line_str) = format_http_access_stack(
+                format,
+                method,
+                path,
+                status,
+                elapsed,
+                target,
+                &mut stack_buf,
+            ) {
+                if let Some(custom_sink) = sink {
+                    custom_sink.write_record(LevelFilter::Info, line_str);
+                }
+                let line_len: usize = line_str.len();
+                let mut bytes: Vec<u8> = Vec::with_capacity(line_len + 1);
+                // SAFETY: `bytes` has capacity `line_len + 1`, `line_str` is valid UTF-8, and `b'\n'` is ASCII.
+                unsafe {
+                    let dst: *mut u8 = bytes.as_mut_ptr();
+                    copy_nonoverlapping(line_str.as_ptr(), dst, line_len);
+                    dst.add(line_len).write(b'\n');
+                    bytes.set_len(line_len + 1);
+                    String::from_utf8_unchecked(bytes)
+                }
+            } else {
+                let cap: usize = 64 + path.len();
+                let mut heap_line: String = String::with_capacity(cap);
+                format_http_access_into(
+                    format,
+                    method,
+                    path,
+                    status,
+                    elapsed,
+                    target,
+                    &mut heap_line,
+                );
+                if let Some(custom_sink) = sink {
+                    custom_sink.write_record(LevelFilter::Info, &heap_line);
+                }
+                heap_line.push('\n');
+                heap_line
+            };
             if tx.try_send(WriterCommand::Line(line)).is_err() {
                 DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
             }
@@ -719,13 +757,7 @@ impl ServerHook for RequestLogger {
     /// - `Option<Status>` - Always `Some(Status::Continue)`.
     #[inline(always)]
     fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
-        let Some(config) = CONFIG.get() else {
-            return Some(Status::Continue);
-        };
-        if config.get_level() < LevelFilter::Info
-            || max_level() < LevelFilter::Info
-            || (!config.get_console() && config.sink.is_none() && config.get_file().is_none())
-        {
+        if !ACCESS_LOG_ACTIVE.load(Ordering::Relaxed) || max_level() < LevelFilter::Info {
             return Some(Status::Continue);
         }
         LoggerPlugin::put_started_at(ctx, Instant::now());
@@ -780,10 +812,7 @@ impl ServerHook for ResponseLogger {
         let Some(config) = CONFIG.get() else {
             return Some(Status::Continue);
         };
-        if config.get_level() < LevelFilter::Info
-            || max_level() < LevelFilter::Info
-            || (!config.get_console() && config.sink.is_none() && config.get_file().is_none())
-        {
+        if !ACCESS_LOG_ACTIVE.load(Ordering::Relaxed) || max_level() < LevelFilter::Info {
             return Some(Status::Continue);
         }
         let elapsed: u128 = find_logger_started_at(ctx)

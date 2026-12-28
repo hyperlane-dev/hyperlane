@@ -46,7 +46,7 @@ use std::{
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, RecvError, SendError, SyncSender, TrySendError, sync_channel},
     },
     thread::{Builder, JoinHandle},

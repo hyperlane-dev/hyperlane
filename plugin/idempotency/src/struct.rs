@@ -67,6 +67,8 @@ pub(crate) struct IdempotencySlot {
 pub(crate) struct IdempotencyShard {
     /// Per-shard read-write locked hash table.
     pub(crate) map: RwLock<HashMapXxHash3_64<String, IdempotencySlot>>,
+    /// Lock-free count of completed replayable entries in this shard (skips `RwLock::read()` when `0`).
+    pub(crate) completed_count: AtomicUsize,
 }
 
 /// Monotonic wall-clock anchor avoiding repeated `SystemTime::now()` syscalls per idempotency check.

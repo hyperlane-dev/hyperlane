@@ -196,12 +196,16 @@ pub(crate) struct LoadShedEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// 256-bit mixed prefilter mask over non-root exempt paths.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// 64-bit saturating length bitmask over exact exempt paths.
+    pub(crate) exempt_len_mask: u64,
     /// Minimum byte length across non-root exempt paths (`usize::MAX` when none).
     pub(crate) exempt_min_len: usize,
     /// Maximum byte length across all exempt paths (`0` when none).
     pub(crate) exempt_max_len: usize,
     /// Whether a root `"/"` exempt path is configured.
     pub(crate) has_root_exempt: bool,
+    /// Cached `emit_headers` toggle avoiding cold `config` reads on every response.
+    pub(crate) emit_headers: bool,
     /// Cached soft in-flight concurrency threshold avoiding cold `config` reads.
     pub(crate) soft_inflight: usize,
     /// Cached hard in-flight concurrency ceiling avoiding cold `config` reads.

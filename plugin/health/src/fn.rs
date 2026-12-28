@@ -146,7 +146,24 @@ pub(crate) fn find_json_escape_simd(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Builds 64-bit length and 256-bit byte-1 prefilter masks over the three health probe paths.
+/// Computes a 2-byte mixed 256-bit prefilter index from byte 1 and the last byte of `bytes` (`len >= 2`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Probe path bytes with length `>= 2`.
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[inline(always)]
+pub(crate) fn probe_path_mix_bit(bytes: &[u8]) -> usize {
+    (usize::from(bytes[1])
+        .wrapping_mul(31)
+        .wrapping_add(usize::from(bytes[bytes.len() - 1])))
+        & 0xFF
+}
+
+/// Builds 64-bit length and 256-bit 2-byte mixed prefilter masks over the three health probe paths.
 ///
 /// # Arguments
 ///
@@ -176,8 +193,8 @@ pub(crate) fn build_probe_route_masks(config: &HealthConfig) -> (u64, bool, [u64
         if len <= 1 {
             has_short = true;
         } else {
-            let b: u8 = bytes[1];
-            byte1_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            let bit: usize = probe_path_mix_bit(bytes);
+            byte1_mask[bit >> 6] |= 1u64 << (bit & 63);
         }
     }
     (len_mask, has_long, byte1_mask, has_short)
@@ -282,7 +299,7 @@ pub(crate) fn serialize_health_report_json(report: &HealthReport) -> Vec<u8> {
     out
 }
 
-/// Prebuilds an HTTP/1.1 wire response directly from frozen status headers and `Content-Length`.
+/// Prebuilds an owned HTTP/1.1 wire response directly from frozen status headers and `Content-Length`.
 ///
 /// # Arguments
 ///
@@ -291,9 +308,9 @@ pub(crate) fn serialize_health_report_json(report: &HealthReport) -> Vec<u8> {
 ///
 /// # Returns
 ///
-/// - `Arc<[u8]>` - Prebuilt wire bytes ready for direct `stream.try_send`.
+/// - `Vec<u8>` - Prebuilt wire bytes ready for direct `stream.try_send`.
 #[inline]
-pub(crate) fn build_health_http11_wire(status_code: usize, json_body: &[u8]) -> Arc<[u8]> {
+pub(crate) fn build_health_http11_wire_vec(status_code: usize, json_body: &[u8]) -> Vec<u8> {
     let prefix: &[u8] = if status_code == HttpStatus::ServiceUnavailable.code() {
         WIRE_HEALTH_503_PREFIX
     } else {
@@ -307,7 +324,40 @@ pub(crate) fn build_health_http11_wire(status_code: usize, json_body: &[u8]) -> 
     wire.extend_from_slice(len_bytes);
     wire.extend_from_slice(WIRE_HEADER_END);
     wire.extend_from_slice(json_body);
-    Arc::from(wire)
+    wire
+}
+
+/// Prebuilds a shared HTTP/1.1 wire response directly from frozen status headers and `Content-Length`.
+///
+/// # Arguments
+///
+/// - `usize` - HTTP status code (`200` or `503`).
+/// - `&[u8]` - Serialized JSON response body.
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Prebuilt wire bytes ready for direct `stream.try_send`.
+#[inline]
+pub(crate) fn build_health_http11_wire(status_code: usize, json_body: &[u8]) -> Arc<[u8]> {
+    Arc::from(build_health_http11_wire_vec(status_code, json_body))
+}
+
+/// Returns the frozen static HTTP/1.1 `HEAD` probe wire frame for `status_code`.
+///
+/// # Arguments
+///
+/// - `usize` - HTTP status code (`200` or `503`).
+///
+/// # Returns
+///
+/// - `&'static [u8]` - Frozen zero-allocation HTTP/1.1 `HEAD` frame.
+#[inline(always)]
+pub(crate) fn health_http11_head_wire(status_code: usize) -> &'static [u8] {
+    if status_code == HttpStatus::ServiceUnavailable.code() {
+        WIRE_HEALTH_503_HEAD
+    } else {
+        WIRE_HEALTH_200_HEAD
+    }
 }
 
 /// Builds a [`CachedHealthSnapshot`] containing pre-serialized JSON and HTTP/1.1 GET/HEAD wire buffers.
@@ -331,7 +381,7 @@ pub(crate) fn build_cached_snapshot(
     };
     let json_vec: Vec<u8> = serialize_health_report_json(&report);
     let http11_wire: Arc<[u8]> = build_health_http11_wire(status_code, &json_vec);
-    let http11_head_wire: Arc<[u8]> = build_health_http11_wire(status_code, &[]);
+    let http11_head_wire: &'static [u8] = health_http11_head_wire(status_code);
     Arc::new(CachedHealthSnapshot {
         captured_ms,
         report,
@@ -340,4 +390,28 @@ pub(crate) fn build_cached_snapshot(
         http11_wire,
         http11_head_wire,
     })
+}
+
+/// Sends a probe JSON response through `Context` for HTTP/2, HTTP/3, or pre-populated response headers.
+///
+/// # Arguments
+///
+/// - `&mut Stream` - Connection stream.
+/// - `&mut Context` - Request context.
+/// - `usize` - HTTP status code (`200` or `503`).
+/// - `&[u8]` - Response body bytes (empty on `HEAD`).
+#[cold]
+#[inline(never)]
+pub(crate) async fn send_health_response_fallback(
+    stream: &mut Stream,
+    ctx: &mut Context,
+    status_code: usize,
+    body: &[u8],
+) {
+    ctx.get_mut_response()
+        .set_status_code(status_code)
+        .set_header(CONTENT_TYPE, APPLICATION_JSON)
+        .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+        .set_body(body);
+    let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
 }

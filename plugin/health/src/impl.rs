@@ -639,8 +639,8 @@ impl HealthPlugin {
         if len <= 1 {
             return *probe_has_short;
         }
-        let b: u8 = bytes[1];
-        ((probe_byte1_mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+        let bit: usize = probe_path_mix_bit(bytes);
+        ((probe_byte1_mask[bit >> 6] >> (bit & 63)) & 1) != 0
     }
 
     /// Returns the initialized global [`HealthPlugin`], if [`HealthPlugin::init`] was called.
@@ -772,12 +772,7 @@ impl ServerHook for HealthHook {
             } else {
                 JSON_HEALTH_UP
             };
-            ctx.get_mut_response()
-                .set_status_code(status_code)
-                .set_header(CONTENT_TYPE, APPLICATION_JSON)
-                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-                .set_body(body);
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            send_health_response_fallback(stream, ctx, status_code, body).await;
             return Status::Reject;
         }
         if registry.is_draining() {
@@ -793,12 +788,7 @@ impl ServerHook for HealthHook {
                 return Status::Reject;
             }
             let body: &[u8] = if is_head { &[] } else { JSON_READY_DRAINING };
-            ctx.get_mut_response()
-                .set_status_code(status_code)
-                .set_header(CONTENT_TYPE, APPLICATION_JSON)
-                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-                .set_body(body);
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            send_health_response_fallback(stream, ctx, status_code, body).await;
             return Status::Reject;
         }
         if registry.has_no_checks() {
@@ -814,12 +804,7 @@ impl ServerHook for HealthHook {
                 return Status::Reject;
             }
             let body: &[u8] = if is_head { &[] } else { JSON_HEALTH_UP };
-            ctx.get_mut_response()
-                .set_status_code(status_code)
-                .set_header(CONTENT_TYPE, APPLICATION_JSON)
-                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-                .set_body(body);
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            send_health_response_fallback(stream, ctx, status_code, body).await;
             return Status::Reject;
         }
         if config.get_cache_ttl_ms() == 0 {
@@ -832,27 +817,23 @@ impl ServerHook for HealthHook {
                 HttpStatus::Ok.code()
             };
             if can_use_prebuilt_wire {
-                let wire: Arc<[u8]> = if is_head {
-                    build_health_http11_wire(status_code, &[])
+                ctx.get_mut_response().set_status_code(status_code);
+                if is_head {
+                    let _: Result<(), ResponseError> =
+                        stream.try_send(health_http11_head_wire(status_code)).await;
                 } else {
                     let json_body: Vec<u8> = serialize_health_report_json(&report);
-                    build_health_http11_wire(status_code, &json_body)
-                };
-                ctx.get_mut_response().set_status_code(status_code);
-                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                    let wire: Vec<u8> = build_health_http11_wire_vec(status_code, &json_body);
+                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                }
                 return Status::Reject;
             }
-            let body: Vec<u8> = if is_head {
-                Vec::new()
+            if is_head {
+                send_health_response_fallback(stream, ctx, status_code, &[]).await;
             } else {
-                serialize_health_report_json(&report)
-            };
-            ctx.get_mut_response()
-                .set_status_code(status_code)
-                .set_header(CONTENT_TYPE, APPLICATION_JSON)
-                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-                .set_body(body);
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+                let body: Vec<u8> = serialize_health_report_json(&report);
+                send_health_response_fallback(stream, ctx, status_code, &body).await;
+            }
             return Status::Reject;
         }
         let snapshot: Arc<CachedHealthSnapshot> = registry
@@ -860,7 +841,7 @@ impl ServerHook for HealthHook {
             .await;
         if can_use_prebuilt_wire {
             let wire: &[u8] = if is_head {
-                &snapshot.http11_head_wire
+                snapshot.http11_head_wire
             } else {
                 &snapshot.http11_wire
             };
@@ -869,12 +850,7 @@ impl ServerHook for HealthHook {
             return Status::Reject;
         }
         let body: &[u8] = if is_head { &[] } else { &snapshot.json_bytes };
-        ctx.get_mut_response()
-            .set_status_code(snapshot.status_code)
-            .set_header(CONTENT_TYPE, APPLICATION_JSON)
-            .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-            .set_body(body);
-        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+        send_health_response_fallback(stream, ctx, snapshot.status_code, body).await;
         Status::Reject
     }
 }

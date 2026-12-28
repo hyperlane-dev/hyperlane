@@ -1212,6 +1212,140 @@ async fn test_wire_emission_h1_head_and_h2_fallback() {
         take_pending_wire(&mut ctx_slot_small),
         Some(PendingWireAction::Challenge)
     );
+
+    let mut dense_threats: Vec<IpReputationEntry> = Vec::new();
+    let mut dense_bools: Vec<String> = Vec::new();
+    for i in 0u8..10u8 {
+        let oct: u8 = i * 2 + 2;
+        dense_threats.push(IpReputationEntry::new(
+            format!("198.51.{oct}.0/24"),
+            60,
+            CATEGORY_PROXY,
+        ));
+        dense_bools.push(format!("198.52.{oct}.0/24"));
+    }
+    let dense_plugin: IpReputationPlugin = IpReputationPlugin::compile(
+        IpReputationConfig::default()
+            .with_threat_entries(dense_threats)
+            .with_allowlist(dense_bools),
+    )
+    .unwrap();
+    let dense_hit: IpReputationLookup =
+        dense_plugin.lookup_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 10, 5)));
+    assert_eq!(dense_hit.get_threat_score(), 60);
+    let dense_gap: IpReputationLookup =
+        dense_plugin.lookup_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 11, 5)));
+    assert_eq!(dense_gap.get_threat_score(), 0);
+    let dense_before: IpReputationLookup =
+        dense_plugin.lookup_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 0, 5)));
+    assert_eq!(dense_before.get_threat_score(), 0);
+    let dense_allow_hit: IpReputationLookup =
+        dense_plugin.lookup_ip(IpAddr::V4(Ipv4Addr::new(198, 52, 10, 5)));
+    assert!(dense_allow_hit.get_allowlisted());
+    let dense_allow_miss: IpReputationLookup =
+        dense_plugin.lookup_ip(IpAddr::V4(Ipv4Addr::new(198, 52, 11, 5)));
+    assert!(!dense_allow_miss.get_allowlisted());
+    let dense_allow_before: IpReputationLookup =
+        dense_plugin.lookup_ip(IpAddr::V4(Ipv4Addr::new(198, 52, 0, 5)));
+    assert!(!dense_allow_before.get_allowlisted());
+
+    let empty_excl: CompiledPathExclusions = compile_path_exclusions(&[], &[]).unwrap();
+    assert!(!is_path_excluded(&empty_excl, "/api"));
+
+    let mut hdrs_tag: RequestHeaders = RequestHeaders::default();
+    set_reputation_tag_headers(&mut hdrs_tag, "10", "tor");
+    assert_eq!(
+        hdrs_tag
+            .get(HEADER_X_IP_REPUTATION_SCORE)
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("10")
+    );
+    set_reputation_tag_headers(&mut hdrs_tag, "10", "proxy");
+    assert_eq!(
+        hdrs_tag
+            .get(HEADER_X_IP_REPUTATION_CATEGORIES)
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("proxy")
+    );
+    let mut hdrs_only_score: RequestHeaders = RequestHeaders::default();
+    hdrs_only_score.insert(HEADER_X_IP_REPUTATION_SCORE.to_owned(), VecDeque::new());
+    set_reputation_tag_headers(&mut hdrs_only_score, "20", "vpn");
+    assert_eq!(
+        hdrs_only_score
+            .get(HEADER_X_IP_REPUTATION_SCORE)
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("20")
+    );
+    let mut hdrs_only_cat: RequestHeaders = RequestHeaders::default();
+    hdrs_only_cat.insert(
+        HEADER_X_IP_REPUTATION_CATEGORIES.to_owned(),
+        VecDeque::from(["bot".to_owned()]),
+    );
+    set_reputation_tag_headers(&mut hdrs_only_cat, "30", "bot");
+    assert_eq!(
+        hdrs_only_cat
+            .get(HEADER_X_IP_REPUTATION_SCORE)
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("30")
+    );
+    let mut hdrs_unrelated: RequestHeaders = RequestHeaders::default();
+    hdrs_unrelated.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    set_reputation_tag_headers(&mut hdrs_unrelated, "40", "tor");
+    assert_eq!(
+        hdrs_unrelated
+            .get(HEADER_X_IP_REPUTATION_SCORE)
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("40")
+    );
+    let mut hdrs_large_tag: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        hdrs_large_tag.insert(format!("x-t-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    set_reputation_tag_headers(&mut hdrs_large_tag, "50", "proxy");
+    assert_eq!(
+        hdrs_large_tag
+            .get(HEADER_X_IP_REPUTATION_SCORE)
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("50")
+    );
+    let mut resp_in_place: Response = Response::default();
+    resp_in_place
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    set_response_header_in_place(&mut resp_in_place, "x-empty", "v1");
+    set_response_header_in_place(&mut resp_in_place, "x-empty", "v1");
+    set_response_header_in_place(&mut resp_in_place, "x-empty", "v2");
+    assert_eq!(
+        resp_in_place.try_get_header_back("x-empty").as_deref(),
+        Some("v2")
+    );
+    for i in 0..20usize {
+        resp_in_place.set_header(format!("x-rp-{i}"), "1");
+    }
+    set_response_header_in_place(&mut resp_in_place, "x-empty", "v3");
+    assert_eq!(
+        resp_in_place.try_get_header_back("x-empty").as_deref(),
+        Some("v3")
+    );
+    let mut small_req_hdrs: RequestHeaders = RequestHeaders::default();
+    small_req_hdrs.insert("x-k".to_owned(), VecDeque::new());
+    set_request_header_in_place(&mut small_req_hdrs, "x-k", "a");
+    set_request_header_in_place(&mut small_req_hdrs, "x-k", "a");
+    set_request_header_in_place(&mut small_req_hdrs, "x-k", "b");
+    set_request_header_in_place(&mut small_req_hdrs, "x-new", "c");
+    assert_eq!(
+        small_req_hdrs
+            .get("x-k")
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("b")
+    );
 }
 
 #[tokio::test]

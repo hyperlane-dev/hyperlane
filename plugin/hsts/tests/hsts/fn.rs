@@ -571,6 +571,30 @@ async fn global_plugin_hooks_and_end_to_end_server_full_coverage() {
         https_ctx.get_response().try_get_header_back(HSTS_HEADER),
         Some("max-age=63072000; includeSubDomains; preload".to_owned())
     );
+    let (mut long_stream, mut long_client): (Stream, TcpStream) = make_stream_pair().await;
+    let long_redir_path: String = format!("/{}", "q".repeat(STACK_WIRE_CAP + 32));
+    let mut long_redir_ctx: Context =
+        make_ctx(HttpVersion::Http1_1, "example.com", &long_redir_path);
+    assert_eq!(
+        HstsRequestHook::try_handle_sync(&mut long_stream, &mut long_redir_ctx),
+        None
+    );
+    let req_hook_long: HstsRequestHook =
+        HstsRequestHook::new(&mut long_stream, &mut long_redir_ctx).await;
+    assert_eq!(
+        req_hook_long
+            .handle(&mut long_stream, &mut long_redir_ctx)
+            .await,
+        Status::Reject
+    );
+    drop(long_stream);
+    let mut long_wire: Vec<u8> = Vec::new();
+    let _: Result<io::Result<usize>, Elapsed> = timeout(
+        Duration::from_secs(2),
+        long_client.read_to_end(&mut long_wire),
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&long_wire).contains(&long_redir_path));
     let probe: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = probe.local_addr().unwrap();
     drop(probe);
@@ -836,4 +860,90 @@ fn large_map_paths_and_non_empty_response_hsts_coverage() {
     .unwrap();
     let mut rp_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/any");
     assert!(!root_pref_eng.apply_response(&mut rp_ctx));
+
+    let mut resp_exact_same: Response = Response::default();
+    resp_exact_same.set_header(HSTS_HEADER, "max-age=300");
+    assert_eq!(
+        upsert_hsts_response_headers(&mut resp_exact_same, "max-age=300", None, false),
+        (true, false)
+    );
+    let mut resp_exact_diff: Response = Response::default();
+    resp_exact_diff.set_header(HSTS_HEADER, "max-age=60");
+    assert_eq!(
+        upsert_hsts_response_headers(
+            &mut resp_exact_diff,
+            "max-age=300",
+            Some("h3=\":443\""),
+            false
+        ),
+        (true, true)
+    );
+    let mut resp_exact_empty: Response = Response::default();
+    let _: Option<VecDeque<String>> = resp_exact_empty
+        .get_mut_headers()
+        .insert(HSTS_HEADER.to_owned(), VecDeque::new());
+    assert_eq!(
+        upsert_hsts_response_headers(&mut resp_exact_empty, "max-age=300", None, false),
+        (true, false)
+    );
+    let mut resp_mixed_case: Response = Response::default();
+    resp_mixed_case.set_header("Strict-Transport-Security", "max-age=60");
+    assert_eq!(
+        upsert_hsts_response_headers(&mut resp_mixed_case, "max-age=300", None, true),
+        (false, false)
+    );
+    assert_eq!(
+        upsert_hsts_response_headers(&mut resp_mixed_case, "max-age=300", None, false),
+        (true, false)
+    );
+    let mut resp_large_skip: Response = Response::default();
+    for i in 0..20usize {
+        resp_large_skip.set_header(format!("x-lh-{i}"), "1");
+    }
+    assert_eq!(
+        upsert_hsts_response_headers(
+            &mut resp_large_skip,
+            "max-age=300",
+            Some("h3=\":443\""),
+            true
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        upsert_hsts_response_headers(
+            &mut resp_large_skip,
+            "max-age=300",
+            Some("h3=\":443\""),
+            true
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        upsert_hsts_response_headers(
+            &mut resp_large_skip,
+            "max-age=300",
+            Some("h3=\":443\""),
+            false
+        ),
+        (true, false)
+    );
+    let mut resp_large_no_alt: Response = Response::default();
+    for i in 0..20usize {
+        resp_large_no_alt.set_header(format!("x-la-{i}"), "1");
+    }
+    assert_eq!(
+        upsert_hsts_response_headers(&mut resp_large_no_alt, "max-age=300", None, false),
+        (true, false)
+    );
+    let mut small_ci_resp: Response = Response::default();
+    small_ci_resp.set_header("X-Other", "1");
+    assert!(!response_has_header_ci(
+        small_ci_resp.get_headers(),
+        HSTS_HEADER
+    ));
+    small_ci_resp.set_header("Strict-Transport-Security", "max-age=60");
+    assert!(response_has_header_ci(
+        small_ci_resp.get_headers(),
+        HSTS_HEADER
+    ));
 }

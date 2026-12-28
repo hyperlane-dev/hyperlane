@@ -604,6 +604,7 @@ pub(crate) fn parse_rfc7239_element_for(element: &str) -> Option<IpAddr> {
 /// # Returns
 ///
 /// - `Option<&'a VecDeque<String>>` - Borrowed header value queue if present.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_values<'a>(
@@ -614,15 +615,82 @@ pub(crate) fn find_header_values<'a>(
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        let target_len: usize = lower_name.len();
         for (key, vals) in headers.iter() {
-            if key.len() == target_len && key.as_str() == lower_name {
+            if key.as_str() == lower_name {
                 return Some(vals);
             }
         }
         return None;
     }
     headers.get(lower_name)
+}
+
+/// Maps a byte length into its saturating 64-bit length mask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
+}
+
+/// Scans `X-Forwarded-For`, optional `Forwarded`, and optional `X-Real-IP` headers in a single pass on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Request header map.
+/// - `bool` - Whether `Forwarded` is trusted.
+/// - `bool` - Whether `X-Real-IP` is trusted.
+///
+/// # Returns
+///
+/// - `ScannedProxyHeaders<'a>` - Borrowed header queues for `X-Forwarded-For`, `Forwarded`, and `X-Real-IP`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_proxy_headers<'a>(
+    headers: &'a RequestHeaders,
+    trust_forwarded: bool,
+    trust_x_real_ip: bool,
+) -> ScannedProxyHeaders<'a> {
+    if headers.is_empty() {
+        return ScannedProxyHeaders {
+            xff: None,
+            fwd: None,
+            xri: None,
+        };
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut xff: Option<&'a VecDeque<String>> = None;
+        let mut fwd: Option<&'a VecDeque<String>> = None;
+        let mut xri: Option<&'a VecDeque<String>> = None;
+        for (key, vals) in headers.iter() {
+            if key.as_str() == X_FORWARDED_FOR {
+                xff = Some(vals);
+            } else if trust_forwarded && key.as_str() == FORWARDED {
+                fwd = Some(vals);
+            } else if trust_x_real_ip && key.as_str() == X_REAL_IP {
+                xri = Some(vals);
+            }
+        }
+        return ScannedProxyHeaders { xff, fwd, xri };
+    }
+    let xff: Option<&'a VecDeque<String>> = headers.get(X_FORWARDED_FOR);
+    let fwd: Option<&'a VecDeque<String>> = if trust_forwarded {
+        headers.get(FORWARDED)
+    } else {
+        None
+    };
+    let xri: Option<&'a VecDeque<String>> = if trust_x_real_ip {
+        headers.get(X_REAL_IP)
+    } else {
+        None
+    };
+    ScannedProxyHeaders { xff, fwd, xri }
 }
 
 /// Finds a mutable attribute slot by `map_key`, avoiding SipHash on small attribute maps.
@@ -701,6 +769,15 @@ pub(crate) fn peel_xff_right_to_left(
     trusted_proxies: &CidrTable,
     max_hops: usize,
 ) -> Option<IpAddr> {
+    if values.len() == 1 {
+        let raw: &[u8] = values[0].as_bytes();
+        if (7..=15).contains(&raw.len())
+            && raw[0].is_ascii_digit()
+            && let Some(v4) = parse_ipv4_or_port_fast(raw)
+        {
+            return Some(IpAddr::V4(v4));
+        }
+    }
     let mut last_valid: Option<IpAddr> = None;
     let mut peeled: usize = 0;
     for header_val in values.iter().rev() {
