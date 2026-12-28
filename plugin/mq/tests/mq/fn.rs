@@ -662,4 +662,105 @@ async fn test_mq_plugin_singleton_and_poisoned_locks() {
     for rid in rest_rids.into_iter().rev() {
         expire_broker.ack(rid).await.unwrap();
     }
+    let cold_broker: InMemoryBroker = InMemoryBroker::default();
+    for idx in 0..8usize {
+        let name: String = format!("cold_tp_{idx}");
+        let _: u64 = cold_broker
+            .publish(MqMessage::new(name.as_str(), vec![idx as u8]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(cold_broker.dlq_len("cold_tp_7"), 0);
+    assert!(cold_broker.drain_dlq("cold_tp_7").is_empty());
+    assert_eq!(cold_broker.dlq_len("missing_cold_tp"), 0);
+    assert!(cold_broker.drain_dlq("missing_cold_tp").is_empty());
+    let partial_exp_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_visibility_timeout_ms(40));
+    for idx in 0..3u8 {
+        let _: u64 = partial_exp_broker
+            .publish(MqMessage::new("pexp", vec![idx]))
+            .await
+            .unwrap();
+    }
+    let _d1: MqDelivery = partial_exp_broker
+        .consume("pexp", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _d2: MqDelivery = partial_exp_broker
+        .consume("pexp", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let _d3: MqDelivery = partial_exp_broker
+        .consume("pexp", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(18)).await;
+    let st_partial: MqStats = partial_exp_broker
+        .stats("pexp", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap();
+    assert!(st_partial.get_in_flight() >= 1);
+    drop(partial_exp_broker);
+    let dl_only_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_visibility_timeout_ms(500));
+    for idx in 0..5u8 {
+        let _: u64 = dl_only_broker
+            .publish(MqMessage::new("dlonly", vec![idx]))
+            .await
+            .unwrap();
+    }
+    let mut dl_rids: Vec<u64> = Vec::new();
+    for _ in 0..5usize {
+        let d: MqDelivery = dl_only_broker
+            .consume("dlonly", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        dl_rids.push(d.get_receipt_id());
+    }
+    for &rid in &dl_rids[0..4] {
+        dl_only_broker.ack(rid).await.unwrap();
+    }
+    let st_dl: MqStats = dl_only_broker
+        .stats("dlonly", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap();
+    assert_eq!(st_dl.get_in_flight(), 1);
+    dl_only_broker.ack(dl_rids[4]).await.unwrap();
+    let mixed_ovf_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_visibility_timeout_ms(35));
+    for idx in 0..6u8 {
+        let _: u64 = mixed_ovf_broker
+            .publish(MqMessage::new("movf", vec![idx]))
+            .await
+            .unwrap();
+    }
+    let mut movf_rids: Vec<u64> = Vec::new();
+    for _ in 0..5usize {
+        let d: MqDelivery = mixed_ovf_broker
+            .consume("movf", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        movf_rids.push(d.get_receipt_id());
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let d6: MqDelivery = mixed_ovf_broker
+        .consume("movf", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(16)).await;
+    let st_movf: MqStats = mixed_ovf_broker
+        .stats("movf", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap();
+    assert!(st_movf.get_in_flight() >= 1);
+    mixed_ovf_broker.ack(d6.get_receipt_id()).await.unwrap();
+    let _: usize = movf_rids.len();
 }

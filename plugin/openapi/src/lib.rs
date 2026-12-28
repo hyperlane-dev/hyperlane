@@ -34,7 +34,10 @@ use std::{
     hash::Hasher,
     ptr::copy_nonoverlapping,
     str::from_utf8_unchecked,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use {

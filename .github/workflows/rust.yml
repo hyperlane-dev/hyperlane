@@ -605,6 +605,7 @@ jobs:
             "hyperlane-plugin-surrogate-control"
             "hyperlane-plugin-tenant"
             "hyperlane-plugin-timeout"
+            "hyperlane-plugin-trace-context-bridge"
             "hyperlane-plugin-tracing"
             "hyperlane-plugin-trailing-slash"
             "hyperlane-plugin-tus"

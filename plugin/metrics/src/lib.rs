@@ -29,13 +29,13 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
-    cell::{Cell, RefCell, RefMut},
+    cell::{RefCell, RefMut},
     collections::{HashMap, VecDeque},
     fmt::{self, Write},
     hint::black_box,
     mem::MaybeUninit,
-    ptr::copy_nonoverlapping,
-    slice::from_raw_parts,
+    ptr::{copy_nonoverlapping, read_unaligned},
+    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock, RwLock,

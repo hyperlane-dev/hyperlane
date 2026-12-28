@@ -109,6 +109,26 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         let eq_mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) };
         return black_box(eq_mask) == 0xFFFF;
     }
+    if len >= 8 {
+        let lo: u64 = unsafe {
+            read_unaligned(a.as_ptr().cast::<u64>()) ^ read_unaligned(b.as_ptr().cast::<u64>())
+        };
+        let hi: u64 = unsafe {
+            read_unaligned(a.as_ptr().add(len - 8).cast::<u64>())
+                ^ read_unaligned(b.as_ptr().add(len - 8).cast::<u64>())
+        };
+        return black_box(lo | hi) == 0;
+    }
+    if len >= 4 {
+        let lo: u32 = unsafe {
+            read_unaligned(a.as_ptr().cast::<u32>()) ^ read_unaligned(b.as_ptr().cast::<u32>())
+        };
+        let hi: u32 = unsafe {
+            read_unaligned(a.as_ptr().add(len - 4).cast::<u32>())
+                ^ read_unaligned(b.as_ptr().add(len - 4).cast::<u32>())
+        };
+        return black_box(lo | hi) == 0;
+    }
     while i < len {
         diff |= a[i] ^ b[i];
         i += 1;
@@ -146,12 +166,12 @@ pub(crate) fn mask256_contains(mask: &[u64; 4], byte: u8) -> bool {
 ///
 /// # Arguments
 ///
-/// - `&[String]` - Normalized path entries.
+/// - `&[Box<str>]` - Normalized path entries.
 ///
 /// # Returns
 ///
 /// - `([u64; 4], bool)` - `(first_byte_mask, has_root_entry)`.
-pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
+pub(crate) fn build_prefix_filter_meta(paths: &[Box<str>]) -> ([u64; 4], bool) {
     let mut mask: [u64; 4] = [0u64; 4];
     let mut has_root: bool = false;
     for path in paths {
@@ -163,6 +183,23 @@ pub(crate) fn build_prefix_filter_meta(paths: &[String]) -> ([u64; 4], bool) {
         }
     }
     (mask, has_root)
+}
+
+/// Inserts a fresh keep-alive atomic rejection slot into `attrs` on the first rejected request.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+/// - `u8` - Encoded rejection tag.
+#[cold]
+#[inline(never)]
+fn insert_reject_slot(attrs: &mut HashMap<String, ArcAnySendSync>, encoded: u8) {
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(),
+        Arc::new(PendingMaintenanceRejectSlot {
+            tag: AtomicU8::new(encoded),
+        }),
+    );
 }
 
 /// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing an atomic keep-alive slot and bypassing SipHash on small maps.
@@ -181,9 +218,11 @@ pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDeci
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if !attrs.is_empty() {
         let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let kb: &[u8] = ATTR_MAINTENANCE_REJECT_MAP_KEY.as_bytes();
+            let klen: usize = kb.len();
             let mut found: Option<&ArcAnySendSync> = None;
             for (k, v) in attrs.iter() {
-                if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
+                if k.len() == klen && k.as_bytes() == kb {
                     found = Some(v);
                     break;
                 }
@@ -199,12 +238,7 @@ pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDeci
             return;
         }
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(
-        ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(),
-        Arc::new(PendingMaintenanceRejectSlot {
-            tag: AtomicU8::new(encoded),
-        }),
-    );
+    insert_reject_slot(attrs, encoded);
 }
 
 /// Takes a stashed [`MaintenanceDecision`] from `ctx`, retaining the atomic attribute slot and bypassing SipHash on small maps.
@@ -224,9 +258,11 @@ pub(crate) fn take_reject_decision(ctx: &mut Context) -> Option<MaintenanceDecis
         return None;
     }
     let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = ATTR_MAINTENANCE_REJECT_MAP_KEY.as_bytes();
+        let klen: usize = kb.len();
         let mut found: Option<&ArcAnySendSync> = None;
         for (k, v) in attrs.iter() {
-            if k == ATTR_MAINTENANCE_REJECT_MAP_KEY {
+            if k.len() == klen && k.as_bytes() == kb {
                 found = Some(v);
                 break;
             }

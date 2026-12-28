@@ -564,9 +564,29 @@ async fn test_metrics_plugin_and_hooks_lifecycle() {
 
     let mut ctx_small_miss: Context = Context::default();
     ctx_small_miss.set_attribute("other", 1usize);
+    ctx_small_miss.get_mut_attributes().insert(
+        "z".repeat(ATTR_METRICS_STARTED_AT_MAP_KEY.len()),
+        Arc::new(1u8),
+    );
     assert!(get_metrics_started_at(&ctx_small_miss).is_none());
     put_metrics_started_at(&mut ctx_small_miss, Instant::now());
     assert!(get_metrics_started_at(&ctx_small_miss).is_some());
+    let extra_reg: MetricsRegistry = MetricsRegistry::new("extra");
+    extra_reg.record_request_start();
+    extra_reg.record_request_finish_nanos(200, 0, 0);
+    extra_reg.record_request_start();
+    extra_reg.record_request_finish_nanos(200, 128, 500_000);
+    extra_reg.record_request_start();
+    extra_reg.record_request_finish_nanos(200, 256, 50_000_000);
+    extra_reg.record_request_start();
+    extra_reg.record_request_finish_nanos(200, 512, 5_000_000_000);
+    extra_reg.record_request_start();
+    extra_reg.record_request_finish(200, 10, 1.0e12_f64);
+    let prom_extra: String = extra_reg.render_prometheus();
+    assert!(prom_extra.contains("http_request_duration_seconds_sum"));
+    let mut small_prom_buf: String = String::new();
+    extra_reg.render_prometheus_into(&mut small_prom_buf);
+    assert!(small_prom_buf.contains("http_request_duration_seconds_sum"));
 
     let mut ctx_large: Context = Context::default();
     for i in 0..20usize {

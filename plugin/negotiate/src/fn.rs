@@ -162,10 +162,11 @@ pub(crate) fn request_header_get_fast<'a>(
     if headers.is_empty() {
         return None;
     }
-    if headers.len() <= SMALL_HEADER_LEN_LIMIT {
-        let key_len: usize = lower_key.len();
+    if headers.capacity() <= SMALL_HEADER_LEN_LIMIT {
+        let kb: &[u8] = lower_key.as_bytes();
+        let key_len: usize = kb.len();
         for (k, vals) in headers.iter() {
-            if k.len() == key_len && k.as_str() == lower_key {
+            if k.len() == key_len && k.as_bytes() == kb {
                 return Some(vals);
             }
         }
@@ -215,23 +216,27 @@ pub(crate) fn inspect_response_for_compress(response: &Response) -> u8 {
             }
             len if len == CACHE_CONTROL.len() && key.eq_ignore_ascii_case(CACHE_CONTROL) => {
                 if values.iter().any(|value: &String| {
-                    value.split(COMMA).any(|directive: &str| {
-                        directive
-                            .trim()
-                            .eq_ignore_ascii_case(CACHE_CONTROL_NO_TRANSFORM)
-                    })
+                    value.len() >= CACHE_CONTROL_NO_TRANSFORM.len()
+                        && value.split(COMMA).any(|directive: &str| {
+                            directive
+                                .trim()
+                                .eq_ignore_ascii_case(CACHE_CONTROL_NO_TRANSFORM)
+                        })
                 }) {
                     return COMPRESS_STATE_SKIP;
                 }
             }
             len if len == CONTENT_TYPE.len() && key.eq_ignore_ascii_case(CONTENT_TYPE) => {
                 if values.iter().any(|value: &String| {
-                    value
-                        .split(MEDIA_TYPE_PARAM_DELIMITER)
-                        .next()
-                        .is_some_and(|media: &str| {
-                            media.trim().eq_ignore_ascii_case(TEXT_EVENT_STREAM)
-                        })
+                    let trimmed: &str = trim_http_ows(value);
+                    trimmed.len() >= TEXT_EVENT_STREAM.len()
+                        && (trimmed.as_bytes()[0] | 0x20) == b't'
+                        && trimmed
+                            .split(MEDIA_TYPE_PARAM_DELIMITER)
+                            .next()
+                            .is_some_and(|media: &str| {
+                                media.trim().eq_ignore_ascii_case(TEXT_EVENT_STREAM)
+                            })
                 }) {
                     return COMPRESS_STATE_SKIP;
                 }
@@ -240,6 +245,11 @@ pub(crate) fn inspect_response_for_compress(response: &Response) -> u8 {
                 has_vary = true;
                 if !vary_declared
                     && values.iter().any(|value: &String| {
+                        if find_byte_simd(value.as_bytes(), BYTE_COMMA).is_none() {
+                            let trimmed: &str = trim_http_ows(value);
+                            return trimmed.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING)
+                                || trimmed == VARY_WILDCARD;
+                        }
                         value.split(COMMA).any(|token: &str| {
                             let trimmed: &str = token.trim();
                             trimmed.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING)
@@ -308,6 +318,23 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             idx += 16;
         }
     }
+    if idx + 8 <= len {
+        let broadcast: u64 = u64::from(needle) * SWAR_ONES;
+        let ptr: *const u8 = bytes.as_ptr();
+        while idx + 8 <= len {
+            let word: u64 = unsafe { read_unaligned(ptr.add(idx).cast::<u64>()) };
+            let xored: u64 = word ^ broadcast;
+            let hit: u64 = xored.wrapping_sub(SWAR_ONES) & !xored & SWAR_HIGH_BITS;
+            if hit != 0 {
+                #[cfg(target_endian = "little")]
+                let off: usize = (hit.trailing_zeros() as usize) >> 3;
+                #[cfg(not(target_endian = "little"))]
+                let off: usize = (hit.leading_zeros() as usize) >> 3;
+                return Some(idx + off);
+            }
+            idx += 8;
+        }
+    }
     for (offset, &byte) in bytes[idx..].iter().enumerate() {
         if byte == needle {
             return Some(idx + offset);
@@ -335,16 +362,19 @@ pub(crate) fn scan_accept_encoding_tokens(value: &str, best: &mut Option<Compres
             None => (rest, &[]),
         };
         let trimmed: &str = trim_http_ows(unsafe { from_utf8_unchecked(part) });
-        match trimmed.len() {
-            1 if trimmed.as_bytes()[0] == BYTE_STAR => {
+        let tb: &[u8] = trimmed.as_bytes();
+        match tb.len() {
+            1 if tb[0] == BYTE_STAR => {
                 *best = Some(Compress::Br);
                 return true;
             }
-            2 if trimmed.eq_ignore_ascii_case(CODING_BR) => {
+            2 if (tb[0] | 0x20) == b'b' && (tb[1] | 0x20) == b'r' => {
                 *best = Some(Compress::Br);
                 return true;
             }
-            4 if trimmed.eq_ignore_ascii_case(CODING_GZIP) => {
+            4 if (unsafe { read_unaligned(tb.as_ptr().cast::<u32>()) } | SWAR_LOWER_MASK)
+                == SWAR_GZIP_LOWER =>
+            {
                 *best = Some(Compress::Gzip);
             }
             6 if trimmed.eq_ignore_ascii_case(CODING_X_GZIP) => {
@@ -376,9 +406,14 @@ pub(crate) fn scan_accept_encoding_tokens(value: &str, best: &mut Option<Compres
 pub(crate) fn parse_accept_encoding_fast(value: &str) -> Option<Compress> {
     let trimmed: &str = trim_http_ows(value);
     match trimmed.len() {
+        1 if trimmed.as_bytes()[0] == BYTE_STAR => return Some(Compress::Br),
         2 if trimmed.eq_ignore_ascii_case(CODING_BR) => return Some(Compress::Br),
         4 if trimmed.eq_ignore_ascii_case(CODING_GZIP) => return Some(Compress::Gzip),
         7 if trimmed.eq_ignore_ascii_case(CODING_DEFLATE) => return Some(Compress::Deflate),
+        8 if trimmed == COMMON_AE_GZIP_BR || trimmed == COMMON_AE_BR_GZIP => {
+            return Some(Compress::Br);
+        }
+        8 if trimmed == COMMON_AE_IDENTITY => return None,
         13 if trimmed == COMMON_AE_GZIP_DEFLATE => return Some(Compress::Gzip),
         17 if trimmed == COMMON_AE_GZIP_DEFLATE_BR || trimmed == COMMON_AE_BR_GZIP_DEFLATE => {
             return Some(Compress::Br);
@@ -595,6 +630,29 @@ pub(crate) fn matches_if_none_match_known_strong(
     request.matches_if_none_match(etag)
 }
 
+/// Evaluates `If-None-Match` against `etag` using an already-resolved `If-None-Match` header value list.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Pre-resolved values stored under the `if-none-match` request header.
+/// - `&Request` - Incoming HTTP request for fallback validation.
+/// - `&str` - Candidate response entity-tag.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `If-None-Match` matches `etag`.
+#[inline]
+pub(crate) fn matches_if_none_match_with_values(
+    values: &VecDeque<String>,
+    request: &Request,
+    etag: &str,
+) -> bool {
+    if is_valid_strong_etag(etag.as_bytes()) {
+        return matches_if_none_match_known_strong(values, request, etag);
+    }
+    request.matches_if_none_match(etag)
+}
+
 /// Evaluates `If-None-Match` against `etag` with an `O(1)` missing-header exit and zero-alloc exact match.
 ///
 /// # Arguments
@@ -605,15 +663,13 @@ pub(crate) fn matches_if_none_match_known_strong(
 /// # Returns
 ///
 /// - `bool` - `true` when `If-None-Match` matches `etag`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn matches_if_none_match_fast(request: &Request, etag: &str) -> bool {
     let Some(values) = request_header_get_fast(request.get_headers(), IF_NONE_MATCH) else {
         return false;
     };
-    if is_valid_strong_etag(etag.as_bytes()) {
-        return matches_if_none_match_known_strong(values, request, etag);
-    }
-    request.matches_if_none_match(etag)
+    matches_if_none_match_with_values(values, request, etag)
 }
 
 /// Reads a little-endian `u64` from `slice` starting at `offset`.

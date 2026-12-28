@@ -160,6 +160,21 @@ impl MaintenancePlugin {
             .map(|t: &String| t.as_bytes().to_vec().into_boxed_slice())
             .collect::<Vec<Box<[u8]>>>()
             .into_boxed_slice();
+        let mut bypass_token_len_mask: u64 = 0;
+        let mut min_bypass_token_len: usize = usize::MAX;
+        let mut max_bypass_token_len: usize = 0;
+        for token in bypass_tokens.iter() {
+            let tlen: usize = token.len();
+            if tlen < min_bypass_token_len {
+                min_bypass_token_len = tlen;
+            }
+            if tlen > max_bypass_token_len {
+                max_bypass_token_len = tlen;
+            }
+            if tlen < 64 {
+                bypass_token_len_mask |= 1u64 << tlen;
+            }
+        }
         let mut unique_exempt: Vec<String> = config
             .get_exempt_paths()
             .iter()
@@ -168,9 +183,20 @@ impl MaintenancePlugin {
             .collect();
         unique_exempt.sort_unstable();
         unique_exempt.dedup();
-        let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+        let exact_list: Vec<Box<str>> = unique_exempt
+            .iter()
+            .map(|p: &String| p.as_str().into())
+            .collect();
+        let (exempt_small, exempt_set): (Box<[Box<str>]>, Option<HashSetXxHash3_64<String>>) =
             if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
-                (unique_exempt.into_boxed_slice(), None)
+                (
+                    unique_exempt
+                        .into_iter()
+                        .map(String::into_boxed_str)
+                        .collect::<Vec<Box<str>>>()
+                        .into_boxed_slice(),
+                    None,
+                )
             } else {
                 let mut set: HashSetXxHash3_64<String> =
                     HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
@@ -179,18 +205,13 @@ impl MaintenancePlugin {
                 }
                 (Box::new([]), Some(set))
             };
-        let exempt_prefixes: Box<[String]> = config
+        let exempt_prefixes: Box<[Box<str>]> = config
             .get_exempt_prefixes()
             .iter()
             .filter(|p: &&String| !p.trim().is_empty())
-            .map(|p: &String| normalize_prefix(p))
-            .collect::<Vec<String>>()
+            .map(|p: &String| normalize_prefix(p).into_boxed_str())
+            .collect::<Vec<Box<str>>>()
             .into_boxed_slice();
-        let mut exact_list: Vec<String> = Vec::with_capacity(exempt_small.len());
-        exact_list.extend(exempt_small.iter().cloned());
-        if let Some(ref set) = exempt_set {
-            exact_list.extend(set.iter().cloned());
-        }
         let (exempt_exact_mask, has_root_exact_exempt): ([u64; 4], bool) =
             build_prefix_filter_meta(&exact_list);
         let mut exempt_exact_len_mask: u64 = 0;
@@ -234,6 +255,9 @@ impl MaintenancePlugin {
             mode: AtomicU8::new(initial),
             bypass_header_lower,
             bypass_tokens,
+            bypass_token_len_mask,
+            min_bypass_token_len,
+            max_bypass_token_len,
             exempt_small,
             exempt_set,
             exempt_exact_mask,
@@ -353,29 +377,38 @@ impl MaintenancePlugin {
         if !*has_exemptions {
             return false;
         }
+        if *has_root_prefix_exempt {
+            return true;
+        }
         let pb: &[u8] = path.as_bytes();
         let plen: usize = pb.len();
-        let b1: u8 = if plen >= 2 { pb[1] } else { 0 };
+        if plen < 2 {
+            return *has_root_exact_exempt && plen == 1 && pb[0] == b'/';
+        }
+        let b1: u8 = pb[1];
         if plen >= *min_exempt_len
             && plen <= *max_exempt_len
             && (plen >= 64 || (*exempt_exact_len_mask & (1u64 << plen)) != 0)
-            && (*has_root_exact_exempt || mask256_contains(exempt_exact_mask, b1))
+            && mask256_contains(exempt_exact_mask, b1)
             && (if let Some(set) = exempt_set {
                 set.contains(path)
             } else {
-                exempt_small
-                    .iter()
-                    .any(|exact: &String| exact.len() == plen && exact.as_str() == path)
+                let last: u8 = pb[plen - 1];
+                exempt_small.iter().map(Box::as_ref).any(|exact: &str| {
+                    let eb: &[u8] = exact.as_bytes();
+                    eb.len() == plen && eb[plen - 1] == last && eb == pb
+                })
             })
         {
             return true;
         }
         !exempt_prefixes.is_empty()
             && plen >= *min_exempt_prefix_len
-            && (*has_root_prefix_exempt || mask256_contains(exempt_prefix_mask, b1))
+            && mask256_contains(exempt_prefix_mask, b1)
             && exempt_prefixes
                 .iter()
-                .any(|prefix: &String| path_matches_prefix(path, prefix))
+                .map(Box::as_ref)
+                .any(|prefix: &str| path_matches_prefix(path, prefix))
     }
 
     /// Reports whether `request` presents a valid bypass secret token.
@@ -392,17 +425,24 @@ impl MaintenancePlugin {
         let Self {
             bypass_header_lower,
             bypass_tokens,
+            bypass_token_len_mask,
+            min_bypass_token_len,
+            max_bypass_token_len,
             ..
         } = self;
+        if bypass_tokens.is_empty() || bypass_header_lower.is_empty() {
+            return false;
+        }
         let headers: &RequestHeaders = request.get_headers();
-        if bypass_tokens.is_empty() || bypass_header_lower.is_empty() || headers.is_empty() {
+        if headers.is_empty() {
             return false;
         }
         let values: &VecDeque<String> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-            let blen: usize = bypass_header_lower.len();
+            let bb: &[u8] = bypass_header_lower.as_bytes();
+            let blen: usize = bb.len();
             let mut found: Option<&VecDeque<String>> = None;
             for (k, v) in headers.iter() {
-                if k.len() == blen && k.as_str() == bypass_header_lower.as_str() {
+                if k.len() == blen && k.as_bytes() == bb {
                     found = Some(v);
                     break;
                 }
@@ -421,9 +461,18 @@ impl MaintenancePlugin {
             return false;
         };
         let cand_bytes: &[u8] = candidate.trim_ascii().as_bytes();
+        let clen: usize = cand_bytes.len();
+        if clen < *min_bypass_token_len
+            || clen > *max_bypass_token_len
+            || (clen < 64 && (*bypass_token_len_mask & (1u64 << clen)) == 0)
+        {
+            return false;
+        }
         let mut matched: bool = false;
         for secret in bypass_tokens.iter() {
-            matched |= constant_time_eq(cand_bytes, secret);
+            if secret.len() == clen {
+                matched |= constant_time_eq(cand_bytes, secret);
+            }
         }
         matched
     }
@@ -511,6 +560,9 @@ impl ServerHook for MaintenanceHook {
         let Some(plugin) = MaintenancePlugin::get() else {
             return Some(Status::Continue);
         };
+        if plugin.current_mode() == MaintenanceMode::Active {
+            return Some(Status::Continue);
+        }
         let decision: MaintenanceDecision = plugin.evaluate(ctx.get_request());
         match decision {
             MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Some(Status::Continue),

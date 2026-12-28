@@ -53,7 +53,9 @@ pub struct MultipartPlugin {
     /// Retained configuration.
     pub(crate) config: MultipartConfig,
     /// Lowercased allowed MIME prefixes.
-    pub(crate) allowed_mime_lower: Box<[String]>,
+    pub(crate) allowed_mime_lower: Box<[Box<str>]>,
+    /// Minimum byte length among `allowed_mime_lower` prefixes.
+    pub(crate) min_allowed_mime_len: usize,
     /// 256-bit first-byte prefilter mask over `allowed_mime_lower` (both lower and upper ASCII forms).
     pub(crate) allowed_mime_first_mask: [u64; 4],
     /// Prebuilt `400 Bad Request` wire response.
@@ -62,6 +64,12 @@ pub struct MultipartPlugin {
     pub(crate) too_large_wire: Vec<u8>,
     /// Prebuilt `415 Unsupported Media Type` wire response.
     pub(crate) disallowed_mime_wire: Vec<u8>,
+}
+
+/// Keep-alive reusable atomic attribute slot staging a synchronous multipart rejection code across `try_handle_sync -> handle`.
+pub(crate) struct PendingMultipartRejectSlot {
+    /// Atomic rejection tag (`0` = none, `1` = 400, `2` = 413, `3` = 415).
+    pub(crate) code: AtomicU8,
 }
 
 /// Opt-in request middleware validating and parsing `multipart/form-data` uploads into [`Context`].

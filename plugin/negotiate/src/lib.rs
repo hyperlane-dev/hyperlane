@@ -39,7 +39,7 @@ use std::{
     collections::VecDeque,
     fmt::{self, Debug, Formatter},
     mem::MaybeUninit,
-    ptr::copy_nonoverlapping,
+    ptr::{copy_nonoverlapping, read_unaligned},
     slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::OnceLock,

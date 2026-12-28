@@ -124,12 +124,13 @@ pub(crate) struct MetricsRegistryInner {
     pub(crate) custom_histogram_count: AtomicUsize,
     /// Lock-free estimated output bytes for all registered custom metrics (eliminates reallocations).
     pub(crate) custom_est_bytes: AtomicUsize,
-    /// Custom user-registered counters.
-    pub(crate) custom_counters: RwLock<HashMapXxHash3_64<String, RegisteredCounter>>,
-    /// Custom user-registered gauges.
-    pub(crate) custom_gauges: RwLock<HashMapXxHash3_64<String, RegisteredGauge>>,
-    /// Custom user-registered histograms.
-    pub(crate) custom_histograms: RwLock<HashMapXxHash3_64<String, RegisteredHistogram>>,
+    /// Custom user-registered counters stored densely for cache-local scrape iteration.
+    pub(crate) custom_counters: RwLock<(HashMapXxHash3_64<String, usize>, Vec<RegisteredCounter>)>,
+    /// Custom user-registered gauges stored densely for cache-local scrape iteration.
+    pub(crate) custom_gauges: RwLock<(HashMapXxHash3_64<String, usize>, Vec<RegisteredGauge>)>,
+    /// Custom user-registered histograms stored densely for cache-local scrape iteration.
+    pub(crate) custom_histograms:
+        RwLock<(HashMapXxHash3_64<String, usize>, Vec<RegisteredHistogram>)>,
 }
 
 /// Lock-free HTTP and custom application metrics registry with Prometheus 0.0.4 exposition.

@@ -57,14 +57,17 @@ pub(crate) const OPENAPI_KEY_CONTENT: &str = "content";
 /// Preformatted context map key stashing the selected prebuilt wire response across `try_handle_sync -> handle`.
 pub(crate) const ATTR_OPENAPI_WIRE_MAP_KEY: &str = "External(\"hyperlane_plugin_openapi_wire\")";
 
+/// Atomic slot sentinel indicating no OpenAPI wire response is queued.
+pub(crate) const OPENAPI_WIRE_NONE: u8 = 0;
+
 /// Wire selector indicating `/openapi.json` `200 OK` prebuilt wire bytes.
-pub(crate) const OPENAPI_WIRE_SPEC_200: u8 = 0;
+pub(crate) const OPENAPI_WIRE_SPEC_200: u8 = 1;
 
 /// Wire selector indicating `/openapi.json` `304 Not Modified` prebuilt wire bytes.
-pub(crate) const OPENAPI_WIRE_SPEC_304: u8 = 1;
+pub(crate) const OPENAPI_WIRE_SPEC_304: u8 = 2;
 
 /// Wire selector indicating `/docs` `200 OK` prebuilt wire bytes.
-pub(crate) const OPENAPI_WIRE_DOCS_200: u8 = 2;
+pub(crate) const OPENAPI_WIRE_DOCS_200: u8 = 3;
 
 /// Wildcard token matched in `If-None-Match` conditional checks.
 pub(crate) const ETAG_WILDCARD: &str = "*";

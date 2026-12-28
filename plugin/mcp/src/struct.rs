@@ -168,11 +168,18 @@ pub(crate) struct McpPromptsListResult<'a> {
     pub(crate) prompts: &'a [&'a McpPrompt],
 }
 
+/// Two-instruction Fibonacci hasher specialized for 128-bit MCP session keys.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct McpU128Hasher {
+    /// Finalized 64-bit hash accumulator.
+    pub(crate) state: u64,
+}
+
 /// Cache-line padded session shard preventing false sharing across concurrent sessions.
 #[repr(align(128))]
 pub(crate) struct McpSessionShard {
     /// Read-write guarded per-shard map of active 128-bit session tokens to creation timestamps.
-    pub(crate) map: RwLock<HashMapXxHash3_64<u128, Instant>>,
+    pub(crate) map: RwLock<McpSessionMap>,
 }
 
 /// Registered tool descriptor paired with its async handler.
@@ -207,10 +214,16 @@ pub(crate) struct RegisteredPrompt {
 pub struct McpRegistry {
     /// Small linear cache of tools used when `tools.len() <= MCP_SMALL_REGISTRY_LIMIT` to skip hashing.
     pub(crate) small_tools: Vec<(String, RegisteredTool)>,
+    /// 64-bit length prefilter bitmask over `small_tools` keys.
+    pub(crate) small_tools_len_mask: u64,
     /// Small linear cache of resources used when `resources.len() <= MCP_SMALL_REGISTRY_LIMIT` to skip hashing.
     pub(crate) small_resources: Vec<(String, RegisteredResource)>,
+    /// 64-bit length prefilter bitmask over `small_resources` keys.
+    pub(crate) small_resources_len_mask: u64,
     /// Small linear cache of prompts used when `prompts.len() <= MCP_SMALL_REGISTRY_LIMIT` to skip hashing.
     pub(crate) small_prompts: Vec<(String, RegisteredPrompt)>,
+    /// 64-bit length prefilter bitmask over `small_prompts` keys.
+    pub(crate) small_prompts_len_mask: u64,
     /// Registered tools keyed by tool name (`XxHash3_64`).
     pub(crate) tools: HashMapXxHash3_64<String, RegisteredTool>,
     /// Registered resources keyed by resource URI (`XxHash3_64`).

@@ -220,13 +220,21 @@ pub(crate) struct CacheShard {
 /// Pre-compiled route/method scope authorization rule with a 128-bit required scope bitmask.
 pub(crate) struct CompiledScopeRule {
     /// Linear table of exact paths when count `<= EXACT_SET_THRESHOLD`.
-    pub(crate) exact_small: Box<[String]>,
+    pub(crate) exact_small: Box<[Box<str>]>,
     /// Optional `XxHash3_64` set of exact paths when count `> EXACT_SET_THRESHOLD`.
     pub(crate) exact_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded included path prefixes.
-    pub(crate) path_prefixes: Box<[String]>,
+    pub(crate) path_prefixes: Box<[Box<str>]>,
+    /// 256-bit byte-1 prefilter mask over non-root included `path_prefixes`.
+    pub(crate) prefix_byte1_mask: [u64; 4],
+    /// Whether root `"/"` is registered in `path_prefixes`.
+    pub(crate) prefix_has_root: bool,
+    /// Minimum byte length among `path_prefixes` (`usize::MAX` when empty).
+    pub(crate) prefix_min_len: usize,
     /// Normalized segment-bounded excluded path prefixes.
-    pub(crate) exclude_prefixes: Box<[String]>,
+    pub(crate) exclude_prefixes: Box<[Box<str>]>,
+    /// Fast flag indicating no exact, prefix, or exclude path filters exist.
+    pub(crate) is_unrestricted_path: bool,
     /// Active HTTP method bitmask.
     pub(crate) methods_mask: u16,
     /// Pre-compiled 128-bit bitmask of required scopes.
@@ -263,10 +271,14 @@ pub(crate) struct OAuth2EngineInner {
     pub(crate) max_entries_per_shard: usize,
     /// Clock-skew leeway in seconds.
     pub(crate) clock_skew_secs: u64,
+    /// Fast flag skipping path exemption logic when no exempt exact paths or prefixes exist.
+    pub(crate) has_exemptions: bool,
     /// Linear table of globally exempt exact paths when count `<= EXACT_SET_THRESHOLD`.
-    pub(crate) exempt_small: Box<[String]>,
+    pub(crate) exempt_small: Box<[Box<str>]>,
     /// Optional `XxHash3_64` set of globally exempt exact paths when count `> EXACT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 64-bit length bitmask over exempt exact path lengths (`1..=63`).
+    pub(crate) exempt_exact_len_mask: u64,
     /// 256-bit byte-1 prefilter mask over non-root exempt exact paths.
     pub(crate) exempt_exact_mask: [u64; 4],
     /// Whether root `"/"` is registered in exempt exact paths.
@@ -276,7 +288,7 @@ pub(crate) struct OAuth2EngineInner {
     /// Maximum byte length among exempt exact paths.
     pub(crate) exempt_exact_max_len: usize,
     /// Normalized segment-bounded globally exempt path prefixes.
-    pub(crate) exempt_prefixes: Box<[String]>,
+    pub(crate) exempt_prefixes: Box<[Box<str>]>,
     /// 256-bit byte-1 prefilter mask over non-root exempt prefixes.
     pub(crate) exempt_prefix_mask: [u64; 4],
     /// Whether root `"/"` is registered in exempt prefixes.

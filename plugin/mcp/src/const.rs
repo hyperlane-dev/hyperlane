@@ -42,6 +42,18 @@ pub(crate) const MCP_HEX_DECODE_LUT: [u8; 256] = {
 /// Two-digit ASCII decimal lookup table for direct JSON-RPC id and code formatting.
 pub(crate) const MCP_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
+/// Pre-formatted decimal ASCII slices `"0"`..=`"99"` for zero-division small JSON-RPC integer ids.
+pub(crate) const MCP_DEC_0_99: [&[u8]; 100] = [
+    b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
+    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24", b"25", b"26", b"27",
+    b"28", b"29", b"30", b"31", b"32", b"33", b"34", b"35", b"36", b"37", b"38", b"39", b"40",
+    b"41", b"42", b"43", b"44", b"45", b"46", b"47", b"48", b"49", b"50", b"51", b"52", b"53",
+    b"54", b"55", b"56", b"57", b"58", b"59", b"60", b"61", b"62", b"63", b"64", b"65", b"66",
+    b"67", b"68", b"69", b"70", b"71", b"72", b"73", b"74", b"75", b"76", b"77", b"78", b"79",
+    b"80", b"81", b"82", b"83", b"84", b"85", b"86", b"87", b"88", b"89", b"90", b"91", b"92",
+    b"93", b"94", b"95", b"96", b"97", b"98", b"99",
+];
+
 /// JSON-RPC 2.0 envelope prefix preceding the correlation `id`.
 pub(crate) const MCP_WIRE_ENVELOPE_PREFIX: &[u8] = br#"{"jsonrpc":"2.0","id":"#;
 
@@ -107,7 +119,7 @@ pub(crate) const MCP_SESSION_PREFIX: &str = "mcp-sess-";
 pub(crate) const MCP_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Two-character lowercase hexadecimal lookup table for fast stack session ID formatting.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const MCP_HEX_PAIR_LUT: &[u8; 512] = b"000102030405060708090a0b0c0d0e0f\
 101112131415161718191a1b1c1d1e1f\
 202122232425262728292a2b2c2d2e2f\

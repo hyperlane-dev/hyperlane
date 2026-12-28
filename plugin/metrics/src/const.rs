@@ -125,4 +125,4 @@ pub(crate) const METRICS_WIRE_RESERVE_PAD: &str = "                             
 pub(crate) const HISTOGRAM_STACK_BUCKETS: usize = 32;
 
 /// Upper bound on formatted bytes appended for the 23 built-in Prometheus numeric values.
-pub(crate) const PROM_BUILTIN_NUMS_MAX_BYTES: usize = 23 * 12 + 32;
+pub(crate) const PROM_BUILTIN_NUMS_MAX_BYTES: usize = 23 * 24 + 48;

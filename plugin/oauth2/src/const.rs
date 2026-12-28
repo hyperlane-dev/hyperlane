@@ -111,6 +111,9 @@ pub(crate) const NEON_BIT_MASK_LUT: [u8; 16] = [
 /// RFC 6750 Bearer scheme prefix bytes (case-insensitive match against `"Bearer "`).
 pub(crate) const BEARER_PREFIX: &[u8] = b"bearer ";
 
+/// Canonical title-case RFC 6750 Bearer scheme prefix bytes (`"Bearer "`) for exact fast-path checks.
+pub(crate) const BEARER_TITLE_PREFIX: &[u8] = b"Bearer ";
+
 /// Query and form parameter key carrying an RFC 6750 OAuth 2.0 access token.
 pub(crate) const ACCESS_TOKEN_PARAM: &str = "access_token";
 

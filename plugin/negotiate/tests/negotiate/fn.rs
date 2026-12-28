@@ -980,4 +980,50 @@ async fn test_negotiate_direct_hook_edge_cases() {
         ConditionalMiddleware::try_handle_sync(&mut stream, &mut large_resp_none_ctx),
         Some(Status::Continue)
     );
+    assert_eq!(parse_accept_encoding_fast("gzip, br"), Some(Compress::Br));
+    assert_eq!(parse_accept_encoding_fast("br, gzip"), Some(Compress::Br));
+    assert_eq!(parse_accept_encoding_fast("identity"), None);
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, deflate"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, deflate, br"),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        parse_accept_encoding_fast("br, gzip, deflate"),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, deflate, br, zstd"),
+        Some(Compress::Br)
+    );
+    assert_eq!(parse_accept_encoding_fast("foo, bar"), None);
+    assert_eq!(parse_accept_encoding_fast("foo, bar, baz"), None);
+    assert_eq!(parse_accept_encoding_fast("aaaaaaaaaaaaaaaab"), None);
+    assert_eq!(parse_accept_encoding_fast("aaaaaaaaaaaaaaaaaaaaaab"), None);
+    assert_eq!(parse_accept_encoding_fast("deflate, *"), Some(Compress::Br));
+    assert_eq!(parse_accept_encoding_fast("zstd, br"), Some(Compress::Br));
+    assert_eq!(parse_accept_encoding_fast("bx, gzip"), Some(Compress::Gzip));
+    let mut resp_extra: Response = Response::default();
+    resp_extra.get_mut_headers().insert(
+        CACHE_CONTROL.to_owned(),
+        VecDeque::from(["public".to_owned()]),
+    );
+    resp_extra.get_mut_headers().insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from([
+            "text/html".to_owned(),
+            "application/json; charset=utf-8".to_owned(),
+        ]),
+    );
+    resp_extra.get_mut_headers().insert(
+        VARY.to_owned(),
+        VecDeque::from(["Accept-Language, Accept-Encoding".to_owned()]),
+    );
+    assert_eq!(
+        inspect_response_for_compress(&resp_extra),
+        COMPRESS_STATE_VARY_OK
+    );
 }

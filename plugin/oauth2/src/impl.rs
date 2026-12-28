@@ -782,16 +782,25 @@ impl CompiledScopeRule {
             exact_small,
             exact_set,
             path_prefixes,
+            prefix_byte1_mask,
+            prefix_has_root,
+            prefix_min_len,
             exclude_prefixes,
+            is_unrestricted_path,
             methods_mask,
             ..
         } = self;
         if (*methods_mask & method_mask) == 0 {
             return false;
         }
-        if exclude_prefixes
-            .iter()
-            .any(|prefix: &String| segment_prefix_matches(path, prefix))
+        if *is_unrestricted_path {
+            return true;
+        }
+        if !exclude_prefixes.is_empty()
+            && exclude_prefixes
+                .iter()
+                .map(Box::as_ref)
+                .any(|prefix: &str| segment_prefix_matches(path, prefix))
         {
             return false;
         }
@@ -800,16 +809,32 @@ impl CompiledScopeRule {
         if !has_exact && !has_prefix {
             return true;
         }
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
         if let Some(set) = exact_set {
             if set.contains(path) {
                 return true;
             }
-        } else if exact_small.iter().any(|p: &String| p == path) {
+        } else if exact_small
+            .iter()
+            .map(Box::as_ref)
+            .any(|p: &str| p.len() == plen && p.as_bytes() == pb)
+        {
             return true;
+        }
+        if !has_prefix || plen < *prefix_min_len {
+            return false;
+        }
+        if *prefix_has_root && pb[0] == b'/' {
+            return true;
+        }
+        if plen >= 2 && !mask256_has(prefix_byte1_mask, pb[1]) {
+            return false;
         }
         path_prefixes
             .iter()
-            .any(|prefix: &String| segment_prefix_matches(path, prefix))
+            .map(Box::as_ref)
+            .any(|prefix: &str| segment_prefix_matches(path, prefix))
     }
 }
 
@@ -926,9 +951,9 @@ impl CacheShard {
         let Self { entries } = self;
         let mut guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, CacheEntry>> =
             entries.write().unwrap_or_else(PoisonError::into_inner);
-        let count: u64 = guard.len() as u64;
+        let cleared: u64 = guard.len() as u64;
         guard.clear();
-        count
+        cleared
     }
 }
 
@@ -978,6 +1003,7 @@ impl OAuth2Engine {
             exempt_exact.push(validate_exact_path(raw)?);
         }
         let mut exempt_exact_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_exact_len_mask: u64 = 0;
         let mut exempt_exact_has_root: bool = false;
         let mut exempt_exact_min_len: usize = usize::MAX;
         let mut exempt_exact_max_len: usize = 0;
@@ -990,13 +1016,17 @@ impl OAuth2Engine {
             if plen > exempt_exact_max_len {
                 exempt_exact_max_len = plen;
             }
+            if plen < 64 {
+                exempt_exact_len_mask |= 1u64 << plen;
+            }
             if plen <= 1 {
                 exempt_exact_has_root = true;
             } else {
                 mask256_set(&mut exempt_exact_mask, pb[1]);
             }
         }
-        let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+        let has_exempt_exact: bool = !exempt_exact.is_empty();
+        let (exempt_small, exempt_set): (Box<[Box<str>]>, Option<HashSetXxHash3_64<String>>) =
             if exempt_exact.len() > EXACT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
                     HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
@@ -1005,9 +1035,16 @@ impl OAuth2Engine {
                 }
                 (Box::new([]), Some(set))
             } else {
-                (exempt_exact.into_boxed_slice(), None)
+                (
+                    exempt_exact
+                        .into_iter()
+                        .map(String::into_boxed_str)
+                        .collect::<Vec<Box<str>>>()
+                        .into_boxed_slice(),
+                    None,
+                )
             };
-        let mut exempt_prefixes: Vec<String> =
+        let mut exempt_prefixes: Vec<Box<str>> =
             Vec::with_capacity(config.get_exempt_prefixes().len());
         let mut exempt_prefix_mask: [u64; 4] = [0u64; 4];
         let mut exempt_prefix_has_root: bool = false;
@@ -1024,8 +1061,9 @@ impl OAuth2Engine {
             } else {
                 mask256_set(&mut exempt_prefix_mask, pb[1]);
             }
-            exempt_prefixes.push(norm);
+            exempt_prefixes.push(norm.into_boxed_str());
         }
+        let has_exemptions: bool = has_exempt_exact || !exempt_prefixes.is_empty();
         let mut scope_bits: HashMapXxHash3_64<String, u8> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut scope_rules: Vec<CompiledScopeRule> =
@@ -1035,7 +1073,8 @@ impl OAuth2Engine {
             for raw in rule.get_exact_paths() {
                 exact.push(validate_exact_path(raw)?);
             }
-            let (exact_small, exact_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+            let has_exact_rule: bool = !exact.is_empty();
+            let (exact_small, exact_set): (Box<[Box<str>]>, Option<HashSetXxHash3_64<String>>) =
                 if exact.len() > EXACT_SET_THRESHOLD {
                     let mut set: HashSetXxHash3_64<String> =
                         HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
@@ -1044,16 +1083,39 @@ impl OAuth2Engine {
                     }
                     (Box::new([]), Some(set))
                 } else {
-                    (exact.into_boxed_slice(), None)
+                    (
+                        exact
+                            .into_iter()
+                            .map(String::into_boxed_str)
+                            .collect::<Vec<Box<str>>>()
+                            .into_boxed_slice(),
+                        None,
+                    )
                 };
-            let mut prefixes: Vec<String> = Vec::with_capacity(rule.get_path_prefixes().len());
+            let mut prefixes: Vec<Box<str>> = Vec::with_capacity(rule.get_path_prefixes().len());
+            let mut prefix_byte1_mask: [u64; 4] = [0u64; 4];
+            let mut prefix_has_root: bool = false;
+            let mut prefix_min_len: usize = usize::MAX;
             for raw in rule.get_path_prefixes() {
-                prefixes.push(normalize_prefix(raw)?);
+                let norm: String = normalize_prefix(raw)?;
+                let pb: &[u8] = norm.as_bytes();
+                let plen: usize = pb.len();
+                if plen < prefix_min_len {
+                    prefix_min_len = plen;
+                }
+                if plen <= 1 {
+                    prefix_has_root = true;
+                } else {
+                    mask256_set(&mut prefix_byte1_mask, pb[1]);
+                }
+                prefixes.push(norm.into_boxed_str());
             }
-            let mut excludes: Vec<String> = Vec::with_capacity(rule.get_exclude_prefixes().len());
+            let mut excludes: Vec<Box<str>> = Vec::with_capacity(rule.get_exclude_prefixes().len());
             for raw in rule.get_exclude_prefixes() {
-                excludes.push(normalize_prefix(raw)?);
+                excludes.push(normalize_prefix(raw)?.into_boxed_str());
             }
+            let is_unrestricted_path: bool =
+                !has_exact_rule && prefixes.is_empty() && excludes.is_empty();
             let mut required_mask: ScopeMask = 0;
             let mut required_scope_header: String = String::new();
             for scope in rule.get_required_scopes() {
@@ -1091,7 +1153,11 @@ impl OAuth2Engine {
                 exact_small,
                 exact_set,
                 path_prefixes: prefixes.into_boxed_slice(),
+                prefix_byte1_mask,
+                prefix_has_root,
+                prefix_min_len,
                 exclude_prefixes: excludes.into_boxed_slice(),
+                is_unrestricted_path,
                 methods_mask: rule.get_methods_mask(),
                 required_mask,
                 policy: rule.get_policy(),
@@ -1133,8 +1199,10 @@ impl OAuth2Engine {
             negative_cache_ttl_secs: config.get_negative_cache_ttl_secs(),
             max_entries_per_shard,
             clock_skew_secs: config.get_clock_skew_secs(),
+            has_exemptions,
             exempt_small,
             exempt_set,
+            exempt_exact_len_mask,
             exempt_exact_mask,
             exempt_exact_has_root,
             exempt_exact_min_len,
@@ -1369,13 +1437,17 @@ impl OAuth2Engine {
         let Self { inner } = self;
         let is_h1: bool = !ctx.get_request().get_version().is_http2()
             && !ctx.get_request().get_version().is_http3();
-        let path: String = ctx.get_request().get_path().clone();
-        let method_mask: u16 = method_bit(ctx.get_request().get_method());
         if reason == OAuth2RejectReason::InsufficientScope {
-            let matched_rule: Option<&CompiledScopeRule> = inner
-                .scope_rules
-                .iter()
-                .find(|rule: &&CompiledScopeRule| rule.matches(&path, method_mask));
+            let matched_rule_idx: Option<usize> = {
+                let path: &str = ctx.get_request().get_path();
+                let method_mask: u16 = method_bit(ctx.get_request().get_method());
+                inner
+                    .scope_rules
+                    .iter()
+                    .position(|rule: &CompiledScopeRule| rule.matches(path, method_mask))
+            };
+            let matched_rule: Option<&CompiledScopeRule> =
+                matched_rule_idx.map(|idx: usize| &inner.scope_rules[idx]);
             if is_h1 && let Some(rule) = matched_rule {
                 stream.try_send(&rule.prebuilt_403_wire).await?;
                 stream.try_flush().await?;
@@ -1437,32 +1509,46 @@ impl OAuth2Engine {
     #[inline]
     fn is_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
+        if !inner.has_exemptions {
+            return false;
+        }
         let pb: &[u8] = path.as_bytes();
         let plen: usize = pb.len();
+        if inner.exempt_prefix_has_root && pb.first() == Some(&b'/') {
+            return true;
+        }
+        if plen < 2 {
+            return inner.exempt_exact_has_root && plen == 1 && pb[0] == b'/';
+        }
+        let b1: u8 = pb[1];
         if plen >= inner.exempt_exact_min_len
             && plen <= inner.exempt_exact_max_len
-            && (inner.exempt_exact_has_root || mask256_has(&inner.exempt_exact_mask, pb[1]))
+            && (plen >= 64 || (inner.exempt_exact_len_mask & (1u64 << plen)) != 0)
+            && mask256_has(&inner.exempt_exact_mask, b1)
         {
             if let Some(ref set) = inner.exempt_set {
                 if set.contains(path) {
                     return true;
                 }
-            } else if inner
-                .exempt_small
-                .iter()
-                .any(|p: &String| p.len() == plen && p.as_bytes() == pb)
-            {
-                return true;
+            } else {
+                let last: u8 = pb[plen - 1];
+                if inner.exempt_small.iter().map(Box::as_ref).any(|p: &str| {
+                    let eb: &[u8] = p.as_bytes();
+                    eb.len() == plen && eb[plen - 1] == last && eb == pb
+                }) {
+                    return true;
+                }
             }
         }
         if !inner.exempt_prefixes.is_empty()
             && plen >= inner.exempt_prefix_min_len
-            && (inner.exempt_prefix_has_root || mask256_has(&inner.exempt_prefix_mask, pb[1]))
+            && mask256_has(&inner.exempt_prefix_mask, b1)
         {
             return inner
                 .exempt_prefixes
                 .iter()
-                .any(|prefix: &String| segment_prefix_matches(path, prefix));
+                .map(Box::as_ref)
+                .any(|prefix: &str| segment_prefix_matches(path, prefix));
         }
         false
     }
@@ -1806,12 +1892,31 @@ impl OAuth2Engine {
         None
     }
 
-    /// Stores a shared [`Arc<OAuth2Principal>`] in [`Context`] with zero heap allocation on keep-alive connections.
+    /// Inserts the initial OAuth2 principal attribute entry on the first authenticated request of a connection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+    /// - `&Arc<OAuth2Principal>` - Shared validated principal handle.
+    #[cold]
+    #[inline(never)]
+    fn insert_principal_attr(
+        attrs: &mut HashMap<String, ArcAnySendSync>,
+        principal: &Arc<OAuth2Principal>,
+    ) {
+        let cloned: Arc<OAuth2Principal> = Arc::clone(principal);
+        let coerced: ArcAnySendSync = cloned;
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_OAUTH2_PRINCIPAL_MAP_KEY.to_owned(), coerced);
+    }
+
+    /// Stores a shared [`Arc<OAuth2Principal>`] in [`Context`] with zero heap allocation and zero atomic refcount traffic on keep-alive connections.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request context.
     /// - `&Arc<OAuth2Principal>` - Shared validated principal handle.
+    #[inline]
     fn attach_principal_arc(&self, ctx: &mut Context, principal: &Arc<OAuth2Principal>) {
         let Self { inner } = self;
         if inner.forward_headers {
@@ -1827,15 +1932,17 @@ impl OAuth2Engine {
                 set_req_header_reuse(req_headers, HEADER_OAUTH2_TENANT, tenant);
             }
         }
-        let cloned: Arc<OAuth2Principal> = Arc::clone(principal);
-        let coerced: ArcAnySendSync = cloned;
-        if let Some(slot) = find_attr_mut(ctx.get_mut_attributes(), ATTR_OAUTH2_PRINCIPAL_MAP_KEY) {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = find_attr_mut(attrs, ATTR_OAUTH2_PRINCIPAL_MAP_KEY) {
+            if (Arc::as_ptr(slot) as *const ()) == (Arc::as_ptr(principal) as *const ()) {
+                return;
+            }
+            let cloned: Arc<OAuth2Principal> = Arc::clone(principal);
+            let coerced: ArcAnySendSync = cloned;
             *slot = coerced;
             return;
         }
-        let _: Option<ArcAnySendSync> = ctx
-            .get_mut_attributes()
-            .insert(ATTR_OAUTH2_PRINCIPAL_MAP_KEY.to_owned(), coerced);
+        Self::insert_principal_attr(attrs, principal);
     }
 
     /// Records rejection telemetry and builds the final [`OAuth2Outcome`] respecting `Enforce`/`Monitor` mode.

@@ -38,7 +38,10 @@ use std::{
     ptr::{copy_nonoverlapping, read_unaligned},
     slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use {

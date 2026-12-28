@@ -404,59 +404,19 @@ pub(crate) fn html_escape(input: &str) -> String {
     out
 }
 
-/// Evaluates `If-None-Match` against the precomputed strong `spec_etag` with SIMD comma scanning and weak fast paths.
+/// Evaluates multi-value or comma-separated `If-None-Match` lists on the cold fallback path.
 ///
 /// # Arguments
 ///
-/// - `&Request` - Incoming HTTP request.
-/// - `&str` - Precomputed strong quoted ETag for the OpenAPI document.
+/// - `&VecDeque<String>` - All `If-None-Match` header values.
+/// - `&[u8]` - Precomputed strong quoted ETag bytes.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when the client's `If-None-Match` matches `spec_etag`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
-    let headers: &RequestHeaders = request.get_headers();
-    if headers.is_empty() {
-        return false;
-    }
-    let values_opt: Option<&VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-        let mut found: Option<&VecDeque<String>> = None;
-        for (k, v) in headers.iter() {
-            if k.as_str() == IF_NONE_MATCH {
-                found = Some(v);
-                break;
-            }
-        }
-        found
-    } else {
-        headers.get(IF_NONE_MATCH)
-    };
-    let Some(values) = values_opt else {
-        return false;
-    };
-    let target: &[u8] = spec_etag.as_bytes();
-    if values.len() == 1 {
-        let trimmed: &[u8] = trim_ows(values[0].as_bytes());
-        if trimmed == ETAG_WILDCARD.as_bytes() || trimmed == target {
-            return true;
-        }
-        if trimmed.len() == target.len() + 2
-            && trimmed[0] == WEAK_PREFIX_BYTES[0]
-            && trimmed[1] == WEAK_PREFIX_BYTES[1]
-            && &trimmed[2..] == target
-        {
-            return true;
-        }
-        if trimmed.len() >= 2
-            && trimmed[0] == BYTE_QUOTE
-            && trimmed[trimmed.len() - 1] == BYTE_QUOTE
-            && find_byte_simd(&trimmed[1..trimmed.len() - 1], BYTE_COMMA).is_none()
-        {
-            return false;
-        }
-    }
+/// - `bool` - `true` when any valid tag in the list matches `target`.
+#[cold]
+#[inline(never)]
+fn matches_spec_etag_slow(values: &VecDeque<String>, target: &[u8]) -> bool {
     let mut matched: bool = false;
     for value in values {
         let mut rest: &[u8] = value.as_bytes();
@@ -494,40 +454,121 @@ pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
     matched
 }
 
-/// Stashes the matched OpenAPI prebuilt wire selector in `ctx` reusing any existing keep-alive key slot.
+/// Evaluates `If-None-Match` against the precomputed strong `spec_etag` with SIMD comma scanning and weak fast paths.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `&str` - Precomputed strong quoted ETag for the OpenAPI document.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the client's `If-None-Match` matches `spec_etag`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
+    let headers: &RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return false;
+    }
+    let values_opt: Option<&VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = IF_NONE_MATCH.as_bytes();
+        let klen: usize = kb.len();
+        let mut found: Option<&VecDeque<String>> = None;
+        for (k, v) in headers.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                found = Some(v);
+                break;
+            }
+        }
+        found
+    } else {
+        headers.get(IF_NONE_MATCH)
+    };
+    let Some(values) = values_opt else {
+        return false;
+    };
+    let target: &[u8] = spec_etag.as_bytes();
+    if values.len() == 1 {
+        let raw: &[u8] = values[0].as_bytes();
+        if raw == target {
+            return true;
+        }
+        let trimmed: &[u8] = trim_ows(raw);
+        if trimmed == ETAG_WILDCARD.as_bytes() || trimmed == target {
+            return true;
+        }
+        if trimmed.len() == target.len() + 2
+            && trimmed[0] == WEAK_PREFIX_BYTES[0]
+            && trimmed[1] == WEAK_PREFIX_BYTES[1]
+            && &trimmed[2..] == target
+        {
+            return true;
+        }
+        if trimmed.len() >= 2
+            && trimmed[0] == BYTE_QUOTE
+            && trimmed[trimmed.len() - 1] == BYTE_QUOTE
+            && find_byte_simd(&trimmed[1..trimmed.len() - 1], BYTE_COMMA).is_none()
+        {
+            return false;
+        }
+    }
+    matches_spec_etag_slow(values, target)
+}
+
+/// Inserts a fresh keep-alive atomic OpenAPI wire selector slot on the first matched request of a connection.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+/// - `u8` - Wire selector value.
+#[cold]
+#[inline(never)]
+fn insert_openapi_wire_slot(attrs: &mut HashMap<String, ArcAnySendSync>, kind: u8) {
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(),
+        Arc::new(PendingOpenApiWireSlot {
+            kind: AtomicU8::new(kind),
+        }),
+    );
+}
+
+/// Stashes the matched OpenAPI prebuilt wire selector in `ctx` reusing a keep-alive atomic slot.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `u8` - Wire selector (`0 = spec_200`, `1 = spec_304`, `2 = docs_200`).
+/// - `u8` - Wire selector (`1 = spec_200`, `2 = spec_304`, `3 = docs_200`).
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
-    let slot: &'static OnceLock<ArcAnySendSync> = match kind {
-        OPENAPI_WIRE_SPEC_304 => &OPENAPI_WIRE_KIND_SPEC_304,
-        OPENAPI_WIRE_DOCS_200 => &OPENAPI_WIRE_KIND_DOCS_200,
-        _ => &OPENAPI_WIRE_KIND_SPEC_200,
-    };
-    let marker: ArcAnySendSync = Arc::clone(slot.get_or_init(|| Arc::new(kind)));
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    let existing_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
-        None
-    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-        attrs
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_OPENAPI_WIRE_MAP_KEY)
-            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
-    } else {
-        attrs.get_mut(ATTR_OPENAPI_WIRE_MAP_KEY)
-    };
-    if let Some(existing) = existing_opt {
-        *existing = marker;
-    } else {
-        let _: Option<ArcAnySendSync> = attrs.insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), marker);
+    if !attrs.is_empty() {
+        let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let kb: &[u8] = ATTR_OPENAPI_WIRE_MAP_KEY.as_bytes();
+            let klen: usize = kb.len();
+            let mut found: Option<&ArcAnySendSync> = None;
+            for (k, v) in attrs.iter() {
+                if k.len() == klen && k.as_bytes() == kb {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            attrs.get(ATTR_OPENAPI_WIRE_MAP_KEY)
+        };
+        if let Some(slot) = slot_opt
+            && let Some(existing) = slot.downcast_ref::<PendingOpenApiWireSlot>()
+        {
+            existing.kind.store(kind, Ordering::Relaxed);
+            return;
+        }
     }
+    insert_openapi_wire_slot(attrs, kind);
 }
 
-/// Consumes any OpenAPI wire selector stashed by `OpenapiHook::try_handle_sync`.
+/// Consumes any OpenAPI wire selector stashed by `OpenapiHook::try_handle_sync`, retaining the keep-alive slot.
 ///
 /// # Arguments
 ///
@@ -536,14 +577,30 @@ pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
 /// # Returns
 ///
 /// - `Option<u8>` - Stashed wire selector, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_openapi_wire_kind(ctx: &mut Context) -> Option<u8> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_OPENAPI_WIRE_MAP_KEY)
-        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<u8>().copied())
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = ATTR_OPENAPI_WIRE_MAP_KEY.as_bytes();
+        let klen: usize = kb.len();
+        let mut found: Option<&ArcAnySendSync> = None;
+        for (k, v) in attrs.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                found = Some(v);
+                break;
+            }
+        }
+        found?
+    } else {
+        attrs.get(ATTR_OPENAPI_WIRE_MAP_KEY)?
+    };
+    let existing: &PendingOpenApiWireSlot = slot.downcast_ref::<PendingOpenApiWireSlot>()?;
+    let kind: u8 = existing.kind.swap(OPENAPI_WIRE_NONE, Ordering::Relaxed);
+    (kind != OPENAPI_WIRE_NONE).then_some(kind)
 }
 
 /// Renders a self-contained zero-CDN HTML interactive OpenAPI viewer pointing at `spec_path`.
