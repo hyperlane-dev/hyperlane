@@ -8,7 +8,7 @@ pub(crate) type PendingInlineEntry = (InlinePollFn, unsafe fn(*mut u8));
 
 /// Factory function that constructs and performs the first poll of a type-erased inline hook future.
 pub(crate) type InlineStartFn =
-    fn(usize, usize, *mut u8, usize, &mut task::Context<'_>) -> InlineStartOutcome;
+    fn(usize, usize, *mut u8, &mut task::Context<'_>) -> InlineStartOutcome;
 
 /// Synchronous zero-future fast-path entrypoint registered alongside [`InlineStartFn`].
 pub(crate) type InlineSyncFn = fn(&mut Stream, &mut Context) -> Option<Status>;

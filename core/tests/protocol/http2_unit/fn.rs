@@ -1050,6 +1050,15 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         Poll::Ready(Ok(()))
     ));
     tr.state.release();
+    assert_eq!(tr.state.pending_head.capacity(), 0);
+    assert_eq!(tr.state.pending_body.capacity(), 0);
+    assert_eq!(tr.state.hpack_scratch.capacity(), 0);
+    tr.state.pending_head = Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 16);
+    tr.state.release();
+    assert_eq!(tr.state.pending_head.capacity(), 0);
+    tr.state.hpack_scratch = Vec::with_capacity(H2_HPACK_SCRATCH_MAX_CAP + 16);
+    tr.state.release();
+    assert_eq!(tr.state.hpack_scratch.capacity(), 0);
     assert!(tr.reinit(&conn_arc2, 3, peers_alt, false));
     assert!(!tr.reinit(&conn_arc2, 5, peers_alt, false));
     let mut resp_ok: Response = Response::default();

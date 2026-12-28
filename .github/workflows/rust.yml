@@ -484,6 +484,7 @@ jobs:
             "hyperlane-macros"
             "hyperlane"
             "hyperlane-cli"
+            "hyperlane-plugin-accept-language-redirect"
             "hyperlane-plugin-accept-patch"
             "hyperlane-plugin-acme"
             "hyperlane-plugin-adaptive-timeout"

@@ -94,6 +94,30 @@ impl H3ConnCell {
             acquired_owner,
         }
     }
+
+    /// Outlined cold path releasing out-of-band cell ownership and waking the endpoint driver when needed.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn release_owner_slow(&self) {
+        let Self {
+            owner_thread,
+            inner,
+            ..
+        } = self;
+        // SAFETY: Caller acquired exclusive `owner_thread` ownership before invoking this helper.
+        let wake_ep: Option<Waker> = unsafe {
+            let state: &mut H3ConnInner = &mut *inner.get();
+            if state.dirty_transmit {
+                state.endpoint_waker.clone()
+            } else {
+                None
+            }
+        };
+        owner_thread.store(0, sync::atomic::Ordering::Release);
+        if let Some(waker) = wake_ep {
+            waker.wake();
+        }
+    }
 }
 
 // SAFETY: `H3ConnCell` synchronizes exclusive thread access through `owner_thread` (`Acquire`/`Release`)
@@ -175,22 +199,8 @@ impl Drop for H3ConnLockGuard<'_> {
             cell,
             acquired_owner,
         } = self;
-        let wake_ep: Option<Waker> = if *acquired_owner {
-            // SAFETY: Still holding `owner_thread` exclusively.
-            let inner: &mut H3ConnInner = unsafe { &mut *cell.inner.get() };
-            if inner.dirty_transmit {
-                inner.endpoint_waker.clone()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         if *acquired_owner {
-            cell.owner_thread.store(0, sync::atomic::Ordering::Release);
-        }
-        if let Some(waker) = wake_ep {
-            waker.wake();
+            cell.release_owner_slow();
         }
     }
 }
