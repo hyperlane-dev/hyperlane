@@ -401,4 +401,67 @@ async fn test_maintenance_global_singleton_and_hook() {
         take_reject_decision(&mut ctx_large),
         Some(MaintenanceDecision::RejectReadOnly)
     );
+    assert!(!constant_time_eq(b"abc", b"abcd"));
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(constant_time_eq(b"abcd", b"abcd"));
+    assert!(!constant_time_eq(b"abcd", b"abce"));
+    assert!(constant_time_eq(b"abcdefg", b"abcdefg"));
+    assert!(!constant_time_eq(b"abcdefg", b"abcdefx"));
+    assert!(constant_time_eq(b"abcdefgh", b"abcdefgh"));
+    assert!(!constant_time_eq(b"abcdefgh", b"abcdefgx"));
+    assert!(constant_time_eq(b"abcdefghijkl", b"abcdefghijkl"));
+    assert!(!constant_time_eq(b"abcdefghijkl", b"abcdefghijkx"));
+    let mut ctx_same_len_attr: Context = Context::default();
+    let dummy_attr_key: String = "x".repeat(ATTR_MAINTENANCE_REJECT_MAP_KEY.len());
+    ctx_same_len_attr
+        .get_mut_attributes()
+        .insert(dummy_attr_key, Arc::new(1u8));
+    assert!(take_reject_decision(&mut ctx_same_len_attr).is_none());
+    stash_reject_decision(
+        &mut ctx_same_len_attr,
+        MaintenanceDecision::RejectMaintenance,
+    );
+    assert_eq!(
+        take_reject_decision(&mut ctx_same_len_attr),
+        Some(MaintenanceDecision::RejectMaintenance)
+    );
+    let long_tok: String = "T".repeat(70);
+    let multi_tok_plugin: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_exempt_paths(["/", "/abx"])
+            .with_bypass_tokens("x-bypass", ["0123456789", "abcde", long_tok.as_str()]),
+    );
+    assert!(multi_tok_plugin.is_path_exempt("/"));
+    assert!(!multi_tok_plugin.is_path_exempt(""));
+    assert!(!multi_tok_plugin.is_path_exempt("x"));
+    assert!(!multi_tok_plugin.is_path_exempt("/zbx"));
+    assert!(!multi_tok_plugin.is_path_exempt("/abz"));
+    let mut req_tok: Request = Request::default();
+    req_tok
+        .get_mut_headers()
+        .insert("x-bypass".to_owned(), VecDeque::from(["1234".to_owned()]));
+    assert!(!multi_tok_plugin.has_valid_bypass_token(&req_tok));
+    req_tok
+        .get_mut_headers()
+        .insert("x-bypass".to_owned(), VecDeque::from(["Z".repeat(72)]));
+    assert!(!multi_tok_plugin.has_valid_bypass_token(&req_tok));
+    req_tok.get_mut_headers().insert(
+        "x-bypass".to_owned(),
+        VecDeque::from(["1234567".to_owned()]),
+    );
+    assert!(!multi_tok_plugin.has_valid_bypass_token(&req_tok));
+    req_tok
+        .get_mut_headers()
+        .insert("x-bypass".to_owned(), VecDeque::from(["abcde".to_owned()]));
+    assert!(multi_tok_plugin.has_valid_bypass_token(&req_tok));
+    req_tok
+        .get_mut_headers()
+        .insert("x-bypass".to_owned(), VecDeque::from([long_tok.clone()]));
+    assert!(multi_tok_plugin.has_valid_bypass_token(&req_tok));
+    req_tok
+        .get_mut_headers()
+        .insert("x-bypass".to_owned(), VecDeque::from(["U".repeat(70)]));
+    assert!(!multi_tok_plugin.has_valid_bypass_token(&req_tok));
 }

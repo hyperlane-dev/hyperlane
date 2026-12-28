@@ -108,6 +108,9 @@ pub(crate) const ATTR_PARSED_MULTIPART_MAP_KEY: &str =
 pub(crate) const ATTR_MULTIPART_REJECT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_multipart_reject\")";
 
+/// Atomic slot sentinel indicating no multipart rejection is queued.
+pub(crate) const REJECT_CODE_NONE: u8 = 0;
+
 /// Compact rejection code mapping to `400 Bad Request`.
 pub(crate) const REJECT_CODE_BAD_REQUEST: u8 = 1;
 
@@ -116,6 +119,12 @@ pub(crate) const REJECT_CODE_TOO_LARGE: u8 = 2;
 
 /// Compact rejection code mapping to `415 Unsupported Media Type`.
 pub(crate) const REJECT_CODE_DISALLOWED_MIME: u8 = 3;
+
+/// SWAR broadcast of `0x01` per byte for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane mask (`0x80` per byte) for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// ASCII carriage return byte (`\r`).
 pub(crate) const BYTE_CR: u8 = b'\r';

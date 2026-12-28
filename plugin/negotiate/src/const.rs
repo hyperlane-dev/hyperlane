@@ -1,9 +1,6 @@
 /// The body length below which a response is answered without a content coding.
 pub(crate) const DEFAULT_MIN_LENGTH: usize = 256;
 
-/// The prefix marking a weak HTTP entity-tag per RFC 9110.
-pub(crate) const WEAK_ETAG_PREFIX: &str = "W/";
-
 /// Type name rendered by [`core::fmt::Debug`] for [`EntityTag`].
 pub(crate) const ENTITY_TAG_DEBUG_NAME: &str = "EntityTag";
 
@@ -105,6 +102,27 @@ pub(crate) const COMMON_AE_BR_GZIP_DEFLATE: &str = "br, gzip, deflate";
 
 /// Common legacy browser `Accept-Encoding` value matching Gzip immediately.
 pub(crate) const COMMON_AE_GZIP_DEFLATE: &str = "gzip, deflate";
+
+/// Common modern browser `Accept-Encoding` value matching Brotli immediately.
+pub(crate) const COMMON_AE_GZIP_BR: &str = "gzip, br";
+
+/// Common Brotli-first `Accept-Encoding` value matching Brotli immediately.
+pub(crate) const COMMON_AE_BR_GZIP: &str = "br, gzip";
+
+/// Common uncompressed `Accept-Encoding` value rejecting coding immediately.
+pub(crate) const COMMON_AE_IDENTITY: &str = "identity";
+
+/// SWAR broadcast of `0x01` per byte for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane mask (`0x80` per byte) for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// 4-byte ASCII case-folding mask turning uppercase letters into lowercase in one operation.
+pub(crate) const SWAR_LOWER_MASK: u32 = 0x2020_2020;
+
+/// Native-endian packed lowercase `"gzip"` token for single-instruction SWAR matching.
+pub(crate) const SWAR_GZIP_LOWER: u32 = u32::from_ne_bytes(*b"gzip");
 
 /// Initial 8-lane XXH3 accumulator vector.
 pub(crate) const XXH3_INIT_ACC: [u64; 8] = [

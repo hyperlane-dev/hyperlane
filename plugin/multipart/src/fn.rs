@@ -44,6 +44,23 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             idx += 16;
         }
     }
+    if idx + 8 <= len {
+        let broadcast: u64 = u64::from(needle) * SWAR_ONES;
+        let ptr: *const u8 = bytes.as_ptr();
+        while idx + 8 <= len {
+            let word: u64 = unsafe { read_unaligned(ptr.add(idx).cast::<u64>()) };
+            let xored: u64 = word ^ broadcast;
+            let hit: u64 = xored.wrapping_sub(SWAR_ONES) & !xored & SWAR_HIGH_BITS;
+            if hit != 0 {
+                #[cfg(target_endian = "little")]
+                let off: usize = (hit.trailing_zeros() as usize) >> 3;
+                #[cfg(not(target_endian = "little"))]
+                let off: usize = (hit.leading_zeros() as usize) >> 3;
+                return Some(idx + off);
+            }
+            idx += 8;
+        }
+    }
     for (offset, &byte) in bytes[idx..].iter().enumerate() {
         if byte == needle {
             return Some(idx + offset);
@@ -90,7 +107,7 @@ pub(crate) fn find_boundary_simd(haystack: &[u8], needle: &[u8]) -> Option<usize
                 while nibbles != 0 {
                     let off: usize = (nibbles.trailing_zeros() as usize) >> 2;
                     let cand: usize = i + off;
-                    if haystack[cand..cand + nlen] == *needle {
+                    if haystack[cand + 1..cand + last] == needle[1..last] {
                         return Some(cand);
                     }
                     nibbles &= !(0xFu64 << (off * 4));
@@ -126,7 +143,7 @@ pub(crate) fn find_boundary_simd(haystack: &[u8], needle: &[u8]) -> Option<usize
     while i <= limit {
         if haystack[i + last] == last_byte
             && haystack[i] == first_byte
-            && haystack[i..i + nlen] == *needle
+            && haystack[i + 1..i + last] == needle[1..last]
         {
             return Some(i);
         }
@@ -179,8 +196,10 @@ pub(crate) fn find_content_type_header(headers: &RequestHeaders) -> Option<&str>
         return None;
     }
     if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let ctb: &[u8] = CONTENT_TYPE.as_bytes();
+        let ctlen: usize = ctb.len();
         for (k, vals) in headers {
-            if k.as_str() == CONTENT_TYPE {
+            if k.len() == ctlen && k.as_bytes() == ctb {
                 return vals.back().map(String::as_str);
             }
         }
@@ -248,9 +267,10 @@ pub(crate) fn parse_content_disposition<'a>(value: &'a str) -> (&'a str, Option<
 /// - `bool` - `true` when the header declares `multipart/form-data`.
 #[inline(always)]
 pub(crate) fn is_multipart_content_type(ct: &str) -> bool {
-    let trimmed: &str = ct.trim();
+    let trimmed: &[u8] = ct.trim_ascii().as_bytes();
     trimmed.len() >= MULTIPART_FORM_DATA_PREFIX.len()
-        && trimmed.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
+        && (trimmed[0] | 0x20) == b'm'
+        && trimmed[..MULTIPART_FORM_DATA_PREFIX.len()]
             .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
 }
 
@@ -276,7 +296,20 @@ pub(crate) fn reject_code_for_error(err: MultipartError) -> u8 {
     }
 }
 
-/// Stores the validated [`ParsedMultipart`] form directly under its preformatted attribute map key.
+/// Inserts a fresh [`ParsedMultipart`] attribute entry on the first upload of a connection.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+/// - `ParsedMultipart` - Parsed multipart form payload.
+#[cold]
+#[inline(never)]
+fn insert_parsed_multipart(attrs: &mut HashMap<String, ArcAnySendSync>, form: ParsedMultipart) {
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_PARSED_MULTIPART_MAP_KEY.to_owned(), Arc::new(form));
+}
+
+/// Stores the validated [`ParsedMultipart`] form directly under its preformatted attribute map key, reusing keep-alive slots.
 ///
 /// # Arguments
 ///
@@ -285,21 +318,53 @@ pub(crate) fn reject_code_for_error(err: MultipartError) -> u8 {
 #[inline(always)]
 pub(crate) fn put_parsed_multipart(ctx: &mut Context, form: ParsedMultipart) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(ATTR_PARSED_MULTIPART_MAP_KEY) {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<ParsedMultipart>()
-        {
-            *existing = form;
+    if !attrs.is_empty() {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            let kb: &[u8] = ATTR_PARSED_MULTIPART_MAP_KEY.as_bytes();
+            let klen: usize = kb.len();
+            let mut found: Option<&mut ArcAnySendSync> = None;
+            for (k, v) in attrs.iter_mut() {
+                if k.len() == klen && k.as_bytes() == kb {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            attrs.get_mut(ATTR_PARSED_MULTIPART_MAP_KEY)
+        };
+        if let Some(slot) = slot_opt {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<ParsedMultipart>()
+            {
+                *existing = form;
+                return;
+            }
+            *slot = Arc::new(form);
             return;
         }
-        *slot = Arc::new(form);
-        return;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_PARSED_MULTIPART_MAP_KEY.to_owned(), Arc::new(form));
+    insert_parsed_multipart(attrs, form);
 }
 
-/// Stashes a compact rejection code in `ctx` so `MultipartHook::handle` skips re-parsing on errors.
+/// Inserts a fresh keep-alive atomic rejection slot on the first rejected multipart request of a connection.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+/// - `u8` - Compact rejection code.
+#[cold]
+#[inline(never)]
+fn insert_multipart_reject_slot(attrs: &mut HashMap<String, ArcAnySendSync>, code: u8) {
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_MULTIPART_REJECT_MAP_KEY.to_owned(),
+        Arc::new(PendingMultipartRejectSlot {
+            code: AtomicU8::new(code),
+        }),
+    );
+}
+
+/// Stashes a compact rejection code in `ctx` reusing an atomic keep-alive slot so `MultipartHook::handle` skips re-parsing on errors.
 ///
 /// # Arguments
 ///
@@ -308,21 +373,32 @@ pub(crate) fn put_parsed_multipart(ctx: &mut Context, form: ParsedMultipart) {
 #[inline(always)]
 pub(crate) fn stash_multipart_reject(ctx: &mut Context, code: u8) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(ATTR_MULTIPART_REJECT_MAP_KEY) {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<u8>()
+    if !attrs.is_empty() {
+        let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            let kb: &[u8] = ATTR_MULTIPART_REJECT_MAP_KEY.as_bytes();
+            let klen: usize = kb.len();
+            let mut found: Option<&ArcAnySendSync> = None;
+            for (k, v) in attrs.iter() {
+                if k.len() == klen && k.as_bytes() == kb {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            attrs.get(ATTR_MULTIPART_REJECT_MAP_KEY)
+        };
+        if let Some(slot) = slot_opt
+            && let Some(existing) = slot.downcast_ref::<PendingMultipartRejectSlot>()
         {
-            *existing = code;
+            existing.code.store(code, Ordering::Relaxed);
             return;
         }
-        *slot = Arc::new(code);
-        return;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_MULTIPART_REJECT_MAP_KEY.to_owned(), Arc::new(code));
+    insert_multipart_reject_slot(attrs, code);
 }
 
-/// Consumes any stashed rejection code placed by `MultipartHook::try_handle_sync`.
+/// Consumes any stashed rejection code placed by `MultipartHook::try_handle_sync`, retaining the keep-alive slot.
 ///
 /// # Arguments
 ///
@@ -333,12 +409,28 @@ pub(crate) fn stash_multipart_reject(ctx: &mut Context, code: u8) {
 /// - `Option<u8>` - Stashed rejection code, if present.
 #[inline(always)]
 pub(crate) fn take_multipart_reject(ctx: &mut Context) -> Option<u8> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_MULTIPART_REJECT_MAP_KEY)
-        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<u8>().copied())
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let kb: &[u8] = ATTR_MULTIPART_REJECT_MAP_KEY.as_bytes();
+        let klen: usize = kb.len();
+        let mut found: Option<&ArcAnySendSync> = None;
+        for (k, v) in attrs.iter() {
+            if k.len() == klen && k.as_bytes() == kb {
+                found = Some(v);
+                break;
+            }
+        }
+        found?
+    } else {
+        attrs.get(ATTR_MULTIPART_REJECT_MAP_KEY)?
+    };
+    let existing: &PendingMultipartRejectSlot =
+        slot.downcast_ref::<PendingMultipartRejectSlot>()?;
+    let code: u8 = existing.code.swap(REJECT_CODE_NONE, Ordering::Relaxed);
+    (code != REJECT_CODE_NONE).then_some(code)
 }
 
 /// Builds a pre-serialized HTTP error wire buffer.

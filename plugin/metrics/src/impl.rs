@@ -321,14 +321,20 @@ impl Histogram {
         let total_slots: usize = finite_count + 1;
         let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let stride: usize = *shard_stride_blocks;
-        let mut stack_buckets: [u64; HISTOGRAM_STACK_BUCKETS] = [0; HISTOGRAM_STACK_BUCKETS];
+        let mut stack_buckets: [MaybeUninit<u64>; HISTOGRAM_STACK_BUCKETS] =
+            [const { MaybeUninit::uninit() }; HISTOGRAM_STACK_BUCKETS];
         let mut heap_buckets: Vec<u64> = if total_slots > HISTOGRAM_STACK_BUCKETS {
             vec![0; total_slots]
         } else {
             Vec::new()
         };
         let bucket_totals: &mut [u64] = if total_slots <= HISTOGRAM_STACK_BUCKETS {
-            &mut stack_buckets[..total_slots]
+            let mut z: usize = 0;
+            while z < total_slots {
+                stack_buckets[z].write(0);
+                z += 1;
+            }
+            unsafe { from_raw_parts_mut(stack_buckets.as_mut_ptr().cast::<u64>(), total_slots) }
         } else {
             heap_buckets.as_mut_slice()
         };
@@ -635,9 +641,18 @@ impl MetricsRegistry {
                 custom_gauge_count: AtomicUsize::new(0),
                 custom_histogram_count: AtomicUsize::new(0),
                 custom_est_bytes: AtomicUsize::new(0),
-                custom_counters: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
-                custom_gauges: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
-                custom_histograms: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                custom_counters: RwLock::new((
+                    HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+                    Vec::new(),
+                )),
+                custom_gauges: RwLock::new((
+                    HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+                    Vec::new(),
+                )),
+                custom_histograms: RwLock::new((
+                    HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+                    Vec::new(),
+                )),
             }),
         }
     }
@@ -659,14 +674,16 @@ impl MetricsRegistry {
     {
         let Self { inner } = self;
         let key: String = name.into();
-        if let Ok(read_map) = inner.custom_counters.read()
-            && let Some(entry) = read_map.get(&key)
+        if let Ok(read_guard) = inner.custom_counters.read()
+            && let Some(&idx) = read_guard.0.get(&key)
         {
-            return Arc::clone(&entry.metric);
+            return Arc::clone(&read_guard.1[idx].metric);
         }
         let metric: Arc<Counter> = Arc::new(Counter::new());
-        if let Ok(mut write_map) = inner.custom_counters.write() {
-            let entry: &mut RegisteredCounter = write_map.entry(key.clone()).or_insert_with(|| {
+        if let Ok(mut write_guard) = inner.custom_counters.write() {
+            let (map, list): &mut (HashMapXxHash3_64<String, usize>, Vec<RegisteredCounter>) =
+                &mut write_guard;
+            let idx: usize = *map.entry(key.clone()).or_insert_with(|| {
                 let help_str: String = help.into();
                 let prom_prefix: String =
                     format!("# HELP {key} {help_str}\n# TYPE {key} counter\n{key} ");
@@ -675,12 +692,14 @@ impl MetricsRegistry {
                     prom_prefix.len() + PROM_EST_DIGITS_PER_LINE,
                     Ordering::Relaxed,
                 );
-                RegisteredCounter {
+                let next_idx: usize = list.len();
+                list.push(RegisteredCounter {
                     prom_prefix,
                     metric: Arc::clone(&metric),
-                }
+                });
+                next_idx
             });
-            return Arc::clone(&entry.metric);
+            return Arc::clone(&list[idx].metric);
         }
         metric
     }
@@ -702,14 +721,16 @@ impl MetricsRegistry {
     {
         let Self { inner } = self;
         let key: String = name.into();
-        if let Ok(read_map) = inner.custom_gauges.read()
-            && let Some(entry) = read_map.get(&key)
+        if let Ok(read_guard) = inner.custom_gauges.read()
+            && let Some(&idx) = read_guard.0.get(&key)
         {
-            return Arc::clone(&entry.metric);
+            return Arc::clone(&read_guard.1[idx].metric);
         }
         let metric: Arc<Gauge> = Arc::new(Gauge::new());
-        if let Ok(mut write_map) = inner.custom_gauges.write() {
-            let entry: &mut RegisteredGauge = write_map.entry(key.clone()).or_insert_with(|| {
+        if let Ok(mut write_guard) = inner.custom_gauges.write() {
+            let (map, list): &mut (HashMapXxHash3_64<String, usize>, Vec<RegisteredGauge>) =
+                &mut write_guard;
+            let idx: usize = *map.entry(key.clone()).or_insert_with(|| {
                 let help_str: String = help.into();
                 let prom_prefix: String =
                     format!("# HELP {key} {help_str}\n# TYPE {key} gauge\n{key} ");
@@ -718,12 +739,14 @@ impl MetricsRegistry {
                     prom_prefix.len() + PROM_EST_DIGITS_PER_LINE,
                     Ordering::Relaxed,
                 );
-                RegisteredGauge {
+                let next_idx: usize = list.len();
+                list.push(RegisteredGauge {
                     prom_prefix,
                     metric: Arc::clone(&metric),
-                }
+                });
+                next_idx
             });
-            return Arc::clone(&entry.metric);
+            return Arc::clone(&list[idx].metric);
         }
         metric
     }
@@ -746,54 +769,57 @@ impl MetricsRegistry {
     {
         let Self { inner } = self;
         let key: String = name.into();
-        if let Ok(read_map) = inner.custom_histograms.read()
-            && let Some(entry) = read_map.get(&key)
+        if let Ok(read_guard) = inner.custom_histograms.read()
+            && let Some(&idx) = read_guard.0.get(&key)
         {
-            return Arc::clone(&entry.metric);
+            return Arc::clone(&read_guard.1[idx].metric);
         }
         let metric: Arc<Histogram> = Arc::new(Histogram::new(bounds));
-        if let Ok(mut write_map) = inner.custom_histograms.write() {
-            let entry: &mut RegisteredHistogram =
-                write_map.entry(key.clone()).or_insert_with(|| {
-                    let help_str: String = help.into();
-                    let finite_n: usize = metric.bound_labels.len();
-                    let mut tpl: String =
-                        String::with_capacity(help_str.len() + (finite_n + 4) * (key.len() + 32));
-                    let mut offs: Vec<usize> = Vec::with_capacity(finite_n + 4);
-                    offs.push(0);
-                    let _: fmt::Result =
-                        write!(tpl, "# HELP {key} {help_str}\n# TYPE {key} histogram\n");
-                    if let Some((first, rest)) = metric.bound_labels.split_first() {
-                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"{first}\"}} ");
-                        offs.push(tpl.len());
-                        for label in rest {
-                            let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"{label}\"}} ");
-                            offs.push(tpl.len());
-                        }
-                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"+Inf\"}} ");
-                        offs.push(tpl.len());
-                    } else {
-                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"+Inf\"}} ");
+        if let Ok(mut write_guard) = inner.custom_histograms.write() {
+            let (map, list): &mut (HashMapXxHash3_64<String, usize>, Vec<RegisteredHistogram>) =
+                &mut write_guard;
+            let idx: usize = *map.entry(key.clone()).or_insert_with(|| {
+                let help_str: String = help.into();
+                let finite_n: usize = metric.bound_labels.len();
+                let mut tpl: String =
+                    String::with_capacity(help_str.len() + (finite_n + 4) * (key.len() + 32));
+                let mut offs: Vec<usize> = Vec::with_capacity(finite_n + 4);
+                offs.push(0);
+                let _: fmt::Result =
+                    write!(tpl, "# HELP {key} {help_str}\n# TYPE {key} histogram\n");
+                if let Some((first, rest)) = metric.bound_labels.split_first() {
+                    let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"{first}\"}} ");
+                    offs.push(tpl.len());
+                    for label in rest {
+                        let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"{label}\"}} ");
                         offs.push(tpl.len());
                     }
-                    let _: fmt::Result = write!(tpl, "{key}_sum ");
+                    let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"+Inf\"}} ");
                     offs.push(tpl.len());
-                    let _: fmt::Result = write!(tpl, "{key}_count ");
+                } else {
+                    let _: fmt::Result = write!(tpl, "{key}_bucket{{le=\"+Inf\"}} ");
                     offs.push(tpl.len());
-                    let tpl_len: usize = tpl.len();
-                    let est_bytes: usize = tpl_len + finite_n * 12 + 48;
-                    inner.custom_histogram_count.fetch_add(1, Ordering::Release);
-                    inner
-                        .custom_est_bytes
-                        .fetch_add(est_bytes, Ordering::Relaxed);
-                    RegisteredHistogram {
-                        prom_template: tpl.into_boxed_str(),
-                        prom_offsets: offs.into_boxed_slice(),
-                        est_bytes: tpl_len + finite_n * 24 + 96,
-                        metric: Arc::clone(&metric),
-                    }
+                }
+                let _: fmt::Result = write!(tpl, "{key}_sum ");
+                offs.push(tpl.len());
+                let _: fmt::Result = write!(tpl, "{key}_count ");
+                offs.push(tpl.len());
+                let tpl_len: usize = tpl.len();
+                let est_bytes: usize = tpl_len + finite_n * 12 + 48;
+                inner.custom_histogram_count.fetch_add(1, Ordering::Release);
+                inner
+                    .custom_est_bytes
+                    .fetch_add(est_bytes, Ordering::Relaxed);
+                let next_idx: usize = list.len();
+                list.push(RegisteredHistogram {
+                    prom_template: tpl.into_boxed_str(),
+                    prom_offsets: offs.into_boxed_slice(),
+                    est_bytes: tpl_len + finite_n * 24 + 96,
+                    metric: Arc::clone(&metric),
                 });
-            return Arc::clone(&entry.metric);
+                next_idx
+            });
+            return Arc::clone(&list[idx].metric);
         }
         metric
     }
@@ -830,18 +856,26 @@ impl MetricsRegistry {
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = status_code_class_idx(status_code);
         shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
-        shard
-            .response_bytes_total
-            .fetch_add(response_bytes as u64, Ordering::Relaxed);
-        let mut bucket_idx: usize = usize::from(DEFAULT_LATENCY_BUCKETS_NS[5] < duration_ns) * 6;
-        bucket_idx += usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx + 2] < duration_ns) * 3;
-        bucket_idx += usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx] < duration_ns)
-            + usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx + 1] < duration_ns)
-            + usize::from(DEFAULT_LATENCY_BUCKETS_NS[bucket_idx + 2] < duration_ns);
+        if response_bytes != 0 {
+            shard
+                .response_bytes_total
+                .fetch_add(response_bytes as u64, Ordering::Relaxed);
+        }
+        let bucket_idx: usize = if duration_ns <= DEFAULT_LATENCY_BUCKETS_NS[0] {
+            0
+        } else {
+            let mut b: usize = usize::from(DEFAULT_LATENCY_BUCKETS_NS[5] < duration_ns) * 6;
+            b += usize::from(DEFAULT_LATENCY_BUCKETS_NS[b + 2] < duration_ns) * 3;
+            b + usize::from(DEFAULT_LATENCY_BUCKETS_NS[b] < duration_ns)
+                + usize::from(DEFAULT_LATENCY_BUCKETS_NS[b + 1] < duration_ns)
+                + usize::from(DEFAULT_LATENCY_BUCKETS_NS[b + 2] < duration_ns)
+        };
         shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
-        shard
-            .duration_nanos_sum
-            .fetch_add(duration_ns, Ordering::Relaxed);
+        if duration_ns != 0 {
+            shard
+                .duration_nanos_sum
+                .fetch_add(duration_ns, Ordering::Relaxed);
+        }
     }
 
     /// Records a completed HTTP exchange in lock-free built-in counters and latency histogram.
@@ -947,18 +981,45 @@ impl MetricsRegistry {
             let shard_idx: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let shard: &BuiltinMetricsShard = &inner.builtin_shards[shard_idx];
-            for (total, count) in status_totals
-                .iter_mut()
-                .zip(shard.status_class_counts.iter())
-            {
-                *total = total.wrapping_add(count.load(Ordering::Relaxed));
-            }
+            status_totals[0] =
+                status_totals[0].wrapping_add(shard.status_class_counts[0].load(Ordering::Relaxed));
+            status_totals[1] =
+                status_totals[1].wrapping_add(shard.status_class_counts[1].load(Ordering::Relaxed));
+            status_totals[2] =
+                status_totals[2].wrapping_add(shard.status_class_counts[2].load(Ordering::Relaxed));
+            status_totals[3] =
+                status_totals[3].wrapping_add(shard.status_class_counts[3].load(Ordering::Relaxed));
+            status_totals[4] =
+                status_totals[4].wrapping_add(shard.status_class_counts[4].load(Ordering::Relaxed));
+            status_totals[5] =
+                status_totals[5].wrapping_add(shard.status_class_counts[5].load(Ordering::Relaxed));
             in_flight_total = in_flight_total.wrapping_add(shard.in_flight.load(Ordering::Relaxed));
             resp_bytes_total =
                 resp_bytes_total.wrapping_add(shard.response_bytes_total.load(Ordering::Relaxed));
-            for (total, count) in bucket_totals.iter_mut().zip(shard.duration_buckets.iter()) {
-                *total = total.wrapping_add(count.load(Ordering::Relaxed));
-            }
+            bucket_totals[0] =
+                bucket_totals[0].wrapping_add(shard.duration_buckets[0].load(Ordering::Relaxed));
+            bucket_totals[1] =
+                bucket_totals[1].wrapping_add(shard.duration_buckets[1].load(Ordering::Relaxed));
+            bucket_totals[2] =
+                bucket_totals[2].wrapping_add(shard.duration_buckets[2].load(Ordering::Relaxed));
+            bucket_totals[3] =
+                bucket_totals[3].wrapping_add(shard.duration_buckets[3].load(Ordering::Relaxed));
+            bucket_totals[4] =
+                bucket_totals[4].wrapping_add(shard.duration_buckets[4].load(Ordering::Relaxed));
+            bucket_totals[5] =
+                bucket_totals[5].wrapping_add(shard.duration_buckets[5].load(Ordering::Relaxed));
+            bucket_totals[6] =
+                bucket_totals[6].wrapping_add(shard.duration_buckets[6].load(Ordering::Relaxed));
+            bucket_totals[7] =
+                bucket_totals[7].wrapping_add(shard.duration_buckets[7].load(Ordering::Relaxed));
+            bucket_totals[8] =
+                bucket_totals[8].wrapping_add(shard.duration_buckets[8].load(Ordering::Relaxed));
+            bucket_totals[9] =
+                bucket_totals[9].wrapping_add(shard.duration_buckets[9].load(Ordering::Relaxed));
+            bucket_totals[10] =
+                bucket_totals[10].wrapping_add(shard.duration_buckets[10].load(Ordering::Relaxed));
+            bucket_totals[11] =
+                bucket_totals[11].wrapping_add(shard.duration_buckets[11].load(Ordering::Relaxed));
             dur_overflow_total =
                 dur_overflow_total.wrapping_add(shard.duration_buckets[12].load(Ordering::Relaxed));
             dur_nanos_total = dur_nanos_total
@@ -1016,48 +1077,41 @@ impl MetricsRegistry {
             b_idx += 1;
         }
         cursor = unsafe { write_bytes_raw(cursor, &tpl[off[20]..off[21]]) };
-        if dur_count_total < 100 {
-            let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
-            cursor = unsafe { write_bytes_raw(cursor, total_str.as_bytes()) };
-            cursor = unsafe { write_bytes_raw(cursor, &tpl[off[21]..off[22]]) };
-            let new_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
-            unsafe {
-                vec.set_len(new_len);
-            }
-            push_duration_sum_nl(dur_nanos_total, extra_bits, out);
-            let vec_tail: &mut Vec<u8> = unsafe { out.as_mut_vec() };
-            let tail_seg: &[u8] = &tpl[off[22]..off[23]];
-            vec_tail.reserve(tail_seg.len() + total_str.len());
-            let mut tail_cur: *mut u8 = unsafe { vec_tail.as_mut_ptr().add(vec_tail.len()) };
-            tail_cur = unsafe { write_bytes_raw(tail_cur, tail_seg) };
-            tail_cur = unsafe { write_bytes_raw(tail_cur, total_str.as_bytes()) };
-            let final_len: usize = unsafe { tail_cur.offset_from(vec_tail.as_ptr()) as usize };
-            unsafe {
-                vec_tail.set_len(final_len);
-            }
+        let total_bytes: &[u8] = if dur_count_total < 100 {
+            PROM_DEC_0_99_NL[dur_count_total as usize].as_bytes()
         } else {
             if dur_count_total != formatted_val {
                 num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
             }
-            let formatted: &[u8] = unsafe {
+            unsafe {
                 from_raw_parts(
                     num_buf.as_ptr().add(num_start).cast::<u8>(),
                     INT_STACK_BUF_LEN - num_start,
                 )
-            };
-            cursor = unsafe { write_bytes_raw(cursor, formatted) };
-            cursor = unsafe { write_bytes_raw(cursor, &tpl[off[21]..off[22]]) };
+            }
+        };
+        cursor = unsafe { write_bytes_raw(cursor, total_bytes) };
+        cursor = unsafe { write_bytes_raw(cursor, &tpl[off[21]..off[22]]) };
+        let tail_seg: &[u8] = &tpl[off[22]..off[23]];
+        if extra_bits == 0 {
+            cursor = unsafe { write_duration_nanos_nl_raw(cursor, dur_nanos_total) };
+            cursor = unsafe { write_bytes_raw(cursor, tail_seg) };
+            cursor = unsafe { write_bytes_raw(cursor, total_bytes) };
+            let final_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
+            unsafe {
+                vec.set_len(final_len);
+            }
+        } else {
             let new_len: usize = unsafe { cursor.offset_from(vec.as_ptr()) as usize };
             unsafe {
                 vec.set_len(new_len);
             }
             push_duration_sum_nl(dur_nanos_total, extra_bits, out);
             let vec_tail: &mut Vec<u8> = unsafe { out.as_mut_vec() };
-            let tail_seg: &[u8] = &tpl[off[22]..off[23]];
-            vec_tail.reserve(tail_seg.len() + formatted.len());
+            vec_tail.reserve(tail_seg.len() + total_bytes.len());
             let mut tail_cur: *mut u8 = unsafe { vec_tail.as_mut_ptr().add(vec_tail.len()) };
             tail_cur = unsafe { write_bytes_raw(tail_cur, tail_seg) };
-            tail_cur = unsafe { write_bytes_raw(tail_cur, formatted) };
+            tail_cur = unsafe { write_bytes_raw(tail_cur, total_bytes) };
             let final_len: usize = unsafe { tail_cur.offset_from(vec_tail.as_ptr()) as usize };
             unsafe {
                 vec_tail.set_len(final_len);
@@ -1066,7 +1120,7 @@ impl MetricsRegistry {
         if inner.custom_counter_count.load(Ordering::Acquire) != 0
             && let Ok(counters) = inner.custom_counters.read()
         {
-            for entry in counters.values() {
+            for entry in counters.1.iter() {
                 out.push_str(&entry.prom_prefix);
                 push_u64_nl(entry.metric.get(), out);
             }
@@ -1074,7 +1128,7 @@ impl MetricsRegistry {
         if inner.custom_gauge_count.load(Ordering::Acquire) != 0
             && let Ok(gauges) = inner.custom_gauges.read()
         {
-            for entry in gauges.values() {
+            for entry in gauges.1.iter() {
                 out.push_str(&entry.prom_prefix);
                 push_i64_nl(entry.metric.get(), out);
             }
@@ -1082,7 +1136,7 @@ impl MetricsRegistry {
         if inner.custom_histogram_count.load(Ordering::Acquire) != 0
             && let Ok(histograms) = inner.custom_histograms.read()
         {
-            for entry in histograms.values() {
+            for entry in histograms.1.iter() {
                 entry.metric.write_prometheus_template(
                     &entry.prom_template,
                     &entry.prom_offsets,

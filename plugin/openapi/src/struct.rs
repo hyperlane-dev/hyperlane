@@ -123,15 +123,21 @@ pub struct OpenApiPlugin {
     /// Pre-rendered interactive HTML documentation bytes.
     pub(crate) docs_html: Vec<u8>,
     /// Prebuilt `200 OK` HTTP wire response for `/openapi.json`.
-    pub(crate) spec_wire: Vec<u8>,
+    pub(crate) spec_wire: Box<[u8]>,
     /// Prebuilt `200 OK` header-only HTTP wire response for `HEAD /openapi.json`.
-    pub(crate) spec_head_wire: Vec<u8>,
+    pub(crate) spec_head_wire: Box<[u8]>,
     /// Prebuilt `304 Not Modified` HTTP wire response for `/openapi.json`.
-    pub(crate) spec_not_modified_wire: Vec<u8>,
+    pub(crate) spec_not_modified_wire: Box<[u8]>,
     /// Prebuilt `200 OK` HTTP wire response for `/docs`.
-    pub(crate) docs_wire: Vec<u8>,
+    pub(crate) docs_wire: Box<[u8]>,
     /// Prebuilt `200 OK` header-only HTTP wire response for `HEAD /docs`.
-    pub(crate) docs_head_wire: Vec<u8>,
+    pub(crate) docs_head_wire: Box<[u8]>,
+}
+
+/// Keep-alive reusable atomic attribute slot staging the selected OpenAPI wire kind across `try_handle_sync -> handle`.
+pub(crate) struct PendingOpenApiWireSlot {
+    /// Atomic wire selector (`0` = none, `1` = spec_200, `2` = spec_304, `3` = docs_200).
+    pub(crate) kind: AtomicU8,
 }
 
 /// Opt-in request middleware serving `/openapi.json` and `/docs` with zero per-request allocations.

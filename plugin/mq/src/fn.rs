@@ -1,5 +1,24 @@
 use super::*;
 
+/// Initializes the cached monotonic Unix epoch anchor once on cold startup.
+///
+/// # Returns
+///
+/// - `(u64, Instant)` - Paired Unix epoch milliseconds and monotonic instant.
+#[cold]
+#[inline(never)]
+fn init_mq_time_anchor() -> (u64, Instant) {
+    let epoch_ms: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur: Duration| {
+            dur.as_secs()
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(dur.subsec_millis()))
+        })
+        .unwrap_or(0);
+    (epoch_ms, Instant::now())
+}
+
 /// Returns the current Unix timestamp in milliseconds using a cached monotonic anchor.
 ///
 /// # Returns
@@ -7,17 +26,7 @@ use super::*;
 /// - `u64` - Milliseconds since Unix epoch (`0` if the system clock precedes the epoch).
 #[inline(always)]
 pub(crate) fn now_epoch_ms() -> u64 {
-    let &(base_ms, base_instant): &(u64, Instant) = MQ_TIME_ANCHOR.get_or_init(|| {
-        let epoch_ms: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|dur: Duration| {
-                dur.as_secs()
-                    .saturating_mul(1_000)
-                    .saturating_add(u64::from(dur.subsec_millis()))
-            })
-            .unwrap_or(0);
-        (epoch_ms, Instant::now())
-    });
+    let &(base_ms, base_instant): &(u64, Instant) = MQ_TIME_ANCHOR.get_or_init(init_mq_time_anchor);
     let elapsed: Duration = base_instant.elapsed();
     base_ms.saturating_add(
         elapsed

@@ -231,10 +231,10 @@ impl MultipartPlugin {
         }
         let leaf: &str = unsafe { from_utf8_unchecked(&bytes[start..]) }.trim();
         let leaf_bytes: &[u8] = leaf.as_bytes();
-        if leaf_bytes.len() <= 128 && leaf_bytes.is_ascii() {
+        if leaf_bytes.len() <= 128 {
             let needs_filter: bool = leaf_bytes
                 .iter()
-                .any(|&b: &u8| b < 0x20 || b == 0x7F || b == b':');
+                .any(|&b: &u8| !(0x20..0x7F).contains(&b) || b == b':');
             if !needs_filter {
                 let trimmed: &str = leaf.trim_matches('.');
                 return if trimmed.is_empty() {
@@ -299,15 +299,20 @@ impl MultipartPlugin {
     ///
     /// - `Self` - Compiled plugin.
     pub fn new(config: MultipartConfig) -> Self {
-        let allowed_mime_lower: Box<[String]> = config
+        let allowed_mime_lower: Box<[Box<str>]> = config
             .get_allowed_mime_prefixes()
             .iter()
             .map(|m: &String| m.trim().to_ascii_lowercase())
             .filter(|m: &String| !m.is_empty())
-            .collect::<Vec<String>>()
+            .map(String::into_boxed_str)
+            .collect::<Vec<Box<str>>>()
             .into_boxed_slice();
         let mut allowed_mime_first_mask: [u64; 4] = [0u64; 4];
+        let mut min_allowed_mime_len: usize = usize::MAX;
         for prefix in allowed_mime_lower.iter() {
+            if prefix.len() < min_allowed_mime_len {
+                min_allowed_mime_len = prefix.len();
+            }
             let lo: usize = usize::from(prefix.as_bytes()[0]);
             let hi: usize = usize::from(prefix.as_bytes()[0].to_ascii_uppercase());
             allowed_mime_first_mask[lo >> 6] |= 1u64 << (lo & 63);
@@ -324,6 +329,7 @@ impl MultipartPlugin {
         Self {
             config,
             allowed_mime_lower,
+            min_allowed_mime_len,
             allowed_mime_first_mask,
             bad_request_wire,
             too_large_wire,
@@ -367,6 +373,7 @@ impl MultipartPlugin {
     fn is_mime_allowed(&self, mime: &str) -> bool {
         let Self {
             allowed_mime_lower,
+            min_allowed_mime_len,
             allowed_mime_first_mask,
             ..
         } = self;
@@ -374,17 +381,20 @@ impl MultipartPlugin {
             return true;
         }
         let mbytes: &[u8] = mime.as_bytes();
-        if mbytes.is_empty() {
+        if mbytes.len() < *min_allowed_mime_len {
             return false;
         }
         let b0: usize = usize::from(mbytes[0]);
         if (allowed_mime_first_mask[b0 >> 6] & (1u64 << (b0 & 63))) == 0 {
             return false;
         }
-        allowed_mime_lower.iter().any(|prefix: &String| {
-            mbytes.len() >= prefix.len()
-                && mbytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-        })
+        allowed_mime_lower
+            .iter()
+            .map(Box::as_ref)
+            .any(|prefix: &str| {
+                mbytes.len() >= prefix.len()
+                    && mbytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            })
     }
 
     /// Parses and validates a `multipart/form-data` request into [`ParsedMultipart`].
@@ -425,7 +435,7 @@ impl MultipartPlugin {
             .ok_or(MultipartError::MissingBoundary)?;
         let boundary_bytes: &[u8] = boundary.as_bytes();
         let delim_len: usize = 2 + boundary_bytes.len();
-        let mut delim_stack: [MaybeUninit<u8>; 72] = [MaybeUninit::uninit(); 72];
+        let mut delim_stack: [MaybeUninit<u8>; 72] = [const { MaybeUninit::uninit() }; 72];
         delim_stack[0].write(BYTE_DASH);
         delim_stack[1].write(BYTE_DASH);
         let delim: &[u8] = unsafe {

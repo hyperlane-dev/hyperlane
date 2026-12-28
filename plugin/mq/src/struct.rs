@@ -123,9 +123,15 @@ pub(crate) struct TopicBrokerState {
     pub(crate) explicit_groups: Vec<usize>,
     /// Dense slot index of [`DEFAULT_MQ_GROUP`] used when `explicit_groups` is empty, or [`MQ_GROUP_UNSET`].
     pub(crate) default_group_idx: usize,
-    /// Inline small in-flight slots `(receipt_id, visible_after_ms, entry)` bypassing `in_flight` and `deadlines`.
-    pub(crate) fast_in_flight: [Option<(u64, u64, InFlightEntry)>; MQ_INLINE_IN_FLIGHT_SLOTS],
-    /// Bitmask of occupied slots in `fast_in_flight` (bits `0..MQ_INLINE_IN_FLIGHT_SLOTS`).
+    /// Compact SoA receipt ids for inline in-flight leases fitting in one cache line.
+    pub(crate) fast_receipt_ids: [u64; MQ_INLINE_IN_FLIGHT_SLOTS],
+    /// Compact SoA visibility deadlines for inline in-flight leases fitting in one cache line.
+    pub(crate) fast_deadlines: [u64; MQ_INLINE_IN_FLIGHT_SLOTS],
+    /// Minimum visibility expiry timestamp across occupied inline slots (`u64::MAX` when empty).
+    pub(crate) fast_min_deadline: u64,
+    /// Inline small in-flight entry payloads indexed in parallel with `fast_receipt_ids` (occupancy tracked by `fast_in_flight_mask`).
+    pub(crate) fast_entries: [MaybeUninit<InFlightEntry>; MQ_INLINE_IN_FLIGHT_SLOTS],
+    /// Bitmask of occupied slots in `fast_entries` (bits `0..MQ_INLINE_IN_FLIGHT_SLOTS`).
     pub(crate) fast_in_flight_mask: u8,
     /// Active leased deliveries keyed by `receipt_id`.
     pub(crate) in_flight: FnvHashMap<u64, InFlightEntry>,

@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-trace-context-bridge"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation multi-vendor distributed tracing context translator middleware plugin for Hyperlane bridging W3C traceparent/tracestate, Zipkin B3 (single and multi-header), AWS X-Ray (X-Amzn-Trace-Id), GCP (X-Cloud-Trace-Context), and Datadog (x-datadog-*) with 16-byte ARM64 NEON / x86_64 SSE2 and 64-bit SWAR hex/decimal parsers, stack-allocated zero-alloc formatters, all-zero ID rejection, configurable precedence, deterministic XxHash3_64 probabilistic head sampling, fresh 128-bit/64-bit root trace generation, tracestate vendor merge and clamping, bidirectional response header echo, segment-bounded excluded paths with 256-bit prefilter masks, monitor-only mode, keep-alive summary slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "tracing", "w3c", "opentelemetry", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

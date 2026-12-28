@@ -33,6 +33,7 @@ use std::{
     future::Future,
     mem::MaybeUninit,
     pin::Pin,
+    ptr::read_unaligned,
     str::from_utf8,
     sync::{
         Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,

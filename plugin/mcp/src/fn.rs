@@ -103,19 +103,20 @@ unsafe fn decode_hex16_be_u64(ptr: *const u8) -> Option<u64> {
         let h_nibs: __m128i =
             _mm_andnot_si128(is_dig, _mm_sub_epi8(v, _mm_set1_epi8((b'a' - 10) as i8)));
         let nibs: __m128i = _mm_or_si128(d_nibs, h_nibs);
-        let mut raw: [u8; 16] = [0u8; 16];
-        copy_nonoverlapping((&nibs as *const __m128i).cast::<u8>(), raw.as_mut_ptr(), 16);
-        let bytes: [u8; 8] = [
-            (raw[0] << 4) | raw[1],
-            (raw[2] << 4) | raw[3],
-            (raw[4] << 4) | raw[5],
-            (raw[6] << 4) | raw[7],
-            (raw[8] << 4) | raw[9],
-            (raw[10] << 4) | raw[11],
-            (raw[12] << 4) | raw[13],
-            (raw[14] << 4) | raw[15],
-        ];
-        Some(u64::from_be_bytes(bytes))
+        let lo_q: u64 = _mm_cvtsi128_si64(nibs) as u64;
+        let hi_q: u64 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(nibs)) as u64;
+        let pack_pair: fn(u64) -> u32 = |q: u64| -> u32 {
+            let merged: u64 =
+                ((q & 0x00FF_00FF_00FF_00FF) << 4) | ((q >> 8) & 0x00FF_00FF_00FF_00FF);
+            let p0: u32 = (merged & 0xFF) as u32;
+            let p1: u32 = ((merged >> 16) & 0xFF) as u32;
+            let p2: u32 = ((merged >> 32) & 0xFF) as u32;
+            let p3: u32 = ((merged >> 48) & 0xFF) as u32;
+            (p0 << 24) | (p1 << 16) | (p2 << 8) | p3
+        };
+        let top: u32 = pack_pair(lo_q);
+        let bot: u32 = pack_pair(hi_q);
+        Some((u64::from(top) << 32) | u64::from(bot))
     }
 }
 
@@ -264,7 +265,29 @@ pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64, nanos: u64) -> (u128, Str
             vst1q_u8(hex_dst, out_lo);
             vst1q_u8(hex_dst.add(16), out_hi);
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            let v: __m128i = _mm_loadu_si128(raw.as_ptr().cast::<__m128i>());
+            let mask_0f: __m128i = _mm_set1_epi8(0x0F);
+            let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+            let v_nine: __m128i = _mm_set1_epi8(9);
+            let v_alpha_off: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+            let hi_nibs: __m128i = _mm_and_si128(_mm_srli_epi16::<4>(v), mask_0f);
+            let lo_nibs: __m128i = _mm_and_si128(v, mask_0f);
+            let hi_ascii: __m128i = _mm_add_epi8(
+                _mm_add_epi8(hi_nibs, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(hi_nibs, v_nine), v_alpha_off),
+            );
+            let lo_ascii: __m128i = _mm_add_epi8(
+                _mm_add_epi8(lo_nibs, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(lo_nibs, v_nine), v_alpha_off),
+            );
+            let out_lo: __m128i = _mm_unpacklo_epi8(hi_ascii, lo_ascii);
+            let out_hi: __m128i = _mm_unpackhi_epi8(hi_ascii, lo_ascii);
+            _mm_storeu_si128(hex_dst.cast::<__m128i>(), out_lo);
+            _mm_storeu_si128(hex_dst.add(16).cast::<__m128i>(), out_hi);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let lut: *const u8 = MCP_HEX_PAIR_LUT.as_ptr();
             let mut idx: usize = 0;
@@ -286,8 +309,8 @@ pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64, nanos: u64) -> (u128, Str
 /// - `&mut Vec<u8>` - Destination byte buffer.
 #[inline]
 pub(crate) fn push_u64_json(mut val: u64, out: &mut Vec<u8>) {
-    if val < 10 {
-        out.push(ASCII_ZERO + (val as u8));
+    if val < 100 {
+        out.extend_from_slice(MCP_DEC_0_99[val as usize]);
         return;
     }
     let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
@@ -407,6 +430,25 @@ pub(crate) fn has_json_escape_bytes(bytes: &[u8]) -> bool {
         .any(|&b: &u8| b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH)
 }
 
+/// Copies `src` bytes directly to `dst` and returns the advanced raw cursor pointer.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination raw buffer cursor with sufficient remaining capacity.
+/// - `&[u8]` - Source byte slice.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced cursor pointer (`dst.add(src.len())`).
+#[inline(always)]
+unsafe fn write_bytes_raw(dst: *mut u8, src: &[u8]) -> *mut u8 {
+    let len: usize = src.len();
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), dst, len);
+        dst.add(len)
+    }
+}
+
 /// Appends a JSON-quoted string directly into `out`, falling back to `serde_json` only when escaping is needed.
 ///
 /// # Arguments
@@ -496,6 +538,22 @@ pub(crate) fn mcp_json_error(id: &McpRpcId<'_>, code: i64, message: &str) -> Vec
 /// - `Vec<u8>` - Serialized JSON-RPC ping response.
 #[inline]
 pub(crate) fn mcp_json_ping(id: &McpRpcId<'_>) -> Vec<u8> {
+    if let McpRpcId::U64(n) = *id
+        && n < 100
+    {
+        let id_bytes: &[u8] = MCP_DEC_0_99[n as usize];
+        let total: usize =
+            MCP_WIRE_ENVELOPE_PREFIX.len() + id_bytes.len() + MCP_WIRE_PING_SUFFIX.len();
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        unsafe {
+            let mut cur: *mut u8 = out.as_mut_ptr();
+            cur = write_bytes_raw(cur, MCP_WIRE_ENVELOPE_PREFIX);
+            cur = write_bytes_raw(cur, id_bytes);
+            let _: *mut u8 = write_bytes_raw(cur, MCP_WIRE_PING_SUFFIX);
+            out.set_len(total);
+        }
+        return out;
+    }
     let mut out: Vec<u8> = Vec::with_capacity(48);
     out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
     push_mcp_id_json(id, &mut out);
@@ -515,6 +573,27 @@ pub(crate) fn mcp_json_ping(id: &McpRpcId<'_>) -> Vec<u8> {
 /// - `Vec<u8>` - Serialized JSON-RPC success response.
 #[inline]
 pub(crate) fn mcp_json_raw_result(id: &McpRpcId<'_>, result_json: &[u8]) -> Vec<u8> {
+    if let McpRpcId::U64(n) = *id
+        && n < 100
+    {
+        let id_bytes: &[u8] = MCP_DEC_0_99[n as usize];
+        let total: usize = MCP_WIRE_ENVELOPE_PREFIX.len()
+            + id_bytes.len()
+            + MCP_WIRE_RESULT_SEP.len()
+            + result_json.len()
+            + 1;
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        unsafe {
+            let mut cur: *mut u8 = out.as_mut_ptr();
+            cur = write_bytes_raw(cur, MCP_WIRE_ENVELOPE_PREFIX);
+            cur = write_bytes_raw(cur, id_bytes);
+            cur = write_bytes_raw(cur, MCP_WIRE_RESULT_SEP);
+            cur = write_bytes_raw(cur, result_json);
+            cur.write(ASCII_RBRACE);
+            out.set_len(total);
+        }
+        return out;
+    }
     let mut out: Vec<u8> = Vec::with_capacity(44 + result_json.len());
     out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
     push_mcp_id_json(id, &mut out);
@@ -719,6 +798,11 @@ pub(crate) fn is_origin_allowed(origin: Option<&str>, allowed_origins: &[String]
 /// - `usize` - First non-whitespace byte offset.
 #[inline(always)]
 pub(crate) fn skip_mcp_ws(bytes: &[u8], mut pos: usize) -> usize {
+    if let Some(&first) = bytes.get(pos)
+        && first > b' '
+    {
+        return pos;
+    }
     while pos < bytes.len() {
         let b: u8 = bytes[pos];
         if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
@@ -829,12 +913,13 @@ pub(crate) fn parse_mcp_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&str, u
 #[inline(always)]
 pub(crate) fn parse_mcp_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
     let first: u8 = *bytes.get(pos)?;
-    if !first.is_ascii_digit() {
+    let d0: u8 = first.wrapping_sub(ASCII_ZERO);
+    if d0 > 9 {
         return None;
     }
-    let mut val: u64 = u64::from(first - ASCII_ZERO);
+    let mut val: u64 = u64::from(d0);
     let mut i: usize = pos + 1;
-    if first == ASCII_ZERO {
+    if d0 == 0 {
         if let Some(&next) = bytes.get(i)
             && (next.is_ascii_digit() || next == b'.' || next == b'e' || next == b'E')
         {
@@ -842,12 +927,24 @@ pub(crate) fn parse_mcp_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
         }
         return Some((0, i));
     }
+    let fast_end: usize = bytes.len().min(pos + 19);
+    while i < fast_end {
+        let b: u8 = bytes[i];
+        let d: u8 = b.wrapping_sub(ASCII_ZERO);
+        if d <= 9 {
+            val = val * 10 + u64::from(d);
+            i += 1;
+        } else if b == b'.' || b == b'e' || b == b'E' {
+            return None;
+        } else {
+            return Some((val, i));
+        }
+    }
     while i < bytes.len() {
         let b: u8 = bytes[i];
-        if b.is_ascii_digit() {
-            val = val
-                .checked_mul(10)?
-                .checked_add(u64::from(b - ASCII_ZERO))?;
+        let d: u8 = b.wrapping_sub(ASCII_ZERO);
+        if d <= 9 {
+            val = val.checked_mul(10)?.checked_add(u64::from(d))?;
             i += 1;
         } else if b == b'.' || b == b'e' || b == b'E' {
             return None;
@@ -1032,8 +1129,9 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
             return None;
         }
         pos = skip_mcp_ws(raw, pos + 1);
-        match key.as_bytes() {
-            KEY_BYTES_JSONRPC => {
+        let kb: &[u8] = key.as_bytes();
+        match kb.len() {
+            7 if kb == KEY_BYTES_JSONRPC => {
                 if (seen & MCP_SEEN_JSONRPC) != 0 {
                     return None;
                 }
@@ -1042,7 +1140,7 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                 jsonrpc = Some(Cow::Borrowed(val));
                 pos = next;
             }
-            KEY_BYTES_METHOD => {
+            6 if kb[0] == b'm' && kb == KEY_BYTES_METHOD => {
                 if (seen & MCP_SEEN_METHOD) != 0 {
                     return None;
                 }
@@ -1051,7 +1149,7 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                 method = Some(Cow::Borrowed(val));
                 pos = next;
             }
-            KEY_BYTES_ID => {
+            2 if kb == KEY_BYTES_ID => {
                 if (seen & MCP_SEEN_ID) != 0 {
                     return None;
                 }
@@ -1067,7 +1165,7 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                     pos = next;
                 }
             }
-            KEY_BYTES_PARAMS => {
+            6 if kb[0] == b'p' && kb == KEY_BYTES_PARAMS => {
                 if (seen & MCP_SEEN_PARAMS) != 0 {
                     return None;
                 }

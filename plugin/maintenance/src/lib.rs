@@ -31,6 +31,7 @@ use std::arch::x86_64::{
 use std::{
     collections::{HashMap, VecDeque},
     hint::black_box,
+    ptr::read_unaligned,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU8, Ordering},

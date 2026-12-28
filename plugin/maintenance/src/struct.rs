@@ -39,8 +39,14 @@ pub struct MaintenancePlugin {
     pub(crate) bypass_header_lower: String,
     /// Bypass token bytes for constant-time matching.
     pub(crate) bypass_tokens: Box<[Box<[u8]>]>,
+    /// 64-bit length bitmask over bypass token byte lengths (`1..=63`).
+    pub(crate) bypass_token_len_mask: u64,
+    /// Minimum bypass token byte length.
+    pub(crate) min_bypass_token_len: usize,
+    /// Maximum bypass token byte length.
+    pub(crate) max_bypass_token_len: usize,
     /// Small inline exact exempt path slice.
-    pub(crate) exempt_small: Box<[String]>,
+    pub(crate) exempt_small: Box<[Box<str>]>,
     /// Large exact exempt path hash set.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// 256-bit prefilter mask over byte 1 of exact exempt paths.
@@ -54,7 +60,7 @@ pub struct MaintenancePlugin {
     /// Whether a root `"/"` exact exempt path exists.
     pub(crate) has_root_exact_exempt: bool,
     /// Normalized exempt prefixes.
-    pub(crate) exempt_prefixes: Box<[String]>,
+    pub(crate) exempt_prefixes: Box<[Box<str>]>,
     /// 256-bit prefilter mask over byte 1 of exempt prefixes.
     pub(crate) exempt_prefix_mask: [u64; 4],
     /// Minimum exempt prefix byte length.

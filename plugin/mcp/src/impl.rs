@@ -1,5 +1,46 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`McpU128Hasher`] using 2-instruction Fibonacci mixing for `u128` session tokens.
+impl Hasher for McpU128Hasher {
+    /// Returns the computed 64-bit hash digest.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Mixed 64-bit hash value.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Mixes raw bytes into the hash state (fallback for generic `Hasher` contract).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(SPLITMIX_GAMMA);
+        }
+        *state = h;
+    }
+
+    /// Hashes a 128-bit session token in two ALU instructions without looping.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Decoded 128-bit session key.
+    #[inline(always)]
+    fn write_u128(&mut self, i: u128) {
+        let Self { state } = self;
+        let folded: u64 = (i as u64) ^ ((i >> 64) as u64);
+        *state = folded.wrapping_mul(SPLITMIX_GAMMA);
+    }
+}
+
 /// Formatting / debug-printing for [`McpError`].
 impl Display for McpError {
     /// Formats the [`McpError`] via the supplied formatter.
@@ -1316,12 +1357,15 @@ impl McpRegistry {
     pub fn new() -> Self {
         let shards: Arc<[McpSessionShard; MCP_SESSION_SHARD_COUNT]> =
             Arc::new(from_fn(|_: usize| McpSessionShard {
-                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                map: RwLock::new(McpSessionMap::with_hasher(BuildHasherDefault::default())),
             }));
         Self {
             small_tools: Vec::new(),
+            small_tools_len_mask: 0,
             small_resources: Vec::new(),
+            small_resources_len_mask: 0,
             small_prompts: Vec::new(),
+            small_prompts_len_mask: 0,
             tools: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             resources: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             prompts: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
@@ -1345,17 +1389,24 @@ impl McpRegistry {
     fn register_tool_inner(&mut self, meta: McpTool, boxed: McpToolHandler) {
         let Self {
             small_tools,
+            small_tools_len_mask,
             tools,
             tools_list_cache,
             ..
         } = self;
         let key: String = meta.get_name().clone();
+        let klen: usize = key.len();
         let entry: RegisteredTool = RegisteredTool {
             meta,
             handler: boxed,
         };
         tools.insert(key.clone(), entry.clone());
         if tools.len() <= MCP_SMALL_REGISTRY_LIMIT {
+            if klen < 64 {
+                *small_tools_len_mask |= 1u64 << klen;
+            } else {
+                *small_tools_len_mask |= 1u64;
+            }
             if let Some((_, slot)) = small_tools
                 .iter_mut()
                 .find(|(existing, _): &&mut (String, RegisteredTool)| existing == &key)
@@ -1366,6 +1417,7 @@ impl McpRegistry {
             }
         } else {
             small_tools.clear();
+            *small_tools_len_mask = 0;
         }
         *tools_list_cache = Arc::new(OnceLock::new());
     }
@@ -1379,17 +1431,24 @@ impl McpRegistry {
     fn register_resource_inner(&mut self, meta: McpResource, boxed: McpResourceHandler) {
         let Self {
             small_resources,
+            small_resources_len_mask,
             resources,
             resources_list_cache,
             ..
         } = self;
         let key: String = meta.get_uri().clone();
+        let klen: usize = key.len();
         let entry: RegisteredResource = RegisteredResource {
             meta,
             handler: boxed,
         };
         resources.insert(key.clone(), entry.clone());
         if resources.len() <= MCP_SMALL_REGISTRY_LIMIT {
+            if klen < 64 {
+                *small_resources_len_mask |= 1u64 << klen;
+            } else {
+                *small_resources_len_mask |= 1u64;
+            }
             if let Some((_, slot)) = small_resources
                 .iter_mut()
                 .find(|(existing, _): &&mut (String, RegisteredResource)| existing == &key)
@@ -1400,6 +1459,7 @@ impl McpRegistry {
             }
         } else {
             small_resources.clear();
+            *small_resources_len_mask = 0;
         }
         *resources_list_cache = Arc::new(OnceLock::new());
     }
@@ -1413,17 +1473,24 @@ impl McpRegistry {
     fn register_prompt_inner(&mut self, meta: McpPrompt, boxed: McpPromptHandler) {
         let Self {
             small_prompts,
+            small_prompts_len_mask,
             prompts,
             prompts_list_cache,
             ..
         } = self;
         let key: String = meta.get_name().clone();
+        let klen: usize = key.len();
         let entry: RegisteredPrompt = RegisteredPrompt {
             meta,
             handler: boxed,
         };
         prompts.insert(key.clone(), entry.clone());
         if prompts.len() <= MCP_SMALL_REGISTRY_LIMIT {
+            if klen < 64 {
+                *small_prompts_len_mask |= 1u64 << klen;
+            } else {
+                *small_prompts_len_mask |= 1u64;
+            }
             if let Some((_, slot)) = small_prompts
                 .iter_mut()
                 .find(|(existing, _): &&mut (String, RegisteredPrompt)| existing == &key)
@@ -1434,6 +1501,7 @@ impl McpRegistry {
             }
         } else {
             small_prompts.clear();
+            *small_prompts_len_mask = 0;
         }
         *prompts_list_cache = Arc::new(OnceLock::new());
     }
@@ -1510,11 +1578,20 @@ impl McpRegistry {
     #[inline(always)]
     fn find_tool(&self, name: &str) -> Option<&RegisteredTool> {
         let Self {
-            small_tools, tools, ..
+            small_tools,
+            small_tools_len_mask,
+            tools,
+            ..
         } = self;
         if !small_tools.is_empty() {
+            let nb: &[u8] = name.as_bytes();
+            let nlen: usize = nb.len();
+            let bit: u64 = if nlen < 64 { 1u64 << nlen } else { 1u64 };
+            if (*small_tools_len_mask & bit) == 0 {
+                return None;
+            }
             for (registered, entry) in small_tools {
-                if registered.as_str() == name {
+                if registered.len() == nlen && registered.as_bytes() == nb {
                     return Some(entry);
                 }
             }
@@ -1536,12 +1613,19 @@ impl McpRegistry {
     fn find_resource(&self, uri: &str) -> Option<&RegisteredResource> {
         let Self {
             small_resources,
+            small_resources_len_mask,
             resources,
             ..
         } = self;
         if !small_resources.is_empty() {
+            let nb: &[u8] = uri.as_bytes();
+            let nlen: usize = nb.len();
+            let bit: u64 = if nlen < 64 { 1u64 << nlen } else { 1u64 };
+            if (*small_resources_len_mask & bit) == 0 {
+                return None;
+            }
             for (registered, entry) in small_resources {
-                if registered.as_str() == uri {
+                if registered.len() == nlen && registered.as_bytes() == nb {
                     return Some(entry);
                 }
             }
@@ -1563,12 +1647,19 @@ impl McpRegistry {
     fn find_prompt(&self, name: &str) -> Option<&RegisteredPrompt> {
         let Self {
             small_prompts,
+            small_prompts_len_mask,
             prompts,
             ..
         } = self;
         if !small_prompts.is_empty() {
+            let nb: &[u8] = name.as_bytes();
+            let nlen: usize = nb.len();
+            let bit: u64 = if nlen < 64 { 1u64 << nlen } else { 1u64 };
+            if (*small_prompts_len_mask & bit) == 0 {
+                return None;
+            }
             for (registered, entry) in small_prompts {
-                if registered.as_str() == name {
+                if registered.len() == nlen && registered.as_bytes() == nb {
                     return Some(entry);
                 }
             }
@@ -1603,11 +1694,7 @@ impl McpRegistry {
         let removed: bool = session_shards[shard_idx]
             .map
             .write()
-            .map(
-                |mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>>| {
-                    map.remove(&key).is_some()
-                },
-            )
+            .map(|mut map: RwLockWriteGuard<'_, McpSessionMap>| map.remove(&key).is_some())
             .unwrap_or(false);
         if removed {
             session_count.fetch_sub(1, Ordering::Relaxed);
@@ -1648,7 +1735,7 @@ impl McpRegistry {
         let now: Instant = Instant::now();
         let mut evicted: usize = 0;
         for shard in session_shards.iter() {
-            let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> =
+            let mut map: RwLockWriteGuard<'_, McpSessionMap> =
                 shard.map.write().unwrap_or_else(PoisonError::into_inner);
             if map.is_empty() {
                 continue;
@@ -1702,13 +1789,37 @@ impl McpRegistry {
             .wrapping_add(u64::from(elapsed.subsec_nanos()));
         let (key, id): (u128, String) = mint_mcp_session_id(*session_seed, seq, nanos);
         let shard_idx: usize = mcp_session_shard_index(key);
-        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> = session_shards
-            [shard_idx]
+        let mut map: RwLockWriteGuard<'_, McpSessionMap> = session_shards[shard_idx]
             .map
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         map.insert(key, now);
         Some(id)
+    }
+
+    /// Removes a single expired session entry under a write lock on the cold expiry path.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Session shard index.
+    /// - `u128` - Decoded 128-bit session key.
+    #[cold]
+    #[inline(never)]
+    fn evict_expired_session(&self, shard_idx: usize, key: u128) {
+        let Self {
+            session_shards,
+            session_count,
+            ..
+        } = self;
+        let removed: usize = usize::from(
+            session_shards[shard_idx]
+                .map
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key)
+                .is_some(),
+        );
+        session_count.fetch_sub(removed, Ordering::Relaxed);
     }
 
     /// Checks whether `session_id` is active and unexpired in this registry.
@@ -1735,9 +1846,11 @@ impl McpRegistry {
             return false;
         };
         let shard_idx: usize = mcp_session_shard_index(key);
-        let seen_opt: Option<Instant> = session_shards[shard_idx].map.read().ok().and_then(
-            |map: RwLockReadGuard<'_, HashMapXxHash3_64<u128, Instant>>| map.get(&key).copied(),
-        );
+        let seen_opt: Option<Instant> = session_shards[shard_idx]
+            .map
+            .read()
+            .ok()
+            .and_then(|map: RwLockReadGuard<'_, McpSessionMap>| map.get(&key).copied());
         let Some(seen) = seen_opt else {
             return false;
         };
@@ -1748,15 +1861,7 @@ impl McpRegistry {
         if Instant::now().duration_since(seen) <= ttl {
             return true;
         }
-        let removed: usize = usize::from(
-            session_shards[shard_idx]
-                .map
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key)
-                .is_some(),
-        );
-        session_count.fetch_sub(removed, Ordering::Relaxed);
+        self.evict_expired_session(shard_idx, key);
         false
     }
 

@@ -521,4 +521,73 @@ fn multipart_wave17_coverage_edges() {
         .parse_bytes("multipart/form-data; boundary=B", lf_body)
         .unwrap();
     assert_eq!(parsed.field("f"), Some("val"));
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        big_hdrs.insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert!(find_content_type_header(&big_hdrs).is_none());
+    big_hdrs.insert(
+        CONTENT_TYPE.to_owned(),
+        VecDeque::from(["multipart/form-data; boundary=B".to_owned()]),
+    );
+    assert_eq!(
+        find_content_type_header(&big_hdrs),
+        Some("multipart/form-data; boundary=B")
+    );
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    small_hdrs.insert(
+        "x".repeat(CONTENT_TYPE.len()),
+        VecDeque::from(["v".to_owned()]),
+    );
+    assert!(find_content_type_header(&small_hdrs).is_none());
+    let mut ctx_small: Context = Context::default();
+    ctx_small.get_mut_attributes().insert(
+        "a".repeat(ATTR_PARSED_MULTIPART_MAP_KEY.len()),
+        Arc::new(1u8),
+    );
+    ctx_small.get_mut_attributes().insert(
+        "b".repeat(ATTR_MULTIPART_REJECT_MAP_KEY.len()),
+        Arc::new(1u8),
+    );
+    assert!(take_multipart_reject(&mut ctx_small).is_none());
+    put_parsed_multipart(&mut ctx_small, parsed.clone());
+    put_parsed_multipart(&mut ctx_small, parsed.clone());
+    let shared_mp: ArcAnySendSync = Arc::clone(
+        ctx_small
+            .get_attributes()
+            .get(ATTR_PARSED_MULTIPART_MAP_KEY)
+            .unwrap(),
+    );
+    put_parsed_multipart(&mut ctx_small, parsed.clone());
+    drop(shared_mp);
+    stash_multipart_reject(&mut ctx_small, REJECT_CODE_TOO_LARGE);
+    stash_multipart_reject(&mut ctx_small, REJECT_CODE_BAD_REQUEST);
+    assert_eq!(
+        take_multipart_reject(&mut ctx_small),
+        Some(REJECT_CODE_BAD_REQUEST)
+    );
+    assert!(take_multipart_reject(&mut ctx_small).is_none());
+    let mut ctx_big: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(take_multipart_reject(&mut ctx_big).is_none());
+    put_parsed_multipart(&mut ctx_big, parsed.clone());
+    put_parsed_multipart(&mut ctx_big, parsed);
+    stash_multipart_reject(&mut ctx_big, REJECT_CODE_DISALLOWED_MIME);
+    stash_multipart_reject(&mut ctx_big, REJECT_CODE_TOO_LARGE);
+    assert_eq!(
+        take_multipart_reject(&mut ctx_big),
+        Some(REJECT_CODE_TOO_LARGE)
+    );
+    let mime_len_plugin: MultipartPlugin = MultipartPlugin::new(
+        MultipartConfig::default()
+            .with_allowed_mime_prefixes(["image/png", "image/x-very-long-custom-format"]),
+    );
+    let jpg_body: &[u8] =
+        b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.jpg\"\r\nContent-Type: image/jpg\r\n\r\nhello\r\n--B--\r\n";
+    assert_eq!(
+        mime_len_plugin.parse_bytes("multipart/form-data; boundary=B", jpg_body),
+        Err(MultipartError::DisallowedMime)
+    );
 }

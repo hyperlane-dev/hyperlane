@@ -501,11 +501,11 @@ impl OpenApiPlugin {
             spec_etag,
             spec_json,
             docs_html,
-            spec_wire,
-            spec_head_wire,
-            spec_not_modified_wire,
-            docs_wire,
-            docs_head_wire,
+            spec_wire: spec_wire.into_boxed_slice(),
+            spec_head_wire: spec_head_wire.into_boxed_slice(),
+            spec_not_modified_wire: spec_not_modified_wire.into_boxed_slice(),
+            docs_wire: docs_wire.into_boxed_slice(),
+            docs_head_wire: docs_head_wire.into_boxed_slice(),
         }
     }
 
@@ -722,6 +722,9 @@ impl OpenApiPlugin {
             return Status::Continue;
         }
         let path: &str = ctx.get_request().get_path();
+        if !self.may_match_openapi_path(path) {
+            return Status::Continue;
+        }
         if path == config.get_spec_path().as_str() {
             let wire_kind: u8 = if matches_spec_etag(ctx.get_request(), spec_etag) {
                 OPENAPI_WIRE_SPEC_304

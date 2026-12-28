@@ -567,6 +567,16 @@ async fn test_openapi_plugin_request_paths_and_global_hook() {
         global.try_handle_sync_request(&mut near_docs_ctx),
         Some(Status::Continue)
     );
+    assert_eq!(
+        global.handle_request(&mut stream, &mut near_docs_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        no_docs_plugin
+            .handle_request(&mut stream, &mut no_docs_ctx)
+            .await,
+        Status::Continue
+    );
 
     let mut big_req: Request = Request::default();
     for i in 0..20usize {
@@ -584,5 +594,36 @@ async fn test_openapi_plugin_request_paths_and_global_hook() {
     assert_eq!(
         take_openapi_wire_kind(&mut big_ctx),
         Some(OPENAPI_WIRE_SPEC_304)
+    );
+    let mut small_hdr_req: Request = Request::default();
+    set_req_headers(
+        &mut small_hdr_req,
+        &"x".repeat(IF_NONE_MATCH.len()),
+        &["\"etag\""],
+    );
+    assert!(!matches_spec_etag(&small_hdr_req, &spec_etag));
+    let mut small_wire_ctx: Context = Context::default();
+    small_wire_ctx
+        .get_mut_attributes()
+        .insert("z".to_owned(), Arc::new(1u8));
+    small_wire_ctx
+        .get_mut_attributes()
+        .insert("y".repeat(ATTR_OPENAPI_WIRE_MAP_KEY.len()), Arc::new(1u8));
+    assert!(take_openapi_wire_kind(&mut small_wire_ctx).is_none());
+    stash_openapi_wire_kind(&mut small_wire_ctx, OPENAPI_WIRE_SPEC_200);
+    stash_openapi_wire_kind(&mut small_wire_ctx, OPENAPI_WIRE_DOCS_200);
+    assert_eq!(
+        take_openapi_wire_kind(&mut small_wire_ctx),
+        Some(OPENAPI_WIRE_DOCS_200)
+    );
+    assert!(take_openapi_wire_kind(&mut small_wire_ctx).is_none());
+    let mut wrong_type_ctx: Context = Context::default();
+    wrong_type_ctx
+        .get_mut_attributes()
+        .insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), Arc::new(1u8));
+    stash_openapi_wire_kind(&mut wrong_type_ctx, OPENAPI_WIRE_SPEC_200);
+    assert_eq!(
+        take_openapi_wire_kind(&mut wrong_type_ctx),
+        Some(OPENAPI_WIRE_SPEC_200)
     );
 }

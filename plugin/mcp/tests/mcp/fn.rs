@@ -773,7 +773,7 @@ async fn test_mcp_session_lifecycle_ttl_purge_and_concurrency() {
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
     {
-        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> =
+        let mut map: RwLockWriteGuard<'_, McpSessionMap> =
             registry.session_shards[shard_idx].map.write().unwrap();
         map.insert(key, expired_at);
     }
@@ -790,7 +790,7 @@ async fn test_mcp_session_lifecycle_ttl_purge_and_concurrency() {
     let key2: u128 = parse_mcp_session_key(&sid2).unwrap();
     let shard2: usize = mcp_session_shard_index(key2);
     {
-        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> =
+        let mut map: RwLockWriteGuard<'_, McpSessionMap> =
             registry.session_shards[shard2].map.write().unwrap();
         map.insert(key2, expired_at);
     }
@@ -801,12 +801,12 @@ async fn test_mcp_session_lifecycle_ttl_purge_and_concurrency() {
         let (rk, rsid): (u128, String) = mint_mcp_session_id(99, 1, 2);
         let rshard: usize = mcp_session_shard_index(rk);
         {
-            let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> =
+            let mut map: RwLockWriteGuard<'_, McpSessionMap> =
                 race_reg.session_shards[rshard].map.write().unwrap();
             map.insert(rk, expired_at);
         }
         race_reg.session_count.store(2, Ordering::Relaxed);
-        let hold_read: RwLockReadGuard<'_, HashMapXxHash3_64<u128, Instant>> =
+        let hold_read: RwLockReadGuard<'_, McpSessionMap> =
             race_reg.session_shards[rshard].map.read().unwrap();
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
         for _ in 0..4usize {
@@ -1351,6 +1351,37 @@ fn test_mcp_fast_parser_edge_cases() {
         parse_mcp_flat_args_obj(b"{\"a\":1,\"b\":\"ok\"}", 0),
         Some((json!({"a": 1, "b": "ok"}), 16usize))
     );
+    assert!(
+        mcp_json_ping(&McpRpcId::U64(150))
+            .starts_with(b"{\"jsonrpc\":\"2.0\",\"id\":150,\"result\":{}}")
+    );
+    assert!(
+        mcp_json_ping(&McpRpcId::Str(Cow::Borrowed("abc")))
+            .starts_with(b"{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{}}")
+    );
+    assert!(
+        mcp_json_raw_result(&McpRpcId::U64(150), b"{}")
+            .starts_with(b"{\"jsonrpc\":\"2.0\",\"id\":150,\"result\":{}}")
+    );
+    assert!(
+        mcp_json_raw_result(&McpRpcId::Str(Cow::Borrowed("abc")), b"{}")
+            .starts_with(b"{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{}}")
+    );
+    assert_eq!(
+        parse_mcp_u64(b"18446744073709551615,", 0),
+        Some((u64::MAX, 20usize))
+    );
+    assert!(parse_mcp_u64(b"18446744073709551615.5", 0).is_none());
+    assert!(parse_mcp_u64(b"18446744073709551615e1", 0).is_none());
+    assert!(parse_mcp_u64(b"18446744073709551615E1", 0).is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"unknown\":\"x\",\"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"member\":\"x\",\"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"prefix\":\"x\",\"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"xxxxxx\":\"x\",\"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"xx\":1,\"method\":\"ping\"}").is_none());
+    let mut u128_hasher: McpU128Hasher = McpU128Hasher::default();
+    u128_hasher.write(b"abc");
+    assert_ne!(u128_hasher.finish(), 0u64);
 }
 
 #[tokio::test]
@@ -1414,4 +1445,127 @@ async fn test_mcp_large_registry_lookup_paths() {
         )
         .await;
     assert!(matches!(out_p, McpDispatchOutcome::Response { .. }));
+    let mut small_long_reg: McpRegistry = McpRegistry::new();
+    let long_tool_name: String = "t".repeat(70);
+    let long_res_uri: String = format!("urn:{}", "r".repeat(66));
+    let long_prompt_name: String = "p".repeat(70);
+    small_long_reg.register_tool(
+        McpTool {
+            name: "s1".to_owned(),
+            description: "d".to_owned(),
+            input_schema: json!({}),
+        },
+        |_: Value| async move { Ok(McpToolResult::text("ok")) },
+    );
+    small_long_reg.register_resource(
+        McpResource {
+            uri: "urn:s1".to_owned(),
+            name: "r".to_owned(),
+            description: "rd".to_owned(),
+            mime_type: "text/plain".to_owned(),
+        },
+        |uri: String| async move {
+            Ok(McpResourceContent {
+                uri,
+                mime_type: "text/plain".to_owned(),
+                text: "body".to_owned(),
+            })
+        },
+    );
+    small_long_reg.register_prompt(
+        McpPrompt {
+            name: "p1".to_owned(),
+            description: "pd".to_owned(),
+            arguments: Vec::new(),
+        },
+        |_: Value| async move { Ok(json!({"ok": true})) },
+    );
+    small_long_reg.register_tool(
+        McpTool {
+            name: long_tool_name.clone(),
+            description: "d".to_owned(),
+            input_schema: json!({}),
+        },
+        |_: Value| async move { Ok(McpToolResult::text("ok")) },
+    );
+    small_long_reg.register_resource(
+        McpResource {
+            uri: long_res_uri.clone(),
+            name: "r".to_owned(),
+            description: "rd".to_owned(),
+            mime_type: "text/plain".to_owned(),
+        },
+        |uri: String| async move {
+            Ok(McpResourceContent {
+                uri,
+                mime_type: "text/plain".to_owned(),
+                text: "body".to_owned(),
+            })
+        },
+    );
+    small_long_reg.register_prompt(
+        McpPrompt {
+            name: long_prompt_name.clone(),
+            description: "pd".to_owned(),
+            arguments: Vec::new(),
+        },
+        |_: Value| async move { Ok(json!({"ok": true})) },
+    );
+    let miss_tool_name: String = "x".repeat(70);
+    let miss_res_uri: String = format!("urn:{}", "x".repeat(66));
+    let miss_prompt_name: String = "x".repeat(70);
+    let req_t_hit: String = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{long_tool_name}\"}}}}"
+    );
+    let req_t_miss: String = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"{miss_tool_name}\"}}}}"
+    );
+    let req_r_hit: String = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{{\"uri\":\"{long_res_uri}\"}}}}"
+    );
+    let req_r_miss: String = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{{\"uri\":\"{miss_res_uri}\"}}}}"
+    );
+    let req_p_hit: String = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{{\"name\":\"{long_prompt_name}\"}}}}"
+    );
+    let req_p_miss: String = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{{\"name\":\"{miss_prompt_name}\"}}}}"
+    );
+    assert!(matches!(
+        small_long_reg
+            .handle_json_bytes(req_t_hit.as_bytes(), None, &cfg)
+            .await,
+        McpDispatchOutcome::Response { .. }
+    ));
+    assert!(matches!(
+        small_long_reg
+            .handle_json_bytes(req_t_miss.as_bytes(), None, &cfg)
+            .await,
+        McpDispatchOutcome::Response { .. }
+    ));
+    assert!(matches!(
+        small_long_reg
+            .handle_json_bytes(req_r_hit.as_bytes(), None, &cfg)
+            .await,
+        McpDispatchOutcome::Response { .. }
+    ));
+    assert!(matches!(
+        small_long_reg
+            .handle_json_bytes(req_r_miss.as_bytes(), None, &cfg)
+            .await,
+        McpDispatchOutcome::Response { .. }
+    ));
+    assert!(matches!(
+        small_long_reg
+            .handle_json_bytes(req_p_hit.as_bytes(), None, &cfg)
+            .await,
+        McpDispatchOutcome::Response { .. }
+    ));
+    assert!(matches!(
+        small_long_reg
+            .handle_json_bytes(req_p_miss.as_bytes(), None, &cfg)
+            .await,
+        McpDispatchOutcome::Response { .. }
+    ));
 }

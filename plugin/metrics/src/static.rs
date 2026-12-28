@@ -14,7 +14,8 @@ pub(crate) static METRICS_WIRE_200_HEAD: OnceLock<Box<[u8]>> = OnceLock::new();
 
 thread_local! {
     /// Cached per-thread shard index into [`MetricsRegistryInner::builtin_shards`].
-    pub(crate) static WORKER_METRICS_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+    pub(crate) static WORKER_METRICS_SHARD: usize =
+        METRICS_NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed) & METRICS_SHARD_MASK;
     /// Per-thread reusable HTTP/1.1 Prometheus wire buffer pool avoiding per-scrape allocations.
     pub(crate) static METRICS_WIRE_BUF_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }

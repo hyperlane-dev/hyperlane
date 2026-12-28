@@ -1373,5 +1373,136 @@ fn test_plugin_lifecycle_and_server_hook() {
                 .unwrap()
                 .get_allowed()
         );
+        assert!(!segment_prefix_matches("/x/y", "/a/y"));
+        assert!(!segment_prefix_matches("/a/z", "/a/y"));
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(constant_time_eq(b"abcd", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abce"));
+        assert!(constant_time_eq(b"abcdefg", b"abcdefg"));
+        assert!(!constant_time_eq(b"abcdefg", b"abcdefx"));
+        assert!(constant_time_eq(b"abcdefgh", b"abcdefgh"));
+        assert!(!constant_time_eq(b"abcdefgh", b"abcdefgx"));
+        assert!(constant_time_eq(b"abcdefghijkl", b"abcdefghijkl"));
+        assert!(!constant_time_eq(b"abcdefghijkl", b"abcdefghijkx"));
+        let long_ex_path: String = format!("/{}", "e".repeat(66));
+        let long_ex_miss: String = format!("/{}", "z".repeat(66));
+        let edge_cfg: OAuth2Config = OAuth2Config::default()
+            .with_exempt_path("/")
+            .with_exempt_path(long_ex_path.clone())
+            .with_scope_rule(
+                OAuth2ScopeRule::require_all(["api:read"])
+                    .with_path_prefix("/v1")
+                    .with_path_prefix("/longer_prefix"),
+            )
+            .with_scope_rule(OAuth2ScopeRule::require_all(["api:root"]).with_path_prefix("/"));
+        let edge_eng: OAuth2Engine = OAuth2Engine::new(
+            edge_cfg,
+            StaticTokenIntrospector::new().with_token(
+                "edge_tok_0123456789abcd",
+                OAuth2IntrospectionRecord::active("edge-user")
+                    .with_scope("api:read")
+                    .with_scope("api:root"),
+            ),
+        )
+        .unwrap();
+        let mut ctx_root_ex: Context = make_ctx(Method::Get, "/");
+        assert!(
+            edge_eng
+                .try_authorize_sync(&mut ctx_root_ex)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_empty_p: Context = make_ctx(Method::Get, "");
+        assert!(
+            !edge_eng
+                .try_authorize_sync(&mut ctx_empty_p)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_one_p: Context = make_ctx(Method::Get, "x");
+        assert!(
+            !edge_eng
+                .try_authorize_sync(&mut ctx_one_p)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_long_ex: Context = make_ctx(Method::Get, &long_ex_path);
+        assert!(
+            edge_eng
+                .try_authorize_sync(&mut ctx_long_ex)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_long_miss: Context = make_ctx(Method::Get, &long_ex_miss);
+        put_header(
+            &mut ctx_long_miss,
+            AUTHORIZATION,
+            "Bearer edge_tok_0123456789abcd",
+        );
+        assert!(
+            edge_eng
+                .try_authorize_sync(&mut ctx_long_miss)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_short_rule: Context = make_ctx(Method::Get, "/z");
+        put_header(
+            &mut ctx_short_rule,
+            AUTHORIZATION,
+            "Bearer edge_tok_0123456789abcd",
+        );
+        assert!(
+            edge_eng
+                .try_authorize_sync(&mut ctx_short_rule)
+                .unwrap()
+                .get_allowed()
+        );
+        let mut ctx_noslash_rule: Context = make_ctx(Method::Get, "x");
+        put_header(
+            &mut ctx_noslash_rule,
+            AUTHORIZATION,
+            "Bearer edge_tok_0123456789abcd",
+        );
+        assert!(
+            edge_eng
+                .try_authorize_sync(&mut ctx_noslash_rule)
+                .unwrap()
+                .get_allowed()
+        );
+        let root_pfx_ex_eng: OAuth2Engine = OAuth2Engine::new(
+            OAuth2Config::default().with_exempt_prefix("/"),
+            StaticTokenIntrospector::new(),
+        )
+        .unwrap();
+        let mut ctx_noslash_ex: Context = make_ctx(Method::Get, "noslash");
+        assert!(
+            !root_pfx_ex_eng
+                .try_authorize_sync(&mut ctx_noslash_ex)
+                .unwrap()
+                .get_allowed()
+        );
+        let excl_only_eng: OAuth2Engine = OAuth2Engine::new(
+            OAuth2Config::default().with_scope_rule(
+                OAuth2ScopeRule::require_all(["api:excl"]).with_exclude_prefix("/skip"),
+            ),
+            StaticTokenIntrospector::new().with_token(
+                "excl_tok_0123456789abcd",
+                OAuth2IntrospectionRecord::active("excl-user").with_scope("api:excl"),
+            ),
+        )
+        .unwrap();
+        let mut ctx_excl_hit: Context = make_ctx(Method::Get, "/protected");
+        put_header(
+            &mut ctx_excl_hit,
+            AUTHORIZATION,
+            "Bearer excl_tok_0123456789abcd",
+        );
+        assert!(
+            excl_only_eng
+                .try_authorize_sync(&mut ctx_excl_hit)
+                .unwrap()
+                .get_allowed()
+        );
     });
 }

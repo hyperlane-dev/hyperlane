@@ -339,8 +339,10 @@ impl EntityTag {
     /// # Returns
     ///
     /// - `bool` - `true` when weak.
+    #[inline(always)]
     pub fn is_weak(&self) -> bool {
-        self.as_str().starts_with(WEAK_ETAG_PREFIX)
+        let Self { len, .. } = *self;
+        len == WEAK_ETAG_LEN
     }
 
     /// Returns the opaque quoted portion of the tag without any `W/` prefix.
@@ -348,10 +350,11 @@ impl EntityTag {
     /// # Returns
     ///
     /// - `&str` - Opaque quoted tag slice.
+    #[inline(always)]
     pub fn opaque_tag(&self) -> &str {
-        self.as_str()
-            .strip_prefix(WEAK_ETAG_PREFIX)
-            .unwrap_or(self.as_str())
+        let Self { buf, len } = self;
+        let start: usize = usize::from(*len == WEAK_ETAG_LEN) * 2;
+        unsafe { from_utf8_unchecked(&buf[start..usize::from(*len)]) }
     }
 
     /// Performs RFC 9110 §8.8.3.2 weak comparison against `other`.
@@ -409,7 +412,7 @@ impl ConditionalMiddleware {
         if headers.is_empty() {
             return None;
         }
-        if headers.len() <= SMALL_HEADER_LEN_LIMIT {
+        if headers.capacity() <= SMALL_HEADER_LEN_LIMIT {
             for (key, values) in headers.iter() {
                 if key.len() == ETAG.len() && key.eq_ignore_ascii_case(ETAG) {
                     return values.back().map(String::as_str);
@@ -489,7 +492,7 @@ impl ServerHook for ConditionalMiddleware {
             request_header_get_fast(ctx.get_request().get_headers(), IF_NONE_MATCH);
         let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
             match inm_values {
-                Some(_) => matches_if_none_match_fast(ctx.get_request(), existing),
+                Some(vals) => matches_if_none_match_with_values(vals, ctx.get_request(), existing),
                 None => return Some(Status::Continue),
             }
         } else {

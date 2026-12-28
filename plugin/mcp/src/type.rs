@@ -18,3 +18,6 @@ pub type McpPromptFuture = Pin<Box<dyn Future<Output = Result<Value, McpError>> 
 
 /// Thread-safe async MCP prompt handler receiving optional prompt arguments JSON.
 pub type McpPromptHandler = Arc<dyn Fn(Value) -> McpPromptFuture + Send + Sync>;
+
+/// Fast 2-instruction Fibonacci-hashed map keyed by 128-bit MCP session tokens.
+pub(crate) type McpSessionMap = HashMap<u128, Instant, BuildHasherDefault<McpU128Hasher>>;

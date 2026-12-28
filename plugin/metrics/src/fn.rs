@@ -182,6 +182,18 @@ pub(crate) fn finalize_metrics_http11_wire(buf: &mut str) -> usize {
     start
 }
 
+/// Sets `bit` in `mask` on the cold first-touch path of a worker shard.
+///
+/// # Arguments
+///
+/// - `&AtomicU32` - Shared active-shard bitmask.
+/// - `u32` - Single-bit shard mask.
+#[cold]
+#[inline(never)]
+fn mark_shard_active_cold(mask: &AtomicU32, bit: u32) {
+    let _: u32 = mask.fetch_or(bit, Ordering::Release);
+}
+
 /// Marks `shard_idx` active in `mask` using a read-only fast path to avoid cross-core cache bouncing.
 ///
 /// # Arguments
@@ -192,7 +204,7 @@ pub(crate) fn finalize_metrics_http11_wire(buf: &mut str) -> usize {
 pub(crate) fn mark_shard_active(mask: &AtomicU32, shard_idx: usize) {
     let bit: u32 = 1u32 << shard_idx;
     if (mask.load(Ordering::Relaxed) & bit) == 0 {
-        let _: u32 = mask.fetch_or(bit, Ordering::Release);
+        mark_shard_active_cold(mask, bit);
     }
 }
 
@@ -320,31 +332,27 @@ pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
     push_u64_nl(value.unsigned_abs(), out);
 }
 
-/// Appends built-in duration sum formatted as decimal seconds followed by `'\n'`, fast-pathing integer nanoseconds.
+/// Writes integer-nanosecond duration sum formatted as decimal seconds followed by `'\n'` directly to `dst`.
 ///
 /// # Arguments
 ///
+/// - `*mut u8` - Destination raw buffer cursor with at least `36` bytes remaining.
 /// - `u128` - Total duration accumulated in integer nanoseconds.
-/// - `u64` - IEEE-754 bit pattern of overflow `f64` duration sum.
-/// - `&mut String` - Destination text buffer.
-#[inline]
-pub(crate) fn push_duration_sum_nl(nanos: u128, extra_bits: u64, out: &mut String) {
-    if extra_bits != 0 {
-        let dur_sum_secs: f64 = ((nanos as f64) / NANOS_PER_SEC_F64) + f64::from_bits(extra_bits);
-        push_f64_nl(dur_sum_secs, out);
-        return;
-    }
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced destination cursor pointer.
+#[inline(always)]
+pub(crate) unsafe fn write_duration_nanos_nl_raw(dst: *mut u8, nanos: u128) -> *mut u8 {
     if nanos == 0 {
-        out.push_str(PROM_DEC_0_99_NL[0]);
-        return;
+        return unsafe { write_bytes_raw(dst, PROM_DEC_0_99_NL[0].as_bytes()) };
     }
     let secs: u64 = (nanos / 1_000_000_000) as u64;
     let rem: u32 = (nanos % 1_000_000_000) as u32;
     if rem == 0 {
-        push_u64_nl(secs, out);
-        return;
+        return unsafe { write_u64_nl_raw(dst, secs) };
     }
-    let mut buf: [MaybeUninit<u8>; 36] = [MaybeUninit::uninit(); 36];
+    let mut buf: [MaybeUninit<u8>; 36] = [const { MaybeUninit::uninit() }; 36];
     let int_start: usize = format_u64_nl_into(secs, unsafe {
         &mut *(buf
             .as_mut_ptr()
@@ -375,9 +383,35 @@ pub(crate) fn push_duration_sum_nl(nanos: u128, extra_bits: u64, out: &mut Strin
     }
     buf[end].write(b'\n');
     end += 1;
-    let slice: &[u8] =
-        unsafe { from_raw_parts(buf.as_ptr().add(int_start).cast::<u8>(), end - int_start) };
-    out.push_str(unsafe { from_utf8_unchecked(slice) });
+    let len: usize = end - int_start;
+    unsafe {
+        copy_nonoverlapping(buf.as_ptr().add(int_start).cast::<u8>(), dst, len);
+        dst.add(len)
+    }
+}
+
+/// Appends built-in duration sum formatted as decimal seconds followed by `'\n'`, fast-pathing integer nanoseconds.
+///
+/// # Arguments
+///
+/// - `u128` - Total duration accumulated in integer nanoseconds.
+/// - `u64` - IEEE-754 bit pattern of overflow `f64` duration sum.
+/// - `&mut String` - Destination text buffer.
+#[inline]
+pub(crate) fn push_duration_sum_nl(nanos: u128, extra_bits: u64, out: &mut String) {
+    if extra_bits != 0 {
+        let dur_sum_secs: f64 = ((nanos as f64) / NANOS_PER_SEC_F64) + f64::from_bits(extra_bits);
+        push_f64_nl(dur_sum_secs, out);
+        return;
+    }
+    let vec: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+    vec.reserve(36);
+    let start_ptr: *mut u8 = unsafe { vec.as_mut_ptr().add(vec.len()) };
+    let end_ptr: *mut u8 = unsafe { write_duration_nanos_nl_raw(start_ptr, nanos) };
+    let new_len: usize = unsafe { end_ptr.offset_from(vec.as_ptr()) as usize };
+    unsafe {
+        vec.set_len(new_len);
+    }
 }
 
 /// Appends a floating-point sum followed by `'\n'` to `out`, fast-pathing exact zero and integers.
@@ -457,6 +491,26 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         let eq_mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) };
         return black_box(eq_mask) == 0xFFFF;
     }
+    if len >= 8 {
+        let lo: u64 = unsafe {
+            read_unaligned(a.as_ptr().cast::<u64>()) ^ read_unaligned(b.as_ptr().cast::<u64>())
+        };
+        let hi: u64 = unsafe {
+            read_unaligned(a.as_ptr().add(len - 8).cast::<u64>())
+                ^ read_unaligned(b.as_ptr().add(len - 8).cast::<u64>())
+        };
+        return black_box(lo | hi) == 0;
+    }
+    if len >= 4 {
+        let lo: u32 = unsafe {
+            read_unaligned(a.as_ptr().cast::<u32>()) ^ read_unaligned(b.as_ptr().cast::<u32>())
+        };
+        let hi: u32 = unsafe {
+            read_unaligned(a.as_ptr().add(len - 4).cast::<u32>())
+                ^ read_unaligned(b.as_ptr().add(len - 4).cast::<u32>())
+        };
+        return black_box(lo | hi) == 0;
+    }
     while i < len {
         diff |= a[i] ^ b[i];
         i += 1;
@@ -512,16 +566,22 @@ pub(crate) fn atomic_f64_add(target: &AtomicU64, delta: f64) {
 /// - `usize` - Thread-local built-in metrics shard index.
 #[inline(always)]
 pub(crate) fn worker_metrics_shard_index() -> usize {
-    WORKER_METRICS_SHARD.with(|slot: &Cell<usize>| {
-        let current: usize = slot.get();
-        if current != usize::MAX {
-            return current;
-        }
-        let assigned: usize =
-            METRICS_NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed) & METRICS_SHARD_MASK;
-        slot.set(assigned);
-        assigned
-    })
+    WORKER_METRICS_SHARD.with(|shard: &usize| *shard)
+}
+
+/// Inserts the initial request start timestamp slot into `attrs` on the first request of a connection.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+/// - `Instant` - Request start timestamp.
+#[cold]
+#[inline(never)]
+fn insert_metrics_started_at(attrs: &mut HashMap<String, ArcAnySendSync>, started: Instant) {
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_METRICS_STARTED_AT_MAP_KEY.to_owned(),
+        Arc::new(started),
+    );
 }
 
 /// Stores the request entry `Instant` in `ctx`, reusing any unique existing `Arc` slot and bypassing SipHash on small maps.
@@ -536,9 +596,11 @@ pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if !attrs.is_empty() {
         let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let kb: &[u8] = ATTR_METRICS_STARTED_AT_MAP_KEY.as_bytes();
+            let klen: usize = kb.len();
             let mut found: Option<&mut ArcAnySendSync> = None;
             for (k, v) in attrs.iter_mut() {
-                if k == ATTR_METRICS_STARTED_AT_MAP_KEY {
+                if k.len() == klen && k.as_bytes() == kb {
                     found = Some(v);
                     break;
                 }
@@ -558,10 +620,7 @@ pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
             return;
         }
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(
-        ATTR_METRICS_STARTED_AT_MAP_KEY.to_owned(),
-        Arc::new(started),
-    );
+    insert_metrics_started_at(attrs, started);
 }
 
 /// Reads the request entry `Instant` from `ctx` without key formatting, bypassing SipHash on small maps.
@@ -581,8 +640,10 @@ pub(crate) fn get_metrics_started_at(ctx: &Context) -> Option<Instant> {
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = ATTR_METRICS_STARTED_AT_MAP_KEY.as_bytes();
+        let klen: usize = kb.len();
         for (k, v) in attrs.iter() {
-            if k == ATTR_METRICS_STARTED_AT_MAP_KEY {
+            if k.len() == klen && k.as_bytes() == kb {
                 return v.downcast_ref::<Instant>().copied();
             }
         }

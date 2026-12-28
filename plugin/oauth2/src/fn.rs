@@ -1,5 +1,22 @@
 use super::*;
 
+/// Initializes the monotonic wall-clock anchor once on cold startup.
+///
+/// # Returns
+///
+/// - `OAuth2ClockAnchor` - Initialized monotonic anchor.
+#[cold]
+#[inline(never)]
+fn init_oauth2_clock_anchor() -> OAuth2ClockAnchor {
+    let unix_secs: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur: Duration| dur.as_secs());
+    OAuth2ClockAnchor {
+        instant: Instant::now(),
+        unix_secs,
+    }
+}
+
 /// Returns the current Unix epoch timestamp in seconds using a monotonic anchor after first initialization.
 ///
 /// # Returns
@@ -7,15 +24,7 @@ use super::*;
 /// - `u64` - Current Unix timestamp in seconds.
 #[inline(always)]
 pub(crate) fn current_unix_secs() -> u64 {
-    let anchor: &OAuth2ClockAnchor = OAUTH2_CLOCK_ANCHOR.get_or_init(|| {
-        let unix_secs: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |dur: Duration| dur.as_secs());
-        OAuth2ClockAnchor {
-            instant: Instant::now(),
-            unix_secs,
-        }
-    });
+    let anchor: &OAuth2ClockAnchor = OAUTH2_CLOCK_ANCHOR.get_or_init(init_oauth2_clock_anchor);
     anchor
         .unix_secs
         .saturating_add(anchor.instant.elapsed().as_secs())
@@ -326,13 +335,19 @@ pub(crate) fn validate_exact_path(raw: &str) -> Result<String, OAuth2Error> {
 /// - `bool` - `true` when `path` equals `prefix` or starts with `prefix` followed by `/`.
 #[inline(always)]
 pub(crate) fn segment_prefix_matches(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
-        return path.starts_with('/');
+    let pb: &[u8] = path.as_bytes();
+    let pr: &[u8] = prefix.as_bytes();
+    let pr_len: usize = pr.len();
+    if pr_len == 1 {
+        return pb.first() == Some(&b'/');
     }
-    let Some(rest) = path.strip_prefix(prefix) else {
+    if pb.len() < pr_len {
         return false;
-    };
-    rest.is_empty() || rest.starts_with('/')
+    }
+    if pb.len() > pr_len && pb[pr_len] != b'/' {
+        return false;
+    }
+    pb[pr_len - 1] == pr[pr_len - 1] && &pb[..pr_len] == pr
 }
 
 /// Validates whether a configured `WWW-Authenticate` realm is non-empty safe ASCII without quotes or control bytes.
@@ -482,8 +497,11 @@ pub(crate) fn extract_bearer_from_header(
 ) -> Option<Result<&str, OAuth2RejectReason>> {
     let trimmed_start: &str = header_value.trim_ascii_start();
     let bytes: &[u8] = trimmed_start.as_bytes();
-    if bytes.len() < BEARER_PREFIX.len()
-        || !bytes[..BEARER_PREFIX.len()].eq_ignore_ascii_case(BEARER_PREFIX)
+    if bytes.len() < BEARER_PREFIX.len() {
+        return None;
+    }
+    if &bytes[..BEARER_PREFIX.len()] != BEARER_TITLE_PREFIX
+        && !bytes[..BEARER_PREFIX.len()].eq_ignore_ascii_case(BEARER_PREFIX)
     {
         return None;
     }
@@ -579,6 +597,28 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             }
             return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) == 0xFFFF;
         }
+    }
+    if len >= 8 {
+        let lo: u64 = unsafe {
+            read_unaligned(left.as_ptr().cast::<u64>())
+                ^ read_unaligned(right.as_ptr().cast::<u64>())
+        };
+        let hi: u64 = unsafe {
+            read_unaligned(left.as_ptr().add(len - 8).cast::<u64>())
+                ^ read_unaligned(right.as_ptr().add(len - 8).cast::<u64>())
+        };
+        return (lo | hi) == 0;
+    }
+    if len >= 4 {
+        let lo: u32 = unsafe {
+            read_unaligned(left.as_ptr().cast::<u32>())
+                ^ read_unaligned(right.as_ptr().cast::<u32>())
+        };
+        let hi: u32 = unsafe {
+            read_unaligned(left.as_ptr().add(len - 4).cast::<u32>())
+                ^ read_unaligned(right.as_ptr().add(len - 4).cast::<u32>())
+        };
+        return (lo | hi) == 0;
     }
     let mut diff: u8 = 0;
     for (&a, &b) in left.iter().zip(right.iter()) {
