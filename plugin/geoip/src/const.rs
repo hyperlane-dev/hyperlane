@@ -258,6 +258,12 @@ pub(crate) const GEO_FLAG_KNOWN_MASK: u8 = 0x0F;
 /// Preformatted `Context` attribute map key for [`ATTR_GEO_INFO`].
 pub(crate) const ATTR_GEO_INFO_MAP_KEY: &str = "External(\"hyperlane_plugin_geoip_info\")";
 
+/// SWAR low-bit lane constant for 8-byte ASCII validation.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit lane constant for 8-byte ASCII validation.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
 /// Precomputed comma-separated risk-flag labels for all 16 combinations of `GEO_FLAG_*` bits.
 pub(crate) const GEO_FLAGS_LABELS: [&str; 16] = [
     "",

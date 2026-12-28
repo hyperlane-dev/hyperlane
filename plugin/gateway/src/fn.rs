@@ -131,14 +131,20 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             return None;
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let _: usize = len;
-        let mut idx: usize = 0;
+    let mut idx: usize = 0;
+    if len >= 8 {
         let spread: u64 = SWAR_LO_ONES * u64::from(needle);
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        for &block in chunks {
-            let word: u64 = u64::from_le_bytes(block);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
             let xored: u64 = word ^ spread;
             let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
             if has_match != 0 {
@@ -146,15 +152,14 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
             }
             idx += 8;
         }
-        for (offset, &byte) in tail.iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        return None;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    bytes.iter().position(|b: &u8| *b == needle)
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
 }
 
 /// Extracts the first non-empty path segment after a leading `/` without allocating.

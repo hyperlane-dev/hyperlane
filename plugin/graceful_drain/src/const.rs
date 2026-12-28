@@ -65,6 +65,12 @@ pub(crate) const PHASE_HARD_DRAINING: u8 = 2;
 /// Internal atomic encoding for [`crate::DrainPhase::Drained`].
 pub(crate) const PHASE_DRAINED: u8 = 3;
 
+/// Low 2-bit mask extracting the packed [`crate::DrainPhase`] from `phase_epoch`.
+pub(crate) const PACKED_PHASE_MASK: u64 = 0x3;
+
+/// Bit shift locating the 62-bit monotonic epoch inside `phase_epoch`.
+pub(crate) const PACKED_EPOCH_SHIFT: u32 = 2;
+
 /// Formatted `Context` external attribute key matching `Context::set_attribute(ATTR_GRACEFUL_DRAIN_SUMMARY, ...)`.
 pub(crate) const ATTR_SUMMARY_MAP_KEY: &str = "External(\"hyperlane.graceful_drain.summary\")";
 

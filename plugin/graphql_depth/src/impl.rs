@@ -656,10 +656,7 @@ impl GraphQlDepthEngineInner {
         let alias_str: &str = format_u32_stack(u32::from(summary.get_aliases()), &mut alias_buf);
         let dec_str: &str = decision_label(summary.get_decision());
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-        upsert_response_header_fast(headers, HEADER_X_GRAPHQL_DEPTH, depth_str);
-        upsert_response_header_fast(headers, HEADER_X_GRAPHQL_COMPLEXITY, comp_str);
-        upsert_response_header_fast(headers, HEADER_X_GRAPHQL_ALIASES, alias_str);
-        upsert_response_header_fast(headers, HEADER_X_GRAPHQL_DECISION, dec_str);
+        write_depth_response_headers(headers, depth_str, comp_str, alias_str, dec_str);
     }
 }
 

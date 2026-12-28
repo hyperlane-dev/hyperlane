@@ -6,12 +6,21 @@ pub(crate) type ByteBitset256 = [u64; 4];
 /// Stack buffer storing formatted decimal `usize` bytes.
 pub(crate) type UsizeStackBuf = [MaybeUninit<u8>; USIZE_STACK_CAP];
 
-/// Extracted edge geographic headers from a single request pass.
+/// Extracted edge geographic headers from a single request pass (owned region for tests).
+#[cfg(test)]
 pub(crate) type ExtractedGeoIdentity = (
     Option<[u8; 2]>,
     Option<GeoContinent>,
     Option<u32>,
     Option<String>,
+);
+
+/// Zero-allocation extracted edge geographic headers borrowing `region` from request headers.
+pub(crate) type ExtractedGeoIdentityRef<'a> = (
+    Option<[u8; 2]>,
+    Option<GeoContinent>,
+    Option<u32>,
+    Option<&'a str>,
 );
 
 /// Parsed IPv4 or IPv6 inclusive CIDR address range.

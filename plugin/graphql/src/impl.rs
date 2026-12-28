@@ -251,7 +251,7 @@ impl GraphqlAstCache {
         parsed
     }
 
-    /// Looks up a cached parsed operation template or parses and inserts it on miss.
+    /// Outlined cold path handling L1 AST cache misses via sharded L2 lookup or parsing.
     ///
     /// # Arguments
     ///
@@ -262,32 +262,15 @@ impl GraphqlAstCache {
     /// # Returns
     ///
     /// - `Result<Arc<CachedOperation>, String>` - Shared parsed operation AST or syntax/limit error.
-    #[inline]
-    pub(crate) fn get_or_parse(
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn get_or_parse_l1_miss(
         &self,
         query: &str,
         max_depth: usize,
         max_fields: usize,
     ) -> Result<Arc<CachedOperation>, String> {
         let Self { cache_id, shards } = self;
-        let l1_hit: Option<Arc<CachedOperation>> =
-            GRAPHQL_AST_L1_CACHE.with(|cell: &RefCell<GraphqlAstL1Cache>| {
-                let cache: Ref<'_, GraphqlAstL1Cache> = cell.borrow();
-                for entry in cache.slots.iter().flatten() {
-                    if entry.cache_id == *cache_id
-                        && entry.max_depth == max_depth
-                        && entry.max_fields == max_fields
-                        && entry.query.len() == query.len()
-                        && entry.query.as_str() == query
-                    {
-                        return Some(Arc::clone(&entry.op));
-                    }
-                }
-                None
-            });
-        if let Some(hit) = l1_hit {
-            return Ok(hit);
-        }
         let shard_idx: usize = graphql_query_shard_index(query);
         let shard: &AstCacheShard = &shards[shard_idx];
         let op: Arc<CachedOperation> = if let Ok(guard) = shard.state.read()
@@ -312,6 +295,46 @@ impl GraphqlAstCache {
             });
         });
         Ok(op)
+    }
+
+    /// Looks up a cached parsed operation template or parses and inserts it on miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw GraphQL query document text.
+    /// - `usize` - Maximum nesting depth limit.
+    /// - `usize` - Maximum total selected fields limit.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Arc<CachedOperation>, String>` - Shared parsed operation AST or syntax/limit error.
+    #[inline]
+    pub(crate) fn get_or_parse(
+        &self,
+        query: &str,
+        max_depth: usize,
+        max_fields: usize,
+    ) -> Result<Arc<CachedOperation>, String> {
+        let Self { cache_id, .. } = self;
+        let l1_hit: Option<Arc<CachedOperation>> =
+            GRAPHQL_AST_L1_CACHE.with(|cell: &RefCell<GraphqlAstL1Cache>| {
+                let cache: Ref<'_, GraphqlAstL1Cache> = cell.borrow();
+                for entry in cache.slots.iter().flatten() {
+                    if entry.cache_id == *cache_id
+                        && entry.max_depth == max_depth
+                        && entry.max_fields == max_fields
+                        && entry.query.len() == query.len()
+                        && entry.query.as_str() == query
+                    {
+                        return Some(Arc::clone(&entry.op));
+                    }
+                }
+                None
+            });
+        if let Some(hit) = l1_hit {
+            return Ok(hit);
+        }
+        self.get_or_parse_l1_miss(query, max_depth, max_fields)
     }
 }
 

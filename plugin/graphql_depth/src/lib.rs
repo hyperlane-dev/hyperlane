@@ -28,9 +28,12 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8,
-    vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8,
+    vorrq_u8, vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8,
 };
+
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{_mm_and_si128, _mm_shuffle_epi8, _mm_srli_epi16};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -44,7 +47,8 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
-    slice::from_raw_parts,
+    ptr::copy_nonoverlapping,
+    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,

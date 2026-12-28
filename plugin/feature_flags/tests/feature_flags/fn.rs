@@ -726,4 +726,90 @@ fn test_feature_flags_wave20_full_coverage() {
     let mut empty_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
     assert!(find_attr_ref(&empty_attrs, "k").is_none());
     assert!(find_attr_slot_mut(&mut empty_attrs, "k").is_none());
+    let custom_weight_plugin: FeatureFlagsPlugin = FeatureFlagsPlugin::new(
+        FeatureFlagsConfig::default()
+            .with_emit_response_header(true)
+            .with_subject_cookie(Some("target".to_owned()))
+            .with_flag(
+                FlagDefinition::new("single-var")
+                    .with_enabled(true)
+                    .with_rollout_bps(10_000)
+                    .with_variants(vec![FlagVariant::new("only", 10_000)]),
+            )
+            .with_flag(
+                FlagDefinition::new("custom-w")
+                    .with_enabled(true)
+                    .with_rollout_bps(10_000)
+                    .with_variants(vec![FlagVariant::new("a", 40), FlagVariant::new("b", 60)]),
+            ),
+    );
+    let mut tail_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = tail_req.get_mut_headers().insert(
+        "cookie".to_owned(),
+        VecDeque::from(["aaaaaaaaaaaaaaaa=bbb; target=u1".to_owned()]),
+    );
+    assert_eq!(
+        custom_weight_plugin
+            .evaluate_flag("single-var", &tail_req)
+            .get_variant(),
+        "only"
+    );
+    let cw_eval: FlagEvaluation = custom_weight_plugin.evaluate_flag("custom-w", &tail_req);
+    assert!(cw_eval.get_variant() == "a" || cw_eval.get_variant() == "b");
+    let mut big_hdr_req: Request = Request::default();
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> = big_hdr_req
+            .get_mut_headers()
+            .insert(format!("x-pad-{idx}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> = big_hdr_req
+        .get_mut_headers()
+        .insert("x-len9key".to_owned(), VecDeque::from(["z".to_owned()]));
+    assert!(get_request_header_back_ref(&big_hdr_req, "x-user-id").is_none());
+    let _: Option<VecDeque<String>> = big_hdr_req.get_mut_headers().insert(
+        "X-User-Id".to_owned(),
+        VecDeque::from(["ci-user".to_owned()]),
+    );
+    assert_eq!(
+        get_request_header_back_ref(&big_hdr_req, "x-user-id"),
+        Some("ci-user")
+    );
+    let _: Option<VecDeque<String>> = big_hdr_req.get_mut_headers().insert(
+        "x-user-id".to_owned(),
+        VecDeque::from(["exact-user".to_owned()]),
+    );
+    assert_eq!(
+        get_request_header_back_ref(&big_hdr_req, "x-user-id"),
+        Some("exact-user")
+    );
+    let mut ctx_small_resp: Context = Context::default();
+    ctx_small_resp.set_request(tail_req.clone());
+    let _: Option<VecDeque<String>> = ctx_small_resp
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("x-unrelated".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = ctx_small_resp.get_mut_response().get_mut_headers().insert(
+        "x-same-len-hdr!".to_owned(),
+        VecDeque::from(["2".to_owned()]),
+    );
+    assert_eq!(
+        custom_weight_plugin.handle_request_sync(&mut ctx_small_resp),
+        Some(Status::Continue)
+    );
+    custom_weight_plugin.maybe_emit_response_header(&mut ctx_small_resp);
+    custom_weight_plugin.maybe_emit_response_header(&mut ctx_small_resp);
+    let mut ctx_big_resp: Context = Context::default();
+    ctx_big_resp.set_request(tail_req);
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> = ctx_big_resp.get_mut_response().get_mut_headers().insert(
+            format!("x-resp-pad-{idx}"),
+            VecDeque::from(["v".to_owned()]),
+        );
+    }
+    assert_eq!(
+        custom_weight_plugin.handle_request_sync(&mut ctx_big_resp),
+        Some(Status::Continue)
+    );
+    custom_weight_plugin.maybe_emit_response_header(&mut ctx_big_resp);
+    custom_weight_plugin.maybe_emit_response_header(&mut ctx_big_resp);
 }

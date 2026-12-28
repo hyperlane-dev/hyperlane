@@ -233,26 +233,38 @@ pub(crate) const GRAPHQL_RECIP_DIV100_SHIFT: u32 = 37;
 /// Upper bound below which 32-bit reciprocal division by `100` is exact.
 pub(crate) const GRAPHQL_FAST_DIV100_MAX: u64 = u32::MAX as u64;
 
-/// NEON `vqtbl1q_u8` low-nibble lookup table for GraphQL whitespace and comma bytes (`' '`, `'\t'`, `'\n'`, `'\r'`, `0x0C`, `','`).
-#[cfg(target_arch = "aarch64")]
+/// SIMD nibble low-nibble lookup table for GraphQL whitespace and comma bytes (`' '`, `'\t'`, `'\n'`, `'\r'`, `0x0C`, `','`).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const NEON_GQL_WS_LO_LUT: [u8; 16] = [
     0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00,
 ];
 
-/// NEON `vqtbl1q_u8` high-nibble lookup table for GraphQL whitespace and comma bytes.
-#[cfg(target_arch = "aarch64")]
+/// SIMD nibble high-nibble lookup table for GraphQL whitespace and comma bytes.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const NEON_GQL_WS_HI_LUT: [u8; 16] = [
     0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// NEON `vqtbl1q_u8` low-nibble lookup table for GraphQL identifier continuation bytes (`[_0-9A-Za-z]`).
-#[cfg(target_arch = "aarch64")]
+/// SIMD nibble low-nibble lookup table for GraphQL identifier continuation bytes (`[_0-9A-Za-z]`).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const NEON_GQL_IDENT_LO_LUT: [u8; 16] = [
     0x0D, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0E, 0x02, 0x02, 0x02, 0x02, 0x06,
 ];
 
-/// NEON `vqtbl1q_u8` high-nibble lookup table for GraphQL identifier continuation bytes (`[_0-9A-Za-z]`).
-#[cfg(target_arch = "aarch64")]
+/// SIMD nibble high-nibble lookup table for GraphQL identifier continuation bytes (`[_0-9A-Za-z]`).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const NEON_GQL_IDENT_HI_LUT: [u8; 16] = [
     0x00, 0x00, 0x00, 0x01, 0x02, 0x04, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];

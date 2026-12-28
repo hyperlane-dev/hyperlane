@@ -29,6 +29,9 @@ use std::arch::aarch64::{
     vshrq_n_u8,
 };
 
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{_mm_shuffle_epi8, _mm_srli_epi16};
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8,

@@ -14,6 +14,14 @@ use super::*;
 pub(crate) fn skip_ws_comma_run(src: &[u8], start: usize) -> usize {
     let len: usize = src.len();
     let mut i: usize = start;
+    if i >= len || GRAPHQL_TRIVIA_LUT[src[i] as usize] != 1 {
+        return i;
+    }
+    i += 1;
+    if i >= len || GRAPHQL_TRIVIA_LUT[src[i] as usize] != 1 {
+        return i;
+    }
+    i += 1;
     #[cfg(target_arch = "aarch64")]
     if i + 16 <= len {
         let ptr: *const u8 = src.as_ptr();
@@ -40,8 +48,31 @@ pub(crate) fn skip_ws_comma_run(src: &[u8], start: usize) -> usize {
             }
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    if i + 16 <= len {
+        let ptr: *const u8 = src.as_ptr();
+        // SAFETY: SSSE3 is enabled at compile time and `i + 16 <= len` holds for every load.
+        unsafe {
+            let lo_lut: __m128i = _mm_loadu_si128(NEON_GQL_WS_LO_LUT.as_ptr().cast::<__m128i>());
+            let hi_lut: __m128i = _mm_loadu_si128(NEON_GQL_WS_HI_LUT.as_ptr().cast::<__m128i>());
+            let mask_0f: __m128i = _mm_set1_epi8(0x0F);
+            let v_zero: __m128i = _mm_set1_epi8(0);
+            while i + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let lo: __m128i = _mm_and_si128(chunk, mask_0f);
+                let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), mask_0f);
+                let ok: __m128i =
+                    _mm_and_si128(_mm_shuffle_epi8(lo_lut, lo), _mm_shuffle_epi8(hi_lut, hi));
+                let not_ws_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(ok, v_zero));
+                if not_ws_mask != 0 {
+                    return i + (not_ws_mask.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
+    if i + 16 <= len {
         let ptr: *const u8 = src.as_ptr();
         let v_sp: __m128i = unsafe { _mm_set1_epi8(b' ' as i8) };
         let v_tab: __m128i = unsafe { _mm_set1_epi8(b'\t' as i8) };
@@ -335,6 +366,14 @@ pub(crate) fn parse_ident_bytes_at<'a>(src: &'a [u8], pos: &mut usize) -> Option
         return None;
     }
     let mut end: usize = start + 1;
+    let short_limit: usize = len.min(start + 8);
+    while end < short_limit && GRAPHQL_IDENT_CONT_LUT[src[end] as usize] {
+        end += 1;
+    }
+    if end < short_limit || end >= len {
+        *pos = end;
+        return Some(&src[start..end]);
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if end + 16 <= len {
@@ -366,7 +405,36 @@ pub(crate) fn parse_ident_bytes_at<'a>(src: &'a [u8], pos: &mut usize) -> Option
             }
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    {
+        if end + 16 <= len {
+            let ptr: *const u8 = src.as_ptr();
+            // SAFETY: SSSE3 is enabled at compile time and `end + 16 <= len` holds.
+            unsafe {
+                let lo_lut: __m128i =
+                    _mm_loadu_si128(NEON_GQL_IDENT_LO_LUT.as_ptr().cast::<__m128i>());
+                let hi_lut: __m128i =
+                    _mm_loadu_si128(NEON_GQL_IDENT_HI_LUT.as_ptr().cast::<__m128i>());
+                let mask_0f: __m128i = _mm_set1_epi8(0x0F);
+                let v_zero: __m128i = _mm_set1_epi8(0);
+                while end + 16 <= len {
+                    let c: __m128i = _mm_loadu_si128(ptr.add(end).cast::<__m128i>());
+                    let lo: __m128i = _mm_and_si128(c, mask_0f);
+                    let hi: __m128i = _mm_and_si128(_mm_srli_epi16(c, 4), mask_0f);
+                    let ok: __m128i =
+                        _mm_and_si128(_mm_shuffle_epi8(lo_lut, lo), _mm_shuffle_epi8(hi_lut, hi));
+                    let not_ok_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(ok, v_zero));
+                    if not_ok_mask != 0 {
+                        end += not_ok_mask.trailing_zeros() as usize;
+                        *pos = end;
+                        return Some(&src[start..end]);
+                    }
+                    end += 16;
+                }
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
     {
         if end + 16 <= len {
             let ptr: *const u8 = src.as_ptr();

@@ -103,10 +103,8 @@ pub struct GracefulDrainMetricsSnapshot {
 /// Cache-line-aligned atomic lifecycle state eliminating false sharing with immutable config and telemetry.
 #[repr(align(128))]
 pub(crate) struct DrainLifecycleState {
-    /// Atomic [`DrainPhase`] discriminant (`0..=3`).
-    pub(crate) phase: AtomicU8,
-    /// Monotonic transition epoch incremented on every phase change.
-    pub(crate) epoch: AtomicU64,
+    /// Packed atomic `(epoch << 2) | (phase & 3)` enabling single-load tear-free lifecycle reads.
+    pub(crate) phase_epoch: AtomicU64,
     /// Monotonic escalation deadline in nanoseconds since `origin` (`0` = no auto-escalation).
     pub(crate) deadline_ns: AtomicU64,
 }

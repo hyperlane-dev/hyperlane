@@ -62,7 +62,21 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-/// Validates that `bytes` consists exclusively of printable ASCII (`0x20..=0x7E`) using 16-byte SIMD/SWAR.
+/// Maps a header name length to its 64-bit folded bitmask bit (`1 << (len & 63)`).
+///
+/// # Arguments
+///
+/// - `usize` - Header name byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn header_len_bit(len: usize) -> u64 {
+    1u64 << ((len & 63) as u32)
+}
+
+/// Validates that `bytes` consists exclusively of printable ASCII (`0x20..=0x7E`) using 16-byte SIMD, 8-byte SWAR, and scalar tail.
 ///
 /// # Arguments
 ///
@@ -121,15 +135,29 @@ pub(crate) fn is_printable_ascii_simd(bytes: &[u8]) -> bool {
             return _mm_movemask_epi8(bad) == 0;
         }
     }
-    for &b in bytes {
-        if !(BYTE_SPACE..BYTE_DEL).contains(&b) {
+    let mut i: usize = 0;
+    if len >= 8 {
+        let word: u64 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let bad_hi: u64 = word & SWAR_HI_BITS;
+        let bad_lo: u64 = word.wrapping_sub(SWAR_LO_ONES * u64::from(BYTE_SPACE)) & SWAR_HI_BITS;
+        let bad_del: u64 = word.wrapping_add(SWAR_LO_ONES) & SWAR_HI_BITS;
+        if ((bad_hi | bad_lo) | bad_del) != 0 {
             return false;
         }
+        i = 8;
+    }
+    while i < len {
+        if !(BYTE_SPACE..BYTE_DEL).contains(&bytes[i]) {
+            return false;
+        }
+        i += 1;
     }
     true
 }
 
-/// Validates that `bytes` consists exclusively of visible non-space ASCII (`0x21..=0x7E`) using SIMD/scalar.
+/// Validates that `bytes` consists exclusively of visible non-space ASCII (`0x21..=0x7E`) using 16-byte SIMD, 8-byte SWAR, and scalar tail.
 ///
 /// # Arguments
 ///
@@ -188,10 +216,25 @@ pub(crate) fn is_vchar_ascii_simd(bytes: &[u8]) -> bool {
             return _mm_movemask_epi8(bad) == 0;
         }
     }
-    for &b in bytes {
+    let mut i: usize = 0;
+    if len >= 8 {
+        let word: u64 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let bad_hi: u64 = word & SWAR_HI_BITS;
+        let bad_lo: u64 = word.wrapping_sub(SWAR_LO_ONES * 0x21u64) & SWAR_HI_BITS;
+        let bad_del: u64 = word.wrapping_add(SWAR_LO_ONES) & SWAR_HI_BITS;
+        if ((bad_hi | bad_lo) | bad_del) != 0 {
+            return false;
+        }
+        i = 8;
+    }
+    while i < len {
+        let b: u8 = bytes[i];
         if b <= BYTE_SPACE || b >= BYTE_DEL {
             return false;
         }
+        i += 1;
     }
     true
 }
@@ -297,6 +340,25 @@ pub(crate) fn parse_asn_value(raw: &str) -> Option<u32> {
     Some(acc)
 }
 
+/// Sanitizes an incoming `X-Geo-Region` header value (`1..=MAX_REGION_LEN` printable ASCII) without allocating.
+///
+/// # Arguments
+///
+/// - `&str` - Raw region header value.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Trimmed validated region slice, or `None` when empty, oversized, or unsafe.
+#[inline]
+pub(crate) fn parse_region_ref(raw: &str) -> Option<&str> {
+    let bytes: &[u8] = trim_ows(raw.as_bytes());
+    if bytes.is_empty() || bytes.len() > MAX_REGION_LEN || !is_printable_ascii_simd(bytes) {
+        return None;
+    }
+    // SAFETY: `bytes` passed `is_printable_ascii_simd` and is therefore strictly valid ASCII/UTF-8.
+    Some(unsafe { from_utf8_unchecked(bytes) })
+}
+
 /// Sanitizes an incoming `X-Geo-Region` header value (`1..=MAX_REGION_LEN` printable ASCII).
 ///
 /// # Arguments
@@ -306,14 +368,10 @@ pub(crate) fn parse_asn_value(raw: &str) -> Option<u32> {
 /// # Returns
 ///
 /// - `Option<String>` - Trimmed validated region string, or `None` when empty, oversized, or unsafe.
+#[cfg(test)]
 #[inline]
 pub(crate) fn parse_region_value(raw: &str) -> Option<String> {
-    let bytes: &[u8] = trim_ows(raw.as_bytes());
-    if bytes.is_empty() || bytes.len() > MAX_REGION_LEN || !is_printable_ascii_simd(bytes) {
-        return None;
-    }
-    // SAFETY: `bytes` passed `is_printable_ascii_simd` and is therefore strictly valid ASCII/UTF-8.
-    Some(unsafe { from_utf8_unchecked(bytes) }.to_owned())
+    parse_region_ref(raw).map(str::to_owned)
 }
 
 /// Looks up `asn` in a sorted deduplicated `u32` slice using 4-wide NEON/SSE2 SIMD for small sets
@@ -823,16 +881,28 @@ pub(crate) fn write_geo_response_headers(
     }
 }
 
-/// Stores or updates [`GeoFenceSummary`] in `ctx` attributes, reusing an existing unique `Arc` slot in place.
+/// Updates [`GeoFenceSummary`] fields in `ctx` attributes, reusing both the `Arc` slot and owned `String` buffers in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane context.
-/// - `GeoFenceSummary` - Resolved summary to store.
+/// - `GeoSummaryDraft<'_>` - Borrowed summary fields to store.
 #[inline]
-pub(crate) fn stash_summary_in_place(ctx: &mut Context, summary: GeoFenceSummary) {
+pub(crate) fn stash_summary_fields_in_place(ctx: &mut Context, draft: GeoSummaryDraft<'_>) {
+    let GeoSummaryDraft {
+        country,
+        continent,
+        asn,
+        region,
+        trusted_proxy,
+        outcome,
+        policy_name,
+        matched_route_rule,
+    } = draft;
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    let existing: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+    let existing: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_MAP_KEY_SUMMARY)
@@ -844,14 +914,82 @@ pub(crate) fn stash_summary_in_place(ctx: &mut Context, summary: GeoFenceSummary
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(dst) = any_mut.downcast_mut::<GeoFenceSummary>()
         {
-            *dst = summary;
+            dst.country = country;
+            dst.continent = continent;
+            dst.asn = asn;
+            match (dst.region.as_mut(), region) {
+                (Some(buf), Some(src)) => {
+                    if buf.as_str() != src {
+                        buf.clear();
+                        buf.push_str(src);
+                    }
+                }
+                (None, Some(src)) => {
+                    dst.region = Some(src.to_owned());
+                }
+                (Some(_), None) => {
+                    dst.region = None;
+                }
+                (None, None) => {}
+            }
+            dst.trusted_proxy = trusted_proxy;
+            dst.outcome = outcome;
+            if dst.policy_name.as_str() != policy_name {
+                dst.policy_name.clear();
+                dst.policy_name.push_str(policy_name);
+            }
+            dst.matched_route_rule = matched_route_rule;
             return;
         }
-        *slot = Arc::new(summary);
+        *slot = Arc::new(GeoFenceSummary {
+            country,
+            continent,
+            asn,
+            region: region.map(str::to_owned),
+            trusted_proxy,
+            outcome,
+            policy_name: policy_name.to_owned(),
+            matched_route_rule,
+        });
         return;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(summary));
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_MAP_KEY_SUMMARY.to_owned(),
+        Arc::new(GeoFenceSummary {
+            country,
+            continent,
+            asn,
+            region: region.map(str::to_owned),
+            trusted_proxy,
+            outcome,
+            policy_name: policy_name.to_owned(),
+            matched_route_rule,
+        }),
+    );
+}
+
+/// Stores or updates [`GeoFenceSummary`] in `ctx` attributes, reusing an existing unique `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane context.
+/// - `GeoFenceSummary` - Resolved summary to store.
+#[cfg(test)]
+#[inline]
+pub(crate) fn stash_summary_in_place(ctx: &mut Context, summary: GeoFenceSummary) {
+    stash_summary_fields_in_place(
+        ctx,
+        GeoSummaryDraft {
+            country: summary.country,
+            continent: summary.continent,
+            asn: summary.asn,
+            region: summary.region.as_deref(),
+            trusted_proxy: summary.trusted_proxy,
+            outcome: summary.outcome,
+            policy_name: summary.policy_name.as_str(),
+            matched_route_rule: summary.matched_route_rule,
+        },
+    );
 }
 
 /// Borrows the stored [`GeoFenceSummary`] reference from `ctx` attributes without SipHash on compact maps.
@@ -927,26 +1065,28 @@ pub(crate) fn take_pending_wire(ctx: &mut Context) -> Option<Arc<[u8]>> {
         .and_then(|v: ArcAnySendSync| v.downcast_ref::<Arc<[u8]>>().cloned())
 }
 
-/// Extracts client geographic identity from request headers in a single pass on compact maps.
+/// Extracts client geographic identity from request headers without allocating using a 64-bit length prefilter on compact maps.
 ///
 /// # Arguments
 ///
-/// - `&RequestHeaders` - Incoming HTTP request headers.
+/// - `&'a RequestHeaders` - Incoming HTTP request headers.
 /// - `&[Box<str>]` - Lowercased ordered country header chain.
 /// - `&str` - Lowercased region header name.
 /// - `&str` - Lowercased continent header name.
 /// - `&str` - Lowercased ASN header name.
+/// - `u64` - Precomputed 64-bit folded length mask over configured geo header names.
 ///
 /// # Returns
 ///
-/// - `ExtractedGeoIdentity` - `(country, continent, asn, region)`.
-pub(crate) fn extract_geo_identity(
-    headers: &RequestHeaders,
+/// - `ExtractedGeoIdentityRef<'a>` - `(country, continent, asn, region_ref)`.
+pub(crate) fn extract_geo_identity_ref<'a>(
+    headers: &'a RequestHeaders,
     country_headers: &[Box<str>],
     region_header: &str,
     continent_header: &str,
     asn_header: &str,
-) -> ExtractedGeoIdentity {
+    header_len_mask: u64,
+) -> ExtractedGeoIdentityRef<'a> {
     if headers.is_empty() {
         return (None, None, None, None);
     }
@@ -954,9 +1094,12 @@ pub(crate) fn extract_geo_identity(
     let mut country: Option<[u8; 2]> = None;
     let mut continent: Option<GeoContinent> = None;
     let mut asn: Option<u32> = None;
-    let mut region: Option<String> = None;
+    let mut region: Option<&'a str> = None;
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, vals) in headers.iter() {
+            if (header_len_mask & header_len_bit(k.len())) == 0 {
+                continue;
+            }
             let Some(val) = vals.back().map(String::as_str) else {
                 continue;
             };
@@ -970,7 +1113,7 @@ pub(crate) fn extract_geo_identity(
                 continue;
             }
             if ks == region_header {
-                region = parse_region_value(val);
+                region = parse_region_ref(val);
                 continue;
             }
             for (rank, ch_name) in country_headers.iter().enumerate() {
@@ -1010,7 +1153,45 @@ pub(crate) fn extract_geo_identity(
     if let Some(vals) = headers.get(region_header)
         && let Some(val) = vals.back().map(String::as_str)
     {
-        region = parse_region_value(val);
+        region = parse_region_ref(val);
     }
     (country, continent, asn, region)
+}
+
+/// Extracts client geographic identity from request headers in a single pass on compact maps.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming HTTP request headers.
+/// - `&[Box<str>]` - Lowercased ordered country header chain.
+/// - `&str` - Lowercased region header name.
+/// - `&str` - Lowercased continent header name.
+/// - `&str` - Lowercased ASN header name.
+///
+/// # Returns
+///
+/// - `ExtractedGeoIdentity` - `(country, continent, asn, region)`.
+#[cfg(test)]
+pub(crate) fn extract_geo_identity(
+    headers: &RequestHeaders,
+    country_headers: &[Box<str>],
+    region_header: &str,
+    continent_header: &str,
+    asn_header: &str,
+) -> ExtractedGeoIdentity {
+    let mut mask: u64 = header_len_bit(region_header.len())
+        | header_len_bit(continent_header.len())
+        | header_len_bit(asn_header.len());
+    for ch in country_headers.iter() {
+        mask |= header_len_bit(ch.len());
+    }
+    let (c, cont, asn, reg): ExtractedGeoIdentityRef<'_> = extract_geo_identity_ref(
+        headers,
+        country_headers,
+        region_header,
+        continent_header,
+        asn_header,
+        mask,
+    );
+    (c, cont, asn, reg.map(str::to_owned))
 }

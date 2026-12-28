@@ -1474,13 +1474,23 @@ impl GeoFencePlugin {
             config.get_excluded_paths(),
             config.get_excluded_prefixes(),
         )?;
+        let region_header: Box<str> = region_raw.to_ascii_lowercase().into_boxed_str();
+        let continent_header: Box<str> = continent_raw.to_ascii_lowercase().into_boxed_str();
+        let asn_header: Box<str> = asn_raw.to_ascii_lowercase().into_boxed_str();
+        let mut geo_header_len_mask: u64 = header_len_bit(region_header.len())
+            | header_len_bit(continent_header.len())
+            | header_len_bit(asn_header.len());
+        for ch in country_headers.iter() {
+            geo_header_len_mask |= header_len_bit(ch.len());
+        }
         Ok(Self {
             inner: Arc::new(GeoFencePluginInner {
                 default_policy,
                 country_headers: country_headers.into_boxed_slice(),
-                region_header: region_raw.to_ascii_lowercase().into_boxed_str(),
-                continent_header: continent_raw.to_ascii_lowercase().into_boxed_str(),
-                asn_header: asn_raw.to_ascii_lowercase().into_boxed_str(),
+                region_header,
+                continent_header,
+                asn_header,
+                geo_header_len_mask,
                 trusted_proxies,
                 route_rules: compiled_rules.into_boxed_slice(),
                 route_rule_mask,
@@ -1674,17 +1684,19 @@ impl GeoFencePlugin {
         let norm_path: &str = normalize_request_path(ctx.get_request().get_path().as_str());
         if inner.exclusions.is_excluded(norm_path) {
             stripe.excluded.fetch_add(1, Ordering::Relaxed);
-            let summary: GeoFenceSummary = GeoFenceSummary {
-                country: None,
-                continent: None,
-                asn: None,
-                region: None,
-                trusted_proxy: true,
-                outcome: GeoFenceOutcome::Excluded,
-                policy_name: inner.default_policy.policy_name.as_ref().to_owned(),
-                matched_route_rule: false,
-            };
-            stash_summary_in_place(ctx, summary);
+            stash_summary_fields_in_place(
+                ctx,
+                GeoSummaryDraft {
+                    country: None,
+                    continent: None,
+                    asn: None,
+                    region: None,
+                    trusted_proxy: true,
+                    outcome: GeoFenceOutcome::Excluded,
+                    policy_name: inner.default_policy.policy_name.as_ref(),
+                    matched_route_rule: false,
+                },
+            );
             return Ok(Status::Continue);
         }
         let (policy, matched_route_rule): (&CompiledGeoFencePolicy, bool) =
@@ -1693,13 +1705,14 @@ impl GeoFencePlugin {
             stripe.route_rule_hits.fetch_add(1, Ordering::Relaxed);
         }
         let trusted_proxy: bool = inner.trusted_proxies.is_trusted(peer_ip);
-        let (country, continent, asn, region): ExtractedGeoIdentity = if trusted_proxy {
-            extract_geo_identity(
+        let (country, continent, asn, region): ExtractedGeoIdentityRef<'_> = if trusted_proxy {
+            extract_geo_identity_ref(
                 ctx.get_request().get_headers(),
                 &inner.country_headers,
                 inner.region_header.as_ref(),
                 inner.continent_header.as_ref(),
                 inner.asn_header.as_ref(),
+                inner.geo_header_len_mask,
             )
         } else {
             stripe.untrusted_proxy.fetch_add(1, Ordering::Relaxed);
@@ -1746,6 +1759,34 @@ impl GeoFencePlugin {
                 }
             }
         };
+        let mut region_stack: [MaybeUninit<u8>; MAX_REGION_LEN] =
+            [const { MaybeUninit::uninit() }; MAX_REGION_LEN];
+        let region_copy_len: usize = match region {
+            Some(r) => {
+                let rb: &[u8] = r.as_bytes();
+                // SAFETY: `parse_region_ref` guarantees `rb.len() <= MAX_REGION_LEN`.
+                unsafe {
+                    copy_nonoverlapping(
+                        rb.as_ptr(),
+                        region_stack.as_mut_ptr().cast::<u8>(),
+                        rb.len(),
+                    );
+                }
+                rb.len()
+            }
+            None => 0,
+        };
+        let region_ref: Option<&str> = if region_copy_len > 0 {
+            // SAFETY: `region_stack[..region_copy_len]` was copied from valid UTF-8 `r`.
+            Some(unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    region_stack.as_ptr().cast::<u8>(),
+                    region_copy_len,
+                ))
+            })
+        } else {
+            None
+        };
         if outcome == GeoFenceOutcome::Tagged || outcome == GeoFenceOutcome::Monitored {
             let country_buf: [u8; 2] = country.unwrap_or(*b"XX");
             // SAFETY: `country_buf` is either validated uppercase ASCII `A..=Z` or `"XX"`.
@@ -1761,17 +1802,19 @@ impl GeoFencePlugin {
                 policy.policy_name.as_ref(),
             );
         }
-        let summary: GeoFenceSummary = GeoFenceSummary {
-            country,
-            continent,
-            asn,
-            region,
-            trusted_proxy,
-            outcome,
-            policy_name: policy.policy_name.as_ref().to_owned(),
-            matched_route_rule,
-        };
-        stash_summary_in_place(ctx, summary);
+        stash_summary_fields_in_place(
+            ctx,
+            GeoSummaryDraft {
+                country,
+                continent,
+                asn,
+                region: region_ref,
+                trusted_proxy,
+                outcome,
+                policy_name: policy.policy_name.as_ref(),
+                matched_route_rule,
+            },
+        );
         if !outcome.is_rejected() {
             return Ok(Status::Continue);
         }
@@ -1858,17 +1901,26 @@ impl GeoFencePlugin {
         let cont_str: &str = summary
             .get_continent()
             .map_or(CONTINENT_UNKNOWN_STR, GeoContinent::as_str);
-        let policy_owned: String = summary.get_policy_name().clone();
+        let policy_bytes: &[u8] = summary.get_policy_name().as_bytes();
+        let plen: usize = policy_bytes.len();
+        let mut policy_stack: [MaybeUninit<u8>; POLICY_NAME_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; POLICY_NAME_STACK_CAP];
+        // SAFETY: `GeoFencePolicy` validates `policy_name.len() <= MAX_CONFIG_STR_LEN == 128 == POLICY_NAME_STACK_CAP`.
+        unsafe {
+            copy_nonoverlapping(
+                policy_bytes.as_ptr(),
+                policy_stack.as_mut_ptr().cast::<u8>(),
+                plen,
+            );
+        }
+        // SAFETY: `policy_stack[..plen]` was copied from valid UTF-8 `policy_name`.
+        let policy_str: &str = unsafe {
+            from_utf8_unchecked(from_raw_parts(policy_stack.as_ptr().cast::<u8>(), plen))
+        };
         // SAFETY: `country_buf` is validated uppercase ASCII `A..=Z` or `"XX"`.
         let country_str: &str = unsafe { from_utf8_unchecked(&country_buf) };
         let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-        write_geo_response_headers(
-            resp_headers,
-            status_str,
-            country_str,
-            cont_str,
-            policy_owned.as_str(),
-        );
+        write_geo_response_headers(resp_headers, status_str, country_str, cont_str, policy_str);
         inner
             .stats
             .stripe()

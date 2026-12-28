@@ -860,4 +860,63 @@ async fn test_graceful_drain_global_hooks_and_controller_lifecycle() {
     let _: Option<u64> = GracefulDrainController::resume_serving();
     assert_eq!(GracefulDrainController::phase(), Some(DrainPhase::Serving));
     assert!(!GracefulDrainController::is_draining());
+    let mut rh_small: ResponseHeaders = ResponseHeaders::default();
+    let _: Option<VecDeque<String>> =
+        rh_small.insert("x-unrel".to_owned(), VecDeque::from(["0".to_owned()]));
+    let _: Option<VecDeque<String>> =
+        rh_small.insert("x-same-len-13".to_owned(), VecDeque::from(["0".to_owned()]));
+    set_resp_header_in_place(&mut rh_small, "x-drain-state", "serving");
+    set_resp_header_in_place(&mut rh_small, "x-drain-state", "serving");
+    set_resp_header_in_place(&mut rh_small, "x-drain-state", "draining");
+    write_drain_response_headers(
+        &mut rh_small,
+        &[("x-drain-state", "draining"), ("x-extra", "1")],
+    );
+    rh_small
+        .get_mut("x-drain-state")
+        .unwrap()
+        .push_back("dup".to_owned());
+    write_drain_response_headers(&mut rh_small, &[("x-drain-state", "serving")]);
+    let mut rh_big: ResponseHeaders = ResponseHeaders::default();
+    for idx in 0..20usize {
+        let _: Option<VecDeque<String>> =
+            rh_big.insert(format!("x-pad-{idx}"), VecDeque::from(["v".to_owned()]));
+    }
+    set_resp_header_in_place(&mut rh_big, "x-drain-state", "serving");
+    write_drain_response_headers(&mut rh_big, &[("x-drain-state", "serving"), ("x-new", "a")]);
+    write_drain_response_headers(&mut rh_big, &[("x-drain-state", "draining")]);
+    rh_big
+        .get_mut("x-drain-state")
+        .unwrap()
+        .push_back("dup".to_owned());
+    write_drain_response_headers(&mut rh_big, &[("x-drain-state", "final")]);
+    let mut wrong_type_ctx: Context = Context::default();
+    let _: Option<ArcAnySendSync> = wrong_type_ctx
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(123u32));
+    assert!(finalize_summary_in_place(&mut wrong_type_ctx, true, true).is_none());
+    let mut shared_ctx: Context = Context::default();
+    let shared_sum: GracefulDrainSummary = GracefulDrainSummary {
+        phase: DrainPhase::Serving,
+        outcome: DrainOutcome::Serving,
+        epoch: 1,
+        in_flight_tracked: true,
+        connection_close_applied: false,
+    };
+    let shared_arc: ArcAnySendSync = Arc::new(shared_sum);
+    let _hold_ref: ArcAnySendSync = Arc::clone(&shared_arc);
+    let _: Option<ArcAnySendSync> = shared_ctx
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), shared_arc);
+    let (s_no_close, _): (GracefulDrainSummary, bool) =
+        finalize_summary_in_place(&mut shared_ctx, true, false).unwrap();
+    assert!(!s_no_close.connection_close_applied);
+    let shared_arc2: ArcAnySendSync = Arc::new(shared_sum);
+    let _hold_ref2: ArcAnySendSync = Arc::clone(&shared_arc2);
+    let _: Option<ArcAnySendSync> = shared_ctx
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), shared_arc2);
+    let (s_live_close, _): (GracefulDrainSummary, bool) =
+        finalize_summary_in_place(&mut shared_ctx, false, true).unwrap();
+    assert!(!s_live_close.connection_close_applied);
 }

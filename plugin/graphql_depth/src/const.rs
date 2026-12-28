@@ -216,6 +216,32 @@ pub(crate) const PRESET_FIELD_SEARCH: &str = "search";
 /// Default expensive field name `nodes` for enterprise presets.
 pub(crate) const PRESET_FIELD_NODES: &str = "nodes";
 
+/// SIMD nibble low-nibble LUT for GraphQL whitespace/comma bytes (`' '`, `'\t'`, `'\r'`, `'\n'`, `','`).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const GQL_WS_LO_LUT: [u8; 16] = [
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x02, 0x01, 0x00, 0x00,
+];
+
+/// SIMD nibble high-nibble LUT for GraphQL whitespace/comma bytes (`' '`, `'\t'`, `'\r'`, `'\n'`, `','`).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const GQL_WS_HI_LUT: [u8; 16] = [
+    0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Packed lowercase `"application/json"` as little-endian `u128` for O(1) exact media-type matching.
+pub(crate) const PACKED_APP_JSON_U128: u128 = u128::from_le_bytes(*b"application/json");
+
+/// Case-folding mask for 16 ASCII bytes (`0x20` per lane, preserving `/` at byte 11).
+pub(crate) const APP_JSON_CASE_MASK_U128: u128 = u128::from_le_bytes([
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x20, 0x20, 0x20, 0x20,
+]);
+
 /// Two-digit ASCII decimal lookup table for zero-allocation `u32` formatting.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 

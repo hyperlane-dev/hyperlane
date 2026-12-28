@@ -101,13 +101,13 @@ pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
             // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
             unsafe {
                 let v_sp: uint8x16_t = vdupq_n_u8(0x20);
-                let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+                let v_span: uint8x16_t = vdupq_n_u8(0x5E);
                 let v_pct: uint8x16_t = vdupq_n_u8(ASCII_PERCENT);
                 let mut i: usize = 0;
                 while i + 16 < len {
                     let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
                     let hit: uint8x16_t = vorrq_u8(
-                        vorrq_u8(vcltq_u8(chunk, v_sp), vcgeq_u8(chunk, v_del)),
+                        vcgtq_u8(vsubq_u8(chunk, v_sp), v_span),
                         vceqq_u8(chunk, v_pct),
                     );
                     if vmaxvq_u8(hit) != 0 {
@@ -122,7 +122,7 @@ pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
                 let tail_start: usize = len - 16;
                 let tail: uint8x16_t = vld1q_u8(ptr.add(tail_start));
                 let hit_tail: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vcltq_u8(tail, v_sp), vcgeq_u8(tail, v_del)),
+                    vcgtq_u8(vsubq_u8(tail, v_sp), v_span),
                     vceqq_u8(tail, v_pct),
                 );
                 if vmaxvq_u8(hit_tail) != 0 {
@@ -176,6 +176,20 @@ pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
         }
     }
     let mut i: usize = 0;
+    if len >= 8 {
+        let word: u64 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let bad_hi: u64 = word & SWAR_HI_BITS;
+        let bad_lo: u64 = word.wrapping_sub(SWAR_LO_ONES * 0x20u64) & SWAR_HI_BITS;
+        let bad_del: u64 = word.wrapping_add(SWAR_LO_ONES) & SWAR_HI_BITS;
+        let xpct: u64 = word ^ SWAR_PERCENT_BROADCAST;
+        let bad_pct: u64 = xpct.wrapping_sub(SWAR_LO_ONES) & !xpct & SWAR_HI_BITS;
+        let any_bad: u64 = (bad_hi | bad_lo) | (bad_del | bad_pct);
+        if any_bad == 0 {
+            i = 8;
+        }
+    }
     while i < len {
         let b: u8 = bytes[i];
         if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {
@@ -464,7 +478,8 @@ pub(crate) unsafe fn drop_inline_grpc_future<Fut>(ptr: *mut u8) {
 /// # Returns
 ///
 /// - `Vec<u8>` - Complete HTTP/1.1 wire bytes.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn build_http11_grpc_wire(status_code_str: &str, wire_body: &[u8]) -> Vec<u8> {
     let status_bytes: &[u8] = status_code_str.as_bytes();
     let mut len_buf: [MaybeUninit<u8>; GRPC_LEN_STACK_BUF] =

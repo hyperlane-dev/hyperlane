@@ -1598,4 +1598,27 @@ fn test_geoip_wave20_full_coverage() {
             .lookup_ip(IpAddr::V6("2001:db8:99::1".parse().unwrap()))
             .is_none()
     );
+    assert!(is_valid_header_value_bytes(b"short"));
+    assert!(is_valid_header_value_bytes(b"123456789a"));
+    assert!(!is_valid_header_value_bytes(b"1234\x016789a"));
+    let mut resp_reuse: Response = Response::default();
+    set_response_header_reused(&mut resp_reuse, "Content-Length", "99");
+    assert!(!resp_reuse.get_headers().contains_key("Content-Length"));
+    set_response_header_reused(&mut resp_reuse, "X-Geo-Location", "US");
+    set_response_header_reused(&mut resp_reuse, "X-Geo-Location", "US");
+    set_response_header_reused(&mut resp_reuse, "X-Geo-Location", "DE");
+    resp_reuse
+        .get_mut_headers()
+        .get_mut("X-Geo-Location")
+        .unwrap()
+        .push_back("extra".to_owned());
+    set_response_header_reused(&mut resp_reuse, "X-Geo-Location", "FR");
+    assert_eq!(
+        resp_reuse
+            .get_headers()
+            .get("X-Geo-Location")
+            .and_then(VecDeque::front)
+            .map(String::as_str),
+        Some("FR")
+    );
 }

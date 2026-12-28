@@ -656,6 +656,9 @@ impl CompiledFlag {
         let Some((last, prefix)) = variant_thresholds.split_last() else {
             return default_variant;
         };
+        if prefix.is_empty() {
+            return &last.1;
+        }
         let point: u32 =
             compute_variant_point_prefixed(variant_hash_prefix, subject, *variant_total_weight);
         for (upper, variant) in prefix {
@@ -1333,10 +1336,24 @@ impl FeatureFlagsPlugin {
         };
         self.with_snapshot_cached(|snap: &FlagSnapshot| {
             let response: &mut Response = ctx.get_mut_response();
-            if let Some(existing) = response
-                .get_mut_headers()
-                .get_mut(snap.response_header_name.as_str())
-            {
+            let header_name: &str = snap.response_header_name.as_str();
+            let resp_headers: &mut HashMapXxHash3_64<String, VecDeque<String>> =
+                response.get_mut_headers();
+            let existing: Option<&mut VecDeque<String>> =
+                if resp_headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+                    let hlen: usize = header_name.len();
+                    let mut hit: Option<&mut VecDeque<String>> = None;
+                    for (k, v) in resp_headers.iter_mut() {
+                        if k.len() == hlen && k.as_str() == header_name {
+                            hit = Some(v);
+                            break;
+                        }
+                    }
+                    hit
+                } else {
+                    resp_headers.get_mut(header_name)
+                };
+            if let Some(existing) = existing {
                 if existing.len() == 1 {
                     let slot: &mut String = &mut existing[0];
                     if slot.as_str() != header_val {
@@ -1349,7 +1366,7 @@ impl FeatureFlagsPlugin {
                 existing.push_back(header_val.to_owned());
                 return;
             }
-            let _: &mut _ = response.set_header(snap.response_header_name.as_str(), header_val);
+            let _: &mut _ = response.set_header(header_name, header_val);
         });
     }
 }
