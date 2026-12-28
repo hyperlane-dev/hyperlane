@@ -26,9 +26,12 @@ pub(crate) fn install_trusted_ca(roots: &mut RootCertStore) {
 fn alpn_client_config(alpn: &[u8]) -> Arc<ClientConfig> {
     let mut roots: RootCertStore = RootCertStore::empty();
     install_trusted_ca(&mut roots);
-    let mut config: ClientConfig = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![alpn.to_vec()];
     Arc::new(config)
 }
@@ -37,7 +40,9 @@ fn no_alpn_client_config() -> Arc<ClientConfig> {
     let mut roots: RootCertStore = RootCertStore::empty();
     install_trusted_ca(&mut roots);
     Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -232,9 +237,12 @@ pub(crate) async fn connect_tls_untrusted(port: u16) -> Result<(), String> {
 
 fn untrusted_client_config(alpn: &[u8]) -> Arc<ClientConfig> {
     let roots: RootCertStore = RootCertStore::empty();
-    let mut config: ClientConfig = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![alpn.to_vec()];
     Arc::new(config)
 }

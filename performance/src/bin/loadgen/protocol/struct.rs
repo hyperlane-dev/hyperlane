@@ -1,5 +1,9 @@
 use super::*;
 
+/// Ring-backed random source and private-key loader for explicit rustls [`CryptoProvider`] assembly.
+#[derive(Debug)]
+pub(crate) struct RingCryptoProvider;
+
 /// One request of the mix the generator drives.
 ///
 /// The mix carries the shapes a real service answers: a static route, a

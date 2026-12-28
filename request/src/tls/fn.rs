@@ -1,5 +1,66 @@
 use super::*;
 
+/// Maps a `ring` random-fill result into rustls's [`GetRandomFailed`] error.
+///
+/// # Arguments
+///
+/// - `Result<(), Unspecified>` - Outcome of filling bytes from `ring::rand::SystemRandom`.
+///
+/// # Returns
+///
+/// - `Result<(), GetRandomFailed>` - `Ok(())` on success, or `Err(GetRandomFailed)` on failure.
+pub(crate) fn map_random_result(result: Result<(), Unspecified>) -> Result<(), GetRandomFailed> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) => Err(GetRandomFailed),
+    }
+}
+
+/// Builds a `ring`-backed rustls [`CryptoProvider`] without invoking deprecated process-default helpers.
+///
+/// # Returns
+///
+/// - `CryptoProvider` - Ring-backed TLS cryptographic provider.
+pub(crate) fn ring_crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: DEFAULT_CIPHER_SUITES.to_vec(),
+        kx_groups: DEFAULT_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: RING_SUPPORTED_SIG_ALGS,
+        secure_random: &RingCryptoProvider,
+        key_provider: &RingCryptoProvider,
+    }
+}
+
+/// Constructs a rustls [`ClientConfig`] with explicit TLS protocol versions, session resumption, and protocol ALPN.
+///
+/// # Arguments
+///
+/// - `RootCertStore` - Trust anchor root certificate store.
+/// - `&[&'static SupportedProtocolVersion]` - Allowed TLS protocol versions.
+/// - `bool` - Whether to advertise `h2` ALPN ahead of `http/1.1`.
+///
+/// # Returns
+///
+/// - `Result<Arc<ClientConfig>, Error>` - Ready shared client TLS configuration, or the TLS error.
+pub(crate) fn try_build_client_config(
+    roots: RootCertStore,
+    versions: &[&'static SupportedProtocolVersion],
+    enable_h2: bool,
+) -> Result<Arc<ClientConfig>, Error> {
+    let mut cfg: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_protocol_versions(versions)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    cfg.resumption = Resumption::in_memory_sessions(TLS_CLIENT_SESSION_CACHE_CAP);
+    cfg.alpn_protocols = if enable_h2 {
+        vec![ALPN_H2.to_vec(), ALPN_HTTP1_1.to_vec()]
+    } else {
+        vec![ALPN_HTTP1_1.to_vec()]
+    };
+    Ok(Arc::new(cfg))
+}
+
 /// Constructs a rustls [`ClientConfig`] with session resumption and protocol ALPN.
 ///
 /// # Arguments
@@ -11,16 +72,7 @@ use super::*;
 ///
 /// - `Arc<ClientConfig>` - Ready shared client TLS configuration.
 fn build_client_config(roots: RootCertStore, enable_h2: bool) -> Arc<ClientConfig> {
-    let mut cfg: ClientConfig = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.resumption = Resumption::in_memory_sessions(TLS_CLIENT_SESSION_CACHE_CAP);
-    cfg.alpn_protocols = if enable_h2 {
-        vec![ALPN_H2.to_vec(), ALPN_HTTP1_1.to_vec()]
-    } else {
-        vec![ALPN_HTTP1_1.to_vec()]
-    };
-    Arc::new(cfg)
+    try_build_client_config(roots, DEFAULT_VERSIONS, enable_h2).unwrap()
 }
 
 /// Computes a deterministic 64-bit fingerprint for a custom TLS trust anchor store.

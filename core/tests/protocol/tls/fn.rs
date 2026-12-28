@@ -652,8 +652,9 @@ fn build_tls_rejects_empty_versions_and_quic_rejects_tls12_only() {
             .unwrap();
     let key: PrivateKeyDer<'static> =
         PrivateKeyDer::from_pem_file(tls.get_private_key_path()).unwrap();
-    let mut provider: CryptoProvider =
-        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    let mut provider: CryptoProvider = ring_crypto_provider();
+    let _: String = format!("{RingCryptoProvider:?}");
+    assert!(map_random_result(Err(Unspecified)).is_err());
     provider.cipher_suites = vec![TLS13_CHACHA20_POLY1305_SHA256];
     let no_aes_cfg: Arc<rustls::ServerConfig> = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(provider))

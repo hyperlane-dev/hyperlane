@@ -6,9 +6,12 @@ fn build_test_quic_client_endpoint(ca_path: &str) -> Endpoint {
         roots.add(cert.unwrap()).unwrap();
     }
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13];
-    let mut tls: ClientConfig = ClientConfig::builder_with_protocol_versions(versions)
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN_HTTP3.to_vec()];
     let quic: QuicClientConfig = QuicClientConfig::try_from(tls).unwrap();
     let mut ep: Endpoint = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
@@ -120,6 +123,11 @@ fn parsers_answers_and_server_config_cover_all_branches() {
         build_server_config(&empty_cert.display().to_string(), &certs.key(), ALPN_HTTP1).is_err()
     );
     assert!(build_server_config(&certs.cert(), &certs.key(), ALPN_HTTP1).is_ok());
+    assert!(
+        build_server_config_with_versions(&certs.cert(), &certs.key(), ALPN_HTTP1, &[]).is_err()
+    );
+    let _: String = format!("{RingCryptoProvider:?}");
+    assert!(map_random_result(Err(Unspecified)).is_err());
 }
 
 #[tokio::test]

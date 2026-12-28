@@ -335,13 +335,13 @@ pub(super) fn try_recv_udp_batch_macos(
         let addr: SocketAddr =
             decode_macos_sockaddr(addr_storage).unwrap_or(SocketAddr::new(local_ip, 0));
         let len: usize = hdr.msg_datalen;
-        metas[idx] = RecvMeta {
-            addr,
-            len,
-            stride: len.max(1),
-            ecn: None,
-            dst_ip: Some(local_ip),
-        };
+        let mut meta: RecvMeta = RecvMeta::default();
+        meta.addr = addr;
+        meta.len = len;
+        meta.stride = len.max(1);
+        meta.ecn = None;
+        meta.dst_ip = Some(local_ip);
+        metas[idx] = meta;
     }
     Ok(count)
 }
@@ -420,7 +420,7 @@ pub(super) fn try_send_udp(
         }
     }
     let udp_tx: quinn_udp::Transmit<'_> = build_udp_transmit(transmit, payload);
-    udp.udp_state.send((&udp.socket).into(), &udp_tx)
+    udp.udp_state.try_send((&udp.socket).into(), &udp_tx)
 }
 
 /// Sends a batch of zero-`cmsg` UDP datagrams in a single macOS `sendmsg_x` syscall,

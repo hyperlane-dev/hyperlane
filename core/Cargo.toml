@@ -29,6 +29,7 @@ quinn-udp = { workspace = true }
 quinn-proto = { workspace = true }
 raw-ptr-cast = { workspace = true }
 lombok-macros = { workspace = true }
+rustls-webpki = { workspace = true }
 rustls-pki-types = { workspace = true }
 
 [dev-dependencies]

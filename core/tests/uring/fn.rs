@@ -512,9 +512,12 @@ fn build_uring_tls_pair(
     let ca: CertificateDer<'static> =
         CertificateDer::from_pem_file(base_dir.join("ca.pem")).unwrap();
     roots.add(ca).unwrap();
-    let mut ccfg: ClientConfig = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut ccfg: ClientConfig =
+        ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     ccfg.alpn_protocols = client_alpn;
     (Arc::new(scfg), Arc::new(ccfg))
 }

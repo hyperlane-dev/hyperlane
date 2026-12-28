@@ -1,5 +1,36 @@
 use super::*;
 
+/// Maps a `ring` random-fill result into rustls's [`GetRandomFailed`] error.
+///
+/// # Arguments
+///
+/// - `Result<(), Unspecified>` - Outcome of filling bytes from `ring::rand::SystemRandom`.
+///
+/// # Returns
+///
+/// - `Result<(), GetRandomFailed>` - `Ok(())` on success, or `Err(GetRandomFailed)` on failure.
+pub(crate) fn map_random_result(result: Result<(), Unspecified>) -> Result<(), GetRandomFailed> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) => Err(GetRandomFailed),
+    }
+}
+
+/// Builds a `ring`-backed rustls [`CryptoProvider`] without invoking deprecated process-default helpers.
+///
+/// # Returns
+///
+/// - `CryptoProvider` - Ring-backed TLS cryptographic provider.
+pub(crate) fn ring_crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: DEFAULT_CIPHER_SUITES.to_vec(),
+        kx_groups: DEFAULT_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: RING_SUPPORTED_SIG_ALGS,
+        secure_random: &RingCryptoProvider,
+        key_provider: &RingCryptoProvider,
+    }
+}
+
 /// Builds a rustls server configuration from the configured TLS material.
 ///
 /// Only one ALPN identifier is advertised: the one belonging to the selected
@@ -30,8 +61,7 @@ pub(crate) fn build_server_tls_config(
     let private_key: PrivateKeyDer<'static> =
         PrivateKeyDer::from_pem_file(tls.get_private_key_path())
             .map_err(|error: pem::Error| ServerError::Tls(tls_error_string(&error)))?;
-    let mut provider: CryptoProvider =
-        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    let mut provider: CryptoProvider = ring_crypto_provider();
     let preferred_suites: [SupportedCipherSuite; 9] = [
         TLS13_AES_128_GCM_SHA256,
         TLS13_AES_256_GCM_SHA384,

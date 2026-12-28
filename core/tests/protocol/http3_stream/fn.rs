@@ -32,9 +32,12 @@ fn build_h3_test_configs(
     let mut roots: RootCertStore = RootCertStore::empty();
     let ca: CertificateDer<'static> = CertificateDer::from_pem_file(h3_fixture("ca.pem")).unwrap();
     roots.add(ca).unwrap();
-    let mut cl_tls: ClientConfig = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cl_tls: ClientConfig =
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     cl_tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic_cl: QuicClientConfig = QuicClientConfig::try_from(Arc::new(cl_tls)).unwrap();
     let mut cl_transport: TransportConfig = TransportConfig::default();
@@ -143,7 +146,7 @@ async fn make_quic_pair(
                             }
                         }
                         Some(DatagramEvent::Response(tx)) => {
-                            let _: io::Result<()> = udp_state.send(
+                            let _: io::Result<()> = udp_state.try_send(
                                 (&socket).into(),
                                 &build_udp_transmit(&tx, &resp_buf[..tx.size]),
                             );
@@ -209,7 +212,7 @@ async fn make_quic_pair(
                         break;
                     };
                     if udp_state
-                        .send(
+                        .try_send(
                             (&socket).into(),
                             &build_udp_transmit(&tx, &send_buf[..tx.size]),
                         )
