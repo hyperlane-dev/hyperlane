@@ -31,25 +31,37 @@ pub(crate) fn is_all_base64url_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
     if len >= 16 {
-        let mut idx: usize = 0;
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let v_zero: uint8x16_t = vdupq_n_u8(ASCII_DIGIT_ZERO);
-            let v_digit_span: uint8x16_t = vdupq_n_u8(ASCII_DIGIT_SPAN);
-            let v_lower_bit: uint8x16_t = vdupq_n_u8(ASCII_LOWER_BIT);
-            let v_lower_a: uint8x16_t = vdupq_n_u8(ASCII_LOWER_A);
-            let v_alpha_span: uint8x16_t = vdupq_n_u8(ASCII_ALPHA_SPAN);
-            let v_hyphen: uint8x16_t = vdupq_n_u8(ASCII_HYPHEN_BYTE);
-            let v_underscore: uint8x16_t = vdupq_n_u8(ASCII_UNDERSCORE_BYTE);
+            let v_hi: uint8x16_t = vld1q_u8(BASE64URL_NIBBLE_HI_NEON.as_ptr());
+            let v_lo: uint8x16_t = vld1q_u8(BASE64URL_NIBBLE_LO_NEON.as_ptr());
+            let v_0f: uint8x16_t = vdupq_n_u8(0x0F);
+            if (32..=48).contains(&len) {
+                let c0: uint8x16_t = vld1q_u8(ptr);
+                let c1: uint8x16_t = vld1q_u8(ptr.add(16));
+                let c2: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let ok0: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(c0)),
+                    vqtbl1q_u8(v_lo, vandq_u8(c0, v_0f)),
+                );
+                let ok1: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(c1)),
+                    vqtbl1q_u8(v_lo, vandq_u8(c1, v_0f)),
+                );
+                let ok2: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(c2)),
+                    vqtbl1q_u8(v_lo, vandq_u8(c2, v_0f)),
+                );
+                return vminvq_u8(vminq_u8(vminq_u8(ok0, ok1), ok2)) != 0;
+            }
+            let mut idx: usize = 0;
             loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let is_digit: uint8x16_t = vcleq_u8(vsubq_u8(chunk, v_zero), v_digit_span);
-                let folded: uint8x16_t = vorrq_u8(chunk, v_lower_bit);
-                let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(folded, v_lower_a), v_alpha_span);
-                let is_sym: uint8x16_t =
-                    vorrq_u8(vceqq_u8(chunk, v_hyphen), vceqq_u8(chunk, v_underscore));
-                let valid: uint8x16_t = vorrq_u8(vorrq_u8(is_digit, is_alpha), is_sym);
+                let valid: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(v_hi, vshrq_n_u8::<4>(chunk)),
+                    vqtbl1q_u8(v_lo, vandq_u8(chunk, v_0f)),
+                );
                 if vminvq_u8(valid) == 0 {
                     return false;
                 }
@@ -205,7 +217,7 @@ pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
             if HOST_BAD_LUT[usize::from(b)] {
                 return None;
             }
-            if close.is_none() && b == b']' {
+            if close.is_none() && b == ASCII_RBRACKET_BYTE {
                 close = Some(i);
             }
         }
@@ -227,7 +239,7 @@ pub(crate) fn extract_safe_host(raw: &str) -> Option<&str> {
         if HOST_BAD_LUT[usize::from(b)] {
             return None;
         }
-        if b == b':' {
+        if b == ASCII_COLON_BYTE {
             if colon_idx.is_some() {
                 return None;
             }
@@ -309,6 +321,123 @@ pub(crate) fn compile_host_matcher(raw_hosts: &[String]) -> Result<Option<HostMa
     }))
 }
 
+/// Lowercases an ASCII hostname into `dst` using 16-byte SIMD, returning the lowercased slice.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source ASCII hostname bytes (`len <= MAX_HOST_LEN`).
+/// - `&'a mut [MaybeUninit<u8>; MAX_HOST_LEN]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `&'a str` - Lowercased ASCII hostname slice backed by `dst`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn ascii_lowercase_host_stack<'a>(
+    bytes: &[u8],
+    dst: &'a mut [MaybeUninit<u8>; MAX_HOST_LEN],
+) -> &'a str {
+    let len: usize = bytes.len();
+    let out_ptr: *mut u8 = dst.as_mut_ptr().cast::<u8>();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let src: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_a: uint8x16_t = vdupq_n_u8(ASCII_UPPER_A);
+            let v_z: uint8x16_t = vdupq_n_u8(ASCII_UPPER_Z);
+            let v_bit: uint8x16_t = vdupq_n_u8(ASCII_LOWER_BIT);
+            while i + 16 <= len {
+                let c: uint8x16_t = vld1q_u8(src.add(i));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(c, v_a), vcleq_u8(c, v_z));
+                vst1q_u8(out_ptr.add(i), vorrq_u8(c, vandq_u8(is_upper, v_bit)));
+                i += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let src: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_a_m1: __m128i = _mm_set1_epi8((ASCII_UPPER_A - 1) as i8);
+            let v_z_p1: __m128i = _mm_set1_epi8((ASCII_UPPER_Z + 1) as i8);
+            let v_bit: __m128i = _mm_set1_epi8(ASCII_LOWER_BIT as i8);
+            while i + 16 <= len {
+                let c: __m128i = _mm_loadu_si128(src.add(i).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(c, v_a_m1), _mm_cmplt_epi8(c, v_z_p1));
+                _mm_storeu_si128(
+                    out_ptr.add(i).cast::<__m128i>(),
+                    _mm_or_si128(c, _mm_and_si128(is_upper, v_bit)),
+                );
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        dst[i].write(bytes[i].to_ascii_lowercase());
+        i += 1;
+    }
+    unsafe { from_utf8_unchecked(from_raw_parts(out_ptr.cast_const(), len)) }
+}
+
+/// Reports whether `bytes` contains any ASCII uppercase letter `'A'..='Z'` using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source ASCII byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one uppercase ASCII letter is present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_ascii_uppercase(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let src: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_a: uint8x16_t = vdupq_n_u8(ASCII_UPPER_A);
+            let v_z: uint8x16_t = vdupq_n_u8(ASCII_UPPER_Z);
+            while i + 16 <= len {
+                let c: uint8x16_t = vld1q_u8(src.add(i));
+                if vmaxvq_u8(vandq_u8(vcgeq_u8(c, v_a), vcleq_u8(c, v_z))) != 0 {
+                    return true;
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let src: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_a_m1: __m128i = _mm_set1_epi8((ASCII_UPPER_A - 1) as i8);
+            let v_z_p1: __m128i = _mm_set1_epi8((ASCII_UPPER_Z + 1) as i8);
+            while i + 16 <= len {
+                let c: __m128i = _mm_loadu_si128(src.add(i).cast::<__m128i>());
+                if _mm_movemask_epi8(_mm_and_si128(
+                    _mm_cmpgt_epi8(c, v_a_m1),
+                    _mm_cmplt_epi8(c, v_z_p1),
+                )) != 0
+                {
+                    return true;
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        if bytes[i].is_ascii_uppercase() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Computes the deterministic shard index (`0..CHALLENGE_SHARD_COUNT`) for a challenge token.
 ///
 /// # Arguments
@@ -320,8 +449,17 @@ pub(crate) fn compile_host_matcher(raw_hosts: &[String]) -> Result<Option<HostMa
 /// - `usize` - Shard index.
 #[inline(always)]
 pub(crate) fn challenge_shard_index(token: &str) -> usize {
+    let bytes: &[u8] = token.as_bytes();
+    let len: usize = bytes.len();
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
+        let w1: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() };
+        let mixed: u64 = (w0 ^ w1.rotate_left(17) ^ (len as u64)).wrapping_mul(SHARD_MIX_K);
+        return ((mixed >> 56) as usize) & CHALLENGE_SHARD_MASK;
+    }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in token.as_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -394,14 +532,29 @@ pub(crate) fn bake_h1_challenge_wire_single(
     } else {
         head_len + body_bytes.len()
     };
-    let mut buf: Vec<u8> = Vec::with_capacity(cap);
-    buf.extend_from_slice(prefix);
-    buf.extend_from_slice(len_bytes);
-    buf.extend_from_slice(WIRE_H1_CRLF_CRLF);
-    if !is_head {
-        buf.extend_from_slice(body_bytes);
+    let mut arc: Arc<[MaybeUninit<u8>]> = Arc::new_uninit_slice(cap);
+    // SAFETY: `arc` is uniquely owned; every byte in `0..cap` is initialized before `assume_init`.
+    unsafe {
+        let dst: *mut u8 = Arc::get_mut(&mut arc)
+            .unwrap_unchecked()
+            .as_mut_ptr()
+            .cast::<u8>();
+        let mut pos: usize = 0;
+        copy_nonoverlapping(prefix.as_ptr(), dst.add(pos), prefix.len());
+        pos += prefix.len();
+        copy_nonoverlapping(len_bytes.as_ptr(), dst.add(pos), len_bytes.len());
+        pos += len_bytes.len();
+        copy_nonoverlapping(
+            WIRE_H1_CRLF_CRLF.as_ptr(),
+            dst.add(pos),
+            WIRE_H1_CRLF_CRLF.len(),
+        );
+        pos += WIRE_H1_CRLF_CRLF.len();
+        if !is_head {
+            copy_nonoverlapping(body_bytes.as_ptr(), dst.add(pos), body_bytes.len());
+        }
+        arc.assume_init()
     }
-    Arc::from(buf)
 }
 
 /// Pre-bakes frozen HTTP/1.1 `200 OK` GET and HEAD wire response buffers for a key authorization.
@@ -449,10 +602,11 @@ pub(crate) fn store_staged_acme_response(ctx: &mut Context, staged: AcmeStagedRe
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
     } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let key_len: usize = ACME_STAGED_RESPONSE_MAP_KEY.len();
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
-                k.as_str() == ACME_STAGED_RESPONSE_MAP_KEY
+                k.len() == key_len && k.as_str() == ACME_STAGED_RESPONSE_MAP_KEY
             })
             .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
     } else {

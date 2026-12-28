@@ -1011,4 +1011,166 @@ async fn test_run_with_budget_wire_504_monitor_and_global_hooks() {
     let mut no_hdr_ctx: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1, &[]);
     let _: AdaptiveTimeoutSummary = no_hdr_eng.evaluate_request(&mut no_hdr_ctx);
     let _: Option<AdaptiveTimeoutSummary> = no_hdr_eng.evaluate_response(&mut no_hdr_ctx);
+
+    assert_eq!(route_mix_byte(b"/a", 2), b'a');
+    assert_eq!(parse_4digits_swar(b"12a4"), None);
+    assert_eq!(parse_http_timeout_ms(""), None);
+    assert_eq!(parse_http_timeout_ms("0000ms"), None);
+    assert_eq!(parse_http_timeout_ms("12a4ms"), None);
+    assert_eq!(parse_http_timeout_ms("1234mx"), None);
+    assert_eq!(
+        parse_http_timeout_ms("1234567890123456789"),
+        Some(1_234_567_890_123_456_789)
+    );
+    assert_eq!(parse_http_timeout_ms("50mx"), None);
+    assert_eq!(parse_http_timeout_ms(" 0ms "), None);
+    assert_eq!(parse_http_timeout_ms("0"), None);
+    assert_eq!(parse_http_timeout_ms("1000"), Some(1_000));
+    assert_eq!(parse_grpc_timeout_ms("0000m"), None);
+    assert_eq!(parse_grpc_timeout_ms("12a4m"), None);
+    assert_eq!(parse_grpc_timeout_ms("500x"), None);
+    assert_eq!(parse_grpc_timeout_ms("12a45m"), None);
+    assert_eq!(
+        parse_grpc_timeout_ms("12345678901234567890m"),
+        Some(12_345_678_901_234_567_890)
+    );
+    assert_eq!(parse_grpc_timeout_ms("99999999999999999999m"), None);
+    assert_eq!(parse_grpc_timeout_ms(" x "), None);
+    assert_eq!(parse_grpc_timeout_ms(" 0m "), None);
+    assert_eq!(parse_grpc_timeout_ms(" 1H "), Some(3_600_000));
+    assert_eq!(parse_grpc_timeout_ms(" 1M "), Some(60_000));
+    assert_eq!(parse_grpc_timeout_ms(" 1S "), Some(1_000));
+    assert_eq!(parse_grpc_timeout_ms(" 5m "), Some(5));
+    assert_eq!(parse_grpc_timeout_ms(" 500u "), Some(1));
+    assert_eq!(parse_grpc_timeout_ms(" 500n "), Some(1));
+    assert_eq!(parse_grpc_timeout_ms(" 5x "), None);
+    assert_eq!(parse_grpc_timeout_ms(" 1a "), None);
+
+    let mut resp_single_big: Response = Response::default();
+    for i in 0..20usize {
+        resp_single_big.set_header(format!("x-s-{i}"), "1");
+    }
+    set_response_header_reused(&mut resp_single_big, "x-k1", "10");
+    set_response_header_reused(&mut resp_single_big, "x-k1", "20");
+
+    let mut resp_pair: Response = Response::default();
+    resp_pair.set_header("x-other-header", "0");
+    set_response_headers_pair_reused(&mut resp_pair, "x-t1", "10", "x-p2", "20");
+    set_response_headers_pair_reused(&mut resp_pair, "x-t1", "10", "x-p2", "20");
+    set_response_headers_pair_reused(&mut resp_pair, "x-p2", "20", "x-t1", "10");
+    set_response_headers_pair_reused(&mut resp_pair, "x-t1", "11", "x-p2", "21");
+    resp_pair.get_mut_headers().insert(
+        "x-t1".to_owned(),
+        VecDeque::from(["a".to_owned(), "b".to_owned()]),
+    );
+    resp_pair.get_mut_headers().insert(
+        "x-p2".to_owned(),
+        VecDeque::from(["c".to_owned(), "d".to_owned()]),
+    );
+    set_response_headers_pair_reused(&mut resp_pair, "x-t1", "12", "x-p2", "22");
+    let mut resp_pair_partial: Response = Response::default();
+    resp_pair_partial.set_header("x-z1", "0");
+    resp_pair_partial.set_header("x-t1", "10");
+    set_response_headers_pair_reused(&mut resp_pair_partial, "x-t1", "10", "x-p2", "20");
+    let mut resp_pair_p2_only: Response = Response::default();
+    resp_pair_p2_only.set_header("x-p2", "20");
+    set_response_headers_pair_reused(&mut resp_pair_p2_only, "x-t1", "10", "x-p2", "20");
+    let mut resp_pair_big: Response = Response::default();
+    for i in 0..20usize {
+        resp_pair_big.set_header(format!("x-b-{i}"), "1");
+    }
+    set_response_headers_pair_reused(&mut resp_pair_big, "x-t1", "10", "x-p2", "20");
+
+    let mut big_attr_ctx: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1, &[]);
+    for i in 0..20usize {
+        big_attr_ctx.set_attribute(format!("at-{i}"), i);
+    }
+    let s_big: AdaptiveTimeoutSummary = no_hdr_eng.evaluate_request(&mut big_attr_ctx);
+    store_summary_attr_reuse(&mut big_attr_ctx, s_big);
+    let held_s_big: ArcAnySendSync = Arc::clone(
+        big_attr_ctx
+            .get_attributes()
+            .get(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY)
+            .unwrap(),
+    );
+    store_summary_attr_reuse(&mut big_attr_ctx, s_big);
+    drop(held_s_big);
+    big_attr_ctx
+        .get_mut_attributes()
+        .insert(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_summary_attr_reuse(&mut big_attr_ctx, s_big);
+
+    let full_route_eng: AdaptiveTimeoutEngine = AdaptiveTimeoutEngine::compile(
+        AdaptiveTimeoutConfig::default()
+            .with_min_samples(2)
+            .with_min_timeout_ms(10)
+            .with_max_timeout_ms(10_000)
+            .with_route_rule(
+                AdaptiveRouteRule::new("/a")
+                    .with_min_samples(2)
+                    .with_min_timeout_ms(10)
+                    .with_max_timeout_ms(10_000),
+            )
+            .with_route_rule(AdaptiveRouteRule::new("/")),
+    )
+    .unwrap();
+    let mut ctx_r_clamp: Context = make_ctx(
+        Method::Get,
+        "/a/1",
+        HttpVersion::Http1_1,
+        &[(DEFAULT_CLIENT_TIMEOUT_HEADER, "100ms")],
+    );
+    assert_eq!(
+        full_route_eng
+            .evaluate_request(&mut ctx_r_clamp)
+            .get_action(),
+        AdaptiveTimeoutAction::ClientClamped
+    );
+    full_route_eng.record_latency_us("/a/1", 1u64 << 56);
+    full_route_eng.record_latency_us("/a/1", 1u64 << 56);
+    let mut ctx_r_adap: Context = make_ctx(Method::Get, "/a/1", HttpVersion::Http1_1, &[]);
+    assert_eq!(
+        full_route_eng
+            .evaluate_request(&mut ctx_r_adap)
+            .get_action(),
+        AdaptiveTimeoutAction::Adaptive
+    );
+
+    let non_root_route_eng: AdaptiveTimeoutEngine = AdaptiveTimeoutEngine::compile(
+        AdaptiveTimeoutConfig::default()
+            .with_min_samples(2)
+            .with_min_timeout_ms(10)
+            .with_max_timeout_ms(10_000)
+            .with_route_rule(AdaptiveRouteRule::new("/a")),
+    )
+    .unwrap();
+    let mut ctx_g_clamp: Context = make_ctx(
+        Method::Get,
+        "/other",
+        HttpVersion::Http1_1,
+        &[(DEFAULT_CLIENT_TIMEOUT_HEADER, "100ms")],
+    );
+    assert_eq!(
+        non_root_route_eng
+            .evaluate_request(&mut ctx_g_clamp)
+            .get_action(),
+        AdaptiveTimeoutAction::ClientClamped
+    );
+    non_root_route_eng.record_latency_us("/other", 50_000);
+    non_root_route_eng.record_latency_us("/other", 50_000);
+    let mut ctx_g_adap: Context = make_ctx(Method::Get, "/other", HttpVersion::Http1_1, &[]);
+    assert_eq!(
+        non_root_route_eng
+            .evaluate_request(&mut ctx_g_adap)
+            .get_action(),
+        AdaptiveTimeoutAction::Adaptive
+    );
+    let mut ctx_r_hit: Context = make_ctx(Method::Get, "/a/item", HttpVersion::Http1_1, &[]);
+    assert_eq!(
+        non_root_route_eng
+            .evaluate_request(&mut ctx_r_hit)
+            .get_rule_index(),
+        Some(0)
+    );
+    assert_eq!(non_root_route_eng.match_route_rule("/ab"), None);
 }

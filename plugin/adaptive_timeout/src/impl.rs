@@ -718,7 +718,7 @@ impl AdaptiveLatencyTracker {
             ewma_alpha_256: u64::from(params.ewma_alpha_256),
             rolling_window_samples: params.rolling_window_samples,
             total_samples: AtomicU64::new(0),
-            window_samples: AtomicU64::new(0),
+            last_decay_total: AtomicU64::new(0),
             ewma_us_fp: AtomicU64::new(0),
             cached_p99_ms: AtomicU64::new(0),
             cached_ewma_ms: AtomicU64::new(0),
@@ -762,7 +762,7 @@ impl AdaptiveLatencyTracker {
             ewma_alpha_256,
             rolling_window_samples,
             total_samples,
-            window_samples,
+            last_decay_total,
             ewma_us_fp,
             cached_ewma_ms,
             groups,
@@ -778,17 +778,20 @@ impl AdaptiveLatencyTracker {
             sample_fp
         } else {
             let keep: u64 = EWMA_FP_SCALE - *ewma_alpha_256;
-            let blended: u128 = u128::from(prev_fp)
-                .wrapping_mul(u128::from(keep))
-                .wrapping_add(u128::from(sample_fp).wrapping_mul(u128::from(*ewma_alpha_256)));
-            (blended >> EWMA_FP_SHIFT) as u64
+            if (prev_fp | sample_fp) < EWMA_FAST_U64_MAX {
+                (prev_fp * keep + sample_fp * (*ewma_alpha_256)) >> EWMA_FP_SHIFT
+            } else {
+                let blended: u128 = u128::from(prev_fp)
+                    .wrapping_mul(u128::from(keep))
+                    .wrapping_add(u128::from(sample_fp).wrapping_mul(u128::from(*ewma_alpha_256)));
+                (blended >> EWMA_FP_SHIFT) as u64
+            }
         };
         ewma_us_fp.store(new_fp, Ordering::Relaxed);
-        let ewma_ms: u64 = us_to_ms_ceil(new_fp >> EWMA_FP_SHIFT);
-        cached_ewma_ms.store(ewma_ms, Ordering::Relaxed);
+        cached_ewma_ms.store(us_to_ms_ceil(new_fp >> EWMA_FP_SHIFT), Ordering::Relaxed);
         let total: u64 = total_samples.fetch_add(1, Ordering::Relaxed) + 1;
-        let win: u64 = window_samples.fetch_add(1, Ordering::Relaxed) + 1;
-        if win >= *rolling_window_samples {
+        let last_decay: u64 = last_decay_total.load(Ordering::Relaxed);
+        if total.saturating_sub(last_decay) >= *rolling_window_samples {
             self.decay_window();
         }
         if total == *min_samples || (total > *min_samples && (total & RECOMPUTE_INTERVAL_MASK) == 0)
@@ -802,14 +805,17 @@ impl AdaptiveLatencyTracker {
     pub(crate) fn decay_window(&self) {
         let Self {
             rolling_window_samples,
-            window_samples,
+            total_samples,
+            last_decay_total,
             groups,
             ..
         } = self;
-        let prev: u64 = window_samples.swap(0, Ordering::Relaxed);
-        if prev < *rolling_window_samples {
+        let total: u64 = total_samples.load(Ordering::Relaxed);
+        let prev_decay: u64 = last_decay_total.load(Ordering::Relaxed);
+        if total.saturating_sub(prev_decay) < *rolling_window_samples {
             return;
         }
+        last_decay_total.store(total, Ordering::Relaxed);
         for group in groups.iter() {
             for cell in group.counts.iter() {
                 let cur: u64 = cell.load(Ordering::Relaxed);
@@ -825,7 +831,8 @@ impl AdaptiveLatencyTracker {
     /// # Arguments
     ///
     /// - `u64` - Total completed sample count observed so far.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn recompute_cached(&self, total_observed: u64) {
         let Self {
             min_timeout_ms,
@@ -840,13 +847,12 @@ impl AdaptiveLatencyTracker {
         } = self;
         let mut counts: [u64; HISTOGRAM_BUCKETS] = [0u64; HISTOGRAM_BUCKETS];
         let mut sum: u64 = 0;
-        let mut idx: usize = 0;
-        for group in groups.iter() {
-            for cell in group.counts.iter() {
+        for (g, group) in groups.iter().enumerate() {
+            let base: usize = g * BUCKETS_PER_GROUP;
+            for (s, cell) in group.counts.iter().enumerate() {
                 let c: u64 = cell.load(Ordering::Relaxed);
-                counts[idx] = c;
+                counts[base + s] = c;
                 sum = sum.saturating_add(c);
-                idx += 1;
             }
         }
         if sum == 0 {
@@ -859,16 +865,14 @@ impl AdaptiveLatencyTracker {
         let rank: u64 = target_rank.max(1);
         let mut acc: u64 = 0;
         let mut chosen_bucket: usize = HISTOGRAM_BUCKETS - 1;
-        let mut b: usize = 0;
-        while b + 1 < HISTOGRAM_BUCKETS {
-            acc = acc.saturating_add(counts[b]);
+        for (b, &count) in counts.iter().enumerate() {
+            acc = acc.saturating_add(count);
             if acc >= rank {
                 chosen_bucket = b;
                 break;
             }
-            b += 1;
         }
-        let p99_ms: u64 = us_to_ms_ceil(bucket_upper_bound_us(chosen_bucket));
+        let p99_ms: u64 = BUCKET_UPPER_MS_LUT[chosen_bucket];
         cached_p99_ms.store(p99_ms, Ordering::Relaxed);
         if total_observed >= *min_samples {
             let scaled_ms: u64 = (p99_ms
@@ -1010,11 +1014,8 @@ impl AdaptiveTimeoutEngine {
             let is_root: bool = pb.len() == 1;
             if is_root {
                 has_root_route_rule = true;
-            } else {
-                mask256_set(&mut route_prefix_mask, pb[1]);
-                if pb.len() < min_route_prefix_len {
-                    min_route_prefix_len = pb.len();
-                }
+            } else if pb.len() < min_route_prefix_len {
+                min_route_prefix_len = pb.len();
             }
             let tracker: AdaptiveLatencyTracker = AdaptiveLatencyTracker::new(&rule_params);
             compiled_rules.push(CompiledAdaptiveRouteRule {
@@ -1022,6 +1023,12 @@ impl AdaptiveTimeoutEngine {
                 is_root,
                 tracker,
             });
+        }
+        for rule in compiled_rules.iter() {
+            if !rule.is_root {
+                let mix: u8 = route_mix_byte(rule.prefix.as_bytes(), min_route_prefix_len);
+                mask256_set(&mut route_prefix_mask, mix);
+            }
         }
         compiled_rules.sort_by_key(|r: &CompiledAdaptiveRouteRule| Reverse(r.prefix.len()));
         let (
@@ -1152,7 +1159,10 @@ impl AdaptiveTimeoutEngine {
         let pb: &[u8] = path.as_bytes();
         if !inner.has_root_route_rule
             && (pb.len() < inner.min_route_prefix_len
-                || !mask256_contains(&inner.route_prefix_mask, pb[1]))
+                || !mask256_contains(
+                    &inner.route_prefix_mask,
+                    route_mix_byte(pb, inner.min_route_prefix_len),
+                ))
         {
             return None;
         }
@@ -1196,7 +1206,7 @@ impl AdaptiveTimeoutEngine {
         let rule_index: Option<usize> = self.match_route_rule(path);
         self.tracker_for(rule_index).record_sample_us(latency_us);
         inner.telemetry[current_stripe_idx()]
-            .samples_recorded
+            .samples_no_header
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1226,6 +1236,45 @@ impl AdaptiveTimeoutEngine {
         self.tracker_for(rule_index).metrics()
     }
 
+    /// Cold-path handler recording a bypassed request summary for disabled configs or excluded paths.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `&AdaptiveTelemetryStripe` - Pre-selected telemetry stripe.
+    /// - `Instant` - Request entry timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `AdaptiveTimeoutSummary` - Bypassed summary.
+    #[cold]
+    #[inline(never)]
+    fn bypass_request_cold(
+        &self,
+        ctx: &mut Context,
+        stripe: &AdaptiveTelemetryStripe,
+        now: Instant,
+    ) -> AdaptiveTimeoutSummary {
+        let Self { inner } = self;
+        stripe.bypassed.fetch_add(1, Ordering::Relaxed);
+        let summary: AdaptiveTimeoutSummary = AdaptiveTimeoutSummary {
+            started_at: now,
+            deadline: now,
+            effective_timeout_ms: 0,
+            budget_ms: 0,
+            p99_ms: 0,
+            ewma_ms: 0,
+            client_requested_ms: None,
+            rule_index: None,
+            action: AdaptiveTimeoutAction::Bypassed,
+            timed_out: false,
+            monitor_only: inner.monitor_only,
+            bypassed: true,
+        };
+        store_summary_attr_reuse(ctx, summary);
+        summary
+    }
+
     /// Evaluates the incoming request phase, computes the adaptive deadline budget, and stores [`AdaptiveTimeoutSummary`] in `ctx`.
     ///
     /// # Arguments
@@ -1239,54 +1288,14 @@ impl AdaptiveTimeoutEngine {
     pub fn evaluate_request(&self, ctx: &mut Context) -> AdaptiveTimeoutSummary {
         let Self { inner } = self;
         let stripe: &AdaptiveTelemetryStripe = &inner.telemetry[current_stripe_idx()];
-        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         let now: Instant = Instant::now();
-        if !inner.enabled {
-            stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            let summary: AdaptiveTimeoutSummary = AdaptiveTimeoutSummary {
-                started_at: now,
-                deadline: now,
-                effective_timeout_ms: 0,
-                budget_ms: 0,
-                p99_ms: 0,
-                ewma_ms: 0,
-                client_requested_ms: None,
-                rule_index: None,
-                action: AdaptiveTimeoutAction::Bypassed,
-                timed_out: false,
-                monitor_only: inner.monitor_only,
-                bypassed: true,
-            };
-            store_summary_attr_reuse(ctx, summary);
-            return summary;
+        let path: &str = ctx.get_request().get_path();
+        if !inner.enabled || self.is_path_excluded(path) {
+            return self.bypass_request_cold(ctx, stripe, now);
         }
         let req: &Request = ctx.get_request();
-        let path: &str = req.get_path();
-        if self.is_path_excluded(path) {
-            stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            let summary: AdaptiveTimeoutSummary = AdaptiveTimeoutSummary {
-                started_at: now,
-                deadline: now,
-                effective_timeout_ms: 0,
-                budget_ms: 0,
-                p99_ms: 0,
-                ewma_ms: 0,
-                client_requested_ms: None,
-                rule_index: None,
-                action: AdaptiveTimeoutAction::Bypassed,
-                timed_out: false,
-                monitor_only: inner.monitor_only,
-                bypassed: true,
-            };
-            store_summary_attr_reuse(ctx, summary);
-            return summary;
-        }
         let rule_index: Option<usize> = self.match_route_rule(path);
-        if rule_index.is_some() {
-            stripe.route_rule_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            stripe.global_fallback_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        let is_route: bool = rule_index.is_some();
         let tracker: &AdaptiveLatencyTracker = self.tracker_for(rule_index);
         let (effective_timeout_ms, p99_ms, ewma_ms, in_cold_start): TrackerSnapshot =
             tracker.snapshot_fast();
@@ -1304,15 +1313,27 @@ impl AdaptiveTimeoutEngine {
         let (budget_ms, action): (u64, AdaptiveTimeoutAction) = match client_requested_ms {
             Some(client_ms) if client_ms < effective_timeout_ms => {
                 let clamped: u64 = client_ms.max(tracker.min_timeout_ms);
-                stripe.client_clamped.fetch_add(1, Ordering::Relaxed);
+                if is_route {
+                    stripe.route_clamped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stripe.global_clamped.fetch_add(1, Ordering::Relaxed);
+                }
                 (clamped, AdaptiveTimeoutAction::ClientClamped)
             }
             _ => {
                 if in_cold_start {
-                    stripe.cold_start_requests.fetch_add(1, Ordering::Relaxed);
+                    if is_route {
+                        stripe.route_cold.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stripe.global_cold.fetch_add(1, Ordering::Relaxed);
+                    }
                     (effective_timeout_ms, AdaptiveTimeoutAction::ColdStart)
                 } else {
-                    stripe.adaptive_requests.fetch_add(1, Ordering::Relaxed);
+                    if is_route {
+                        stripe.route_adaptive.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stripe.global_adaptive.fetch_add(1, Ordering::Relaxed);
+                    }
                     (effective_timeout_ms, AdaptiveTimeoutAction::Adaptive)
                 }
             }
@@ -1360,6 +1381,50 @@ impl AdaptiveTimeoutEngine {
         }
     }
 
+    /// Cold-path handler invoked when a request exceeds its adaptive deadline at response time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    /// - `&AdaptiveTelemetryStripe` - Pre-selected telemetry stripe.
+    /// - `AdaptiveTimeoutSummary` - Request summary snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, PendingTimeoutWire>` - Enforcement result or pending HTTP/1.1 wire flush.
+    #[cold]
+    #[inline(never)]
+    fn handle_expired_response_cold(
+        &self,
+        ctx: &mut Context,
+        stripe: &AdaptiveTelemetryStripe,
+        mut summary: AdaptiveTimeoutSummary,
+    ) -> Result<Status, PendingTimeoutWire> {
+        let Self { inner } = self;
+        summary.timed_out = true;
+        if inner.monitor_only {
+            summary.action = AdaptiveTimeoutAction::MonitorExceeded;
+            store_summary_attr_reuse(ctx, summary);
+            stripe.monitor_observations.fetch_add(1, Ordering::Relaxed);
+            self.emit_response_headers(ctx, stripe, summary.budget_ms, summary.p99_ms);
+            return Ok(Status::Continue);
+        }
+        summary.action = AdaptiveTimeoutAction::EnforcedTimeout;
+        store_summary_attr_reuse(ctx, summary);
+        stripe.samples_no_header.fetch_add(1, Ordering::Relaxed);
+        stripe.timeouts_enforced.fetch_add(1, Ordering::Relaxed);
+        let is_head: bool = ctx.get_request().get_method().is_head();
+        let is_h1: bool = ctx.get_request().get_version().is_http1_1();
+        self.apply_timeout_response(ctx.get_mut_response(), summary.budget_ms, is_head);
+        if is_h1 {
+            return Err(PendingTimeoutWire {
+                budget_ms: summary.budget_ms,
+                is_head,
+            });
+        }
+        Ok(Status::Reject)
+    }
+
     /// Evaluates the response phase, records observed latency, emits optional headers, and enforces `504` on expired deadlines.
     ///
     /// Returns `Ok(Status::Continue)` when the response proceeds synchronously, `Ok(Status::Reject)`
@@ -1378,47 +1443,28 @@ impl AdaptiveTimeoutEngine {
         ctx: &mut Context,
     ) -> Result<Status, PendingTimeoutWire> {
         let Self { inner } = self;
-        let Some(mut summary) = read_summary_attr(ctx) else {
+        let Some(summary_ref) = read_summary_attr_ref(ctx) else {
             return Ok(Status::Continue);
         };
-        if summary.bypassed {
+        if summary_ref.bypassed {
             return Ok(Status::Continue);
         }
         let now: Instant = Instant::now();
-        let elapsed: Duration = now.saturating_duration_since(summary.started_at);
+        let elapsed: Duration = now.saturating_duration_since(summary_ref.started_at);
         let elapsed_us: u64 = elapsed
             .as_secs()
             .saturating_mul(1_000_000)
             .saturating_add(u64::from(elapsed.subsec_micros()));
         let stripe: &AdaptiveTelemetryStripe = &inner.telemetry[current_stripe_idx()];
-        let tracker: &AdaptiveLatencyTracker = self.tracker_for(summary.rule_index);
+        let tracker: &AdaptiveLatencyTracker = self.tracker_for(summary_ref.rule_index);
         tracker.record_sample_us(elapsed_us);
-        stripe.samples_recorded.fetch_add(1, Ordering::Relaxed);
-        let expired: bool = now >= summary.deadline;
-        if expired {
-            summary.timed_out = true;
-            if inner.monitor_only {
-                summary.action = AdaptiveTimeoutAction::MonitorExceeded;
-                store_summary_attr_reuse(ctx, summary);
-                stripe.monitor_observations.fetch_add(1, Ordering::Relaxed);
-                self.emit_response_headers(ctx, summary.budget_ms, summary.p99_ms);
-                return Ok(Status::Continue);
-            }
-            summary.action = AdaptiveTimeoutAction::EnforcedTimeout;
-            store_summary_attr_reuse(ctx, summary);
-            stripe.timeouts_enforced.fetch_add(1, Ordering::Relaxed);
-            let is_head: bool = ctx.get_request().get_method().is_head();
-            let is_h1: bool = ctx.get_request().get_version().is_http1_1();
-            self.apply_timeout_response(ctx.get_mut_response(), summary.budget_ms, is_head);
-            if is_h1 {
-                return Err(PendingTimeoutWire {
-                    budget_ms: summary.budget_ms,
-                    is_head,
-                });
-            }
-            return Ok(Status::Reject);
+        if now >= summary_ref.deadline {
+            let expired: AdaptiveTimeoutSummary = *summary_ref;
+            return self.handle_expired_response_cold(ctx, stripe, expired);
         }
-        self.emit_response_headers(ctx, summary.budget_ms, summary.p99_ms);
+        let budget_ms: u64 = summary_ref.budget_ms;
+        let p99_ms: u64 = summary_ref.p99_ms;
+        self.emit_response_headers(ctx, stripe, budget_ms, p99_ms);
         Ok(Status::Continue)
     }
 
@@ -1442,28 +1488,45 @@ impl AdaptiveTimeoutEngine {
     /// # Arguments
     ///
     /// - `&mut Context` - Active request/response context.
+    /// - `&AdaptiveTelemetryStripe` - Pre-selected telemetry stripe for this thread.
     /// - `u64` - Active request timeout budget in milliseconds.
     /// - `u64` - Observed rolling target percentile latency in milliseconds.
     #[inline]
-    pub(crate) fn emit_response_headers(&self, ctx: &mut Context, budget_ms: u64, p99_ms: u64) {
+    pub(crate) fn emit_response_headers(
+        &self,
+        ctx: &mut Context,
+        stripe: &AdaptiveTelemetryStripe,
+        budget_ms: u64,
+        p99_ms: u64,
+    ) {
         let Self { inner } = self;
         if !inner.emit_timeout_header && !inner.emit_p99_header {
+            stripe.samples_no_header.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let response: &mut Response = ctx.get_mut_response();
-        if inner.emit_timeout_header {
+        if inner.emit_timeout_header && inner.emit_p99_header {
+            let mut b1: MaybeUninit<[u8; U64_STACK_CAP]> = MaybeUninit::uninit();
+            let v1: &str = format_u64_stack(budget_ms, &mut b1);
+            let mut b2: MaybeUninit<[u8; U64_STACK_CAP]> = MaybeUninit::uninit();
+            let v2: &str = format_u64_stack(p99_ms, &mut b2);
+            set_response_headers_pair_reused(
+                response,
+                inner.timeout_header_lower.as_ref(),
+                v1,
+                inner.p99_header_lower.as_ref(),
+                v2,
+            );
+        } else if inner.emit_timeout_header {
             let mut buf: MaybeUninit<[u8; U64_STACK_CAP]> = MaybeUninit::uninit();
             let val: &str = format_u64_stack(budget_ms, &mut buf);
             set_response_header_reused(response, inner.timeout_header_lower.as_ref(), val);
-        }
-        if inner.emit_p99_header {
+        } else {
             let mut buf: MaybeUninit<[u8; U64_STACK_CAP]> = MaybeUninit::uninit();
             let val: &str = format_u64_stack(p99_ms, &mut buf);
             set_response_header_reused(response, inner.p99_header_lower.as_ref(), val);
         }
-        inner.telemetry[current_stripe_idx()]
-            .headers_emitted
-            .fetch_add(1, Ordering::Relaxed);
+        stripe.headers_emitted.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Aggregates a point-in-time telemetry snapshot across all 32 cache-line-aligned atomic stripes.
@@ -1475,18 +1538,29 @@ impl AdaptiveTimeoutEngine {
         let Self { inner } = self;
         let mut snap: AdaptiveTimeoutStats = AdaptiveTimeoutStats::default();
         for stripe in inner.telemetry.iter() {
-            snap.total_requests += stripe.total_requests.load(Ordering::Relaxed);
+            let r_cold: u64 = stripe.route_cold.load(Ordering::Relaxed);
+            let r_adap: u64 = stripe.route_adaptive.load(Ordering::Relaxed);
+            let r_clamp: u64 = stripe.route_clamped.load(Ordering::Relaxed);
+            let g_cold: u64 = stripe.global_cold.load(Ordering::Relaxed);
+            let g_adap: u64 = stripe.global_adaptive.load(Ordering::Relaxed);
+            let g_clamp: u64 = stripe.global_clamped.load(Ordering::Relaxed);
+            let s_no_hdr: u64 = stripe.samples_no_header.load(Ordering::Relaxed);
+            let hdr_emitted: u64 = stripe.headers_emitted.load(Ordering::Relaxed);
             snap.bypassed += stripe.bypassed.load(Ordering::Relaxed);
-            snap.cold_start_requests += stripe.cold_start_requests.load(Ordering::Relaxed);
-            snap.adaptive_requests += stripe.adaptive_requests.load(Ordering::Relaxed);
-            snap.client_clamped += stripe.client_clamped.load(Ordering::Relaxed);
-            snap.samples_recorded += stripe.samples_recorded.load(Ordering::Relaxed);
+            snap.cold_start_requests += r_cold + g_cold;
+            snap.adaptive_requests += r_adap + g_adap;
+            snap.client_clamped += r_clamp + g_clamp;
+            snap.route_rule_hits += r_cold + r_adap + r_clamp;
+            snap.global_fallback_hits += g_cold + g_adap + g_clamp;
+            snap.headers_emitted += hdr_emitted;
+            snap.samples_recorded += s_no_hdr + hdr_emitted;
             snap.timeouts_enforced += stripe.timeouts_enforced.load(Ordering::Relaxed);
             snap.monitor_observations += stripe.monitor_observations.load(Ordering::Relaxed);
-            snap.headers_emitted += stripe.headers_emitted.load(Ordering::Relaxed);
-            snap.route_rule_hits += stripe.route_rule_hits.load(Ordering::Relaxed);
-            snap.global_fallback_hits += stripe.global_fallback_hits.load(Ordering::Relaxed);
         }
+        snap.total_requests = snap
+            .bypassed
+            .saturating_add(snap.route_rule_hits)
+            .saturating_add(snap.global_fallback_hits);
         snap
     }
 
@@ -1494,17 +1568,17 @@ impl AdaptiveTimeoutEngine {
     pub fn reset_stats(&self) {
         let Self { inner } = self;
         for stripe in inner.telemetry.iter() {
-            stripe.total_requests.store(0, Ordering::Relaxed);
             stripe.bypassed.store(0, Ordering::Relaxed);
-            stripe.cold_start_requests.store(0, Ordering::Relaxed);
-            stripe.adaptive_requests.store(0, Ordering::Relaxed);
-            stripe.client_clamped.store(0, Ordering::Relaxed);
-            stripe.samples_recorded.store(0, Ordering::Relaxed);
+            stripe.route_cold.store(0, Ordering::Relaxed);
+            stripe.route_adaptive.store(0, Ordering::Relaxed);
+            stripe.route_clamped.store(0, Ordering::Relaxed);
+            stripe.global_cold.store(0, Ordering::Relaxed);
+            stripe.global_adaptive.store(0, Ordering::Relaxed);
+            stripe.global_clamped.store(0, Ordering::Relaxed);
+            stripe.samples_no_header.store(0, Ordering::Relaxed);
             stripe.timeouts_enforced.store(0, Ordering::Relaxed);
             stripe.monitor_observations.store(0, Ordering::Relaxed);
             stripe.headers_emitted.store(0, Ordering::Relaxed);
-            stripe.route_rule_hits.store(0, Ordering::Relaxed);
-            stripe.global_fallback_hits.store(0, Ordering::Relaxed);
         }
     }
 }

@@ -49,13 +49,26 @@ pub struct TimeoutConfig {
     pub(crate) timeout_body: Vec<u8>,
 }
 
+/// Compact 16-byte compiled prefix rule indexing into [`TimeoutPlugin::prefix_arena`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompiledPrefixRule {
+    /// Byte offset inside [`TimeoutPlugin::prefix_arena`].
+    pub(crate) offset: u32,
+    /// Byte length of the normalized prefix.
+    pub(crate) len: u32,
+    /// Deadline budget in milliseconds (`0` = disabled for this prefix).
+    pub(crate) timeout_ms: u64,
+}
+
 /// Compiled request deadline manager backing [`TimeoutRequestHook`] and [`TimeoutResponseHook`].
 #[derive(Clone, Debug)]
 pub struct TimeoutPlugin {
     /// Retained configuration.
     pub(crate) config: TimeoutConfig,
-    /// Normalized prefix timeout rules sorted longest-prefix first.
-    pub(crate) prefix_rules: Box<[(String, u64)]>,
+    /// Contiguous byte arena storing all normalized prefix strings in a single allocation.
+    pub(crate) prefix_arena: Box<[u8]>,
+    /// Compact 16-byte prefix timeout rules sorted longest-prefix first.
+    pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
     /// 256-bit prefilter mask over byte 1 of every non-root prefix rule.
     pub(crate) prefix_first_mask: [u64; 4],
     /// Whether a root `"/"` prefix rule is present.

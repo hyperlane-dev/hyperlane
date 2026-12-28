@@ -1326,20 +1326,44 @@ impl AcceptPatchEngine {
             }
             return Status::Continue;
         }
-        let lookup: &str = normalize_request_path(ctx.get_request().get_path().as_str());
-        if self.is_excluded_normalized(lookup) {
-            if inner.emit_diagnostic_header {
-                let _: bool = stamp_response_header_in_place(
-                    ctx.get_mut_response(),
-                    HEADER_X_ACCEPT_PATCH_ACTION,
-                    ACTION_BYPASS,
-                    true,
-                );
-            }
-            return Status::Continue;
-        }
-        let (policy_idx, matched_override): PolicyLookupResult =
-            self.resolve_policy_normalized(lookup);
+        let existing_summary: Option<AcceptPatchSummary> = get_summary_slot(ctx);
+        let (policy_idx, matched_override, outcome_known): (usize, bool, AcceptPatchOutcome) =
+            if let Some(summary) = existing_summary {
+                if summary.get_outcome() == AcceptPatchOutcome::Bypassed {
+                    if inner.emit_diagnostic_header {
+                        let _: bool = stamp_response_header_in_place(
+                            ctx.get_mut_response(),
+                            HEADER_X_ACCEPT_PATCH_ACTION,
+                            ACTION_BYPASS,
+                            true,
+                        );
+                    }
+                    return Status::Continue;
+                }
+                if !summary.get_matched_override() {
+                    (0, false, summary.get_outcome())
+                } else {
+                    let lookup: &str =
+                        normalize_request_path(ctx.get_request().get_path().as_str());
+                    let (idx, ov): PolicyLookupResult = self.resolve_policy_normalized(lookup);
+                    (idx, ov, summary.get_outcome())
+                }
+            } else {
+                let lookup: &str = normalize_request_path(ctx.get_request().get_path().as_str());
+                if self.is_excluded_normalized(lookup) {
+                    if inner.emit_diagnostic_header {
+                        let _: bool = stamp_response_header_in_place(
+                            ctx.get_mut_response(),
+                            HEADER_X_ACCEPT_PATCH_ACTION,
+                            ACTION_BYPASS,
+                            true,
+                        );
+                    }
+                    return Status::Continue;
+                }
+                let (idx, ov): PolicyLookupResult = self.resolve_policy_normalized(lookup);
+                (idx, ov, AcceptPatchOutcome::Allowed)
+            };
         let policy: &CompiledAcceptPatchPolicy = &inner.policies[policy_idx];
         if policy.bypass {
             if inner.emit_diagnostic_header {
@@ -1367,9 +1391,12 @@ impl AcceptPatchEngine {
         let headers_empty: bool = ctx.get_response().get_headers().is_empty();
         if headers_empty {
             let advertised_patch: bool = should_advertise && policy.accept_patch_header.is_some();
-            let outcome: AcceptPatchOutcome =
-                update_summary_for_response(ctx, advertised_patch, matched_override);
+            if advertised_patch {
+                let _: AcceptPatchOutcome =
+                    update_summary_for_response(ctx, true, matched_override);
+            }
             let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            headers.reserve(4);
             let mut advertised_any: bool = false;
             if should_advertise {
                 if let Some(ap) = policy.accept_patch_header.as_deref() {
@@ -1396,7 +1423,7 @@ impl AcceptPatchEngine {
             }
             if inner.emit_diagnostic_header {
                 let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-                deque.push_back(outcome.as_action_str().to_owned());
+                deque.push_back(outcome_known.as_action_str().to_owned());
                 let _: Option<VecDeque<String>> =
                     headers.insert(HEADER_X_ACCEPT_PATCH_ACTION.to_owned(), deque);
             }
@@ -1407,42 +1434,42 @@ impl AcceptPatchEngine {
             }
             return Status::Continue;
         }
-        let mut advertised_any: bool = false;
-        let mut advertised_patch: bool = false;
-        if should_advertise {
-            let overwrite: bool = inner.overwrite_existing;
-            let resp: &mut Response = ctx.get_mut_response();
-            if let Some(ap) = policy.accept_patch_header.as_deref()
-                && stamp_response_header_in_place(resp, HEADER_ACCEPT_PATCH, ap, overwrite)
-            {
-                advertised_patch = true;
-                advertised_any = true;
-            }
-            if let Some(apost) = policy.accept_post_header.as_deref()
-                && stamp_response_header_in_place(resp, HEADER_ACCEPT_POST, apost, overwrite)
-            {
-                advertised_any = true;
-            }
-            if let Some(al) = policy.allow_header.as_deref()
-                && stamp_response_header_in_place(resp, HEADER_ALLOW, al, overwrite)
-            {
-                advertised_any = true;
-            }
-        }
+        let overwrite: bool = inner.overwrite_existing;
+        let ap_opt: Option<&str> = if should_advertise {
+            policy.accept_patch_header.as_deref()
+        } else {
+            None
+        };
+        let apost_opt: Option<&str> = if should_advertise {
+            policy.accept_post_header.as_deref()
+        } else {
+            None
+        };
+        let allow_opt: Option<&str> = if should_advertise {
+            policy.allow_header.as_deref()
+        } else {
+            None
+        };
+        let diag_opt: Option<&str> = if inner.emit_diagnostic_header {
+            Some(outcome_known.as_action_str())
+        } else {
+            None
+        };
+        let (advertised_any, advertised_patch): (bool, bool) = stamp_capability_headers_single_pass(
+            ctx.get_mut_response(),
+            ap_opt,
+            apost_opt,
+            allow_opt,
+            diag_opt,
+            overwrite,
+        );
         if advertised_any {
             self.stripe()
                 .headers_advertised
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let outcome: AcceptPatchOutcome =
-            update_summary_for_response(ctx, advertised_patch, matched_override);
-        if inner.emit_diagnostic_header {
-            let _: bool = stamp_response_header_in_place(
-                ctx.get_mut_response(),
-                HEADER_X_ACCEPT_PATCH_ACTION,
-                outcome.as_action_str(),
-                true,
-            );
+        if advertised_patch {
+            let _: AcceptPatchOutcome = update_summary_for_response(ctx, true, matched_override);
         }
         Status::Continue
     }

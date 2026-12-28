@@ -784,25 +784,26 @@ impl CompiledEndpoint {
         Ok((secret_id, ts_val_opt, digest))
     }
 
-    /// Verifies headers and body for this endpoint against `now_secs` and `replay_cache`.
+    /// Verifies headers and body for this endpoint against `now_secs` and `replay_cache`, returning borrowed event metadata.
     ///
     /// # Arguments
     ///
-    /// - `&RequestHeaders` - Incoming HTTP request headers.
+    /// - `&'e self` - Compiled webhook endpoint.
+    /// - `&'h RequestHeaders` - Incoming HTTP request headers.
     /// - `&[u8]` - Raw HTTP request body bytes.
     /// - `u64` - Current Unix epoch seconds.
     /// - `&ReplayNonceCache` - Shared 64-shard replay cache.
     ///
     /// # Returns
     ///
-    /// - `Result<WebhookEvent, WebhookRejectReason>` - Verified event metadata or rejection reason.
-    pub(crate) fn verify_at(
-        &self,
-        headers: &RequestHeaders,
+    /// - `Result<VerifiedWebhookParts<'e, 'h>, WebhookRejectReason>` - `(endpoint_prefix, secret_id, timestamp, delivery_id)` or rejection reason.
+    pub(crate) fn verify_at_parts<'e, 'h>(
+        &'e self,
+        headers: &'h RequestHeaders,
         body: &[u8],
         now_secs: u64,
         replay_cache: &ReplayNonceCache,
-    ) -> Result<WebhookEvent, WebhookRejectReason> {
+    ) -> Result<VerifiedWebhookParts<'e, 'h>, WebhookRejectReason> {
         let Self {
             prefix,
             signature_header,
@@ -819,7 +820,7 @@ impl CompiledEndpoint {
         if body.len() > *max_body_bytes {
             return Err(WebhookRejectReason::BodyTooLarge);
         }
-        let extracted: ExtractedWebhookHeaders<'_> = extract_webhook_headers(
+        let extracted: ExtractedWebhookHeaders<'h> = extract_webhook_headers(
             headers,
             signature_header.as_str(),
             timestamp_header.as_deref(),
@@ -828,7 +829,7 @@ impl CompiledEndpoint {
         let Some(raw_sig_header) = extracted.signature else {
             return Err(WebhookRejectReason::MissingSignature);
         };
-        let (matched_secret_id, verified_ts, verified_digest): (&str, Option<u64>, [u8; 32]) =
+        let (matched_secret_id, verified_ts, verified_digest): (&'e str, Option<u64>, [u8; 32]) =
             match scheme {
                 WebhookScheme::StripeTimestamped { version } => {
                     let mut ts_str: Option<&str> = None;
@@ -837,26 +838,46 @@ impl CompiledEndpoint {
                         [MaybeUninit::uninit(); STRIPE_STACK_CANDIDATES];
                     let mut stack_len: usize = 0;
                     let mut extra_cands: Vec<[u8; 32]> = Vec::new();
-                    let version_str: &str = version.as_str();
+                    let version_bytes: &[u8] = version.as_bytes();
                     let mut remaining: &[u8] = raw_sig_header.as_bytes();
                     loop {
                         let (seg_bytes, next_rem): (&[u8], &[u8]) =
-                            match find_byte_simd(remaining, b',') {
+                            match find_byte_simd(remaining, BYTE_COMMA) {
                                 Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
                                 None => (remaining, &[]),
                             };
-                        let trimmed: &str = unsafe { from_utf8_unchecked(seg_bytes) }.trim();
-                        if let Some(eq_pos) = find_byte_simd(trimmed.as_bytes(), BYTE_EQ) {
-                            let key: &str = trimmed[..eq_pos].trim();
-                            let val_raw: &str = &trimmed[eq_pos + 1..];
-                            if key == STRIPE_TIME_KEY {
+                        let trimmed_bytes: &[u8] = if !seg_bytes.is_empty()
+                            && seg_bytes[0] > BYTE_SPACE
+                            && seg_bytes[seg_bytes.len() - 1] > BYTE_SPACE
+                        {
+                            seg_bytes
+                        } else {
+                            seg_bytes.trim_ascii()
+                        };
+                        if let Some(eq_pos) = find_byte_simd(trimmed_bytes, BYTE_EQ) {
+                            let key_raw: &[u8] = &trimmed_bytes[..eq_pos];
+                            let key_bytes: &[u8] =
+                                if !key_raw.is_empty() && key_raw[key_raw.len() - 1] > BYTE_SPACE {
+                                    key_raw
+                                } else {
+                                    key_raw.trim_ascii()
+                                };
+                            let val_raw: &[u8] = &trimmed_bytes[eq_pos + 1..];
+                            if key_bytes == STRIPE_TIME_KEY.as_bytes() {
                                 if ts_str.is_none() {
-                                    let val: &str = val_raw.trim();
-                                    ts_str = Some(val);
-                                    parsed_ts = parse_ascii_u64(val.as_bytes());
+                                    let val_bytes: &[u8] =
+                                        if !val_raw.is_empty() && val_raw[0] > BYTE_SPACE {
+                                            val_raw
+                                        } else {
+                                            val_raw.trim_ascii()
+                                        };
+                                    ts_str = Some(unsafe { from_utf8_unchecked(val_bytes) });
+                                    parsed_ts = parse_ascii_u64(val_bytes);
                                 }
-                            } else if key == version_str
-                                && let Some(provided) = WebhookVerifier::decode_hex_32(val_raw)
+                            } else if key_bytes == version_bytes
+                                && let Some(provided) = WebhookVerifier::decode_hex_32(unsafe {
+                                    from_utf8_unchecked(val_raw)
+                                })
                             {
                                 if stack_len < STRIPE_STACK_CANDIDATES {
                                     stack_cands[stack_len].write(provided);
@@ -882,7 +903,7 @@ impl CompiledEndpoint {
                     if stack_len == 0 {
                         return Err(WebhookRejectReason::MalformedSignature);
                     }
-                    let mut matched: Option<(&str, [u8; 32])> = None;
+                    let mut matched: Option<(&'e str, [u8; 32])> = None;
                     for secret in secrets {
                         let expected: [u8; 32] =
                             secret
@@ -904,7 +925,7 @@ impl CompiledEndpoint {
                             }
                         }
                     }
-                    let (secret_id, digest): (&str, [u8; 32]) =
+                    let (secret_id, digest): (&'e str, [u8; 32]) =
                         matched.ok_or(WebhookRejectReason::InvalidSignature)?;
                     (secret_id, Some(ts_val), digest)
                 }
@@ -925,7 +946,7 @@ impl CompiledEndpoint {
                     true,
                 )?,
             };
-        let delivery_id: Option<&str> = extracted
+        let delivery_id: Option<&'h str> = extracted
             .delivery_id
             .map(str::trim)
             .filter(|s: &&str| !s.is_empty());
@@ -941,10 +962,38 @@ impl CompiledEndpoint {
                 return Err(WebhookRejectReason::ReplayDetected);
             }
         }
+        Ok((prefix.as_str(), matched_secret_id, verified_ts, delivery_id))
+    }
+
+    /// Verifies headers and body for this endpoint against `now_secs` and `replay_cache`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RequestHeaders` - Incoming HTTP request headers.
+    /// - `&[u8]` - Raw HTTP request body bytes.
+    /// - `u64` - Current Unix epoch seconds.
+    /// - `&ReplayNonceCache` - Shared 64-shard replay cache.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<WebhookEvent, WebhookRejectReason>` - Verified event metadata or rejection reason.
+    pub(crate) fn verify_at(
+        &self,
+        headers: &RequestHeaders,
+        body: &[u8],
+        now_secs: u64,
+        replay_cache: &ReplayNonceCache,
+    ) -> Result<WebhookEvent, WebhookRejectReason> {
+        let (endpoint_prefix, secret_id, timestamp, delivery_id): (
+            &str,
+            &str,
+            Option<u64>,
+            Option<&str>,
+        ) = self.verify_at_parts(headers, body, now_secs, replay_cache)?;
         Ok(WebhookEvent {
-            endpoint_prefix: prefix.clone(),
-            secret_id: matched_secret_id.to_owned(),
-            timestamp: verified_ts,
+            endpoint_prefix: endpoint_prefix.to_owned(),
+            secret_id: secret_id.to_owned(),
+            timestamp,
             delivery_id: delivery_id.map(str::to_owned),
             body_len: body.len(),
             verified: true,
@@ -1209,7 +1258,13 @@ impl WebhookVerifier {
     /// - `Option<[u8; 32]>` - Decoded 32-byte digest.
     #[inline]
     pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
-        let raw: &[u8; 64] = hex_str.trim().as_bytes().try_into().ok()?;
+        let hb: &[u8] = hex_str.as_bytes();
+        let trimmed: &[u8] = if hb.len() == 64 && hb[0] > BYTE_SPACE && hb[63] > BYTE_SPACE {
+            hb
+        } else {
+            hb.trim_ascii()
+        };
+        let raw: &[u8; 64] = trimmed.try_into().ok()?;
         let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1334,7 +1389,13 @@ impl WebhookVerifier {
     /// - `Option<[u8; 32]>` - Decoded 32-byte digest.
     #[inline]
     pub fn decode_base64_32(encoded: &str) -> Option<[u8; 32]> {
-        let trimmed: &[u8] = encoded.trim().as_bytes();
+        let eb: &[u8] = encoded.as_bytes();
+        let trimmed: &[u8] =
+            if !eb.is_empty() && eb[0] > BYTE_SPACE && eb[eb.len() - 1] > BYTE_SPACE {
+                eb
+            } else {
+                eb.trim_ascii()
+            };
         let unpadded: &[u8] = match trimmed.len() {
             44 if trimmed[43] == BYTE_EQ => &trimmed[..43],
             43 => trimmed,
@@ -1346,11 +1407,9 @@ impl WebhookVerifier {
         unsafe {
             #[cfg(target_arch = "aarch64")]
             let (mut i, mut out_idx): (usize, usize) = {
-                let src: *const u8 = unpadded.as_ptr();
-                let b0: uint8x16_t = decode_base64_16_neon(src)?;
-                let b1: uint8x16_t = decode_base64_16_neon(src.add(16))?;
-                vst1q_u8(dst, b0);
-                vst1q_u8(dst.add(12), b1);
+                if !decode_base64_32_neon(unpadded.as_ptr(), dst) {
+                    return None;
+                }
                 (32, 24)
             };
             #[cfg(not(target_arch = "aarch64"))]
@@ -1650,13 +1709,30 @@ impl WebhookVerifier {
         } else {
             0
         };
-        let event: WebhookEvent = endpoint.verify_at(
-            ctx.get_request().get_headers(),
-            ctx.get_request().get_body(),
-            now_secs,
-            replay_cache,
-        )?;
-        store_webhook_event_attr(ctx, event);
+        let body_len: usize = ctx.get_request().get_body().len();
+        let (endpoint_prefix, secret_id, timestamp, delivery_id_owned): (
+            &str,
+            &str,
+            Option<u64>,
+            Option<String>,
+        ) = {
+            let (ep, sid, ts, did): (&str, &str, Option<u64>, Option<&str>) = endpoint
+                .verify_at_parts(
+                    ctx.get_request().get_headers(),
+                    ctx.get_request().get_body(),
+                    now_secs,
+                    replay_cache,
+                )?;
+            (ep, sid, ts, did.map(str::to_owned))
+        };
+        store_webhook_event_ref(
+            ctx,
+            endpoint_prefix,
+            secret_id,
+            timestamp,
+            delivery_id_owned.as_deref(),
+            body_len,
+        );
         Ok(())
     }
 }

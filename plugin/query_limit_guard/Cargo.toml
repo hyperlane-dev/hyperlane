@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-query-limit-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise OWASP HTTP Query-String and HTTP Parameter Pollution (HPP) DoS Guard middleware for Hyperlane enforcing query byte length, parameter count, key/value byte limits, bracket nesting depth, duplicate-key HPP policies (Allow/Reject/AllowListedOnly), forbidden/required key rules, ARM64 NEON / x86_64 SSE2/SSSE3 / SWAR control-character and malformed %XX smuggling detection, stack-allocated 64-slot XxHash3_64 duplicate-key table, segment-bounded path overrides with 256-bit prefilters, monitor-only audit mode, optional X-Query-Guard-Status header, keep-alive Context slot reuse, frozen HTTP/1.1 400/414/422 full and HEAD wire frames with H2/H3 fallback, five enterprise presets, zero-future synchronous hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "security", "query", "hpp", "middleware"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

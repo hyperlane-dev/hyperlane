@@ -2766,7 +2766,7 @@ impl WsRoomRing {
         *next_seq
     }
 
-    /// Appends one pre-framed RFC 6455 message when active subscribers exist and returns receiver count.
+    /// Appends one pre-framed RFC 6455 message when active subscribers exist, returning `(receiver_count, evicted_entry)`.
     ///
     /// # Arguments
     ///
@@ -2774,9 +2774,12 @@ impl WsRoomRing {
     ///
     /// # Returns
     ///
-    /// - `usize` - Number of active subscribers enqueued for delivery (`0` when closed or empty).
+    /// - `(usize, Option<WsRoomEntry>)` - Active subscriber count and any evicted entry to drop outside locks.
     #[inline]
-    pub(crate) fn push(&mut self, frame: Arc<[u8]>) -> usize {
+    pub(crate) fn push_returning_evicted(
+        &mut self,
+        frame: Arc<[u8]>,
+    ) -> (usize, Option<WsRoomEntry>) {
         let Self {
             entries,
             head_seq,
@@ -2786,14 +2789,17 @@ impl WsRoomRing {
             closed,
         } = self;
         if *subscribers == 0 || *closed {
-            return 0;
+            return (0, None);
         }
-        if entries.len() >= *capacity {
-            let _: Option<WsRoomEntry> = entries.pop_front();
+        let evicted: Option<WsRoomEntry> = if entries.len() >= *capacity {
+            let old: Option<WsRoomEntry> = entries.pop_front();
             *head_seq = entries
                 .front()
                 .map_or(*next_seq, |entry: &WsRoomEntry| entry.seq);
-        }
+            old
+        } else {
+            None
+        };
         let seq: u64 = *next_seq;
         if entries.is_empty() {
             *head_seq = seq;
@@ -2805,7 +2811,22 @@ impl WsRoomRing {
             unread: receiver_count,
         });
         *next_seq = seq + 1;
-        receiver_count
+        (receiver_count, evicted)
+    }
+
+    /// Appends one pre-framed RFC 6455 message when active subscribers exist and returns receiver count.
+    ///
+    /// # Arguments
+    ///
+    /// - `Arc<[u8]>` - Shared pre-framed RFC 6455 wire message.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of active subscribers enqueued for delivery (`0` when closed or empty).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn push(&mut self, frame: Arc<[u8]>) -> usize {
+        self.push_returning_evicted(frame).0
     }
 
     /// Pops the next pre-framed message for `cursor`, reporting lag or closure when applicable.
@@ -3030,30 +3051,31 @@ impl SparseWsHubInner {
     pub(crate) fn try_send_payload(&self, key: &str, payload: &[u8]) -> Option<usize> {
         let Self { shards } = self;
         let shard_idx: usize = ws_shard_index(key);
-        let room: Arc<WsRoom> = shards[shard_idx]
-            .map
-            .read()
-            .ok()
-            .and_then(|map: RwLockReadGuard<'_, WsShardMap>| map.get(key).cloned())?;
+        let guard: RwLockReadGuard<'_, WsShardMap> = shards[shard_idx].map.read().ok()?;
+        let room: &Arc<WsRoom> = guard.get(key)?;
         if room.subscribers.load(Ordering::Acquire) == 0 {
             return None;
         }
         let frame: Arc<[u8]> = build_ws_server_frames(payload);
-        let delivered: usize = room
+        let (delivered, evicted): (usize, Option<WsRoomEntry>) = room
             .ring
             .lock()
             .map(|mut ring: MutexGuard<'_, WsRoomRing>| {
-                let count: usize = ring.push(frame);
+                let (count, old): (usize, Option<WsRoomEntry>) = ring.push_returning_evicted(frame);
                 if count > 0 {
                     room.next_seq.store(ring.next_seq, Ordering::Release);
                 }
-                count
+                (count, old)
             })
-            .unwrap_or(0);
+            .unwrap_or((0, None));
         if delivered > 0 {
             room.notify.notify_waiters();
+            drop(guard);
+            drop(evicted);
             return Some(delivered);
         }
+        drop(guard);
+        drop(evicted);
         None
     }
 

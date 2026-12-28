@@ -282,6 +282,7 @@ pub(crate) fn latency_us_to_bucket(latency_us: u64) -> usize {
 /// # Returns
 ///
 /// - `u64` - Upper latency bound in microseconds.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn bucket_upper_bound_us(bucket: usize) -> u64 {
     if bucket < 2 {
@@ -293,6 +294,29 @@ pub(crate) fn bucket_upper_bound_us(bucket: usize) -> u64 {
         base + (base >> 1)
     } else {
         base << 1
+    }
+}
+
+/// Computes a mixed 8-bit prefilter index for a non-root `/`-anchored route prefix (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes.
+/// - `usize` - Minimum normalized non-root route prefix length (`>= 2`).
+///
+/// # Returns
+///
+/// - `u8` - Mixed byte index into the 256-bit route prefilter mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn route_mix_byte(bytes: &[u8], min_len: usize) -> u8 {
+    if min_len >= 3 {
+        bytes[1]
+            .wrapping_mul(31)
+            .wrapping_add(bytes[min_len - 2].wrapping_mul(17))
+            .wrapping_add(bytes[min_len - 1])
+    } else {
+        bytes[1]
     }
 }
 
@@ -313,7 +337,29 @@ pub(crate) fn us_to_ms_ceil(us: u64) -> u64 {
     us.saturating_add(999) / 1_000
 }
 
-/// Parses a non-empty ASCII unsigned decimal integer with a 4-digit SWAR fast path and zero `ParseIntError` overhead.
+/// Branchless 4-digit SWAR ASCII decimal parser (`"0000"..="9999"`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Slice of at least 4 bytes whose first 4 bytes are parsed.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed 4-digit integer, or `None` if any byte is non-digit.
+#[inline(always)]
+pub(crate) fn parse_4digits_swar(bytes: &[u8]) -> Option<u64> {
+    let word: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let bad: u32 =
+        ((word.wrapping_sub(0x3030_3030)) | (0x3939_3939u32.wrapping_sub(word))) & 0x8080_8080;
+    if bad != 0 {
+        return None;
+    }
+    let d: u32 = word.wrapping_sub(0x3030_3030);
+    let pairs: u32 = ((d & 0x00FF_00FF).wrapping_mul(10) + ((d >> 8) & 0x00FF_00FF)) & 0x00FF_00FF;
+    Some(u64::from((pairs & 0xFF) * 100 + (pairs >> 16)))
+}
+
+/// Parses a non-empty ASCII unsigned decimal integer with zero `ParseIntError` overhead.
 ///
 /// # Arguments
 ///
@@ -333,18 +379,6 @@ pub(crate) fn parse_ascii_u64_swar(raw: &[u8]) -> Option<u64> {
     let len: usize = bytes.len();
     if len == 0 {
         return None;
-    }
-    if len == 4 {
-        let word: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let bad: u32 =
-            ((word.wrapping_sub(0x3030_3030)) | (0x3939_3939u32.wrapping_sub(word))) & 0x8080_8080;
-        if bad != 0 {
-            return None;
-        }
-        let d: u32 = word.wrapping_sub(0x3030_3030);
-        let pairs: u32 =
-            ((d & 0x00FF_00FF).wrapping_mul(10) + ((d >> 8) & 0x00FF_00FF)) & 0x00FF_00FF;
-        return Some(u64::from((pairs & 0xFF) * 100 + (pairs >> 16)));
     }
     if len <= FAST_U64_DIGITS_MAX {
         let mut acc: u64 = 0;
@@ -368,7 +402,39 @@ pub(crate) fn parse_ascii_u64_swar(raw: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Parses an HTTP `X-Request-Timeout` header (`"2500"`, `"2500ms"`, `"5s"`) into positive milliseconds.
+/// Cold-path parser for whitespace-padded, `+`-prefixed, or >18-digit HTTP timeout headers.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw HTTP timeout header bytes.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Positive timeout in milliseconds, or `None`.
+#[cold]
+#[inline(never)]
+fn parse_http_timeout_ms_slow(raw: &[u8]) -> Option<u64> {
+    let bytes: &[u8] = raw.trim_ascii();
+    let len: usize = bytes.len();
+    if len == 0 {
+        return None;
+    }
+    let last: u8 = bytes[len - 1];
+    let ms: u64 = if last.is_ascii_digit() {
+        parse_ascii_u64_swar(bytes)?
+    } else if last == BYTE_LOWER_S {
+        if len >= 2 && bytes[len - 2] == BYTE_LOWER_M {
+            parse_ascii_u64_swar(bytes[..len - 2].trim_ascii())?
+        } else {
+            parse_ascii_u64_swar(bytes[..len - 1].trim_ascii())?.saturating_mul(1_000)
+        }
+    } else {
+        return None;
+    };
+    if ms == 0 { None } else { Some(ms) }
+}
+
+/// Parses an HTTP `X-Request-Timeout` header (`"2500"`, `"2500ms"`, `"5s"`) into positive milliseconds in one forward pass.
 ///
 /// # Arguments
 ///
@@ -379,58 +445,58 @@ pub(crate) fn parse_ascii_u64_swar(raw: &[u8]) -> Option<u64> {
 /// - `Option<u64>` - Positive timeout in milliseconds, or `None` when invalid or zero.
 #[inline]
 pub(crate) fn parse_http_timeout_ms(raw: &str) -> Option<u64> {
-    let raw_bytes: &[u8] = raw.as_bytes();
-    let bytes: &[u8] = if !raw_bytes.is_empty()
-        && !raw_bytes[0].is_ascii_whitespace()
-        && !raw_bytes[raw_bytes.len() - 1].is_ascii_whitespace()
-    {
-        raw_bytes
-    } else {
-        raw_bytes.trim_ascii()
-    };
+    let bytes: &[u8] = raw.as_bytes();
     let len: usize = bytes.len();
+    if len == 6
+        && bytes[4] == BYTE_LOWER_M
+        && bytes[5] == BYTE_LOWER_S
+        && let Some(ms) = parse_4digits_swar(bytes)
+    {
+        return if ms == 0 { None } else { Some(ms) };
+    }
     if len == 0 {
         return None;
     }
-    let last: u8 = bytes[len - 1];
-    let ms: u64 = if last.is_ascii_digit() {
-        parse_ascii_u64_swar(bytes)?
-    } else if last == BYTE_LOWER_S {
-        if len >= 2 && bytes[len - 2] == BYTE_LOWER_M {
-            let num: &[u8] = &bytes[..len - 2];
-            let trimmed: &[u8] = if !num.is_empty() && num[num.len() - 1].is_ascii_digit() {
-                num
-            } else {
-                num.trim_ascii()
-            };
-            parse_ascii_u64_swar(trimmed)?
-        } else {
-            let num: &[u8] = &bytes[..len - 1];
-            let trimmed: &[u8] = if !num.is_empty() && num[num.len() - 1].is_ascii_digit() {
-                num
-            } else {
-                num.trim_ascii()
-            };
-            parse_ascii_u64_swar(trimmed)?.saturating_mul(1_000)
+    let first_digit: u8 = bytes[0].wrapping_sub(BYTE_ZERO);
+    if first_digit > 9 || len > FAST_U64_DIGITS_MAX {
+        return parse_http_timeout_ms_slow(bytes);
+    }
+    let mut acc: u64 = u64::from(first_digit);
+    let mut pos: usize = 1;
+    while pos < len {
+        let d: u8 = bytes[pos].wrapping_sub(BYTE_ZERO);
+        if d > 9 {
+            break;
         }
+        acc = acc * 10 + u64::from(d);
+        pos += 1;
+    }
+    let rem: usize = len - pos;
+    let ms: u64 = if rem == 0 {
+        acc
+    } else if rem == 1 && bytes[pos] == BYTE_LOWER_S {
+        acc.saturating_mul(1_000)
+    } else if rem == 2 && bytes[pos] == BYTE_LOWER_M && bytes[pos + 1] == BYTE_LOWER_S {
+        acc
     } else {
-        return None;
+        return parse_http_timeout_ms_slow(bytes);
     };
     if ms == 0 { None } else { Some(ms) }
 }
 
-/// Parses a gRPC `Grpc-Timeout` header (`<digits><H|M|S|m|u|n>`) into positive milliseconds.
+/// Cold-path parser for whitespace-padded or >18-digit `Grpc-Timeout` headers.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw `Grpc-Timeout` header value.
+/// - `&[u8]` - Raw `Grpc-Timeout` header bytes.
 ///
 /// # Returns
 ///
-/// - `Option<u64>` - Positive timeout in milliseconds (rounded up to `1` ms for sub-ms non-zero values), or `None`.
-#[inline]
-pub(crate) fn parse_grpc_timeout_ms(raw: &str) -> Option<u64> {
-    let bytes: &[u8] = raw.as_bytes().trim_ascii();
+/// - `Option<u64>` - Positive timeout in milliseconds, or `None`.
+#[cold]
+#[inline(never)]
+fn parse_grpc_timeout_ms_slow(raw: &[u8]) -> Option<u64> {
+    let bytes: &[u8] = raw.trim_ascii();
     let len: usize = bytes.len();
     if len < 2 {
         return None;
@@ -450,6 +516,94 @@ pub(crate) fn parse_grpc_timeout_ms(raw: &str) -> Option<u64> {
         _ => return None,
     };
     Some(ms.max(1))
+}
+
+/// Parses a gRPC `Grpc-Timeout` header (`<digits><H|M|S|m|u|n>`) into positive milliseconds in one forward pass.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Grpc-Timeout` header value.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Positive timeout in milliseconds (rounded up to `1` ms for sub-ms non-zero values), or `None`.
+#[inline]
+pub(crate) fn parse_grpc_timeout_ms(raw: &str) -> Option<u64> {
+    let bytes: &[u8] = raw.as_bytes();
+    let len: usize = bytes.len();
+    if len < 2 {
+        return None;
+    }
+    let unit_pos: usize = len - 1;
+    let num: u64 = if unit_pos == 4 {
+        if let Some(n) = parse_4digits_swar(bytes) {
+            n
+        } else {
+            return parse_grpc_timeout_ms_slow(bytes);
+        }
+    } else {
+        let first_digit: u8 = bytes[0].wrapping_sub(BYTE_ZERO);
+        if first_digit > 9 || len > FAST_U64_DIGITS_MAX + 1 {
+            return parse_grpc_timeout_ms_slow(bytes);
+        }
+        let mut acc: u64 = u64::from(first_digit);
+        let mut pos: usize = 1;
+        while pos < unit_pos {
+            let d: u8 = bytes[pos].wrapping_sub(BYTE_ZERO);
+            if d > 9 {
+                return parse_grpc_timeout_ms_slow(bytes);
+            }
+            acc = acc * 10 + u64::from(d);
+            pos += 1;
+        }
+        acc
+    };
+    if num == 0 {
+        return None;
+    }
+    let ms: u64 = match bytes[unit_pos] {
+        BYTE_UPPER_H => num.saturating_mul(3_600_000),
+        BYTE_UPPER_M => num.saturating_mul(60_000),
+        BYTE_UPPER_S => num.saturating_mul(1_000),
+        BYTE_LOWER_M => num,
+        BYTE_LOWER_U => num.saturating_add(999) / 1_000,
+        BYTE_LOWER_N => num.saturating_add(999_999) / 1_000_000,
+        _ => return parse_grpc_timeout_ms_slow(bytes),
+    };
+    Some(ms.max(1))
+}
+
+/// Cold-path lookup of inbound client timeout headers on large header maps (`len > SMALL_MAP_LIMIT`).
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercased primary client timeout header name.
+/// - `bool` - Whether `grpc-timeout` should also be scanned.
+///
+/// # Returns
+///
+/// - `ScannedTimeoutHeaders<'a>` - Borrowed `(primary_header, grpc_header)` slices.
+#[cold]
+#[inline(never)]
+fn scan_client_timeout_headers_large_cold<'a>(
+    headers: &'a RequestHeaders,
+    primary_lower: &str,
+    honor_grpc: bool,
+) -> ScannedTimeoutHeaders<'a> {
+    let primary: Option<&'a str> = headers
+        .get(primary_lower)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str);
+    let grpc: Option<&'a str> = if primary.is_none() && honor_grpc {
+        headers
+            .get(GRPC_TIMEOUT_HEADER)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .map(String::as_str)
+    } else {
+        None
+    };
+    (primary, grpc)
 }
 
 /// Extracts inbound client timeout headers (`client_header` and optional `grpc-timeout`) in a single small-map pass.
@@ -491,19 +645,7 @@ pub(crate) fn scan_client_timeout_headers<'a>(
         }
         return (primary, grpc);
     }
-    let primary: Option<&'a str> = headers
-        .get(primary_lower)
-        .and_then(|vals: &VecDeque<String>| vals.back())
-        .map(String::as_str);
-    let grpc: Option<&'a str> = if primary.is_none() && honor_grpc {
-        headers
-            .get(GRPC_TIMEOUT_HEADER)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            .map(String::as_str)
-    } else {
-        None
-    };
-    (primary, grpc)
+    scan_client_timeout_headers_large_cold(headers, primary_lower, honor_grpc)
 }
 
 /// Formats `value` as ASCII decimal into an uninitialized stack buffer using reciprocal `/100` division and a 2-digit LUT.
@@ -516,19 +658,14 @@ pub(crate) fn scan_client_timeout_headers<'a>(
 /// # Returns
 ///
 /// - `&str` - Borrowed decimal string slice inside `buf`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+#[inline]
 pub(crate) fn format_u64_stack(mut value: u64, buf: &mut MaybeUninit<[u8; U64_STACK_CAP]>) -> &str {
     let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = U64_STACK_CAP;
     // SAFETY: Every write lands within `0..U64_STACK_CAP` (`u64::MAX` is 20 ASCII digits).
     unsafe {
         while value >= 100 {
-            let q: u64 = if value <= FAST_DIV100_MAX {
-                value.wrapping_mul(RECIP_DIV100_MUL) >> RECIP_DIV100_SHIFT
-            } else {
-                value / 100
-            };
+            let q: u64 = value / 100;
             let pair: usize = ((value - q * 100) as usize) * 2;
             value = q;
             pos -= 2;
@@ -551,46 +688,219 @@ pub(crate) fn format_u64_stack(mut value: u64, buf: &mut MaybeUninit<[u8; U64_ST
     }
 }
 
-/// Sets a single-value response header reusing any existing `String` buffer on keep-alive connections.
+/// Cold-path overwrite of a header slot when the value changed or multiple values exist.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing header value queue.
+/// - `&str` - New wire-safe header value slice.
+#[cold]
+#[inline(never)]
+fn overwrite_header_slot_cold(existing: &mut VecDeque<String>, value: &str) {
+    if existing.len() == 1 {
+        let slot: &mut String = &mut existing[0];
+        slot.clear();
+        slot.push_str(value);
+        return;
+    }
+    existing.clear();
+    existing.push_back(value.to_owned());
+}
+
+/// Cold-path update of a single response header on large maps (`len > SMALL_MAP_LIMIT`).
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable HTTP response header map.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Guaranteed wire-safe header value slice.
+#[cold]
+#[inline(never)]
+fn set_response_header_large_cold(headers: &mut ResponseHeaders, key: &str, value: &str) {
+    if let Some(existing) = headers.get_mut(key) {
+        overwrite_header_slot_cold(existing, value);
+        return;
+    }
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(key.to_owned(), deque);
+}
+
+/// Cold-path insertion of a single missing response header into `headers`.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable HTTP response header map.
+/// - `&str` - Lowercased response header name.
+/// - `&str` - Guaranteed wire-safe header value slice.
+#[cold]
+#[inline(never)]
+fn insert_response_header_cold(headers: &mut ResponseHeaders, key: &str, value: &str) {
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(key.to_owned(), deque);
+}
+
+/// Sets a pre-validated single-value response header reusing any existing `String` buffer on keep-alive connections.
 ///
 /// # Arguments
 ///
 /// - `&mut Response` - Outgoing HTTP response.
-/// - `&str` - Lowercased response header name.
-/// - `&str` - Header value slice.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
+/// - `&str` - Validated lowercased response header name.
+/// - `&str` - Guaranteed wire-safe header value slice.
+#[inline]
 pub(crate) fn set_response_header_reused(response: &mut Response, key: &str, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
-    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
-        None
-    } else if headers.len() <= SMALL_MAP_LIMIT {
-        let key_len: usize = key.len();
-        let mut found: Option<&mut VecDeque<String>> = None;
-        for (k, v) in headers.iter_mut() {
-            if k.len() == key_len && k.as_str() == key {
-                found = Some(v);
-                break;
-            }
-        }
-        found
-    } else {
-        headers.get_mut(key)
-    };
-    if let Some(existing) = existing_opt {
-        if existing.len() == 1 {
-            let slot: &mut String = &mut existing[0];
-            if slot.as_str() != value {
-                slot.clear();
-                slot.push_str(value);
-            }
-            return;
-        }
-        existing.clear();
-        existing.push_back(value.to_owned());
+    if headers.is_empty() {
+        insert_response_header_cold(headers, key, value);
         return;
     }
-    response.set_header(key, value);
+    if headers.len() <= SMALL_MAP_LIMIT {
+        let key_len: usize = key.len();
+        for (k, existing) in headers.iter_mut() {
+            if k.len() == key_len && k.as_str() == key {
+                if existing.len() != 1 || existing[0].as_str() != value {
+                    overwrite_header_slot_cold(existing, value);
+                }
+                return;
+            }
+        }
+        insert_response_header_cold(headers, key, value);
+        return;
+    }
+    set_response_header_large_cold(headers, key, value);
+}
+
+/// Cold-path insertion of one or both missing adaptive timeout response headers.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable response header map.
+/// - `u8` - Bitmask of headers already updated in place (`PAIR_FOUND_*`).
+/// - `&str` - First header name.
+/// - `&str` - First header value.
+/// - `&str` - Second header name.
+/// - `&str` - Second header value.
+#[cold]
+#[inline(never)]
+fn insert_missing_pair_headers_cold(
+    headers: &mut ResponseHeaders,
+    found: u8,
+    k1: &str,
+    v1: &str,
+    k2: &str,
+    v2: &str,
+) {
+    if (found & PAIR_FOUND_FIRST_BIT) == 0 {
+        let mut d1: VecDeque<String> = VecDeque::with_capacity(1);
+        d1.push_back(v1.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(k1.to_owned(), d1);
+    }
+    if (found & PAIR_FOUND_SECOND_BIT) == 0 {
+        let mut d2: VecDeque<String> = VecDeque::with_capacity(1);
+        d2.push_back(v2.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(k2.to_owned(), d2);
+    }
+}
+
+/// Sets both adaptive timeout and p99 response headers in a single compact-map pass without validation overhead.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Lowercased adaptive timeout header name.
+/// - `&str` - ASCII decimal budget milliseconds slice.
+/// - `&str` - Lowercased adaptive p99 header name.
+/// - `&str` - ASCII decimal p99 milliseconds slice.
+#[inline]
+pub(crate) fn set_response_headers_pair_reused(
+    response: &mut Response,
+    k1: &str,
+    v1: &str,
+    k2: &str,
+    v2: &str,
+) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        insert_missing_pair_headers_cold(headers, 0, k1, v1, k2, v2);
+        return;
+    }
+    if headers.len() <= SMALL_MAP_LIMIT {
+        let l1: usize = k1.len();
+        let l2: usize = k2.len();
+        let mut found: u8 = 0;
+        for (k, existing) in headers.iter_mut() {
+            let klen: usize = k.len();
+            if klen == l1 && k.as_str() == k1 {
+                if existing.len() != 1 || existing[0].as_str() != v1 {
+                    overwrite_header_slot_cold(existing, v1);
+                }
+                found |= PAIR_FOUND_FIRST_BIT;
+                if found == PAIR_FOUND_BOTH_MASK {
+                    return;
+                }
+            } else if klen == l2 && k.as_str() == k2 {
+                if existing.len() != 1 || existing[0].as_str() != v2 {
+                    overwrite_header_slot_cold(existing, v2);
+                }
+                found |= PAIR_FOUND_SECOND_BIT;
+                if found == PAIR_FOUND_BOTH_MASK {
+                    return;
+                }
+            }
+        }
+        insert_missing_pair_headers_cold(headers, found, k1, v1, k2, v2);
+        return;
+    }
+    set_response_header_large_cold(headers, k1, v1);
+    set_response_header_large_cold(headers, k2, v2);
+}
+
+/// Cold-path lookup of [`AdaptiveTimeoutSummary`] on large attribute maps (`len > SMALL_MAP_LIMIT`).
+///
+/// # Arguments
+///
+/// - `&HashMap<String, ArcAnySendSync>` - Request attribute map.
+///
+/// # Returns
+///
+/// - `Option<&AdaptiveTimeoutSummary>` - Borrowed summary when present.
+#[cold]
+#[inline(never)]
+fn read_summary_attr_large_cold(
+    attrs: &HashMap<String, ArcAnySendSync>,
+) -> Option<&AdaptiveTimeoutSummary> {
+    attrs
+        .get(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<AdaptiveTimeoutSummary>())
+}
+
+/// Borrows the [`AdaptiveTimeoutSummary`] from `ctx` avoiding SipHash and struct copies on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<&AdaptiveTimeoutSummary>` - Borrowed summary when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn read_summary_attr_ref(ctx: &Context) -> Option<&AdaptiveTimeoutSummary> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= SMALL_MAP_LIMIT {
+        let key_len: usize = ADAPTIVE_TIMEOUT_ATTR_MAP_KEY.len();
+        for (k, v) in attrs.iter() {
+            if k.len() == key_len && k.as_str() == ADAPTIVE_TIMEOUT_ATTR_MAP_KEY {
+                return v.downcast_ref::<AdaptiveTimeoutSummary>();
+            }
+        }
+        return None;
+    }
+    read_summary_attr_large_cold(attrs)
 }
 
 /// Reads the [`AdaptiveTimeoutSummary`] from `ctx` avoiding SipHash on compact attribute maps.
@@ -605,23 +915,33 @@ pub(crate) fn set_response_header_reused(response: &mut Response, key: &str, val
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn read_summary_attr(ctx: &Context) -> Option<AdaptiveTimeoutSummary> {
-    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
-    if attrs.is_empty() {
-        return None;
-    }
-    if attrs.len() <= SMALL_MAP_LIMIT {
-        let key_len: usize = ADAPTIVE_TIMEOUT_ATTR_MAP_KEY.len();
-        for (k, v) in attrs.iter() {
-            if k.len() == key_len && k.as_str() == ADAPTIVE_TIMEOUT_ATTR_MAP_KEY {
-                return v.downcast_ref::<AdaptiveTimeoutSummary>().copied();
-            }
+    read_summary_attr_ref(ctx).copied()
+}
+
+/// Cold-path insertion or large-map update of [`AdaptiveTimeoutSummary`] in `attrs`.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request attribute map.
+/// - `AdaptiveTimeoutSummary` - Summary value to store.
+#[cold]
+#[inline(never)]
+fn store_summary_attr_cold(
+    attrs: &mut HashMap<String, ArcAnySendSync>,
+    summary: AdaptiveTimeoutSummary,
+) {
+    if let Some(slot) = attrs.get_mut(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<AdaptiveTimeoutSummary>()
+        {
+            *existing = summary;
+            return;
         }
-        return None;
+        *slot = Arc::new(summary);
+        return;
     }
-    attrs
-        .get(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY)
-        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<AdaptiveTimeoutSummary>())
-        .copied()
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY.to_owned(), Arc::new(summary));
 }
 
 /// Writes `summary` into `ctx`, mutating any unique existing keep-alive `Arc` slot in place.
@@ -634,33 +954,22 @@ pub(crate) fn read_summary_attr(ctx: &Context) -> Option<AdaptiveTimeoutSummary>
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_summary_attr_reuse(ctx: &mut Context, summary: AdaptiveTimeoutSummary) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
-        None
-    } else if attrs.len() <= SMALL_MAP_LIMIT {
+    if !attrs.is_empty() && attrs.len() <= SMALL_MAP_LIMIT {
         let key_len: usize = ADAPTIVE_TIMEOUT_ATTR_MAP_KEY.len();
-        let mut found: Option<&mut ArcAnySendSync> = None;
-        for (k, v) in attrs.iter_mut() {
+        for (k, slot) in attrs.iter_mut() {
             if k.len() == key_len && k.as_str() == ADAPTIVE_TIMEOUT_ATTR_MAP_KEY {
-                found = Some(v);
-                break;
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<AdaptiveTimeoutSummary>()
+                {
+                    *existing = summary;
+                    return;
+                }
+                *slot = Arc::new(summary);
+                return;
             }
         }
-        found
-    } else {
-        attrs.get_mut(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY)
-    };
-    if let Some(slot) = slot_opt {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(existing) = any_mut.downcast_mut::<AdaptiveTimeoutSummary>()
-        {
-            *existing = summary;
-            return;
-        }
-        *slot = Arc::new(summary);
-        return;
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ADAPTIVE_TIMEOUT_ATTR_MAP_KEY.to_owned(), Arc::new(summary));
+    store_summary_attr_cold(attrs, summary);
 }
 
 /// Stashes a pending HTTP/1.1 `504` wire action in `ctx` for async flushing in [`AdaptiveTimeoutResponseHook::handle`].

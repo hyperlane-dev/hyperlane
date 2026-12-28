@@ -572,6 +572,7 @@ jobs:
             "hyperlane-plugin-priority-hints"
             "hyperlane-plugin-problem-details"
             "hyperlane-plugin-proxy-protocol"
+            "hyperlane-plugin-query-limit-guard"
             "hyperlane-plugin-quota"
             "hyperlane-plugin-range"
             "hyperlane-plugin-rate-limit"

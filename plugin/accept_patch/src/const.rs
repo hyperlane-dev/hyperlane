@@ -149,6 +149,17 @@ pub(crate) const BYTE_SLASH: u8 = b'/';
 /// ASCII semicolon byte (`';'`).
 pub(crate) const BYTE_SEMICOLON: u8 = b';';
 
+/// ASCII uppercase `'A'` byte for SIMD case-insensitive ASCII matching.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_UPPER_A: u8 = b'A';
+
+/// ASCII uppercase `'Z'` byte for SIMD case-insensitive ASCII matching.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_UPPER_Z: u8 = b'Z';
+
+/// ASCII lowercase `'a'` byte for `accept-patch` header prefix prefiltering.
+pub(crate) const BYTE_LOWER_A: u8 = b'a';
+
 /// ASCII zero digit byte (`'0'`).
 pub(crate) const BYTE_ZERO: u8 = b'0';
 

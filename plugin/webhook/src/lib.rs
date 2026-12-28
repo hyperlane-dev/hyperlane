@@ -26,7 +26,7 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::arch::aarch64::{
     uint8x16_t, uint8x16x4_t, uint32x4_t, vaddq_u8, vandq_u8, vandq_u32, vbslq_u8, vceqq_u8,
     vcgeq_u8, vcleq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8,
-    vminvq_u8, vorrq_u8, vorrq_u32, vqtbl1q_u8, vqtbl4q_u8, vreinterpret_u64_u8,
+    vminq_u8, vminvq_u8, vorrq_u8, vorrq_u32, vqtbl1q_u8, vqtbl4q_u8, vreinterpret_u64_u8,
     vreinterpretq_u8_u32, vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_n_u32,
     vshrn_n_u16, vshrq_n_u8, vshrq_n_u32, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp2q_u8, vzip1q_u8,
     vzip2q_u8,

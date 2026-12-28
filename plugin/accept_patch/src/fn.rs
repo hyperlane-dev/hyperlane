@@ -284,7 +284,9 @@ pub(crate) fn normalize_path_pattern(raw: &str) -> AcceptPatchResult<Box<str>> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn normalize_request_path<'a>(path: &'a str) -> &'a str {
-    if path.len() <= 1 {
+    let bytes: &[u8] = path.as_bytes();
+    let len: usize = bytes.len();
+    if len <= 1 || bytes[len - 1] != BYTE_SLASH {
         return path;
     }
     let trimmed: &'a str = path.trim_end_matches(BYTE_SLASH as char);
@@ -311,6 +313,10 @@ pub(crate) fn extract_media_type_essence_simd<'a>(raw: &'a str) -> &'a str {
         Some(pos) => &raw[..pos],
         None => raw,
     };
+    let hb: &[u8] = head.as_bytes();
+    if !hb.is_empty() && hb[0] > BYTE_SPACE && hb[hb.len() - 1] > BYTE_SPACE {
+        return head;
+    }
     head.trim_ascii()
 }
 
@@ -330,6 +336,96 @@ pub(crate) fn build_media_type_len_mask(allowed: &[Box<str>]) -> u64 {
         mask |= 1u64 << bit;
     }
     mask
+}
+
+/// Compares `candidate` against pre-lowercased ASCII `lower_target` of equal length using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate media-type essence bytes.
+/// - `&[u8]` - Pre-lowercased ASCII target bytes of identical length.
+///
+/// # Returns
+///
+/// - `bool` - `true` when equal ignoring ASCII case.
+#[inline]
+fn eq_ignore_ascii_case_lower_simd(candidate: &[u8], lower_target: &[u8]) -> bool {
+    let len: usize = candidate.len();
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let a: *const u8 = candidate.as_ptr();
+        let b: *const u8 = lower_target.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_a: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
+            let v_z: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
+            let v_20: uint8x16_t = vdupq_n_u8(0x20);
+            if len <= 32 {
+                let c0: uint8x16_t = vld1q_u8(a);
+                let t0: uint8x16_t = vld1q_u8(b);
+                let l0: uint8x16_t = vorrq_u8(
+                    c0,
+                    vandq_u8(vandq_u8(vcgeq_u8(c0, v_a), vcleq_u8(c0, v_z)), v_20),
+                );
+                let c1: uint8x16_t = vld1q_u8(a.add(len - 16));
+                let t1: uint8x16_t = vld1q_u8(b.add(len - 16));
+                let l1: uint8x16_t = vorrq_u8(
+                    c1,
+                    vandq_u8(vandq_u8(vcgeq_u8(c1, v_a), vcleq_u8(c1, v_z)), v_20),
+                );
+                return vminvq_u8(vandq_u8(vceqq_u8(l0, t0), vceqq_u8(l1, t1))) != 0;
+            }
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: uint8x16_t = vld1q_u8(a.add(idx));
+                let t: uint8x16_t = vld1q_u8(b.add(idx));
+                let l: uint8x16_t = vorrq_u8(
+                    c,
+                    vandq_u8(vandq_u8(vcgeq_u8(c, v_a), vcleq_u8(c, v_z)), v_20),
+                );
+                if vminvq_u8(vceqq_u8(l, t)) == 0 {
+                    return false;
+                }
+                idx += 16;
+            }
+            let c: uint8x16_t = vld1q_u8(a.add(len - 16));
+            let t: uint8x16_t = vld1q_u8(b.add(len - 16));
+            let l: uint8x16_t = vorrq_u8(
+                c,
+                vandq_u8(vandq_u8(vcgeq_u8(c, v_a), vcleq_u8(c, v_z)), v_20),
+            );
+            return vminvq_u8(vceqq_u8(l, t)) != 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let a: *const u8 = candidate.as_ptr();
+        let b: *const u8 = lower_target.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let v_a_m1: __m128i = _mm_set1_epi8((BYTE_UPPER_A - 1) as i8);
+            let v_z_p1: __m128i = _mm_set1_epi8((BYTE_UPPER_Z + 1) as i8);
+            let v_20: __m128i = _mm_set1_epi8(0x20);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: __m128i = _mm_loadu_si128(a.add(idx).cast::<__m128i>());
+                let t: __m128i = _mm_loadu_si128(b.add(idx).cast::<__m128i>());
+                let up: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(c, v_a_m1), _mm_cmplt_epi8(c, v_z_p1));
+                let l: __m128i = _mm_or_si128(c, _mm_and_si128(up, v_20));
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(l, t)) != 0xFFFF {
+                    return false;
+                }
+                idx += 16;
+            }
+            let c: __m128i = _mm_loadu_si128(a.add(len - 16).cast::<__m128i>());
+            let t: __m128i = _mm_loadu_si128(b.add(len - 16).cast::<__m128i>());
+            let up: __m128i = _mm_and_si128(_mm_cmpgt_epi8(c, v_a_m1), _mm_cmplt_epi8(c, v_z_p1));
+            let l: __m128i = _mm_or_si128(c, _mm_and_si128(up, v_20));
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(l, t)) == 0xFFFF;
+        }
+    }
+    candidate.eq_ignore_ascii_case(lower_target)
 }
 
 /// Checks whether a normalized request `Content-Type` header matches any allowed lowercase media type (case-insensitive)
@@ -352,13 +448,16 @@ pub(crate) fn content_type_matches_allowed_masked(
     len_mask: u64,
 ) -> bool {
     let essence: &str = extract_media_type_essence_simd(raw_ct);
-    let essence_len: usize = essence.len();
+    let essence_bytes: &[u8] = essence.as_bytes();
+    let essence_len: usize = essence_bytes.len();
     let bit: usize = essence_len.min(63);
     if (len_mask & (1u64 << bit)) == 0 {
         return false;
     }
     for entry in allowed {
-        if entry.len() == essence_len && essence.eq_ignore_ascii_case(entry.as_ref()) {
+        if entry.len() == essence_len
+            && eq_ignore_ascii_case_lower_simd(essence_bytes, entry.as_bytes())
+        {
             return true;
         }
     }
@@ -762,7 +861,9 @@ pub(crate) fn find_request_content_type(headers: &RequestHeaders) -> Option<&str
     }
     if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
         for (k, v) in headers.iter() {
-            if k.len() == CONTENT_TYPE.len() && k.eq_ignore_ascii_case(CONTENT_TYPE) {
+            if k.len() == CONTENT_TYPE.len()
+                && (k.as_str() == CONTENT_TYPE || k.eq_ignore_ascii_case(CONTENT_TYPE))
+            {
                 return v.back().map(String::as_str);
             }
         }
@@ -777,6 +878,216 @@ pub(crate) fn find_request_content_type(headers: &RequestHeaders) -> Option<&str
         }
     }
     None
+}
+
+/// Upserts one header slot in `vals` in place, reusing the existing `String` buffer when possible.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing header value queue.
+/// - `&str` - Desired header value slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn update_header_vals_in_place(vals: &mut VecDeque<String>, value: &str) {
+    if let Some(first) = vals.front_mut() {
+        if first.as_str() != value {
+            first.clear();
+            first.push_str(value);
+        }
+        vals.truncate(1);
+    } else {
+        vals.push_back(value.to_owned());
+    }
+}
+
+/// Inserts a new single-value lowercase header entry into `headers`.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable response header map.
+/// - `&str` - Lowercase ASCII header name.
+/// - `&str` - Header value slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn insert_header_fresh(headers: &mut ResponseHeaders, lower_name: &str, value: &str) {
+    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+    deque.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_name.to_owned(), deque);
+}
+
+/// Cold-path fallback delegating large or mixed-case response header maps to [`stamp_response_header_in_place`].
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `Option<&str>` - Optional `Accept-Patch` value.
+/// - `Option<&str>` - Optional `Accept-Post` value.
+/// - `Option<&str>` - Optional `Allow` value.
+/// - `Option<&str>` - Optional `X-Accept-Patch-Action` value.
+/// - `bool` - Whether capability headers overwrite existing values.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - `(advertised_any, advertised_patch)`.
+#[cold]
+#[inline(never)]
+fn stamp_capability_headers_fallback_cold(
+    response: &mut Response,
+    accept_patch: Option<&str>,
+    accept_post: Option<&str>,
+    allow: Option<&str>,
+    diagnostic: Option<&str>,
+    overwrite: bool,
+) -> (bool, bool) {
+    let mut advertised_any: bool = false;
+    let mut advertised_patch: bool = false;
+    if let Some(ap) = accept_patch
+        && stamp_response_header_in_place(response, HEADER_ACCEPT_PATCH, ap, overwrite)
+    {
+        advertised_patch = true;
+        advertised_any = true;
+    }
+    if let Some(apost) = accept_post
+        && stamp_response_header_in_place(response, HEADER_ACCEPT_POST, apost, overwrite)
+    {
+        advertised_any = true;
+    }
+    if let Some(al) = allow
+        && stamp_response_header_in_place(response, HEADER_ALLOW, al, overwrite)
+    {
+        advertised_any = true;
+    }
+    if let Some(diag) = diagnostic {
+        let _: bool =
+            stamp_response_header_in_place(response, HEADER_X_ACCEPT_PATCH_ACTION, diag, true);
+    }
+    (advertised_any, advertised_patch)
+}
+
+/// Stamps `Accept-Patch`, `Accept-Post`, `Allow`, and optional `X-Accept-Patch-Action` onto `response`
+/// in a single compact-map pass, avoiding repeated header scans.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `Option<&str>` - Optional `Accept-Patch` header value.
+/// - `Option<&str>` - Optional `Accept-Post` header value.
+/// - `Option<&str>` - Optional `Allow` header value.
+/// - `Option<&str>` - Optional `X-Accept-Patch-Action` diagnostic value (always overwrites when present).
+/// - `bool` - Whether capability headers overwrite existing values.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - `(advertised_any, advertised_patch)`.
+#[inline]
+pub(crate) fn stamp_capability_headers_single_pass(
+    response: &mut Response,
+    accept_patch: Option<&str>,
+    accept_post: Option<&str>,
+    allow: Option<&str>,
+    diagnostic: Option<&str>,
+    overwrite: bool,
+) -> (bool, bool) {
+    if response.get_headers().capacity() > SMALL_MAP_SCAN_LIMIT {
+        return stamp_capability_headers_fallback_cold(
+            response,
+            accept_patch,
+            accept_post,
+            allow,
+            diagnostic,
+            overwrite,
+        );
+    }
+    let mut missing_ap: Option<&str> = accept_patch;
+    let mut missing_apost: Option<&str> = accept_post;
+    let mut missing_allow: Option<&str> = allow;
+    let mut missing_diag: Option<&str> = diagnostic;
+    let mut has_ci: bool = false;
+    let mut advertised_any: bool = false;
+    let mut advertised_patch: bool = false;
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    for (k, v) in headers.iter_mut() {
+        match k.len() {
+            12 if (k.as_bytes()[0] | 0x20) == BYTE_LOWER_A => {
+                if let Some(val) = accept_patch {
+                    if k.as_str() == HEADER_ACCEPT_PATCH {
+                        if overwrite {
+                            update_header_vals_in_place(v, val);
+                            advertised_patch = true;
+                            advertised_any = true;
+                        }
+                        missing_ap = None;
+                    } else if k.eq_ignore_ascii_case(HEADER_ACCEPT_PATCH) {
+                        has_ci = true;
+                    }
+                }
+            }
+            11 => {
+                if let Some(val) = accept_post {
+                    if k.as_str() == HEADER_ACCEPT_POST {
+                        if overwrite {
+                            update_header_vals_in_place(v, val);
+                            advertised_any = true;
+                        }
+                        missing_apost = None;
+                    } else if k.eq_ignore_ascii_case(HEADER_ACCEPT_POST) {
+                        has_ci = true;
+                    }
+                }
+            }
+            5 => {
+                if let Some(val) = allow {
+                    if k.as_str() == HEADER_ALLOW {
+                        if overwrite {
+                            update_header_vals_in_place(v, val);
+                            advertised_any = true;
+                        }
+                        missing_allow = None;
+                    } else if k.eq_ignore_ascii_case(HEADER_ALLOW) {
+                        has_ci = true;
+                    }
+                }
+            }
+            21 => {
+                if let Some(val) = diagnostic {
+                    if k.as_str() == HEADER_X_ACCEPT_PATCH_ACTION {
+                        update_header_vals_in_place(v, val);
+                        missing_diag = None;
+                    } else if k.eq_ignore_ascii_case(HEADER_X_ACCEPT_PATCH_ACTION) {
+                        has_ci = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_ci {
+        return stamp_capability_headers_fallback_cold(
+            response,
+            accept_patch,
+            accept_post,
+            allow,
+            diagnostic,
+            overwrite,
+        );
+    }
+    if let Some(val) = missing_ap {
+        insert_header_fresh(headers, HEADER_ACCEPT_PATCH, val);
+        advertised_patch = true;
+        advertised_any = true;
+    }
+    if let Some(val) = missing_apost {
+        insert_header_fresh(headers, HEADER_ACCEPT_POST, val);
+        advertised_any = true;
+    }
+    if let Some(val) = missing_allow {
+        insert_header_fresh(headers, HEADER_ALLOW, val);
+        advertised_any = true;
+    }
+    if let Some(val) = missing_diag {
+        insert_header_fresh(headers, HEADER_X_ACCEPT_PATCH_ACTION, val);
+    }
+    (advertised_any, advertised_patch)
 }
 
 /// Sets a lowercase response header in place (respecting `overwrite_existing`) without SipHash on compact maps.
@@ -887,9 +1198,12 @@ pub(crate) fn put_summary_slot(ctx: &mut Context, summary: AcceptPatchSummary) {
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
     } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let key_len: usize = ATTR_SUMMARY_MAP_KEY.len();
         attrs
             .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_SUMMARY_MAP_KEY)
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.len() == key_len && k.as_str() == ATTR_SUMMARY_MAP_KEY
+            })
             .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
     } else {
         attrs.get_mut(ATTR_SUMMARY_MAP_KEY)
@@ -931,9 +1245,12 @@ pub(crate) fn update_summary_for_response(
     let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
     } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let key_len: usize = ATTR_SUMMARY_MAP_KEY.len();
         attrs
             .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_SUMMARY_MAP_KEY)
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.len() == key_len && k.as_str() == ATTR_SUMMARY_MAP_KEY
+            })
             .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
     } else {
         attrs.get_mut(ATTR_SUMMARY_MAP_KEY)

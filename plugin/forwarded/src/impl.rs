@@ -780,17 +780,22 @@ impl ForwardedEngine {
         if values.is_empty() {
             return None;
         }
-        let mut stack_elems: [ForwardedElementRef<'_>; FORWARDED_STACK_ELEMS] =
-            from_fn(|_: usize| ForwardedElementRef::default());
+        let mut stack_elems: [CompactForwardedHop<'_>; FORWARDED_STACK_ELEMS] =
+            from_fn(|_: usize| CompactForwardedHop::default());
         let mut stack_len: usize = 0;
-        let mut spill: Vec<ForwardedElementRef<'_>> = Vec::new();
+        let mut spill: Vec<CompactForwardedHop<'_>> = Vec::new();
         for raw_line in values {
             if !parse_rfc7239_stream(raw_line, false, &mut |elem: ForwardedElementRef<'_>| {
+                let hop: CompactForwardedHop<'_> = CompactForwardedHop {
+                    for_ip: elem.for_ip,
+                    proto: elem.proto,
+                    host: elem.host,
+                };
                 if stack_len < FORWARDED_STACK_ELEMS {
-                    stack_elems[stack_len] = elem;
+                    stack_elems[stack_len] = hop;
                     stack_len += 1;
                 } else {
-                    spill.push(elem);
+                    spill.push(hop);
                 }
             }) {
                 *malformed = true;
@@ -802,7 +807,7 @@ impl ForwardedEngine {
         let mut host: Option<Cow<'_, str>> = None;
         let mut hop_count: usize = 0;
         let mut trusted_chain_len: usize = 1;
-        let mut slices: [&mut [ForwardedElementRef<'_>]; 2] =
+        let mut slices: [&mut [CompactForwardedHop<'_>]; 2] =
             [spill.as_mut_slice(), &mut stack_elems[..stack_len]];
         'walk: for slice in &mut slices {
             for elem in slice.iter_mut().rev() {
@@ -863,7 +868,8 @@ impl ForwardedEngine {
         if let Some(xff_values) = headers.xff
             && !xff_values.is_empty()
         {
-            let mut stack_ips: [IpAddr; XFF_STACK_IPS] = [peer; XFF_STACK_IPS];
+            let mut stack_ips: [MaybeUninit<IpAddr>; XFF_STACK_IPS] =
+                [const { MaybeUninit::uninit() }; XFF_STACK_IPS];
             let mut stack_len: usize = 0;
             let mut spill_ips: Vec<IpAddr> = Vec::new();
             for raw_line in xff_values {
@@ -881,7 +887,7 @@ impl ForwardedEngine {
                         return None;
                     };
                     if stack_len < XFF_STACK_IPS {
-                        stack_ips[stack_len] = ip;
+                        stack_ips[stack_len].write(ip);
                         stack_len += 1;
                     } else {
                         spill_ips.push(ip);
@@ -892,7 +898,10 @@ impl ForwardedEngine {
                 let mut client_ip: IpAddr = peer;
                 let mut hop_count: usize = 0;
                 let mut trusted_chain_len: usize = 1;
-                let slices: [&[IpAddr]; 2] = [&spill_ips, &stack_ips[..stack_len]];
+                // SAFETY: `IpAddr` is `Copy`; slots `0..stack_len` were initialized above.
+                let init_ips: &[IpAddr] =
+                    unsafe { from_raw_parts(stack_ips.as_ptr().cast::<IpAddr>(), stack_len) };
+                let slices: [&[IpAddr]; 2] = [&spill_ips, init_ips];
                 'walk_xff: for slice in slices {
                     for &ip in slice.iter().rev() {
                         if hop_count >= inner.max_trusted_hops {
@@ -973,11 +982,16 @@ impl ForwardedEngine {
         malformed: &mut bool,
     ) -> Option<Cow<'a, str>> {
         let raw: &String = values?.back()?;
-        if has_invalid_header_ctl(raw.as_bytes()) {
+        let bytes: &[u8] = raw.as_bytes();
+        if has_invalid_header_ctl(bytes) {
             *malformed = true;
             return None;
         }
-        let token: &str = raw.rsplit(',').next().unwrap_or(raw).trim();
+        let token_bytes: &[u8] = match bytes.iter().rposition(|&b: &u8| b == BYTE_COMMA) {
+            Some(pos) => &bytes[pos + 1..],
+            None => bytes,
+        };
+        let token: &str = unsafe { from_utf8_unchecked(token_bytes) };
         let parsed: Option<Cow<'static, str>> = normalize_forwarded_proto_cow(token);
         if parsed.is_none() {
             *malformed = true;
@@ -1000,11 +1014,24 @@ impl ForwardedEngine {
         malformed: &mut bool,
     ) -> Option<&'a str> {
         let raw: &String = values?.back()?;
-        if has_invalid_header_ctl(raw.as_bytes()) {
+        let bytes: &[u8] = raw.as_bytes();
+        if has_invalid_header_ctl(bytes) {
             *malformed = true;
             return None;
         }
-        let token: &str = raw.rsplit(',').next().unwrap_or(raw).trim();
+        let slice_bytes: &[u8] = match bytes.iter().rposition(|&b: &u8| b == BYTE_COMMA) {
+            Some(pos) => &bytes[pos + 1..],
+            None => bytes,
+        };
+        let trimmed: &[u8] = if !slice_bytes.is_empty()
+            && slice_bytes[0] > ASCII_SPACE
+            && slice_bytes[slice_bytes.len() - 1] > ASCII_SPACE
+        {
+            slice_bytes
+        } else {
+            slice_bytes.trim_ascii()
+        };
+        let token: &str = unsafe { from_utf8_unchecked(trimmed) };
         if !is_valid_forwarded_host(token) {
             *malformed = true;
             return None;

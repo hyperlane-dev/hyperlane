@@ -366,10 +366,10 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 #[inline(always)]
 pub(crate) unsafe fn decode_hex_chunk_neon(v: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
     unsafe {
-        let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-        let v_nine: uint8x16_t = vdupq_n_u8(b'9');
-        let v_a: uint8x16_t = vdupq_n_u8(b'a');
-        let v_f: uint8x16_t = vdupq_n_u8(b'f');
+        let v_zero: uint8x16_t = vdupq_n_u8(BYTE_ZERO);
+        let v_nine: uint8x16_t = vdupq_n_u8(BYTE_NINE);
+        let v_a: uint8x16_t = vdupq_n_u8(BYTE_LOWER_A);
+        let v_f: uint8x16_t = vdupq_n_u8(BYTE_LOWER_F);
         let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(v, v_zero), vcleq_u8(v, v_nine));
         let lower: uint8x16_t = vorrq_u8(v, vdupq_n_u8(0x20));
         let is_alpha: uint8x16_t = vandq_u8(vcgeq_u8(lower, v_a), vcleq_u8(lower, v_f));
@@ -377,7 +377,7 @@ pub(crate) unsafe fn decode_hex_chunk_neon(v: uint8x16_t) -> (uint8x16_t, uint8x
         let nib: uint8x16_t = vbslq_u8(
             is_digit,
             vsubq_u8(v, v_zero),
-            vsubq_u8(lower, vdupq_n_u8(b'a' - 10)),
+            vsubq_u8(lower, vdupq_n_u8(BYTE_LOWER_A - 10)),
         );
         (nib, valid)
     }
@@ -397,17 +397,17 @@ pub(crate) unsafe fn decode_hex_chunk_neon(v: uint8x16_t) -> (uint8x16_t, uint8x
 pub(crate) unsafe fn decode_hex_chunk_sse2(v: __m128i) -> (__m128i, __m128i) {
     unsafe {
         let is_digit: __m128i = _mm_and_si128(
-            _mm_cmpgt_epi8(v, _mm_set1_epi8((b'0' - 1) as i8)),
-            _mm_cmplt_epi8(v, _mm_set1_epi8((b'9' + 1) as i8)),
+            _mm_cmpgt_epi8(v, _mm_set1_epi8((BYTE_ZERO - 1) as i8)),
+            _mm_cmplt_epi8(v, _mm_set1_epi8((BYTE_NINE + 1) as i8)),
         );
         let lower: __m128i = _mm_or_si128(v, _mm_set1_epi8(0x20));
         let is_alpha: __m128i = _mm_and_si128(
-            _mm_cmpgt_epi8(lower, _mm_set1_epi8((b'a' - 1) as i8)),
-            _mm_cmplt_epi8(lower, _mm_set1_epi8((b'f' + 1) as i8)),
+            _mm_cmpgt_epi8(lower, _mm_set1_epi8((BYTE_LOWER_A - 1) as i8)),
+            _mm_cmplt_epi8(lower, _mm_set1_epi8((BYTE_LOWER_F + 1) as i8)),
         );
         let valid: __m128i = _mm_or_si128(is_digit, is_alpha);
-        let digit_val: __m128i = _mm_sub_epi8(v, _mm_set1_epi8(b'0' as i8));
-        let alpha_val: __m128i = _mm_sub_epi8(lower, _mm_set1_epi8((b'a' - 10) as i8));
+        let digit_val: __m128i = _mm_sub_epi8(v, _mm_set1_epi8(BYTE_ZERO as i8));
+        let alpha_val: __m128i = _mm_sub_epi8(lower, _mm_set1_epi8((BYTE_LOWER_A - 10) as i8));
         let nib: __m128i = _mm_or_si128(
             _mm_and_si128(is_digit, digit_val),
             _mm_andnot_si128(is_digit, alpha_val),
@@ -592,10 +592,35 @@ pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 20 {
         return None;
     }
+    if bytes.len() == 10 {
+        let word: u64 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let bad: u64 = ((word.wrapping_sub(0x3030_3030_3030_3030))
+            | (0x3939_3939_3939_3939u64.wrapping_sub(word)))
+            & 0x8080_8080_8080_8080;
+        let d8: u8 = bytes[8].wrapping_sub(BYTE_ZERO);
+        let d9: u8 = bytes[9].wrapping_sub(BYTE_ZERO);
+        if bad != 0 {
+            return None;
+        }
+        if d8 > 9 || d9 > 9 {
+            return None;
+        }
+        let d: u64 = word.wrapping_sub(0x3030_3030_3030_3030);
+        let pairs: u64 = ((d & 0x00FF_00FF_00FF_00FF).wrapping_mul(10)
+            + ((d >> 8) & 0x00FF_00FF_00FF_00FF))
+            & 0x00FF_00FF_00FF_00FF;
+        let quads: u64 = ((pairs & 0x0000_FFFF_0000_FFFF).wrapping_mul(100)
+            + ((pairs >> 16) & 0x0000_FFFF_0000_FFFF))
+            & 0x0000_FFFF_0000_FFFF;
+        let hi8: u64 = (quads & 0xFFFF).wrapping_mul(10_000) + (quads >> 32);
+        return Some(hi8 * 100 + u64::from(d8) * 10 + u64::from(d9));
+    }
     let mut acc: u64 = 0;
     if bytes.len() <= 19 {
         for &b in bytes {
-            let d: u8 = b.wrapping_sub(b'0');
+            let d: u8 = b.wrapping_sub(BYTE_ZERO);
             if d > 9 {
                 return None;
             }
@@ -604,7 +629,7 @@ pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
         return Some(acc);
     }
     for &b in bytes {
-        let d: u8 = b.wrapping_sub(b'0');
+        let d: u8 = b.wrapping_sub(BYTE_ZERO);
         if d > 9 {
             return None;
         }
@@ -613,52 +638,90 @@ pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Decodes 16 ASCII Base64 characters into 12 packed raw bytes in the low lanes on ARM64 NEON.
+/// Decodes 32 ASCII Base64 characters into 24 packed raw bytes directly into `dst` on ARM64 NEON.
+///
+/// Loads all four NEON lookup vectors once and validates both 16-byte chunks with a single `vminvq_u8`.
 ///
 /// # Safety
 ///
-/// - Caller must guarantee `src` is valid for 16 bytes of reads.
+/// - Caller must guarantee `src` is valid for 32 bytes of reads and `dst` is valid for 28 bytes of writes.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - Pointer to 16 Base64 ASCII bytes.
+/// - `*const u8` - Pointer to 32 Base64 ASCII bytes.
+/// - `*mut u8` - Destination pointer receiving 24 decoded bytes (writes 28 bytes via two overlapping 16B stores).
 ///
 /// # Returns
 ///
-/// - `Option<uint8x16_t>` - Vector holding 12 decoded bytes in lanes `0..12`, or `None` if any byte is invalid.
+/// - `bool` - `true` when all 32 bytes are valid Base64 characters.
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) unsafe fn decode_base64_16_neon(src: *const u8) -> Option<uint8x16_t> {
+pub(crate) unsafe fn decode_base64_32_neon(src: *const u8, dst: *mut u8) -> bool {
     unsafe {
-        let v: uint8x16_t = vld1q_u8(src);
-        let hi_nib: uint8x16_t = vshrq_n_u8::<4>(v);
-        let lo_nib: uint8x16_t = vandq_u8(v, vdupq_n_u8(0x0F));
+        let v0: uint8x16_t = vld1q_u8(src);
+        let v1: uint8x16_t = vld1q_u8(src.add(16));
+        let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
         let hi_lut: uint8x16_t = vld1q_u8(BASE64_DEC_HI_LUT_NEON.as_ptr());
         let lo_lut: uint8x16_t = vld1q_u8(BASE64_DEC_LO_LUT_NEON.as_ptr());
-        let valid: uint8x16_t = vandq_u8(vqtbl1q_u8(hi_lut, hi_nib), vqtbl1q_u8(lo_lut, lo_nib));
-        if vminvq_u8(valid) == 0 {
-            return None;
+        let hi_nib0: uint8x16_t = vshrq_n_u8::<4>(v0);
+        let lo_nib0: uint8x16_t = vandq_u8(v0, mask_0f);
+        let hi_nib1: uint8x16_t = vshrq_n_u8::<4>(v1);
+        let lo_nib1: uint8x16_t = vandq_u8(v1, mask_0f);
+        let valid0: uint8x16_t = vandq_u8(vqtbl1q_u8(hi_lut, hi_nib0), vqtbl1q_u8(lo_lut, lo_nib0));
+        let valid1: uint8x16_t = vandq_u8(vqtbl1q_u8(hi_lut, hi_nib1), vqtbl1q_u8(lo_lut, lo_nib1));
+        if vminvq_u8(vminq_u8(valid0, valid1)) == 0 {
+            return false;
         }
         let off_lut: uint8x16_t = vld1q_u8(BASE64_DEC_OFF_LUT_NEON.as_ptr());
-        let slash_adj: uint8x16_t = vandq_u8(vceqq_u8(v, vdupq_n_u8(b'/')), vdupq_n_u8(253));
-        let val: uint8x16_t = vaddq_u8(v, vaddq_u8(vqtbl1q_u8(off_lut, hi_nib), slash_adj));
-        let w: uint32x4_t = vreinterpretq_u32_u8(val);
-        let o0: uint32x4_t = vorrq_u32(
-            vandq_u32(vshlq_n_u32::<2>(w), vdupq_n_u32(0x0000_00FC)),
-            vandq_u32(vshrq_n_u32::<12>(w), vdupq_n_u32(0x0000_0003)),
-        );
-        let o1: uint32x4_t = vorrq_u32(
-            vandq_u32(vshlq_n_u32::<4>(w), vdupq_n_u32(0x0000_F000)),
-            vandq_u32(vshrq_n_u32::<10>(w), vdupq_n_u32(0x0000_0F00)),
-        );
-        let o2: uint32x4_t = vorrq_u32(
-            vandq_u32(vshlq_n_u32::<6>(w), vdupq_n_u32(0x00C0_0000)),
-            vandq_u32(vshrq_n_u32::<8>(w), vdupq_n_u32(0x003F_0000)),
-        );
-        let packed: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(o0, o1), o2));
+        let v_slash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
+        let v_253: uint8x16_t = vdupq_n_u8(253);
         let compact: uint8x16_t = vld1q_u8(BASE64_DEC_COMPACT_NEON.as_ptr());
-        Some(vqtbl1q_u8(packed, compact))
+        let val0: uint8x16_t = vaddq_u8(
+            v0,
+            vaddq_u8(
+                vqtbl1q_u8(off_lut, hi_nib0),
+                vandq_u8(vceqq_u8(v0, v_slash), v_253),
+            ),
+        );
+        let w0: uint32x4_t = vreinterpretq_u32_u8(val0);
+        let o0_0: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<2>(w0), vdupq_n_u32(0x0000_00FC)),
+            vandq_u32(vshrq_n_u32::<12>(w0), vdupq_n_u32(0x0000_0003)),
+        );
+        let o0_1: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<4>(w0), vdupq_n_u32(0x0000_F000)),
+            vandq_u32(vshrq_n_u32::<10>(w0), vdupq_n_u32(0x0000_0F00)),
+        );
+        let o0_2: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<6>(w0), vdupq_n_u32(0x00C0_0000)),
+            vandq_u32(vshrq_n_u32::<8>(w0), vdupq_n_u32(0x003F_0000)),
+        );
+        let packed0: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(o0_0, o0_1), o0_2));
+        let val1: uint8x16_t = vaddq_u8(
+            v1,
+            vaddq_u8(
+                vqtbl1q_u8(off_lut, hi_nib1),
+                vandq_u8(vceqq_u8(v1, v_slash), v_253),
+            ),
+        );
+        let w1: uint32x4_t = vreinterpretq_u32_u8(val1);
+        let o1_0: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<2>(w1), vdupq_n_u32(0x0000_00FC)),
+            vandq_u32(vshrq_n_u32::<12>(w1), vdupq_n_u32(0x0000_0003)),
+        );
+        let o1_1: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<4>(w1), vdupq_n_u32(0x0000_F000)),
+            vandq_u32(vshrq_n_u32::<10>(w1), vdupq_n_u32(0x0000_0F00)),
+        );
+        let o1_2: uint32x4_t = vorrq_u32(
+            vandq_u32(vshlq_n_u32::<6>(w1), vdupq_n_u32(0x00C0_0000)),
+            vandq_u32(vshrq_n_u32::<8>(w1), vdupq_n_u32(0x003F_0000)),
+        );
+        let packed1: uint8x16_t = vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(o1_0, o1_1), o1_2));
+        vst1q_u8(dst, vqtbl1q_u8(packed0, compact));
+        vst1q_u8(dst.add(12), vqtbl1q_u8(packed1, compact));
+        true
     }
 }
 
@@ -770,10 +833,14 @@ pub(crate) fn extract_webhook_headers<'a>(
     }
     if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
         let sig_len: usize = sig_name.len();
+        let sig_only: bool = ts_name.is_none() && id_name.is_none();
         for (k, vals) in headers.iter() {
             let klen: usize = k.len();
             if klen == sig_len && k.as_str() == sig_name {
                 out.signature = vals.back().map(String::as_str);
+                if sig_only {
+                    return out;
+                }
             } else if let Some(tn) = ts_name
                 && klen == tn.len()
                 && k.as_str() == tn
@@ -858,6 +925,94 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
         return false;
     };
     rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
+}
+
+/// Stores verified webhook event fields into `ctx`, reusing existing `Arc<WebhookEvent>` and inner `String` allocations in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Matched endpoint prefix.
+/// - `&str` - Matched signing secret identifier.
+/// - `Option<u64>` - Verified Unix epoch timestamp in seconds, if any.
+/// - `Option<&str>` - Extracted delivery identifier, if any.
+/// - `usize` - Verified request body byte length.
+#[inline]
+pub(crate) fn store_webhook_event_ref(
+    ctx: &mut Context,
+    endpoint_prefix: &str,
+    secret_id: &str,
+    timestamp: Option<u64>,
+    delivery_id: Option<&str>,
+    body_len: usize,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        let key_len: usize = ATTR_WEBHOOK_EVENT_MAP_KEY.len();
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.len() == key_len && k.as_str() == ATTR_WEBHOOK_EVENT_MAP_KEY
+            })
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_WEBHOOK_EVENT_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<WebhookEvent>()
+        {
+            if existing.endpoint_prefix.as_str() != endpoint_prefix {
+                existing.endpoint_prefix.clear();
+                existing.endpoint_prefix.push_str(endpoint_prefix);
+            }
+            if existing.secret_id.as_str() != secret_id {
+                existing.secret_id.clear();
+                existing.secret_id.push_str(secret_id);
+            }
+            existing.timestamp = timestamp;
+            match delivery_id {
+                Some(did) => {
+                    if let Some(buf) = existing.delivery_id.as_mut() {
+                        if buf.as_str() != did {
+                            buf.clear();
+                            buf.push_str(did);
+                        }
+                    } else {
+                        existing.delivery_id = Some(did.to_owned());
+                    }
+                }
+                None => {
+                    existing.delivery_id = None;
+                }
+            }
+            existing.body_len = body_len;
+            existing.verified = true;
+            return;
+        }
+        *slot = Arc::new(WebhookEvent {
+            endpoint_prefix: endpoint_prefix.to_owned(),
+            secret_id: secret_id.to_owned(),
+            timestamp,
+            delivery_id: delivery_id.map(str::to_owned),
+            body_len,
+            verified: true,
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_WEBHOOK_EVENT_MAP_KEY.to_owned(),
+        Arc::new(WebhookEvent {
+            endpoint_prefix: endpoint_prefix.to_owned(),
+            secret_id: secret_id.to_owned(),
+            timestamp,
+            delivery_id: delivery_id.map(str::to_owned),
+            body_len,
+            verified: true,
+        }),
+    );
 }
 
 /// Stores `event` in `ctx` under [`ATTR_WEBHOOK_EVENT`] reusing existing slots or pooled key buffers.

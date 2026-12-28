@@ -52,9 +52,6 @@ pub(crate) const WS_FRAME_BUF_MAX_RETAIN: usize = 64 * 1024;
 /// Maximum number of reusable frame coalesce buffers cached per worker thread.
 pub(crate) const WS_MAX_POOLED_COALESCE_BUFS: usize = 16;
 
-/// Stack buffer capacity in bytes for single-allocation server WebSocket frame encoding.
-pub(crate) const WS_FRAME_STACK_CAP: usize = 512;
-
 /// Number of cache-line-aligned room shards in [`SparseWsHub`].
 pub(crate) const WS_SHARD_COUNT: usize = 64;
 

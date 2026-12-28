@@ -164,6 +164,21 @@ pub(crate) const BASE64_DEC_OFF_LUT_NEON: [u8; 16] =
 pub(crate) const BASE64_ENC_SHUFFLE_NEON: [u8; 16] =
     [2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255];
 
+/// ASCII `'0'` byte for decimal and hexadecimal parsing.
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// ASCII `'9'` byte for hexadecimal SIMD range bounds.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_NINE: u8 = b'9';
+
+/// ASCII `'a'` byte for hexadecimal SIMD range bounds.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_LOWER_A: u8 = b'a';
+
+/// ASCII `'f'` byte for hexadecimal SIMD range bounds.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_LOWER_F: u8 = b'f';
+
 /// Small-map linear scan capacity threshold avoiding SipHash on compact HTTP header/attribute maps.
 pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
 
@@ -268,6 +283,12 @@ pub(crate) const BASE64_DECODE_LUT: [u8; 256] = {
 
 /// ASCII equals sign padding byte for base64 encoding/decoding.
 pub(crate) const BYTE_EQ: u8 = b'=';
+
+/// ASCII comma delimiter byte for Stripe signature segments.
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// ASCII space byte (`0x20`) used for untrimmed header fast paths.
+pub(crate) const BYTE_SPACE: u8 = b' ';
 
 /// ASCII forward slash byte for path prefix segment checks.
 pub(crate) const BYTE_SLASH: u8 = b'/';

@@ -263,12 +263,7 @@ impl TracingPlugin {
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
             let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-            set_resp_header_reuse_trusted(resp_headers, HEADER_TRACEPARENT, tp_str);
-            if req_is_minted {
-                set_resp_header_reuse_trusted(resp_headers, X_REQUEST_ID, req_str);
-            } else {
-                set_resp_header_reuse(resp_headers, X_REQUEST_ID, req_str);
-            }
+            set_resp_headers_pair_reuse(resp_headers, tp_str, req_str, req_is_minted);
         } else if emit_tp {
             let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
                 [MaybeUninit::uninit(); TRACEPARENT_LEN];
@@ -306,6 +301,65 @@ impl TracingPlugin {
         }
     }
 
+    /// Updates an existing `Instant` attribute slot in place, replacing the `Arc` if shared or mistyped.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut ArcAnySendSync` - Existing attribute slot.
+    /// - `Instant` - Request start timestamp.
+    #[inline(always)]
+    fn update_started_slot(slot: &mut ArcAnySendSync, value: Instant) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Instant>()
+        {
+            *existing = value;
+        } else {
+            *slot = Arc::new(value);
+        }
+    }
+
+    /// Updates an existing [`TraceContext`] attribute slot in place, replacing the `Arc` if shared or mistyped.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut ArcAnySendSync` - Existing attribute slot.
+    /// - `&str` - 32-char lowercase hex trace ID.
+    /// - `&str` - 16-char lowercase hex span ID.
+    /// - `Option<&str>` - Optional 16-char parent span ID.
+    /// - `&str` - Resolved correlation `X-Request-Id` slice.
+    /// - `bool` - W3C sampled flag.
+    /// - `Option<String>` - Optional incoming `tracestate`.
+    #[inline(always)]
+    fn update_trace_slot(
+        slot: &mut ArcAnySendSync,
+        trace_str: &str,
+        span_str: &str,
+        parent_str: Option<&str>,
+        req_id_str: &str,
+        sampled: bool,
+        tracestate: Option<String>,
+    ) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<TraceContext>()
+        {
+            reuse_string(&mut existing.trace_id, trace_str);
+            reuse_string(&mut existing.span_id, span_str);
+            reuse_opt_string(&mut existing.parent_span_id, parent_str);
+            reuse_string(&mut existing.request_id, req_id_str);
+            existing.sampled = sampled;
+            existing.tracestate = tracestate;
+        } else {
+            *slot = Arc::new(TraceContext {
+                trace_id: trace_str.to_owned(),
+                span_id: span_str.to_owned(),
+                parent_span_id: parent_str.map(str::to_owned),
+                request_id: req_id_str.to_owned(),
+                sampled,
+                tracestate,
+            });
+        }
+    }
+
     /// Stores request start `Instant` in `ctx`, reusing any unique existing `Arc` slot or pooled key buffer.
     ///
     /// # Arguments
@@ -315,33 +369,25 @@ impl TracingPlugin {
     #[inline(always)]
     fn put_started_at(ctx: &mut Context, value: Instant) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if attrs.len() <= 3 && attrs.capacity() <= 16 {
-            for (k, slot) in attrs.iter_mut() {
-                if k == ATTR_TRACE_STARTED_AT_MAP_KEY {
-                    if let Some(any_mut) = Arc::get_mut(slot)
-                        && let Some(existing) = any_mut.downcast_mut::<Instant>()
-                    {
-                        *existing = value;
-                        return;
-                    }
-                    *slot = Arc::new(value);
-                    return;
-                }
-            }
-        } else if let Some(slot) = attrs.get_mut(ATTR_TRACE_STARTED_AT_MAP_KEY) {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<Instant>()
-            {
-                *existing = value;
-                return;
-            }
-            *slot = Arc::new(value);
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            attrs
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                    k.as_str() == ATTR_TRACE_STARTED_AT_MAP_KEY
+                })
+                .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+        } else {
+            attrs.get_mut(ATTR_TRACE_STARTED_AT_MAP_KEY)
+        };
+        if let Some(slot) = slot_opt {
+            Self::update_started_slot(slot, value);
             return;
         }
-        ctx.set_attribute(ATTR_TRACE_STARTED_AT, value);
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ATTR_TRACE_STARTED_AT_MAP_KEY.to_owned(), Arc::new(value));
     }
 
-    /// Stores or updates [`TraceContext`] in `ctx` from stack slices, reusing unique `Arc` and `String` buffers in place.
+    /// Stores or updates [`TraceContext`] and optional start `Instant` in a single map pass without `format!`.
     ///
     /// # Arguments
     ///
@@ -350,66 +396,79 @@ impl TracingPlugin {
     /// - `&str` - 16-char lowercase hex span ID.
     /// - `Option<&str>` - Optional 16-char parent span ID.
     /// - `&str` - Resolved correlation `X-Request-Id` slice.
-    /// - `bool` - W3C sampled flag.
-    /// - `Option<String>` - Optional incoming `tracestate`.
+    /// - `(bool, Option<String>)` - `(sampled, tracestate)` sampling metadata pair.
+    /// - `Option<Instant>` - Optional request start timestamp to store alongside [`TraceContext`].
     #[inline]
-    fn store_trace_context_in_place(
+    fn store_trace_and_started_in_place(
         ctx: &mut Context,
         trace_str: &str,
         span_str: &str,
         parent_str: Option<&str>,
         req_id_str: &str,
-        sampled: bool,
-        tracestate: Option<String>,
+        sampling: (bool, Option<String>),
+        started_at: Option<Instant>,
     ) {
+        let (sampled, tracestate): (bool, Option<String>) = sampling;
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        let mut updated_ctx: bool = false;
+        let mut started_pending: Option<Instant> = started_at;
+        let mut tracestate_pending: Option<String> = tracestate;
         if !attrs.is_empty() {
-            let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-                let mut found: Option<&mut ArcAnySendSync> = None;
-                for (k, v) in attrs.iter_mut() {
-                    if k == ATTR_TRACE_CONTEXT_MAP_KEY {
-                        found = Some(v);
-                        break;
+            if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+                for (k, slot) in attrs.iter_mut() {
+                    match k.len() {
+                        len if len == ATTR_TRACE_CONTEXT_MAP_KEY.len()
+                            && k.as_str() == ATTR_TRACE_CONTEXT_MAP_KEY =>
+                        {
+                            let ts_val: Option<String> = tracestate_pending.take();
+                            Self::update_trace_slot(
+                                slot, trace_str, span_str, parent_str, req_id_str, sampled, ts_val,
+                            );
+                            updated_ctx = true;
+                        }
+                        len if len == ATTR_TRACE_STARTED_AT_MAP_KEY.len()
+                            && k.as_str() == ATTR_TRACE_STARTED_AT_MAP_KEY =>
+                        {
+                            if let Some(ts) = started_pending.take() {
+                                Self::update_started_slot(slot, ts);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                found
             } else {
-                attrs.get_mut(ATTR_TRACE_CONTEXT_MAP_KEY)
-            };
-            if let Some(slot) = slot_opt {
-                if let Some(any_mut) = Arc::get_mut(slot)
-                    && let Some(existing) = any_mut.downcast_mut::<TraceContext>()
-                {
-                    reuse_string(&mut existing.trace_id, trace_str);
-                    reuse_string(&mut existing.span_id, span_str);
-                    reuse_opt_string(&mut existing.parent_span_id, parent_str);
-                    reuse_string(&mut existing.request_id, req_id_str);
-                    existing.sampled = sampled;
-                    existing.tracestate = tracestate;
-                    return;
+                if let Some(slot) = attrs.get_mut(ATTR_TRACE_CONTEXT_MAP_KEY) {
+                    let ts_val: Option<String> = tracestate_pending.take();
+                    Self::update_trace_slot(
+                        slot, trace_str, span_str, parent_str, req_id_str, sampled, ts_val,
+                    );
+                    updated_ctx = true;
                 }
-                *slot = Arc::new(TraceContext {
+                if let Some(ts) = started_pending
+                    && let Some(slot) = attrs.get_mut(ATTR_TRACE_STARTED_AT_MAP_KEY)
+                {
+                    Self::update_started_slot(slot, ts);
+                    started_pending = None;
+                }
+            }
+        }
+        if !updated_ctx {
+            let _: Option<ArcAnySendSync> = attrs.insert(
+                ATTR_TRACE_CONTEXT_MAP_KEY.to_owned(),
+                Arc::new(TraceContext {
                     trace_id: trace_str.to_owned(),
                     span_id: span_str.to_owned(),
                     parent_span_id: parent_str.map(str::to_owned),
                     request_id: req_id_str.to_owned(),
                     sampled,
-                    tracestate,
-                });
-                return;
-            }
+                    tracestate: tracestate_pending,
+                }),
+            );
         }
-        ctx.set_attribute(
-            ATTR_TRACE_CONTEXT,
-            TraceContext {
-                trace_id: trace_str.to_owned(),
-                span_id: span_str.to_owned(),
-                parent_span_id: parent_str.map(str::to_owned),
-                request_id: req_id_str.to_owned(),
-                sampled,
-                tracestate,
-            },
-        );
+        if let Some(ts) = started_pending {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ATTR_TRACE_STARTED_AT_MAP_KEY.to_owned(), Arc::new(ts));
+        }
     }
 
     /// Starts tracing on `ctx` directly for hook invocation, reusing unique attribute slots without heap allocation.
@@ -423,12 +482,12 @@ impl TracingPlugin {
             config, exporters, ..
         } = self;
         let prepared: PreparedTraceStart = self.prepare_and_emit_start(ctx);
-        let trace_str: &str = from_utf8(&prepared.trace_bytes).unwrap_or_default();
-        let span_str: &str = from_utf8(&prepared.span_bytes).unwrap_or_default();
+        let trace_str: &str = unsafe { from_utf8_unchecked(&prepared.trace_bytes) };
+        let span_str: &str = unsafe { from_utf8_unchecked(&prepared.span_bytes) };
         let parent_str: Option<&str> = prepared
             .parent_bytes
             .as_ref()
-            .and_then(|pid: &[u8; 16]| from_utf8(pid).ok());
+            .map(|pid: &[u8; 16]| unsafe { from_utf8_unchecked(pid) });
         let req_id_str: &str = if prepared.req_id_stack_len > 0 {
             unsafe {
                 from_utf8_unchecked(from_raw_parts(
@@ -441,18 +500,21 @@ impl TracingPlugin {
         } else {
             trace_str
         };
-        Self::store_trace_context_in_place(
+        let started_at: Option<Instant> =
+            if config.get_emit_server_timing() || !exporters.is_empty() {
+                Some(Instant::now())
+            } else {
+                None
+            };
+        Self::store_trace_and_started_in_place(
             ctx,
             trace_str,
             span_str,
             parent_str,
             req_id_str,
-            prepared.sampled,
-            prepared.tracestate,
+            (prepared.sampled, prepared.tracestate),
+            started_at,
         );
-        if config.get_emit_server_timing() || !exporters.is_empty() {
-            Self::put_started_at(ctx, Instant::now());
-        }
     }
 
     /// Starts tracing on `ctx`, parsing or originating W3C Trace Context and seeding response headers.
@@ -466,12 +528,12 @@ impl TracingPlugin {
     /// - `TraceContext` - Established trace context.
     pub fn start_request(&self, ctx: &mut Context) -> TraceContext {
         let prepared: PreparedTraceStart = self.prepare_and_emit_start(ctx);
-        let trace_str: &str = from_utf8(&prepared.trace_bytes).unwrap_or_default();
-        let span_str: &str = from_utf8(&prepared.span_bytes).unwrap_or_default();
+        let trace_str: &str = unsafe { from_utf8_unchecked(&prepared.trace_bytes) };
+        let span_str: &str = unsafe { from_utf8_unchecked(&prepared.span_bytes) };
         let parent_str: Option<&str> = prepared
             .parent_bytes
             .as_ref()
-            .and_then(|pid: &[u8; 16]| from_utf8(pid).ok());
+            .map(|pid: &[u8; 16]| unsafe { from_utf8_unchecked(pid) });
         let trace_id: String = trace_str.to_owned();
         let span_id: String = span_str.to_owned();
         let parent_span_id: Option<String> = parent_str.map(str::to_owned);
@@ -512,7 +574,10 @@ impl TracingPlugin {
             existing.sampled = trace_ctx.get_sampled();
             reuse_opt_string(&mut existing.tracestate, trace_ctx.tracestate.as_deref());
         } else {
-            ctx.set_attribute(ATTR_TRACE_CONTEXT, trace_ctx.clone());
+            let _: Option<ArcAnySendSync> = attrs.insert(
+                ATTR_TRACE_CONTEXT_MAP_KEY.to_owned(),
+                Arc::new(trace_ctx.clone()),
+            );
         }
         Self::put_started_at(ctx, Instant::now());
         trace_ctx
@@ -550,18 +615,20 @@ impl TracingPlugin {
                 .unwrap_or(0);
             let mut timing_buf: [MaybeUninit<u8>; SERVER_TIMING_STACK_CAP] =
                 [MaybeUninit::uninit(); SERVER_TIMING_STACK_CAP];
+            let label: &str = config.get_server_timing_label();
+            let label_safe: bool =
+                label == DEFAULT_SERVER_TIMING_LABEL || is_wire_safe_header_value(label);
             let resp_headers_mut: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-            if let Some(timing_str) = format_server_timing_stack(
-                config.get_server_timing_label(),
-                duration_us,
-                &mut timing_buf,
-            ) {
-                set_resp_header_reuse(resp_headers_mut, SERVER_TIMING, timing_str);
-            } else {
-                let dur_ms: f64 = (duration_us as f64) / 1_000.0;
-                let header_val: String =
-                    format!("{};dur={dur_ms:.2}", config.get_server_timing_label());
-                set_resp_header_reuse(resp_headers_mut, SERVER_TIMING, &header_val);
+            if label_safe {
+                if let Some(timing_str) =
+                    format_server_timing_stack(label, duration_us, &mut timing_buf)
+                {
+                    set_resp_header_reuse_trusted(resp_headers_mut, SERVER_TIMING, timing_str);
+                } else {
+                    let dur_ms: f64 = (duration_us as f64) / 1_000.0;
+                    let header_val: String = format!("{label};dur={dur_ms:.2}");
+                    set_resp_header_reuse_trusted(resp_headers_mut, SERVER_TIMING, &header_val);
+                }
             }
             return;
         }

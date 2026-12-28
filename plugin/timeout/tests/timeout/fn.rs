@@ -1,5 +1,9 @@
 use super::*;
 
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    path_matches_prefix_bytes(path.as_bytes(), prefix.as_bytes())
+}
+
 fn put_req_header(req: &mut Request, key: &str, value: &str) {
     let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
     dq.push_back(value.to_owned());
@@ -482,5 +486,60 @@ fn test_wave14_branch_coverage() {
             .get_response()
             .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
             .is_some()
+    );
+
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms(" 0ms "), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("50mx"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("s"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("as"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("1as"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("50ams"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("12s"), Some(12_000));
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("1234as"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("1234a"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("12a45"), None);
+    assert_eq!(
+        TimeoutPlugin::parse_timeout_header_ms("15000"),
+        Some(15_000)
+    );
+    assert_eq!(
+        TimeoutPlugin::parse_timeout_header_ms("123456"),
+        Some(123_456)
+    );
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("12345a"), None);
+    assert!(path_matches_prefix_bytes(
+        b"/api/v1/search/item",
+        b"/api/v1/search"
+    ));
+    assert!(!path_matches_prefix_bytes(
+        b"/api/v1/other1/item",
+        b"/api/v1/search"
+    ));
+    assert!(path_matches_prefix_bytes(
+        b"/very/long/prefix/path/sub",
+        b"/very/long/prefix/path"
+    ));
+    assert!(!path_matches_prefix_bytes(
+        b"/very/long/prefix/patx/sub",
+        b"/very/long/prefix/path"
+    ));
+    let mut big_rem_hdrs: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        big_rem_hdrs.insert(format!("x-big-{i}"), VecDeque::from(["1".to_owned()]));
+    }
+    insert_remaining_header_cold(&mut big_rem_hdrs, "500");
+    insert_remaining_header_cold(&mut big_rem_hdrs, "500");
+    insert_remaining_header_cold(&mut big_rem_hdrs, "600");
+    let mut empty_dq_hdrs: ResponseHeaders = ResponseHeaders::default();
+    empty_dq_hdrs.insert(HEADER_TIMEOUT_REMAINING_MS.to_owned(), VecDeque::new());
+    set_remaining_header_fast(&mut empty_dq_hdrs, "250");
+    set_remaining_header_fast(&mut empty_dq_hdrs, "250");
+    set_remaining_header_fast(&mut empty_dq_hdrs, "999");
+    assert_eq!(
+        empty_dq_hdrs
+            .get(HEADER_TIMEOUT_REMAINING_MS)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("999")
     );
 }

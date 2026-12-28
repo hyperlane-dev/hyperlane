@@ -839,4 +839,11 @@ fn test_acme_r80_coverage_edges() {
         eng.evaluate(&mut ctx_near_prefix),
         AcmeDecision::Passthrough
     );
+    let mut host_buf: [MaybeUninit<u8>; MAX_HOST_LEN] = [MaybeUninit::uninit(); MAX_HOST_LEN];
+    assert!(has_ascii_uppercase(b"EXAMPLE-HOST-0123456.COM"));
+    assert_eq!(
+        ascii_lowercase_host_stack(b"EXAMPLE-HOST-0123456.COM", &mut host_buf),
+        "example-host-0123456.com"
+    );
+    assert!(challenge_shard_index("short-tok") < CHALLENGE_SHARD_COUNT);
 }

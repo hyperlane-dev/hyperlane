@@ -1150,4 +1150,15 @@ fn test_websocket_plugin_singleton_lifecycle() {
             .receiver_count(BroadcastType::<String>::Unknown),
         0
     );
+    let ascii_48: Vec<u8> = vec![b'a'; 48];
+    assert!(is_ascii_simd(&ascii_48));
+    let ascii_80: Vec<u8> = vec![b'a'; 80];
+    assert!(is_ascii_simd(&ascii_80));
+    let ascii_96: Vec<u8> = vec![b'a'; 96];
+    assert!(is_ascii_simd(&ascii_96));
+    let ascii_128: Vec<u8> = vec![b'a'; 128];
+    assert!(is_ascii_simd(&ascii_128));
+    let big_payload: Vec<u8> = vec![b'z'; MAX_FRAME_SIZE + 16];
+    let big_frames: Arc<[u8]> = build_ws_server_frames(&big_payload);
+    assert!(big_frames.len() > big_payload.len());
 }
