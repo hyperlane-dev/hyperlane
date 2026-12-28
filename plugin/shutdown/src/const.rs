@@ -10,8 +10,12 @@ pub(crate) const SHUTDOWN_BIT: usize = 1usize << (usize::BITS - 1);
 /// Second-highest bit indicating the owning [`ShutdownCoordinatorInner`] is still alive.
 pub(crate) const COORDINATOR_ALIVE_BIT: usize = 1usize << (usize::BITS - 2);
 
+/// Third-highest bit pinning the shard arena while a post-shutdown guard notifies drain waiters.
+pub(crate) const DRAIN_OWNER_BIT: usize = 1usize << (usize::BITS - 3);
+
 /// Mask extracting the active in-flight guard count from a shard's packed atomic state word.
-pub(crate) const IN_FLIGHT_MASK: usize = !(SHUTDOWN_BIT | COORDINATOR_ALIVE_BIT);
+pub(crate) const IN_FLIGHT_MASK: usize =
+    !((SHUTDOWN_BIT | COORDINATOR_ALIVE_BIT) | DRAIN_OWNER_BIT);
 
 /// Number of cache-line-isolated lock-free in-flight shards (power of two).
 pub(crate) const SHUTDOWN_SHARD_COUNT: usize = 32;

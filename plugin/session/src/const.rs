@@ -85,6 +85,7 @@ pub(crate) const NEON_BIT_MASK_LUT: [u8; 16] = [
 ];
 
 /// 256-entry 2-byte lowercase hexadecimal lookup table for branchless hex encoding.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];

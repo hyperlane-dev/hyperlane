@@ -1281,7 +1281,34 @@ pub(crate) fn load_route_entry_sync(
     })
 }
 
-/// Extracts `Accept-Encoding`, `If-None-Match`, and `Range` in a single pass on small request header maps.
+/// Inserts or updates a response header in place, reusing existing key and value `String` capacity on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable HTTP response header map.
+/// - `&str` - Canonical lowercase response header name.
+/// - `&str` - Header value to set.
+#[inline(always)]
+pub(crate) fn set_response_header_in_place(headers: &mut ResponseHeaders, key: &str, value: &str) {
+    if let Some(vals) = headers.get_mut(key) {
+        if vals.len() == 1 {
+            let first: &mut String = &mut vals[0];
+            if first.as_str() != value {
+                first.clear();
+                first.push_str(value);
+            }
+            return;
+        }
+        vals.clear();
+        vals.push_back(value.to_owned());
+        return;
+    }
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(key.to_owned(), dq);
+}
+
+/// Extracts `Accept-Encoding`, `If-None-Match`, and `Range` using fast `XxHash3_64` lookups or length-prefiltered scan.
 ///
 /// # Arguments
 ///
@@ -1311,11 +1338,15 @@ pub(crate) fn scan_static_request_headers<'a>(
         for (k, vals) in headers.iter() {
             let kb: &[u8] = k.as_bytes();
             let klen: usize = kb.len();
-            if need_ae && klen == ae_b.len() && kb == ae_b {
-                ae = vals.back().map(String::as_str);
-            } else if klen == inm_b.len() && kb == inm_b {
-                inm = vals.back().map(String::as_str);
-            } else if klen == rng_b.len() && kb == rng_b {
+            if klen == 15 {
+                if need_ae && kb == ae_b {
+                    ae = vals.back().map(String::as_str);
+                }
+            } else if klen == 13 {
+                if kb == inm_b {
+                    inm = vals.back().map(String::as_str);
+                }
+            } else if klen == 5 && kb == rng_b {
                 range = vals.back().map(String::as_str);
             }
         }

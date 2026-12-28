@@ -1,6 +1,6 @@
 use super::*;
 
-/// Looks up the last value for lowercase request header `name`, avoiding hashing on single-header maps.
+/// Looks up the last value for lowercase request header `name`, using direct `XxHash3_64` lookup for multi-header maps.
 ///
 /// # Arguments
 ///
@@ -15,7 +15,7 @@ pub(crate) fn find_request_header_back<'a>(
     headers: &'a HashMapXxHash3_64<String, VecDeque<String>>,
     name: &str,
 ) -> Option<&'a str> {
-    if headers.len() == 1 && headers.capacity() <= 16 {
+    if headers.len() == 1 && headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
         if key.as_str() == name {
             return vals.back().map(String::as_str);
@@ -79,13 +79,23 @@ pub(crate) fn is_valid_tenant_id_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     let mut pos: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    if len >= 16 {
+    if len >= 8 {
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        // SAFETY: NEON is mandatory on `aarch64`; every load stays within `0..len`.
         unsafe {
             let vlo: uint8x16_t = vld1q_u8(TENANT_NIBBLE_LO.as_ptr());
             let vhi: uint8x16_t = vld1q_u8(TENANT_NIBBLE_HI.as_ptr());
             let v0f: uint8x16_t = vdupq_n_u8(0x0F);
+            if len < 16 {
+                let lo8: uint8x8_t = vld1_u8(ptr);
+                let hi8: uint8x8_t = vld1_u8(ptr.add(len - 8));
+                let combined: uint8x16_t = vcombine_u8(lo8, hi8);
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(vlo, vandq_u8(combined, v0f)),
+                    vqtbl1q_u8(vhi, vshrq_n_u8::<4>(combined)),
+                );
+                return vminvq_u8(ok) != 0;
+            }
             while pos + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
                 let ok: uint8x16_t = vandq_u8(
@@ -105,7 +115,34 @@ pub(crate) fn is_valid_tenant_id_simd(bytes: &[u8]) -> bool {
             return vminvq_u8(ok) != 0;
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSSE3 is enabled at compile time; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vlo: __m128i = _mm_loadu_si128(TENANT_NIBBLE_LO.as_ptr().cast::<__m128i>());
+            let vhi: __m128i = _mm_loadu_si128(TENANT_NIBBLE_HI.as_ptr().cast::<__m128i>());
+            let v0f: __m128i = _mm_set1_epi8(0x0F);
+            let vzero: __m128i = _mm_setzero_si128();
+            while pos + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let lo: __m128i = _mm_and_si128(chunk, v0f);
+                let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
+                let ok: __m128i =
+                    _mm_and_si128(_mm_shuffle_epi8(vlo, lo), _mm_shuffle_epi8(vhi, hi));
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(ok, vzero)) != 0 {
+                    return false;
+                }
+                pos += 16;
+            }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let lo: __m128i = _mm_and_si128(tail, v0f);
+            let hi: __m128i = _mm_and_si128(_mm_srli_epi16(tail, 4), v0f);
+            let ok: __m128i = _mm_and_si128(_mm_shuffle_epi8(vlo, lo), _mm_shuffle_epi8(vhi, hi));
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(ok, vzero)) == 0;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
     if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.

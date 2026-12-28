@@ -102,6 +102,7 @@ pub(crate) fn mix64(mut x: u64) -> u64 {
 ///
 /// - `u64` - Input 64-bit word.
 /// - `&mut [u8]` - Destination slice of at least 16 bytes.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8]) {
     let bytes: [u8; 8] = word.to_be_bytes();
@@ -173,7 +174,7 @@ fn next_session_rng_word(s0: &mut u64, s1: &mut u64) -> u64 {
     res
 }
 
-/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier onto a 32-byte stack buffer.
+/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier onto a 32-byte stack buffer using SIMD.
 ///
 /// # Returns
 ///
@@ -192,10 +193,52 @@ pub(crate) fn generate_session_id_bytes() -> [u8; 32] {
         cell.set((s0, s1));
         (hi_word, lo_word)
     });
-    let mut buf: [u8; 32] = [0u8; 32];
-    write_hex_u64(hi, &mut buf[0..16]);
-    write_hex_u64(lo, &mut buf[16..32]);
-    buf
+    let mut raw: [u8; 16] = [0u8; 16];
+    raw[0..8].copy_from_slice(&hi.to_be_bytes());
+    raw[8..16].copy_from_slice(&lo.to_be_bytes());
+    let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+        let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+        let v0: uint8x16_t = vld1q_u8(raw.as_ptr());
+        let hi0: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v0));
+        let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v0, mask_lo));
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        vst1q_u8(dst, vzip1q_u8(hi0, lo0));
+        vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
+        out.assume_init()
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+        let v_nine: __m128i = _mm_set1_epi8(9);
+        let v_alpha: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+        let v: __m128i = _mm_loadu_si128(raw.as_ptr().cast::<__m128i>());
+        let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+        let lo_n: __m128i = _mm_and_si128(v, mask_lo);
+        let hi_a: __m128i = _mm_add_epi8(
+            _mm_add_epi8(hi_n, v_zero),
+            _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_alpha),
+        );
+        let lo_a: __m128i = _mm_add_epi8(
+            _mm_add_epi8(lo_n, v_zero),
+            _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_alpha),
+        );
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi8(hi_a, lo_a));
+        _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm_unpackhi_epi8(hi_a, lo_a));
+        out.assume_init()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut buf: [u8; 32] = [0u8; 32];
+        write_hex_u64(hi, &mut buf[0..16]);
+        write_hex_u64(lo, &mut buf[16..32]);
+        let _: MaybeUninit<[u8; 32]> = out;
+        buf
+    }
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data`.
@@ -571,6 +614,75 @@ pub(crate) fn precompute_hmac_sha256_key(key: &[u8]) -> HmacSha256Key {
     }
 }
 
+/// Compresses a single 32-byte inner HMAC-SHA256 message block directly from `data` without stack staging on `aarch64+sha2`.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running inner SHA-256 hash state initialized to `ipad_state`.
+/// - `&[u8]` - Exactly 32-byte message slice (`total_bits = (64 + 32) * 8 = 768`).
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn sha256_compress_inner32_aarch64(state: &mut [u32; 8], data: &[u8]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = data.as_ptr();
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vld1q_u32(m2_arr.as_ptr());
+        let mut m3: uint32x4_t = vld1q_u32(m3_arr.as_ptr());
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
 /// Computes the RFC 4231 HMAC-SHA256 tag of `data` using a precomputed [`HmacSha256Key`] without allocating.
 ///
 /// # Arguments
@@ -583,6 +695,14 @@ pub(crate) fn precompute_hmac_sha256_key(key: &[u8]) -> HmacSha256Key {
 /// - `[u8; 32]` - 256-bit HMAC tag.
 #[inline]
 pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32] {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    if data.len() == 32 {
+        let mut inner_words: [u32; 8] = pre.ipad_state;
+        sha256_compress_inner32_aarch64(&mut inner_words, data);
+        return sha256_finalize_outer_words(pre.opad_state, &inner_words);
+    }
     let inner_words: [u32; 8] = sha256_finalize_words_from_state(pre.ipad_state, data, 64);
     sha256_finalize_outer_words(pre.opad_state, &inner_words)
 }
@@ -691,55 +811,6 @@ pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
             out.assume_init()
         }
     }
-}
-
-/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Cookie header byte slice.
-///
-/// # Returns
-///
-/// - `usize` - Offset of the first `;`, or `bytes.len()` when absent.
-#[inline(always)]
-pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
-    let len: usize = bytes.len();
-    let mut idx: usize = 0;
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
-            if vmaxvq_u8(eq) != 0 {
-                let nibbles: u64 = vget_lane_u64(
-                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
-                    0,
-                );
-                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
-            }
-            idx += 16;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
-            if mask != 0 {
-                return idx + (mask.trailing_zeros() as usize);
-            }
-            idx += 16;
-        }
-    }
-    while idx < len && bytes[idx] != BYTE_SEMICOLON {
-        idx += 1;
-    }
-    idx
 }
 
 /// Compares two byte slices in constant time using 16-byte NEON/SSE2 SIMD chunks.
@@ -883,7 +954,56 @@ pub(crate) fn has_ctl_bytes_simd(bytes: &[u8]) -> bool {
     false
 }
 
-/// Borrows the last `Cookie` request header value without SipHash overhead on small maps (`cap <= 16`).
+/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Cookie header byte slice.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first `;`, or `bytes.len()` when absent.
+#[inline(always)]
+pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
+            if mask != 0 {
+                return idx + (mask.trailing_zeros() as usize);
+            }
+            idx += 16;
+        }
+    }
+    while idx < len && bytes[idx] != BYTE_SEMICOLON {
+        idx += 1;
+    }
+    idx
+}
+
+/// Borrows the last `Cookie` request header value without hashing on small header maps (`cap <= 16`).
 ///
 /// # Arguments
 ///
@@ -943,6 +1063,56 @@ pub(crate) fn find_attr_slot_mut<'a>(
     attrs.get_mut(map_key)
 }
 
+/// Compares two 64-byte slices in constant time inline using four 16-byte SIMD chunks.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First 64-byte slice.
+/// - `&[u8; 64]` - Second 64-byte array.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all 64 bytes are identical.
+#[inline(always)]
+pub(crate) fn constant_time_eq_64(a: &[u8], b: &[u8; 64]) -> bool {
+    let pa: *const u8 = a.as_ptr();
+    let pb: *const u8 = b.as_ptr();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let x0: uint8x16_t = veorq_u8(vld1q_u8(pa), vld1q_u8(pb));
+        let x1: uint8x16_t = veorq_u8(vld1q_u8(pa.add(16)), vld1q_u8(pb.add(16)));
+        let x2: uint8x16_t = veorq_u8(vld1q_u8(pa.add(32)), vld1q_u8(pb.add(32)));
+        let x3: uint8x16_t = veorq_u8(vld1q_u8(pa.add(48)), vld1q_u8(pb.add(48)));
+        vmaxvq_u8(vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3))) == 0
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let x0: __m128i = _mm_xor_si128(
+            _mm_loadu_si128(pa.cast::<__m128i>()),
+            _mm_loadu_si128(pb.cast::<__m128i>()),
+        );
+        let x1: __m128i = _mm_xor_si128(
+            _mm_loadu_si128(pa.add(16).cast::<__m128i>()),
+            _mm_loadu_si128(pb.add(16).cast::<__m128i>()),
+        );
+        let x2: __m128i = _mm_xor_si128(
+            _mm_loadu_si128(pa.add(32).cast::<__m128i>()),
+            _mm_loadu_si128(pb.add(32).cast::<__m128i>()),
+        );
+        let x3: __m128i = _mm_xor_si128(
+            _mm_loadu_si128(pa.add(48).cast::<__m128i>()),
+            _mm_loadu_si128(pb.add(48).cast::<__m128i>()),
+        );
+        let acc: __m128i = _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3));
+        _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) == 0xFFFF
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _: (*const u8, *const u8) = (pa, pb);
+        constant_time_eq(a, b)
+    }
+}
+
 /// Extracts the first valid cookie value matching `target_name` with pre-validated name status.
 ///
 /// # Arguments
@@ -967,6 +1137,7 @@ pub(crate) fn find_cookie_value_trusted<'a>(
         let bytes: &[u8] = raw_cookie.as_bytes();
         let target: &[u8] = target_name.as_bytes();
         let target_len: usize = target.len();
+        let target_first: u8 = target[0];
         let len: usize = bytes.len();
         let mut pos: usize = 0;
         while pos < len {
@@ -978,7 +1149,8 @@ pub(crate) fn find_cookie_value_trusted<'a>(
             }
             let pair_start: usize = pos;
             let pair_end: usize = pos + find_semicolon_simd(&bytes[pos..]);
-            if pair_end - pair_start > target_len
+            if bytes[pair_start] == target_first
+                && pair_end - pair_start > target_len
                 && &bytes[pair_start..pair_start + target_len] == target
             {
                 let mut eq_pos: usize = pair_start + target_len;
@@ -1152,14 +1324,22 @@ pub(crate) fn verify_session_cookie_with_key<'a>(
     cookie_value: &'a str,
     pre: &HmacSha256Key,
 ) -> Option<&'a str> {
-    let (id, provided_sig): (&'a str, &'a str) = cookie_value.split_once(COOKIE_SIG_DELIMITER)?;
-    if id.is_empty() || provided_sig.len() != 64 {
+    let bytes: &[u8] = cookie_value.as_bytes();
+    if bytes.len() < 66 {
         return None;
     }
-    let expected_mac: [u8; 32] = hmac_sha256_with_key(pre, id.as_bytes());
+    let dot_pos: usize = bytes.len() - 65;
+    if bytes[dot_pos] != BYTE_DOT {
+        return None;
+    }
+    let id_bytes: &[u8] = &bytes[..dot_pos];
+    if id_bytes.contains(&BYTE_DOT) {
+        return None;
+    }
+    let expected_mac: [u8; 32] = hmac_sha256_with_key(pre, id_bytes);
     let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
-    if constant_time_eq(provided_sig.as_bytes(), &expected_sig) {
-        Some(id)
+    if constant_time_eq_64(&bytes[dot_pos + 1..], &expected_sig) {
+        Some(&cookie_value[..dot_pos])
     } else {
         None
     }

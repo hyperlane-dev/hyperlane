@@ -147,6 +147,35 @@ pub struct StickySessionStats {
     pub(crate) monitor_observations: u64,
 }
 
+/// Monotonic wall-clock anchor avoiding repeated `SystemTime::now()` syscalls per request.
+pub(crate) struct StickyClockAnchor {
+    /// Monotonic baseline captured once at anchor initialization.
+    pub(crate) instant: Instant,
+    /// Unix epoch timestamp in seconds captured at `instant`.
+    pub(crate) unix_secs: u64,
+}
+
+/// Zero-allocation evaluation output avoiding `String` allocation on keep-alive summary reuse.
+#[derive(Clone, Copy)]
+pub(crate) struct EvaluatedSticky {
+    /// Final sticky affinity action.
+    pub(crate) action: StickySessionAction,
+    /// Failover classification when an incoming cookie was not honored.
+    pub(crate) failover_reason: StickyFailoverReason,
+    /// Selected backend index, or `None` when bypassed or pool exhausted.
+    pub(crate) backend_idx: Option<u16>,
+    /// Active or newly issued cookie expiration Unix seconds.
+    pub(crate) expires_at_unix_secs: u64,
+    /// Whether a `Set-Cookie` header was scheduled.
+    pub(crate) cookie_issued: bool,
+    /// Whether secondary key verification triggered key rotation.
+    pub(crate) key_rotated: bool,
+    /// Whether `monitor_only` suppressed mutations.
+    pub(crate) monitor_only: bool,
+    /// Compact response-phase instruction plan.
+    pub(crate) plan: PendingStickyResponsePlan,
+}
+
 /// Precomputed FIPS 180-4 SHA-256 inner and outer HMAC block midstates.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HmacSha256Midstate {

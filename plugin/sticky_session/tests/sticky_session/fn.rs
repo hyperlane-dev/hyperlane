@@ -885,8 +885,20 @@ fn test_sticky_session_remaining_branch_edges() {
         exp_unix_secs: 0,
         action: StickySessionAction::Bypassed,
     };
-    stash_response_plan(&mut empty_ctx, sample_plan);
+    let sample_eval: EvaluatedSticky = EvaluatedSticky {
+        action: StickySessionAction::Bypassed,
+        failover_reason: StickyFailoverReason::None,
+        backend_idx: None,
+        expires_at_unix_secs: 0,
+        cookie_issued: false,
+        key_rotated: false,
+        monitor_only: false,
+        plan: sample_plan,
+    };
+    assert!(StickySessionPlugin::summary(&empty_ctx).is_none());
+    stash_evaluated_in_place(&mut empty_ctx, sample_eval, "");
     assert!(load_response_plan(&empty_ctx).is_some());
+    assert!(StickySessionPlugin::summary(&empty_ctx).is_some());
 
     let mut wrong_type_ctx: Context = Context::default();
     let _: Option<ArcAnySendSync> = wrong_type_ctx
@@ -895,21 +907,54 @@ fn test_sticky_session_remaining_branch_edges() {
     let _: Option<ArcAnySendSync> = wrong_type_ctx
         .get_mut_attributes()
         .insert(ATTR_MAP_KEY_RESPONSE_PLAN.to_owned(), Arc::new(42u32));
-    stash_summary(
-        &mut wrong_type_ctx,
-        StickySessionSummary {
-            action: StickySessionAction::Bypassed,
-            failover_reason: StickyFailoverReason::None,
-            backend_id: String::new(),
-            expires_at_unix_secs: 0,
-            cookie_issued: false,
-            key_rotated: false,
-            monitor_only: false,
-        },
-    );
-    stash_response_plan(&mut wrong_type_ctx, sample_plan);
+    stash_evaluated_in_place(&mut wrong_type_ctx, sample_eval, "app-a");
     assert!(StickySessionPlugin::summary(&wrong_type_ctx).is_some());
     assert!(load_response_plan(&wrong_type_ctx).is_some());
+    stash_evaluated_in_place(&mut wrong_type_ctx, sample_eval, "app-b");
+    let shared_sum: ArcAnySendSync = Arc::clone(
+        wrong_type_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_SUMMARY)
+            .unwrap(),
+    );
+    let shared_plan: ArcAnySendSync = Arc::clone(
+        wrong_type_ctx
+            .get_attributes()
+            .get(ATTR_MAP_KEY_RESPONSE_PLAN)
+            .unwrap(),
+    );
+    stash_evaluated_in_place(&mut wrong_type_ctx, sample_eval, "app-b");
+    drop(shared_sum);
+    drop(shared_plan);
+    assert_eq!(
+        StickySessionPlugin::summary(&wrong_type_ctx)
+            .unwrap()
+            .get_backend_id(),
+        "app-b"
+    );
+
+    let mut big_ctx: Context = Context::default();
+    for idx in 0..20usize {
+        let _: Option<ArcAnySendSync> = big_ctx
+            .get_mut_attributes()
+            .insert(format!("pad-{idx}"), Arc::new(idx));
+    }
+    assert!(StickySessionPlugin::summary(&big_ctx).is_none());
+    let _: Option<ArcAnySendSync> = big_ctx
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(42u32));
+    let _: Option<ArcAnySendSync> = big_ctx
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_RESPONSE_PLAN.to_owned(), Arc::new(42u32));
+    stash_evaluated_in_place(&mut big_ctx, sample_eval, "app-a");
+    stash_evaluated_in_place(&mut big_ctx, sample_eval, "app-b");
+    stash_evaluated_in_place(&mut big_ctx, sample_eval, "app-b");
+    assert_eq!(
+        StickySessionPlugin::summary(&big_ctx)
+            .unwrap()
+            .get_backend_id(),
+        "app-b"
+    );
 
     let host_insec: StickySessionConfig = StickySessionConfig::standard_web()
         .with_backends([StickyBackend::new("a")])
@@ -1069,4 +1114,41 @@ fn test_sticky_session_remaining_branch_edges() {
     eng_mon_vary.apply_request_with_peer_at(None, &mut ctx_mv, now);
     eng_mon_vary.apply_response(&mut ctx_mv);
     assert!(ctx_mv.get_response().get_headers().get(VARY).is_none());
+
+    let mut req_hdr_multi: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_hdr_multi.get_mut_headers().insert(
+        "x-upstream-backend".to_owned(),
+        VecDeque::from(["old1".to_owned(), "old2".to_owned()]),
+    );
+    set_request_header_value(&mut req_hdr_multi, "x-upstream-backend", "app-a");
+    set_request_header_value(&mut req_hdr_multi, "x-upstream-backend", "app-a");
+    set_request_header_value(&mut req_hdr_multi, "x-upstream-backend", "app-b");
+    assert_eq!(
+        req_hdr_multi
+            .get_headers()
+            .get("x-upstream-backend")
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut ctx_one_slot: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_one_slot
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(1u8));
+    stash_evaluated_in_place(&mut ctx_one_slot, sample_eval, "app-a");
+    let mut ctx_only_plan: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_only_plan
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_RESPONSE_PLAN.to_owned(), Arc::new(1u8));
+    stash_evaluated_in_place(&mut ctx_only_plan, sample_eval, "app-a");
+    let mut ctx_big_only_sum: Context = Context::default();
+    for idx in 0..20usize {
+        let _: Option<ArcAnySendSync> = ctx_big_only_sum
+            .get_mut_attributes()
+            .insert(format!("bpad-{idx}"), Arc::new(idx));
+    }
+    let _: Option<ArcAnySendSync> = ctx_big_only_sum
+        .get_mut_attributes()
+        .insert(ATTR_MAP_KEY_SUMMARY.to_owned(), Arc::new(1u8));
+    stash_evaluated_in_place(&mut ctx_big_only_sum, sample_eval, "app-a");
 }

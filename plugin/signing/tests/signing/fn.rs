@@ -1085,4 +1085,144 @@ fn large_maps_and_ascii_u64_parser_coverage() {
         many_plugin.evaluate_at(&mut ctx_unk_key, 1_700_000_000),
         SigningOutcome::RejectedUnknownKey
     );
+
+    assert_eq!(parse_ascii_u64("18446744073709551615"), Some(u64::MAX));
+    assert_eq!(parse_ascii_u64("1844674407370955161a"), None);
+
+    let big_path: String = "/api/v1/".to_owned() + &"p".repeat(STACK_CANONICAL_CAP + 32);
+    let big_hdr: String = "X-Custom-Header".to_owned();
+    let big_sig_1q: String = SigningPlugin::sign_request(
+        b"secret-long",
+        &SigningInput::new("POST", &big_path, "1700000000", "n-big-1")
+            .with_query(&[("a", "1")])
+            .with_signed_headers(&[(&big_hdr, "val")]),
+    );
+    assert_eq!(big_sig_1q.len(), 64);
+    let big_sig_mq: String = SigningPlugin::sign_request(
+        b"secret-long",
+        &SigningInput::new("POST", &big_path, "1700000000", "n-big-2")
+            .with_query(&[("b", "2"), ("a", "1")])
+            .with_signed_headers(&[(&big_hdr, "val")]),
+    );
+    assert_eq!(big_sig_mq.len(), 64);
+    let big_sig_0q: String = SigningPlugin::sign_request(
+        b"secret-long",
+        &SigningInput::new("POST", &big_path, "1700000000", "n-big-3"),
+    );
+    assert_eq!(big_sig_0q.len(), 64);
+
+    let overflow_cfg: SigningConfig = SigningConfig::with_single_key(SigningKey::new("k1", b"sec"))
+        .with_signed_header("x-custom-header");
+    let overflow_eng: SigningEngine = SigningPlugin::compile(overflow_cfg).unwrap();
+    let mut ctx_ovf: Context = Context::default();
+    ctx_ovf
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path(big_path.clone());
+    set_req_header(ctx_ovf.get_mut_request(), "x-custom-header", "val");
+    for i in 0..18usize {
+        let _: Option<VecDeque<String>> = ctx_ovf
+            .get_mut_request()
+            .get_mut_querys()
+            .insert(format!("q{i:02}"), VecDeque::from([format!("v{i}")]));
+    }
+    let q_pairs: Vec<(String, String)> = (0..18usize)
+        .map(|i: usize| (format!("q{i:02}"), format!("v{i}")))
+        .collect();
+    let q_refs: Vec<(&str, &str)> = q_pairs
+        .iter()
+        .map(|(k, v): &(String, String)| (k.as_str(), v.as_str()))
+        .collect();
+    let ovf_sig: String = SigningPlugin::sign_request(
+        b"sec",
+        &SigningInput::new("POST", &big_path, "1700000000", "n-ovf")
+            .with_query(&q_refs)
+            .with_signed_headers(&[("x-custom-header", "val")]),
+    );
+    set_req_header(ctx_ovf.get_mut_request(), DEFAULT_KEY_ID_HEADER, "k1");
+    set_req_header(
+        ctx_ovf.get_mut_request(),
+        DEFAULT_TIMESTAMP_HEADER,
+        "1700000000",
+    );
+    set_req_header(ctx_ovf.get_mut_request(), DEFAULT_NONCE_HEADER, "n-ovf");
+    set_req_header(
+        ctx_ovf.get_mut_request(),
+        DEFAULT_SIGNATURE_HEADER,
+        &ovf_sig,
+    );
+    assert_eq!(
+        overflow_eng.evaluate_at(&mut ctx_ovf, 1_700_000_000),
+        SigningOutcome::Verified
+    );
+
+    let mut ctx_ovf_nohdr: Context = Context::default();
+    ctx_ovf_nohdr
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path(big_path.clone());
+    let ovf_sig_2: String = SigningPlugin::sign_request(
+        b"sec",
+        &SigningInput::new("GET", &big_path, "1700000000", "n-ovf-2")
+            .with_signed_headers(&[("x-custom-header", "")]),
+    );
+    set_req_header(ctx_ovf_nohdr.get_mut_request(), DEFAULT_KEY_ID_HEADER, "k1");
+    set_req_header(
+        ctx_ovf_nohdr.get_mut_request(),
+        DEFAULT_TIMESTAMP_HEADER,
+        "1700000000",
+    );
+    set_req_header(
+        ctx_ovf_nohdr.get_mut_request(),
+        DEFAULT_NONCE_HEADER,
+        "n-ovf-2",
+    );
+    set_req_header(
+        ctx_ovf_nohdr.get_mut_request(),
+        DEFAULT_SIGNATURE_HEADER,
+        &ovf_sig_2,
+    );
+    assert_eq!(
+        overflow_eng.evaluate_at(&mut ctx_ovf_nohdr, 1_700_000_000),
+        SigningOutcome::Verified
+    );
+
+    let mut ctx_ka_v: Context = Context::default();
+    ctx_ka_v.set_attribute("unrelated_ka_attr", 1u8);
+    store_verified_attrs(&mut ctx_ka_v, "k1", 10, "n1");
+    store_verified_attrs(&mut ctx_ka_v, "k1", 11, "n1");
+    store_verified_attrs(&mut ctx_ka_v, "k2", 12, "n2");
+    let shared_id_v: ArcAnySendSync = Arc::clone(
+        ctx_ka_v
+            .get_attributes()
+            .get(ATTR_SIGNING_IDENTITY_MAP_KEY)
+            .unwrap(),
+    );
+    store_outcome_attr(&mut ctx_ka_v, SigningOutcome::Bypassed);
+    store_verified_attrs(&mut ctx_ka_v, "k3", 13, "n3");
+    drop(shared_id_v);
+    let mut ctx_only_out: Context = Context::default();
+    store_outcome_attr(&mut ctx_only_out, SigningOutcome::Bypassed);
+    store_verified_attrs(&mut ctx_only_out, "k4", 14, "n4");
+    let mut ctx_only_id: Context = Context::default();
+    store_identity_reuse(&mut ctx_only_id, "k5", 15, "n5");
+    store_verified_attrs(&mut ctx_only_id, "k5", 16, "n5");
+    let mut ctx_wrong_id: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_wrong_id
+        .get_mut_attributes()
+        .insert(ATTR_SIGNING_IDENTITY_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_verified_attrs(&mut ctx_wrong_id, "k6", 17, "n6");
+    let mut ctx_big_v: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big_v.set_attribute(format!("bv-{i}"), i);
+    }
+    store_verified_attrs(&mut ctx_big_v, "k7", 18, "n7");
+    let mut sha_56: Sha256State = Sha256State::new();
+    sha_56.update(b"");
+    sha_56.update(&[b'a'; 56]);
+    let _: [u32; 8] = sha_56.finalize_words();
+    let mut sha_chunk: Sha256State = Sha256State::new();
+    sha_chunk.update(&[b'b'; 10]);
+    sha_chunk.update(&[b'b'; 128]);
+    let _: [u32; 8] = sha_chunk.finalize_words();
 }

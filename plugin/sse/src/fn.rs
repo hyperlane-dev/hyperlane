@@ -176,6 +176,28 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
             unsafe {
                 let v_lf: uint8x16_t = vdupq_n_u8(BYTE_LF);
                 let v_cr: uint8x16_t = vdupq_n_u8(BYTE_CR);
+                if len <= 32 {
+                    let c0: uint8x16_t = vld1q_u8(ptr);
+                    let tail_start: usize = len - 16;
+                    let c1: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                    let h0: uint8x16_t = vorrq_u8(vceqq_u8(c0, v_lf), vceqq_u8(c0, v_cr));
+                    let h1: uint8x16_t = vorrq_u8(vceqq_u8(c1, v_lf), vceqq_u8(c1, v_cr));
+                    if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+                        if vmaxvq_u8(h0) != 0 {
+                            let nibbles: u64 = vget_lane_u64(
+                                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h0), 4)),
+                                0,
+                            );
+                            return Some((nibbles.trailing_zeros() as usize) >> 2);
+                        }
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h1), 4)),
+                            0,
+                        );
+                        return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    return None;
+                }
                 let mut i: usize = 0;
                 while i + 32 < len {
                     let c0: uint8x16_t = vld1q_u8(ptr.add(i));

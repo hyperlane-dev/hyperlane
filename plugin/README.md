@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**134 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**135 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,10 +29,11 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (134)
+## Official Plugins (135)
 
 | Crate                                                                               | Path                              | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                        |
 | :---------------------------------------------------------------------------------- | :-------------------------------- | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-subresource-integrity`](./subresource_integrity/README.md)       | `plugin/subresource_integrity`    | `-182` / `-90`          | Zero-alloc W3C Subresource Integrity (`sha256`/`sha384`/`sha512`) & `Integrity-Policy` guard, SIMD Base64, 64-shard `XxHash3_64` cache, frozen `400`/`403`/`422` wire & telemetry   |
 | [`hyperlane-plugin-accept-language-redirect`](./accept_language_redirect/README.md) | `plugin/accept_language_redirect` | `-179` / `-87`          | Zero-alloc RFC 9110/BCP 47 `Accept-Language` weighted locale negotiation & redirect (`301`/`302`/`307`/`308`), SIMD parser, cookie/query override, loop/bot guard & telemetry       |
 | [`hyperlane-plugin-trace-context-bridge`](./trace_context_bridge/README.md)         | `plugin/trace_context_bridge`     | `-178` / `-86`          | Zero-alloc multi-vendor trace translator (W3C/B3/X-Ray/GCP/Datadog), NEON/SSE2/SWAR hex & dec, XxHash3_64 bps sampling, root mint, tracestate clamp, echo & 32-stripe telemetry     |
 | [`hyperlane-plugin-payload-encrypt`](./payload_encrypt/README.md)                   | `plugin/payload_encrypt`          | `-177` / `-85`          | Zero-dep RFC 8439 ChaCha20-Poly1305 AEAD payload encryption/decryption, kid rotation ring, zero-alloc AAD binding, 32-shard replay guard, frozen `400`/`401`/`413`/`422` & stats    |

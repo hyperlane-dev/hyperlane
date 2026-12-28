@@ -573,6 +573,7 @@ impl SseTopicRing {
             subscribers: 0,
             capacity: capacity.max(1),
             closed: false,
+            has_waiters: false,
         }
     }
 
@@ -700,28 +701,29 @@ impl SseTopicRing {
             return Some(Err(SseError::Lagged(skipped)));
         }
         if *cursor == *head_seq {
-            let Some(mut front) = entries.pop_front() else {
+            if let Some(front_mut) = entries.front_mut()
+                && front_mut.unread > 1
+            {
+                front_mut.unread -= 1;
+                *cursor += 1;
+                return Some(Ok(Arc::clone(&front_mut.event)));
+            }
+            let Some(front) = entries.pop_front() else {
                 if *closed {
                     return Some(Err(SseError::ChannelClosed));
                 }
                 return None;
             };
-            front.unread = front.unread.saturating_sub(1);
             *cursor += 1;
-            if front.unread == 0 {
-                if entries.is_empty() {
-                    *head_seq = *next_seq;
-                    if entries.capacity() > SSE_RING_MAX_RETAIN_CAP {
-                        entries.shrink_to(SSE_RING_MAX_RETAIN_CAP);
-                    }
-                    return Some(Ok(front.event));
+            if entries.is_empty() {
+                *head_seq = *next_seq;
+                if entries.capacity() > SSE_RING_MAX_RETAIN_CAP {
+                    entries.shrink_to(SSE_RING_MAX_RETAIN_CAP);
                 }
-                self.reclaim_consumed_front();
                 return Some(Ok(front.event));
             }
-            let event: Arc<SharedSseEvent> = Arc::clone(&front.event);
-            entries.push_front(front);
-            return Some(Ok(event));
+            self.reclaim_consumed_front();
+            return Some(Ok(front.event));
         }
         if *cursor >= *next_seq {
             if *closed {
@@ -1167,29 +1169,36 @@ impl SseHub {
             *id = Some(format_u64_string(seq));
         }
         let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
-        let pushed: bool = state
-            .ring
-            .lock()
-            .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| {
-                if replay_cap > 0 {
-                    if has_subs {
-                        ring.push_replay(seq, Arc::clone(&shared), replay_cap);
-                        let ok: bool = ring.push(shared);
-                        if ok {
-                            state.next_seq.store(ring.next_seq, Ordering::Release);
+        let should_notify: bool =
+            state
+                .ring
+                .lock()
+                .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| {
+                    if replay_cap > 0 {
+                        if has_subs {
+                            ring.push_replay(seq, Arc::clone(&shared), replay_cap);
+                            let ok: bool = ring.push(shared);
+                            if ok {
+                                state.next_seq.store(ring.next_seq, Ordering::Release);
+                                let wake: bool = ring.has_waiters;
+                                ring.has_waiters = false;
+                                return wake;
+                            }
+                            return false;
                         }
-                        return ok;
+                        ring.push_replay(seq, shared, replay_cap);
+                        return false;
                     }
-                    ring.push_replay(seq, shared, replay_cap);
-                    return false;
-                }
-                let ok: bool = ring.push(shared);
-                if ok {
-                    state.next_seq.store(ring.next_seq, Ordering::Release);
-                }
-                ok
-            });
-        if pushed {
+                    let ok: bool = ring.push(shared);
+                    if ok {
+                        state.next_seq.store(ring.next_seq, Ordering::Release);
+                        let wake: bool = ring.has_waiters;
+                        ring.has_waiters = false;
+                        return wake;
+                    }
+                    false
+                });
+        if should_notify {
             state.notify.notify_waiters();
         }
         seq
@@ -1259,6 +1268,7 @@ impl SseHub {
             None
         };
         let mut latest_ring_seq: Option<u64> = None;
+        let mut should_notify: bool = false;
         let mut idx: u64 = 0;
         let mut last_seq: u64 = 0;
         let mut current: Option<SseEvent> = Some(first_event);
@@ -1286,6 +1296,10 @@ impl SseHub {
                 }
                 if ring.push(shared) {
                     latest_ring_seq = Some(ring.next_seq);
+                    if ring.has_waiters {
+                        ring.has_waiters = false;
+                        should_notify = true;
+                    }
                 }
             }
             current = iter.next();
@@ -1294,7 +1308,7 @@ impl SseHub {
             state.next_seq.store(next_seq, Ordering::Release);
         }
         drop(ring_guard);
-        if latest_ring_seq.is_some() {
+        if should_notify {
             state.notify.notify_waiters();
         }
         Ok(Some(last_seq))
@@ -1499,11 +1513,41 @@ impl SseSubscription {
         }
     }
 
+    /// Awaits the next live event on `TopicState::notify` when the fast sync probe found no queued data.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Arc<SharedSseEvent>, SseError>` - Next shared SSE event or channel error.
+    #[cold]
+    async fn recv_shared_wait(&mut self) -> Result<Arc<SharedSseEvent>, SseError> {
+        let Self { state, cursor, .. } = self;
+        loop {
+            let notified: Notified<'_> = state.notify.notified();
+            let mut pinned: Pin<&mut Notified<'_>> = pin!(notified);
+            pinned.as_mut().enable();
+            if let Some(res) = match state.ring.lock() {
+                Ok(mut ring) => {
+                    let popped: Option<Result<Arc<SharedSseEvent>, SseError>> =
+                        ring.try_pop(cursor);
+                    if popped.is_none() {
+                        ring.has_waiters = true;
+                    }
+                    popped
+                }
+                Err(_) => Some(Err(SseError::ChannelClosed)),
+            } {
+                return res;
+            }
+            pinned.await;
+        }
+    }
+
     /// Receives the next shared event handle without cloning the underlying `SseEvent`.
     ///
     /// # Returns
     ///
     /// - `Result<Arc<SharedSseEvent>, SseError>` - Next shared SSE event or channel error.
+    #[inline]
     pub(crate) async fn recv_shared(&mut self) -> Result<Arc<SharedSseEvent>, SseError> {
         if let Some(shared) = self.pop_replayed() {
             return Ok(shared);
@@ -1512,18 +1556,7 @@ impl SseSubscription {
         if let Some(res) = Self::try_recv_live_state(state, cursor) {
             return res;
         }
-        loop {
-            let notified: Notified<'_> = state.notify.notified();
-            let mut pinned: Pin<&mut Notified<'_>> = pin!(notified);
-            pinned.as_mut().enable();
-            if let Some(res) = match state.ring.lock() {
-                Ok(mut ring) => ring.try_pop(cursor),
-                Err(_) => Some(Err(SseError::ChannelClosed)),
-            } {
-                return res;
-            }
-            pinned.await;
-        }
+        self.recv_shared_wait().await
     }
 
     /// Attempts to receive one live event from the topic ring without awaiting.
@@ -1593,6 +1626,13 @@ impl SseSubscription {
     /// - `Result<SseEvent, SseError>` - Next SSE event or channel error.
     pub async fn recv(&mut self) -> Result<SseEvent, SseError> {
         let shared: Arc<SharedSseEvent> = self.recv_shared().await?;
+        let Self { hub, .. } = self;
+        if hub.config.get_replay_capacity() == 0 {
+            match Arc::try_unwrap(shared) {
+                Ok(owned) => return Ok(owned.event),
+                Err(shared_arc) => return Ok(shared_arc.event.clone()),
+            }
+        }
         Ok(shared.event.clone())
     }
 }

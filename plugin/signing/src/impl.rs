@@ -7,6 +7,7 @@ impl Sha256State {
     /// # Returns
     ///
     /// - `Self` - Initialized SHA-256 state.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
@@ -75,13 +76,13 @@ impl Sha256State {
         }
     }
 
-    /// Applies FIPS 180-4 padding and returns the final 256-bit digest.
+    /// Applies FIPS 180-4 padding and returns the final native-endian 8-word SHA-256 state.
     ///
     /// # Returns
     ///
-    /// - `[u8; 32]` - Final 32-byte SHA-256 digest.
+    /// - `[u32; 8]` - Final native-endian SHA-256 state words.
     #[inline]
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize_words(mut self) -> [u32; 8] {
         let Self {
             state,
             buffer,
@@ -105,7 +106,19 @@ impl Sha256State {
             tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
             sha256_compress(state, &tail);
         }
-        sha256_state_to_bytes(state)
+        *state
+    }
+
+    /// Applies FIPS 180-4 padding and returns the final 256-bit digest.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - Final 32-byte SHA-256 digest.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        let words: [u32; 8] = self.finalize_words();
+        sha256_state_to_bytes(&words)
     }
 }
 
@@ -717,16 +730,123 @@ impl SigningEngineInner {
             body_hex_buf = encode_hex_32(&body_digest);
             &body_hex_buf
         };
+        let method_b: &[u8] = method_as_bytes(request.get_method());
+        let path_b: &[u8] = request.get_path().as_bytes();
+        let ts_b: &[u8] = ts_raw.as_bytes();
+        let nonce_b: &[u8] = nonce_raw.as_bytes();
+        let querys: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_querys();
+        let mut stack: [MaybeUninit<u8>; STACK_CANONICAL_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_CANONICAL_CAP];
+        let mut q_stack: [(&str, &str); STACK_QUERY_SORT_CAP] = [("", ""); STACK_QUERY_SORT_CAP];
+        let mut q_len: usize = 0;
+        let mut q_fits: bool = true;
+        let mut q_bytes_len: usize = 0;
+        for (k, vals) in querys {
+            for v in vals {
+                if q_len < STACK_QUERY_SORT_CAP {
+                    if q_len > 0 {
+                        q_bytes_len += 1;
+                    }
+                    q_bytes_len += k.len() + 1 + v.len();
+                    q_stack[q_len] = (k.as_str(), v.as_str());
+                    q_len += 1;
+                } else {
+                    q_fits = false;
+                    break;
+                }
+            }
+            if !q_fits {
+                break;
+            }
+        }
+        let mut est_hdr_len: usize = 0;
+        for hdr_name in signed_headers {
+            est_hdr_len += hdr_name.len() + 2;
+            if let Some(val) = find_header_back_ref(headers, hdr_name) {
+                est_hdr_len += val.trim().len();
+            }
+        }
+        let total_len: usize = method_b.len()
+            + 1
+            + path_b.len()
+            + 1
+            + q_bytes_len
+            + 1
+            + ts_b.len()
+            + 1
+            + nonce_b.len()
+            + 1
+            + est_hdr_len
+            + 64;
+        if q_fits && total_len <= STACK_CANONICAL_CAP {
+            if q_len > 1 {
+                q_stack[..q_len].sort_unstable();
+            }
+            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut pos: usize = 0;
+            unsafe {
+                copy_nonoverlapping(method_b.as_ptr(), dst.add(pos), method_b.len());
+                pos += method_b.len();
+                dst.add(pos).write(b'\n');
+                pos += 1;
+                copy_nonoverlapping(path_b.as_ptr(), dst.add(pos), path_b.len());
+                pos += path_b.len();
+                dst.add(pos).write(b'\n');
+                pos += 1;
+                for (i, &(k, v)) in q_stack[..q_len].iter().enumerate() {
+                    if i > 0 {
+                        dst.add(pos).write(b'&');
+                        pos += 1;
+                    }
+                    copy_nonoverlapping(k.as_ptr(), dst.add(pos), k.len());
+                    pos += k.len();
+                    dst.add(pos).write(b'=');
+                    pos += 1;
+                    copy_nonoverlapping(v.as_ptr(), dst.add(pos), v.len());
+                    pos += v.len();
+                }
+                dst.add(pos).write(b'\n');
+                pos += 1;
+                copy_nonoverlapping(ts_b.as_ptr(), dst.add(pos), ts_b.len());
+                pos += ts_b.len();
+                dst.add(pos).write(b'\n');
+                pos += 1;
+                copy_nonoverlapping(nonce_b.as_ptr(), dst.add(pos), nonce_b.len());
+                pos += nonce_b.len();
+                dst.add(pos).write(b'\n');
+                pos += 1;
+                for hdr_name in signed_headers {
+                    let hb: &[u8] = hdr_name.as_bytes();
+                    copy_nonoverlapping(hb.as_ptr(), dst.add(pos), hb.len());
+                    pos += hb.len();
+                    dst.add(pos).write(b':');
+                    pos += 1;
+                    if let Some(val) = find_header_back_ref(headers, hdr_name) {
+                        let vb: &[u8] = val.trim().as_bytes();
+                        copy_nonoverlapping(vb.as_ptr(), dst.add(pos), vb.len());
+                        pos += vb.len();
+                    }
+                    dst.add(pos).write(b'\n');
+                    pos += 1;
+                }
+                copy_nonoverlapping(body_hex.as_ptr(), dst.add(pos), 64);
+                pos += 64;
+                let canonical: &[u8] = from_raw_parts(dst.cast_const(), pos);
+                let inner_words: [u32; 8] =
+                    sha256_finalize_words_contiguous(key.ipad_state, canonical, 64);
+                return hmac_finish_outer_words(key.opad_state, &inner_words);
+            }
+        }
         let mut inner: Sha256State = Sha256State::from_midstate(key.ipad_state, 64);
-        inner.update(method_as_bytes(request.get_method()));
+        inner.update(method_b);
         inner.update(BYTE_LF);
-        inner.update(request.get_path().as_bytes());
+        inner.update(path_b);
         inner.update(BYTE_LF);
         feed_request_query_sorted(request, &mut inner);
         inner.update(BYTE_LF);
-        inner.update(ts_raw.as_bytes());
+        inner.update(ts_b);
         inner.update(BYTE_LF);
-        inner.update(nonce_raw.as_bytes());
+        inner.update(nonce_b);
         inner.update(BYTE_LF);
         for hdr_name in signed_headers {
             inner.update(hdr_name.as_bytes());
@@ -737,8 +857,8 @@ impl SigningEngineInner {
             inner.update(BYTE_LF);
         }
         inner.update(body_hex);
-        let inner_digest: [u8; 32] = inner.finalize();
-        hmac_finish_outer(key.opad_state, &inner_digest)
+        let inner_words: [u32; 8] = inner.finalize_words();
+        hmac_finish_outer_words(key.opad_state, &inner_words)
     }
 
     /// Evaluates one HTTP request against the compiled signing policy at `now_secs`.
@@ -837,7 +957,7 @@ impl SigningEngineInner {
         }
         let expected_mac: [u8; 32] =
             self.compute_request_mac(compiled_key, req, ts_trimmed, nonce_trimmed);
-        if !constant_time_eq_bytes(&expected_mac, &provided_mac) {
+        if !constant_time_eq_32(&expected_mac, &provided_mac) {
             self.record_outcome(SigningOutcome::RejectedSignature);
             store_outcome_attr(ctx, SigningOutcome::RejectedSignature);
             return SigningOutcome::RejectedSignature;
@@ -893,8 +1013,7 @@ impl SigningEngineInner {
                 from_utf8_unchecked(from_raw_parts(nonce_stack.as_ptr().cast::<u8>(), nonce_len))
             },
         };
-        store_identity_reuse(ctx, kid_ref, timestamp, nonce_ref);
-        store_outcome_attr(ctx, SigningOutcome::Verified);
+        store_verified_attrs(ctx, kid_ref, timestamp, nonce_ref);
         self.record_outcome(SigningOutcome::Verified);
         SigningOutcome::Verified
     }
@@ -1296,11 +1415,10 @@ impl SigningPlugin {
     /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
     #[inline]
     pub fn hmac_sha256(secret: &[u8], message: &[u8]) -> [u8; 32] {
-        let compiled: CompiledKey = compile_hmac_key(secret, None);
-        let mut inner: Sha256State = Sha256State::from_midstate(compiled.ipad_state, 64);
-        inner.update(message);
-        let inner_digest: [u8; 32] = inner.finalize();
-        hmac_finish_outer(compiled.opad_state, &inner_digest)
+        let compiled: CompiledKey = compile_hmac_key_cached(secret);
+        let inner_words: [u32; 8] =
+            sha256_finalize_words_contiguous(compiled.ipad_state, message, 64);
+        hmac_finish_outer_words(compiled.opad_state, &inner_words)
     }
 
     /// Compares two byte slices in constant time without short-circuiting.
@@ -1339,7 +1457,7 @@ impl SigningPlugin {
     ///
     /// - `String` - 64-character lowercase hexadecimal HMAC-SHA256 signature.
     pub fn sign_request(secret: &[u8], input: &SigningInput<'_>) -> String {
-        let compiled: CompiledKey = compile_hmac_key(secret, None);
+        let compiled: CompiledKey = compile_hmac_key_cached(secret);
         let body: &[u8] = input.get_body();
         let body_hex_buf: [u8; 64];
         let body_hex: &[u8; 64] = if body.is_empty() {
@@ -1349,45 +1467,138 @@ impl SigningPlugin {
             body_hex_buf = encode_hex_32(&body_digest);
             &body_hex_buf
         };
-        let mut inner: Sha256State = Sha256State::from_midstate(compiled.ipad_state, 64);
-        inner.update(input.get_method().as_bytes());
-        inner.update(BYTE_LF);
-        inner.update(input.get_path().as_bytes());
-        inner.update(BYTE_LF);
+        let method_b: &[u8] = input.get_method().as_bytes();
+        let path_b: &[u8] = input.get_path().as_bytes();
+        let ts_b: &[u8] = input.get_timestamp().as_bytes();
+        let nonce_b: &[u8] = input.get_nonce().as_bytes();
         let query: &[(&str, &str)] = input.get_query();
-        if query.len() == 1 {
-            let (k, v): (&str, &str) = query[0];
-            inner.update(k.as_bytes());
-            inner.update(BYTE_EQ);
-            inner.update(v.as_bytes());
-        } else if !query.is_empty() {
-            let mut sorted: Vec<(&str, &str)> = query.to_vec();
-            sorted.sort_unstable();
-            let mut first: bool = true;
-            for (k, v) in sorted {
-                if !first {
-                    inner.update(BYTE_AMP);
+        let signed_hdrs: &[(&str, &str)] = input.get_signed_headers();
+        let mut q_bytes_len: usize = 0;
+        if query.len() <= STACK_QUERY_SORT_CAP {
+            for (i, &(k, v)) in query.iter().enumerate() {
+                if i > 0 {
+                    q_bytes_len += 1;
                 }
-                first = false;
-                inner.update(k.as_bytes());
-                inner.update(BYTE_EQ);
-                inner.update(v.as_bytes());
+                q_bytes_len += k.len() + 1 + v.len();
             }
         }
-        inner.update(BYTE_LF);
-        inner.update(input.get_timestamp().as_bytes());
-        inner.update(BYTE_LF);
-        inner.update(input.get_nonce().as_bytes());
-        inner.update(BYTE_LF);
-        for (name, val) in input.get_signed_headers() {
-            feed_lowercased_ascii(name.trim(), &mut inner);
-            inner.update(BYTE_COLON);
-            inner.update(val.trim().as_bytes());
-            inner.update(BYTE_LF);
+        let mut hdr_bytes_len: usize = 0;
+        for &(name, val) in signed_hdrs {
+            hdr_bytes_len += name.trim().len() + 1 + val.trim().len() + 1;
         }
-        inner.update(body_hex);
-        let inner_digest: [u8; 32] = inner.finalize();
-        let mac: [u8; 32] = hmac_finish_outer(compiled.opad_state, &inner_digest);
+        let total_len: usize = method_b.len()
+            + 1
+            + path_b.len()
+            + 1
+            + q_bytes_len
+            + 1
+            + ts_b.len()
+            + 1
+            + nonce_b.len()
+            + 1
+            + hdr_bytes_len
+            + 64;
+        let inner_words: [u32; 8] =
+            if query.len() <= STACK_QUERY_SORT_CAP && total_len <= STACK_CANONICAL_CAP {
+                let mut stack: [MaybeUninit<u8>; STACK_CANONICAL_CAP] =
+                    [const { MaybeUninit::uninit() }; STACK_CANONICAL_CAP];
+                let mut q_stack: [(&str, &str); STACK_QUERY_SORT_CAP] =
+                    [("", ""); STACK_QUERY_SORT_CAP];
+                q_stack[..query.len()].copy_from_slice(query);
+                if query.len() > 1 {
+                    q_stack[..query.len()].sort_unstable();
+                }
+                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                let mut pos: usize = 0;
+                unsafe {
+                    copy_nonoverlapping(method_b.as_ptr(), dst.add(pos), method_b.len());
+                    pos += method_b.len();
+                    dst.add(pos).write(b'\n');
+                    pos += 1;
+                    copy_nonoverlapping(path_b.as_ptr(), dst.add(pos), path_b.len());
+                    pos += path_b.len();
+                    dst.add(pos).write(b'\n');
+                    pos += 1;
+                    for (i, &(k, v)) in q_stack[..query.len()].iter().enumerate() {
+                        if i > 0 {
+                            dst.add(pos).write(b'&');
+                            pos += 1;
+                        }
+                        copy_nonoverlapping(k.as_ptr(), dst.add(pos), k.len());
+                        pos += k.len();
+                        dst.add(pos).write(b'=');
+                        pos += 1;
+                        copy_nonoverlapping(v.as_ptr(), dst.add(pos), v.len());
+                        pos += v.len();
+                    }
+                    dst.add(pos).write(b'\n');
+                    pos += 1;
+                    copy_nonoverlapping(ts_b.as_ptr(), dst.add(pos), ts_b.len());
+                    pos += ts_b.len();
+                    dst.add(pos).write(b'\n');
+                    pos += 1;
+                    copy_nonoverlapping(nonce_b.as_ptr(), dst.add(pos), nonce_b.len());
+                    pos += nonce_b.len();
+                    dst.add(pos).write(b'\n');
+                    pos += 1;
+                    for &(name, val) in signed_hdrs {
+                        for &b in name.trim().as_bytes() {
+                            dst.add(pos).write(b.to_ascii_lowercase());
+                            pos += 1;
+                        }
+                        dst.add(pos).write(b':');
+                        pos += 1;
+                        let vb: &[u8] = val.trim().as_bytes();
+                        copy_nonoverlapping(vb.as_ptr(), dst.add(pos), vb.len());
+                        pos += vb.len();
+                        dst.add(pos).write(b'\n');
+                        pos += 1;
+                    }
+                    copy_nonoverlapping(body_hex.as_ptr(), dst.add(pos), 64);
+                    pos += 64;
+                    let canonical: &[u8] = from_raw_parts(dst.cast_const(), pos);
+                    sha256_finalize_words_contiguous(compiled.ipad_state, canonical, 64)
+                }
+            } else {
+                let mut inner: Sha256State = Sha256State::from_midstate(compiled.ipad_state, 64);
+                inner.update(method_b);
+                inner.update(BYTE_LF);
+                inner.update(path_b);
+                inner.update(BYTE_LF);
+                if query.len() == 1 {
+                    let (k, v): (&str, &str) = query[0];
+                    inner.update(k.as_bytes());
+                    inner.update(BYTE_EQ);
+                    inner.update(v.as_bytes());
+                } else if !query.is_empty() {
+                    let mut sorted: Vec<(&str, &str)> = query.to_vec();
+                    sorted.sort_unstable();
+                    let mut first: bool = true;
+                    for (k, v) in sorted {
+                        if !first {
+                            inner.update(BYTE_AMP);
+                        }
+                        first = false;
+                        inner.update(k.as_bytes());
+                        inner.update(BYTE_EQ);
+                        inner.update(v.as_bytes());
+                    }
+                }
+                inner.update(BYTE_LF);
+                inner.update(ts_b);
+                inner.update(BYTE_LF);
+                inner.update(nonce_b);
+                inner.update(BYTE_LF);
+                for (name, val) in signed_hdrs {
+                    feed_lowercased_ascii(name.trim(), &mut inner);
+                    inner.update(BYTE_COLON);
+                    inner.update(val.trim().as_bytes());
+                    inner.update(BYTE_LF);
+                }
+                inner.update(body_hex);
+                inner.finalize_words()
+            };
+        let mac: [u8; 32] = hmac_finish_outer_words(compiled.opad_state, &inner_words);
         let mac_hex: [u8; 64] = encode_hex_32(&mac);
         unsafe { String::from_utf8_unchecked(mac_hex.to_vec()) }
     }

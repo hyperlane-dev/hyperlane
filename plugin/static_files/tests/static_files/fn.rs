@@ -1329,6 +1329,33 @@ async fn test_static_files_plugin_and_hook_lifecycle() {
         Status::Reject
     );
     let _: usize = client.read(&mut buf).await.unwrap();
+    let mut bypass_hook_ctx: Context = Context::default();
+    bypass_hook_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/assets/../etc/passwd".to_owned());
+    let h_bp: StaticFilesHook = StaticFilesHook::new(&mut stream, &mut bypass_hook_ctx).await;
+    assert_eq!(
+        h_bp.handle(&mut stream, &mut bypass_hook_ctx).await,
+        Status::Continue
+    );
+    assert!(
+        !StaticFilesPlugin::get()
+            .unwrap()
+            .get_runtime()
+            .serve_context(&mut bypass_hook_ctx)
+            .await
+    );
+    bypass_hook_ctx
+        .get_mut_request()
+        .set_path("/not-mounted/foo".to_owned());
+    assert!(
+        !StaticFilesPlugin::get()
+            .unwrap()
+            .get_runtime()
+            .serve_context(&mut bypass_hook_ctx)
+            .await
+    );
     drop(stream);
     drop(client);
     assert_eq!(
@@ -1481,8 +1508,52 @@ fn static_files_wave14_swar_tail_and_large_headers_coverage() {
     let _: Option<VecDeque<String>> = same_len_req
         .get_mut_headers()
         .insert("x-len".to_owned(), VecDeque::from(["1".to_owned()]));
+    let _: Option<VecDeque<String>> = same_len_req
+        .get_mut_headers()
+        .insert("host".to_owned(), VecDeque::from(["h".to_owned()]));
     assert_eq!(
         scan_static_request_headers(&same_len_req, true),
         (None, None, None)
     );
+    let _: Option<VecDeque<String>> = same_len_req.get_mut_headers().insert(
+        "accept-encoding".to_owned(),
+        VecDeque::from(["gzip".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = same_len_req
+        .get_mut_headers()
+        .insert("range".to_owned(), VecDeque::from(["bytes=0-1".to_owned()]));
+    assert_eq!(
+        scan_static_request_headers(&same_len_req, true),
+        (Some("gzip"), None, Some("bytes=0-1"))
+    );
+    assert_eq!(
+        scan_static_request_headers(&same_len_req, false),
+        (None, None, Some("bytes=0-1"))
+    );
+    let mut resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    set_response_header_in_place(&mut resp_hdrs, "etag", "\"a\"");
+    set_response_header_in_place(&mut resp_hdrs, "etag", "\"a\"");
+    set_response_header_in_place(&mut resp_hdrs, "etag", "\"b\"");
+    let _: Option<VecDeque<String>> = resp_hdrs.insert(
+        "x-multi".to_owned(),
+        VecDeque::from(["1".to_owned(), "2".to_owned()]),
+    );
+    set_response_header_in_place(&mut resp_hdrs, "x-multi", "3");
+    assert_eq!(resp_hdrs.get("x-multi").unwrap().len(), 1);
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "W/\"1-2\"",
+        "\"1-2\""
+    ));
+    assert!(!StaticFilesPlugin::if_none_match_matches(
+        "X/\"1-2\"",
+        "\"1-2\""
+    ));
+    assert!(!StaticFilesPlugin::if_none_match_matches(
+        "W:\"1-2\"",
+        "\"1-2\""
+    ));
+    assert!(!StaticFilesPlugin::if_none_match_matches(
+        "W/\"9-9\"",
+        "\"1-2\""
+    ));
 }

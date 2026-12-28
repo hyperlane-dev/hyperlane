@@ -618,35 +618,37 @@ impl StaticFilesRuntime {
                 .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
     }
 
-    /// Resolves a matching [`CachedFile`] and `HEAD` flag for the incoming request context using a pre-extracted `Accept-Encoding` header.
+    /// Synchronously resolves a hot-cached static asset, definite bypass, or deferred cold disk miss.
     ///
     /// # Arguments
     ///
-    /// - `&Context` - Active Hyperlane request context.
+    /// - `&Request` - Incoming HTTP request.
     /// - `Option<&str>` - Pre-extracted `Accept-Encoding` header slice.
     ///
     /// # Returns
     ///
-    /// - `Option<(Arc<CachedFile>, bool)>` - Resolved file and `is_head` flag, or `None` if unmatched.
-    #[inline]
-    async fn resolve_file_with_ae(
+    /// - `Result<Option<(Arc<CachedFile>, bool)>, StaticCacheMiss>` - `Ok(Some(_))` on cache hit, `Ok(None)` on bypass/negative hit, or `Err(miss)` for async disk load.
+    #[inline(always)]
+    fn try_resolve_cached_sync(
         &self,
-        ctx: &Context,
+        request: &Request,
         ae_hdr: Option<&str>,
-    ) -> Option<(Arc<CachedFile>, bool)> {
+    ) -> Result<Option<(Arc<CachedFile>, bool)>, StaticCacheMiss> {
         let Self { inner } = self;
-        let request: &Request = ctx.get_request();
         let is_get: bool = request.get_method().is_get();
         let is_head: bool = !is_get && request.get_method().is_head();
         if !is_get && !is_head {
-            return None;
+            return Ok(None);
         }
-        let relative_url: &str = self.strip_mount(request.get_path())?;
-        let (safe_rel, has_special): (Cow<'_, str>, bool) =
-            validate_and_decode_relative_with_special(
-                relative_url,
-                inner.config.get_allow_dotfiles(),
-            )?;
+        let Some(relative_url) = self.strip_mount(request.get_path()) else {
+            return Ok(None);
+        };
+        let Some((safe_rel, has_special)) = validate_and_decode_relative_with_special(
+            relative_url,
+            inner.config.get_allow_dotfiles(),
+        ) else {
+            return Ok(None);
+        };
         let cache_key: &str = safe_rel.as_ref();
         let enc_mask: u8 = if inner.config.get_serve_precompressed() {
             ae_hdr.map_or(0, accept_encoding_mask)
@@ -654,62 +656,56 @@ impl StaticFilesRuntime {
             0
         };
         let shard_idx: usize = static_cache_shard_index(cache_key);
-        let cache_enabled: bool = inner.config.get_max_cache_bytes() > 0;
-        let cached_hit: Option<Arc<CachedFile>> = if cache_enabled {
-            self.lookup_positive_cache(cache_key, shard_idx, enc_mask)
-        } else {
-            None
-        };
-        let file: Arc<CachedFile> = if let Some(hit) = cached_hit {
-            hit
-        } else {
-            if cache_enabled && self.is_negative_cache_hit(cache_key, shard_idx) {
-                return None;
+        if inner.config.get_max_cache_bytes() > 0 {
+            if let Some(hit) = self.lookup_positive_cache(cache_key, shard_idx, enc_mask) {
+                return Ok(Some((hit, is_head)));
             }
-            self.resolve_and_cache_miss(cache_key, has_special, shard_idx, enc_mask)
-                .await?
-        };
-        Some((file, is_head))
+            if self.is_negative_cache_hit(cache_key, shard_idx) {
+                return Ok(None);
+            }
+        }
+        Err((
+            safe_rel.into_owned(),
+            has_special,
+            shard_idx,
+            enc_mask,
+            is_head,
+        ))
     }
 
-    /// Populates `ctx`'s outgoing response with status, headers, and body for `file`.
+    /// Populates `ctx`'s outgoing response with pre-evaluated conditional and byte-range decisions.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request/response context.
     /// - `&CachedFile` - Resolved static file representation.
     /// - `bool` - Whether the request method is `HEAD`.
+    /// - `bool` - Whether `If-None-Match` matched `file.etag`.
+    /// - `Option<Option<(usize, usize)>>` - Pre-parsed byte range outcome, if `Range` was present.
     #[inline]
-    fn populate_response(&self, ctx: &mut Context, file: &CachedFile, is_head: bool) {
+    fn write_populated_response(
+        &self,
+        ctx: &mut Context,
+        file: &CachedFile,
+        is_head: bool,
+        is_not_modified: bool,
+        range_eval: Option<Option<(usize, usize)>>,
+    ) {
         let Self { inner } = self;
-        let (_, inm_hdr, range_hdr): ScannedStaticHeaders<'_> =
-            scan_static_request_headers(ctx.get_request(), false);
-        let is_not_modified: bool = inm_hdr
-            .is_some_and(|inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag));
         let total: usize = file.bytes.len();
-        let range_eval: Option<Option<(usize, usize)>> = if is_not_modified {
-            None
-        } else {
-            range_hdr.map(|range_val: &str| StaticFilesPlugin::parse_byte_range(range_val, total))
-        };
         let cache_control: &str = inner.config.get_cache_control();
         let response: &mut Response = ctx.get_mut_response();
-        let mut batch: [(&str, &str); 6] = [("", ""); 6];
-        let mut batch_len: usize = 3;
-        batch[0] = (CONTENT_TYPE, file.content_type);
-        batch[1] = (ETAG, file.etag.as_str());
-        batch[2] = (ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
+        set_response_header_in_place(headers, CONTENT_TYPE, file.content_type);
+        set_response_header_in_place(headers, ETAG, file.etag.as_str());
+        set_response_header_in_place(headers, ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
         if !cache_control.is_empty() {
-            batch[batch_len] = (CACHE_CONTROL, cache_control);
-            batch_len += 1;
+            set_response_header_in_place(headers, CACHE_CONTROL, cache_control);
         }
         if let Some(enc) = file.content_encoding {
-            batch[batch_len] = (CONTENT_ENCODING, enc);
-            batch_len += 1;
-            batch[batch_len] = (VARY, VARY_ACCEPT_ENCODING);
-            batch_len += 1;
+            set_response_header_in_place(headers, CONTENT_ENCODING, enc);
+            set_response_header_in_place(headers, VARY, VARY_ACCEPT_ENCODING);
         }
-        response.set_headers_batch(&batch[..batch_len]);
         if is_not_modified {
             response.set_status_code(HttpStatus::NotModified.code());
             response.get_mut_body().clear();
@@ -747,7 +743,29 @@ impl StaticFilesRuntime {
         }
     }
 
-    /// Attempts to serve a static asset for `ctx`, populating status, headers, and body.
+    /// Populates `ctx`'s outgoing response with status, headers, and body for `file`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request/response context.
+    /// - `&CachedFile` - Resolved static file representation.
+    /// - `bool` - Whether the request method is `HEAD`.
+    #[inline]
+    fn populate_response(&self, ctx: &mut Context, file: &CachedFile, is_head: bool) {
+        let (_, inm_hdr, range_hdr): ScannedStaticHeaders<'_> =
+            scan_static_request_headers(ctx.get_request(), false);
+        let is_not_modified: bool = inm_hdr
+            .is_some_and(|inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag));
+        let total: usize = file.bytes.len();
+        let range_eval: Option<Option<(usize, usize)>> = if is_not_modified {
+            None
+        } else {
+            range_hdr.map(|range_val: &str| StaticFilesPlugin::parse_byte_range(range_val, total))
+        };
+        self.write_populated_response(ctx, file, is_head, is_not_modified, range_eval);
+    }
+
+    /// Attempts to serve a static asset for `ctx`, populating status, headers, and body in a single header scan on cache hit.
     ///
     /// # Arguments
     ///
@@ -759,13 +777,45 @@ impl StaticFilesRuntime {
     pub async fn serve_context(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
         let need_ae: bool = inner.config.get_serve_precompressed();
-        let (ae_hdr, _, _): ScannedStaticHeaders<'_> =
-            scan_static_request_headers(ctx.get_request(), need_ae);
-        let Some((file, is_head)) = self.resolve_file_with_ae(ctx, ae_hdr).await else {
-            return false;
+        let sync_res: Result<SyncStaticHit, StaticCacheMiss> = {
+            let request: &Request = ctx.get_request();
+            let (ae_hdr, inm_hdr, range_hdr): ScannedStaticHeaders<'_> =
+                scan_static_request_headers(request, need_ae);
+            match self.try_resolve_cached_sync(request, ae_hdr) {
+                Ok(Some((file, is_head))) => {
+                    let is_not_modified: bool = inm_hdr.is_some_and(|inm: &str| {
+                        StaticFilesPlugin::if_none_match_matches(inm, &file.etag)
+                    });
+                    let total: usize = file.bytes.len();
+                    let range_eval: Option<Option<(usize, usize)>> = if is_not_modified {
+                        None
+                    } else {
+                        range_hdr.map(|range_val: &str| {
+                            StaticFilesPlugin::parse_byte_range(range_val, total)
+                        })
+                    };
+                    Ok((file, is_head, is_not_modified, range_eval))
+                }
+                Ok(None) => return false,
+                Err(miss) => Err(miss),
+            }
         };
-        self.populate_response(ctx, &file, is_head);
-        true
+        match sync_res {
+            Ok((file, is_head, is_not_modified, range_eval)) => {
+                self.write_populated_response(ctx, &file, is_head, is_not_modified, range_eval);
+                true
+            }
+            Err((cache_key, has_special, shard_idx, enc_mask, is_head)) => {
+                let Some(file) = self
+                    .resolve_and_cache_miss(&cache_key, has_special, shard_idx, enc_mask)
+                    .await
+                else {
+                    return false;
+                };
+                self.populate_response(ctx, &file, is_head);
+                true
+            }
+        }
     }
 
     /// Reports whether `request` bypasses static file serving by method, mount, invalid path, or negative-miss cache.
@@ -819,10 +869,24 @@ impl StaticFilesRuntime {
     ) -> Status {
         let Self { inner } = self;
         let need_ae: bool = inner.config.get_serve_precompressed();
-        let (ae_hdr, _, _): ScannedStaticHeaders<'_> =
-            scan_static_request_headers(ctx.get_request(), need_ae);
-        let Some((file, is_head)) = self.resolve_file_with_ae(ctx, ae_hdr).await else {
-            return Status::Continue;
+        let resolved: Result<Option<(Arc<CachedFile>, bool)>, StaticCacheMiss> = {
+            let request: &Request = ctx.get_request();
+            let (ae_hdr, _, _): ScannedStaticHeaders<'_> =
+                scan_static_request_headers(request, need_ae);
+            self.try_resolve_cached_sync(request, ae_hdr)
+        };
+        let (file, is_head): (Arc<CachedFile>, bool) = match resolved {
+            Ok(Some(hit)) => hit,
+            Ok(None) => return Status::Continue,
+            Err((cache_key, has_special, shard_idx, enc_mask, is_head)) => {
+                let Some(file) = self
+                    .resolve_and_cache_miss(&cache_key, has_special, shard_idx, enc_mask)
+                    .await
+                else {
+                    return Status::Continue;
+                };
+                (file, is_head)
+            }
         };
         let (_, inm_hdr, range_hdr): ScannedStaticHeaders<'_> =
             scan_static_request_headers(ctx.get_request(), false);
@@ -981,7 +1045,13 @@ impl StaticFilesPlugin {
             end -= 1;
         }
         let trimmed: &[u8] = &bytes[start..end];
-        if trimmed == ETAG_WILDCARD.as_bytes() || trimmed == etag_bytes {
+        if trimmed == ETAG_WILDCARD.as_bytes()
+            || trimmed == etag_bytes
+            || (trimmed.len() == etag_bytes.len() + 2
+                && trimmed[0] == BYTE_UPPER_W
+                && trimmed[1] == BYTE_SLASH
+                && &trimmed[2..] == etag_bytes)
+        {
             return true;
         }
         let mut pos: usize = 0;

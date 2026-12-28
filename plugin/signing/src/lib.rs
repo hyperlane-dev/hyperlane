@@ -25,15 +25,12 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
-use std::arch::{
-    aarch64::{
-        uint8x16_t, uint32x4_t, vaddq_u32, vandq_u8, vbslq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8,
-        veorq_u8, vld1q_u8, vld1q_u32, vmaxvq_u8, vminvq_u8, vorrq_u8, vqtbl1q_u8,
-        vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
-        vsha256su1q_u32, vshlq_n_u8, vshrq_n_u8, vst1q_u8, vst1q_u32, vsubq_u8, vuzp1q_u8,
-        vuzp2q_u8, vzip1q_u8, vzip2q_u8,
-    },
-    is_aarch64_feature_detected,
+use std::arch::aarch64::{
+    uint8x16_t, uint32x4_t, vaddq_u32, vandq_u8, vbslq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8,
+    veorq_u8, vld1q_u8, vld1q_u32, vmaxvq_u8, vminvq_u8, vorrq_u8, vqtbl1q_u8,
+    vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
+    vsha256su1q_u32, vshlq_n_u8, vshrq_n_u8, vst1q_u8, vst1q_u32, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
+    vzip1q_u8, vzip2q_u8,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -46,10 +43,10 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
+    cell::{RefCell, RefMut},
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
-    hash::Hasher,
     mem::MaybeUninit,
     ptr::copy_nonoverlapping,
     slice::from_raw_parts,

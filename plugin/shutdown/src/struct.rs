@@ -71,19 +71,27 @@ pub(crate) struct ShutdownCore {
     pub(crate) callbacks: Vec<Arc<dyn ShutdownCallback>>,
 }
 
-/// Cache-line-isolated in-flight shard eliminating cross-core contention on both state and `Arc` refcount.
+/// Cache-line-isolated in-flight shard eliminating cross-core contention on state and coordinator refcounts.
 #[repr(align(128))]
 pub(crate) struct ShutdownShard {
-    /// Packed atomic state: high bit = `SHUTDOWN_BIT`, low bits = local active in-flight guard count.
+    /// Packed atomic state: high bit = `SHUTDOWN_BIT`, bit 62 = `COORDINATOR_ALIVE_BIT`, low bits = local count.
     pub(crate) state: AtomicUsize,
-    /// Shared cold coordinator core holding `drained_notify`.
-    pub(crate) core: Arc<ShutdownCore>,
+    /// Back-pointer to the single heap-allocated [`ShutdownArena`] owning `core` and all shards.
+    pub(crate) arena: NonNull<ShutdownArena>,
+}
+
+/// Single contiguous heap arena holding cold coordinator metadata and all 32 cache-aligned in-flight shards.
+pub(crate) struct ShutdownArena {
+    /// Shared cold metadata, notifiers, and shutdown callbacks.
+    pub(crate) core: ShutdownCore,
+    /// Intrusive ownership counter (`SHUTDOWN_SHARD_COUNT` initial shard owners plus active cold-drop pins).
+    pub(crate) live_owners: AtomicUsize,
+    /// 32-way cache-line-isolated in-flight shards stored inline to avoid 32 per-shard heap allocations.
+    pub(crate) shards: [ShutdownShard; SHUTDOWN_SHARD_COUNT],
 }
 
 /// Shared lock-free interior state of [`ShutdownCoordinator`].
 pub(crate) struct ShutdownCoordinatorInner {
-    /// Shared cold metadata and notifiers.
-    pub(crate) core: Arc<ShutdownCore>,
-    /// 32-way cache-line-isolated intrusively reference-counted in-flight shards.
-    pub(crate) shards: Box<[NonNull<ShutdownShard>; SHUTDOWN_SHARD_COUNT]>,
+    /// Pointer to the single contiguous [`ShutdownArena`] shared with active [`ShutdownGuard`] handles.
+    pub(crate) arena: NonNull<ShutdownArena>,
 }

@@ -226,4 +226,14 @@ async fn test_shutdown_edge_cases_timeouts_signals_and_plugin() {
             .unwrap()
             .unwrap();
     }
+    let multi_shard_coord: ShutdownCoordinator =
+        ShutdownCoordinator::new(ShutdownConfig::default());
+    let g_main: ShutdownGuard = multi_shard_coord.enter().unwrap();
+    let other_coord: ShutdownCoordinator = multi_shard_coord.clone();
+    let g_other: ShutdownGuard = thread::spawn(move || other_coord.enter().unwrap())
+        .join()
+        .unwrap();
+    drop(multi_shard_coord);
+    drop(g_main);
+    drop(g_other);
 }

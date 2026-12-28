@@ -763,4 +763,77 @@ async fn test_session_hooks_uninitialized_and_initialized() {
     let mut ctx_poison_in_place: Context = Context::default();
     ctx_poison_in_place.set_attribute(ATTR_SESSION_HANDLE, ph_sync);
     assert!(mem_plugin.try_load_sync(&mut ctx_poison_in_place));
+
+    assert_eq!(
+        find_cookie_value_trusted("s=1; sax=2; sid=ok", "sid", true),
+        Some("ok")
+    );
+    let no_dot_66: String = "a".repeat(66);
+    assert!(SessionPlugin::verify_session_cookie(&no_dot_66, &secret_bytes).is_none());
+    let pre_key: HmacSha256Key = precompute_hmac_sha256_key(&secret_bytes);
+    assert!(verify_session_cookie_with_key(&no_dot_66, &pre_key).is_none());
+    let extra_dot_68: String = format!("a.b.{}", "0".repeat(64));
+    assert!(SessionPlugin::verify_session_cookie(&extra_dot_68, &secret_bytes).is_none());
+    assert!(verify_session_cookie_with_key(&extra_dot_68, &pre_key).is_none());
+
+    let mut ctx_ka: Context = Context::default();
+    let signed_ka1: String = SessionPlugin::sign_session_cookie("short_sid", &secret_bytes);
+    let mut data_ka2: HashMap<String, String> = HashMap::new();
+    data_ka2.insert("k".to_owned(), "v2".to_owned());
+    mem_store.save_sync_shared("other_sid", Arc::new(data_ka2), 60);
+    let signed_ka2: String = SessionPlugin::sign_session_cookie("other_sid", &secret_bytes);
+    let _: Option<VecDeque<String>> = ctx_ka.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_ka1}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    let _: Option<VecDeque<String>> = ctx_ka.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_ka2}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    assert_eq!(SessionPlugin::current(&ctx_ka).unwrap().id(), "other_sid");
+    let _: Option<VecDeque<String>> = ctx_ka.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_long}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    assert_eq!(SessionPlugin::current(&ctx_ka).unwrap().id(), long_sid);
+    let keep_shared: SessionHandle = SessionPlugin::current(&ctx_ka).unwrap();
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    drop(keep_shared);
+    let shared_slot_ka: ArcAnySendSync = Arc::clone(
+        ctx_ka
+            .get_attributes()
+            .get(ATTR_SESSION_HANDLE_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    drop(shared_slot_ka);
+    let _: Option<ArcAnySendSync> = ctx_ka
+        .get_mut_attributes()
+        .insert(ATTR_SESSION_HANDLE_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    let ph_loaded: SessionHandle =
+        SessionHandle::new("pl".to_owned(), Arc::clone(empty_session_values()), false);
+    let ph_loaded_arc: Arc<SessionHandleInner> = Arc::clone(&ph_loaded.inner);
+    let _: Result<(), Box<dyn Any + Send>> = thread::spawn(move || {
+        let _g: MutexGuard<'_, SessionState> = ph_loaded_arc.state.lock().unwrap();
+        panic!("poison loaded");
+    })
+    .join();
+    ctx_ka.set_attribute(ATTR_SESSION_HANDLE, ph_loaded);
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    let _: Option<VecDeque<String>> = ctx_ka.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_ka2}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
+    let _: Option<VecDeque<String>> = ctx_ka.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_SESSION_COOKIE_NAME}={signed_ka1}")]),
+    );
+    assert!(mem_plugin.try_load_sync(&mut ctx_ka));
 }

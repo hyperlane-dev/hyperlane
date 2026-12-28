@@ -133,6 +133,16 @@ pub(crate) struct Sha256State {
     pub(crate) total_bytes: u64,
 }
 
+/// Thread-local single-entry HMAC-SHA256 midstate cache eliminating repeated key hashing in `sign_request` and `hmac_sha256`.
+pub(crate) struct CachedSigningKey {
+    /// Cached secret bytes for keys up to 64 bytes.
+    pub(crate) key_bytes: [u8; 64],
+    /// Active length of `key_bytes`, or `u8::MAX` when empty.
+    pub(crate) key_len: u8,
+    /// Precomputed HMAC-SHA256 ipad/opad midstates.
+    pub(crate) compiled: CompiledKey,
+}
+
 /// Precomputed per-key HMAC-SHA256 ipad/opad SHA-256 midstates eliminating key hashing per request.
 #[derive(Clone, Copy)]
 pub(crate) struct CompiledKey {

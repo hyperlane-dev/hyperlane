@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "sha2"))))]
 /// Executes one register-rotating scalar SHA-256 compression round.
 ///
 /// # Arguments
@@ -30,6 +31,7 @@ pub(crate) fn sha256_step(
     *h = t1.wrapping_add(s0.wrapping_add(maj));
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "sha2"))))]
 /// Computes one next SHA-256 message schedule word from its four predecessors.
 ///
 /// # Arguments
@@ -49,6 +51,7 @@ pub(crate) fn sha256_w_next(w0: u32, w1: u32, w9: u32, w14: u32) -> u32 {
     w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1)
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "sha2"))))]
 /// Expands the rolling 16-word SHA-256 message schedule in place.
 ///
 /// # Arguments
@@ -74,6 +77,7 @@ pub(crate) fn sha256_expand_16(w: &mut [u32; 16]) {
     w[15] = sha256_w_next(w[15], w[0], w[8], w[13]);
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "sha2"))))]
 /// Executes 16 fully unrolled register-rotating scalar SHA-256 rounds.
 ///
 /// # Arguments
@@ -117,15 +121,22 @@ pub(crate) fn sha256_rounds_16(regs: &mut [u32; 8], w: &[u32; 16], k: &[u32; 16]
     regs[7] = h;
 }
 
-/// Reports whether the running `aarch64` CPU supports ARMv8 hardware SHA-256 instructions.
+#[cfg(all(target_arch = "aarch64", any(test, not(target_feature = "sha2"))))]
+/// Reports whether compile-time ARMv8 hardware SHA-256 instructions are enabled.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when ARMv8 `sha2` instructions are supported.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// - `bool` - `true` when ARMv8 `sha2` instructions are enabled at compile time.
 #[inline(always)]
 pub(crate) fn has_aarch64_sha2() -> bool {
-    is_aarch64_feature_detected!("sha2")
+    #[cfg(target_feature = "sha2")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "sha2"))]
+    {
+        false
+    }
 }
 
 /// Executes 16 ARMv8 `sha2` compression rounds and schedules the next 16 message words.
@@ -169,13 +180,13 @@ pub(crate) unsafe fn sha256_aarch64_rounds_16(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", any(test, not(target_feature = "sha2"))))]
 /// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using ARMv8 `sha2` instructions.
 ///
 /// # Arguments
 ///
 /// - `&mut [u32; 8]` - Running SHA-256 hash state.
 /// - `&[u8; 64]` - 512-bit input block.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "sha2")]
 pub(crate) unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
     unsafe {
@@ -215,6 +226,7 @@ pub(crate) unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 
     }
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "sha2"))))]
 /// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using scalar arithmetic.
 ///
 /// # Arguments
@@ -259,6 +271,7 @@ pub(crate) fn sha256_compress_sw(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(regs[7]);
 }
 
+#[cfg(all(target_arch = "aarch64", any(test, not(target_feature = "sha2"))))]
 /// Dispatches one 64-byte SHA-256 block compression between ARMv8 hardware `sha2` and scalar fallback.
 ///
 /// # Arguments
@@ -266,7 +279,6 @@ pub(crate) fn sha256_compress_sw(state: &mut [u32; 8], block: &[u8; 64]) {
 /// - `&mut [u32; 8]` - Running SHA-256 hash state.
 /// - `&[u8; 64]` - 512-bit input block.
 /// - `bool` - Whether ARMv8 hardware SHA-256 instructions should be used.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
 pub(crate) fn sha256_compress_dispatch(state: &mut [u32; 8], block: &[u8; 64], use_hw: bool) {
     if use_hw {
@@ -276,21 +288,260 @@ pub(crate) fn sha256_compress_dispatch(state: &mut [u32; 8], block: &[u8; 64], u
     }
 }
 
-/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state`, dispatching to ARMv8 `sha2` when available.
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state`, using compile-time ARMv8 `sha2` inline when enabled.
 ///
 /// # Arguments
 ///
 /// - `&mut [u32; 8]` - Running SHA-256 hash state.
 /// - `&[u8; 64]` - 512-bit input block.
-#[inline]
+#[inline(always)]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+    {
+        unsafe { sha256_compress_aarch64_inline(state, block) };
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "sha2")))]
     {
         sha256_compress_dispatch(state, block, has_aarch64_sha2());
     }
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "aarch64"))]
     {
         sha256_compress_sw(state, block);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+/// Inline ARMv8 `sha2` single-block compression avoiding per-block call boundaries on `aarch64+sha2`.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block.
+#[inline(always)]
+pub(crate) unsafe fn sha256_compress_aarch64_inline(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut msg: [uint32x4_t; 4] = [
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
+        ];
+        let k: *const u32 = SHA256_K_FLAT.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+/// Compresses the outer HMAC-SHA256 block directly from 8 native-endian inner state words on `aarch64+sha2`.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running outer SHA-256 hash state initialized to `opad_state`.
+/// - `&[u32; 8]` - Eight native-endian inner SHA-256 digest words.
+#[inline(always)]
+pub(crate) unsafe fn sha256_compress_outer_words_aarch64(
+    state: &mut [u32; 8],
+    inner_words: &[u32; 8],
+) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut msg: [uint32x4_t; 4] = [
+            vld1q_u32(inner_words.as_ptr()),
+            vld1q_u32(inner_words.as_ptr().add(4)),
+            vld1q_u32(m2_arr.as_ptr()),
+            vld1q_u32(m3_arr.as_ptr()),
+        ];
+        let k: *const u32 = SHA256_K_FLAT.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Completes a SHA-256 digest over contiguous `data` starting from `state` after `prefix_bytes`, returning words.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Starting SHA-256 state words.
+/// - `&[u8]` - Contiguous remaining message bytes.
+/// - `u64` - Prefix bytes already absorbed into `state`.
+///
+/// # Returns
+///
+/// - `[u32; 8]` - Final native-endian SHA-256 state words.
+#[inline]
+pub(crate) fn sha256_finalize_words_contiguous(
+    mut state: [u32; 8],
+    data: &[u8],
+    prefix_bytes: u64,
+) -> [u32; 8] {
+    let bit_len: u64 = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
+    let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+    let rem: usize = rem_slice.len();
+    let mut pad: [u8; 64] = [0u8; 64];
+    pad[..rem].copy_from_slice(rem_slice);
+    pad[rem] = 0x80;
+    if rem < 56 {
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut state, &pad);
+    } else {
+        sha256_compress(&mut state, &pad);
+        let mut last: [u8; 64] = [0u8; 64];
+        last[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut state, &last);
+    }
+    state
+}
+
+/// Finalizes the outer HMAC-SHA256 compression directly from 8 native-endian inner state words.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
+/// - `&[u32; 8]` - Native-endian 8-word inner SHA-256 digest.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
+#[inline(always)]
+pub(crate) fn hmac_finish_outer_words(
+    mut opad_state: [u32; 8],
+    inner_words: &[u32; 8],
+) -> [u8; 32] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+    {
+        unsafe { sha256_compress_outer_words_aarch64(&mut opad_state, inner_words) };
+        sha256_state_to_bytes(&opad_state)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        let inner_digest: [u8; 32] = sha256_state_to_bytes(inner_words);
+        let mut block: [u8; 64] = [0u8; 64];
+        block[..32].copy_from_slice(&inner_digest);
+        block[32] = 0x80;
+        block[56..64].copy_from_slice(&HMAC_OUTER_BIT_LEN_BE);
+        sha256_compress(&mut opad_state, &block);
+        sha256_state_to_bytes(&opad_state)
+    }
+}
+
+/// Resolves a compiled HMAC-SHA256 key using the per-thread 1-entry cache for secrets `<= 64` bytes.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Secret HMAC key bytes.
+///
+/// # Returns
+///
+/// - `CompiledKey` - Precomputed ipad/opad midstate pair.
+#[inline]
+pub(crate) fn compile_hmac_key_cached(secret: &[u8]) -> CompiledKey {
+    if secret.len() <= 64 {
+        return THREAD_SIGNING_KEY_CACHE.with(|cell: &RefCell<CachedSigningKey>| {
+            let mut cache: RefMut<'_, CachedSigningKey> = cell.borrow_mut();
+            if usize::from(cache.key_len) == secret.len()
+                && cache.key_bytes[..secret.len()] == *secret
+            {
+                return cache.compiled;
+            }
+            let computed: CompiledKey = compile_hmac_key(secret, None);
+            cache.key_bytes[..secret.len()].copy_from_slice(secret);
+            cache.key_len = secret.len() as u8;
+            cache.compiled = computed;
+            computed
+        });
+    }
+    compile_hmac_key(secret, None)
+}
+
+/// Compares two 32-byte HMAC tags in constant time inline using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8; 32]` - First 32-byte tag.
+/// - `&[u8; 32]` - Second 32-byte tag.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all 32 bytes match identically.
+#[inline(always)]
+pub(crate) fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let x0: uint8x16_t = veorq_u8(vld1q_u8(left.as_ptr()), vld1q_u8(right.as_ptr()));
+        let x1: uint8x16_t = veorq_u8(
+            vld1q_u8(left.as_ptr().add(16)),
+            vld1q_u8(right.as_ptr().add(16)),
+        );
+        vmaxvq_u8(vorrq_u8(x0, x1)) == 0
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let x0: __m128i = _mm_xor_si128(
+            _mm_loadu_si128(left.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(right.as_ptr().cast::<__m128i>()),
+        );
+        let x1: __m128i = _mm_xor_si128(
+            _mm_loadu_si128(left.as_ptr().add(16).cast::<__m128i>()),
+            _mm_loadu_si128(right.as_ptr().add(16).cast::<__m128i>()),
+        );
+        let combined: __m128i = _mm_or_si128(x0, x1);
+        _mm_movemask_epi8(_mm_cmpeq_epi8(combined, _mm_setzero_si128())) == 0xFFFF
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        constant_time_eq_bytes(left, right)
     }
 }
 
@@ -331,9 +582,8 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
 /// - `[u8; 32]` - 256-bit SHA-256 digest.
 #[inline]
 pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher: Sha256State = Sha256State::new();
-    hasher.update(data);
-    hasher.finalize()
+    let words: [u32; 8] = sha256_finalize_words_contiguous(SHA256_INIT, data, 0);
+    sha256_state_to_bytes(&words)
 }
 
 /// Precomputes the ipad and opad SHA-256 midstates for an HMAC-SHA256 secret key.
@@ -371,26 +621,6 @@ pub(crate) fn compile_hmac_key(secret: &[u8], expires_at: Option<u64>) -> Compil
         opad_state,
         expires_at,
     }
-}
-
-/// Finalizes the single-block outer HMAC-SHA256 compression from `opad_state` and `inner_digest`.
-///
-/// # Arguments
-///
-/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
-/// - `&[u8; 32]` - 32-byte inner SHA-256 digest.
-///
-/// # Returns
-///
-/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
-#[inline(always)]
-pub(crate) fn hmac_finish_outer(mut opad_state: [u32; 8], inner_digest: &[u8; 32]) -> [u8; 32] {
-    let mut block: [u8; 64] = [0u8; 64];
-    block[..32].copy_from_slice(inner_digest);
-    block[32] = 0x80;
-    block[56..64].copy_from_slice(&HMAC_OUTER_BIT_LEN_BE);
-    sha256_compress(&mut opad_state, &block);
-    sha256_state_to_bytes(&opad_state)
 }
 
 /// Encodes a 32-byte digest into 64 lowercase ASCII hexadecimal bytes using 16-byte SIMD and `MaybeUninit`.
@@ -945,10 +1175,21 @@ pub(crate) fn store_outcome_attr(ctx: &mut Context, outcome: SigningOutcome) {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_ascii_u64(raw: &str) -> Option<u64> {
     let bytes: &[u8] = raw.as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return None;
     }
     let mut acc: u64 = 0;
+    if len <= 19 {
+        for &b in bytes {
+            let digit: u8 = b.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            acc = acc * 10 + u64::from(digit);
+        }
+        return Some(acc);
+    }
     for &b in bytes {
         let digit: u8 = b.wrapping_sub(b'0');
         if digit > 9 {
@@ -1041,7 +1282,7 @@ pub(crate) fn find_header_back_ref<'a>(
         .map(String::as_str)
 }
 
-/// Computes a 64-bit `XxHash3_64` replay fingerprint for `(key_id, nonce)`.
+/// Computes a 64-bit `XxHash3_64` replay fingerprint for `(key_id, nonce)` using stack-buffered single-shot hashing.
 ///
 /// # Arguments
 ///
@@ -1053,11 +1294,25 @@ pub(crate) fn find_header_back_ref<'a>(
 /// - `u64` - 64-bit fingerprint used for shard routing and replay lookup.
 #[inline(always)]
 pub(crate) fn nonce_fingerprint(key_id: &str, nonce: &str) -> u64 {
-    let mut hasher: XxHash3_64 = XxHash3_64::with_seed(0);
-    hasher.write(key_id.as_bytes());
-    hasher.write(&[0u8]);
-    hasher.write(nonce.as_bytes());
-    hasher.finish()
+    let kb: &[u8] = key_id.as_bytes();
+    let nb: &[u8] = nonce.as_bytes();
+    let total: usize = kb.len() + 1 + nb.len();
+    if total <= STACK_NONCE_FP_CAP {
+        let mut stack: [MaybeUninit<u8>; STACK_NONCE_FP_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_NONCE_FP_CAP];
+        let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        unsafe {
+            copy_nonoverlapping(kb.as_ptr(), dst, kb.len());
+            dst.add(kb.len()).write(0u8);
+            copy_nonoverlapping(nb.as_ptr(), dst.add(kb.len() + 1), nb.len());
+            return XxHash3_64::oneshot(from_raw_parts(dst.cast_const(), total));
+        }
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(total);
+    buf.extend_from_slice(kb);
+    buf.push(0u8);
+    buf.extend_from_slice(nb);
+    XxHash3_64::oneshot(&buf)
 }
 
 /// Builds a pre-serialized HTTP/1.1 `401 Unauthorized` wire buffer with `WWW-Authenticate: Signature`.
@@ -1132,6 +1387,60 @@ pub(crate) fn prefix_filter_may_match(
     }
     let bytes: &[u8] = path.as_bytes();
     bytes.len() >= min_len && (mask[(bytes[1] >> 6) as usize] & (1u64 << (bytes[1] & 63))) != 0
+}
+
+/// Stores both [`SigningIdentity`] and [`SigningOutcome::Verified`] in a single attribute map pass.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Verified key identifier.
+/// - `u64` - Verified request Unix timestamp in seconds.
+/// - `&str` - Verified request nonce.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_verified_attrs(ctx: &mut Context, key_id: &str, timestamp: u64, nonce: &str) {
+    let verified_arc: ArcAnySendSync = static_outcome_arc(SigningOutcome::Verified);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let mut id_updated: bool = false;
+    let mut out_updated: bool = false;
+    if !attrs.is_empty() && attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == ATTR_SIGNING_IDENTITY_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<SigningIdentity>()
+                {
+                    if existing.key_id.as_str() != key_id {
+                        existing.key_id.clear();
+                        existing.key_id.push_str(key_id);
+                    }
+                    existing.timestamp = timestamp;
+                    if existing.nonce.as_str() != nonce {
+                        existing.nonce.clear();
+                        existing.nonce.push_str(nonce);
+                    }
+                } else {
+                    *slot = Arc::new(SigningIdentity {
+                        key_id: key_id.to_owned(),
+                        timestamp,
+                        nonce: nonce.to_owned(),
+                    });
+                }
+                id_updated = true;
+            } else if k.as_str() == ATTR_SIGNING_OUTCOME_MAP_KEY {
+                if !Arc::ptr_eq(slot, &verified_arc) {
+                    *slot = Arc::clone(&verified_arc);
+                }
+                out_updated = true;
+            }
+        }
+    }
+    if !id_updated {
+        store_identity_reuse(ctx, key_id, timestamp, nonce);
+    }
+    if !out_updated {
+        set_attr_reuse(ctx, ATTR_SIGNING_OUTCOME_MAP_KEY, verified_arc);
+    }
 }
 
 /// Updates or inserts the verified [`SigningIdentity`] in `ctx`, reusing unique keep-alive `String` buffers in place.

@@ -85,8 +85,23 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Threshold above which exact excluded paths switch from linear scan to `XxHash3_64` hash lookup.
 pub(crate) const EXCLUDE_SET_THRESHOLD: usize = 8;
 
-/// Lowercase hexadecimal ASCII alphabet for 16-char correlation ID formatting.
-pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+/// Maximum header or attribute map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Maximum query pairs sorted on the stack without heap allocation in [`serialize_query`].
+pub(crate) const STACK_QUERY_SORT_CAP: usize = 16;
+
+/// Precomputed 2-byte lowercase hexadecimal lookup pairs for branchless correlation ID formatting.
+pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = [DIGITS[i >> 4], DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
 
 /// SplitMix64 mixing increment constant.
 pub(crate) const SPLITMIX64_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;

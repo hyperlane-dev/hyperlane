@@ -76,6 +76,12 @@ pub(crate) const STACK_IDENTITY_KEY_CAP: usize = 64;
 /// Stack buffer capacity for copying a verified `nonce` across context borrows without heap allocation.
 pub(crate) const STACK_IDENTITY_NONCE_CAP: usize = 128;
 
+/// Stack buffer capacity for assembling contiguous canonical signing bases without per-field SHA-256 buffering.
+pub(crate) const STACK_CANONICAL_CAP: usize = 512;
+
+/// Stack buffer capacity for single-shot `XxHash3_64` nonce fingerprinting without streaming hasher init.
+pub(crate) const STACK_NONCE_FP_CAP: usize = 160;
+
 /// Precomputed lowercase hex SHA-256 digest of an empty HTTP request body (`b""`).
 pub(crate) const EMPTY_BODY_SHA256_HEX: &[u8; 64] =
     b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -189,6 +195,14 @@ pub(crate) const SHA256_INIT: [u32; 8] = [
 ];
 
 /// FIPS 180-4 SHA-256 round constants grouped into four 16-round blocks.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "sha2",
+        target_endian = "little"
+    ))
+))]
 pub(crate) const SHA256_K_BLOCKS: [[u32; 16]; 4] = [
     [
         0x428a_2f98,
@@ -334,6 +348,11 @@ pub(crate) const SHA256_K_FLAT: [u32; 64] = [
 ];
 
 /// Big-endian bit length `768` (`(64 + 32) * 8`) for the outer HMAC-SHA256 block.
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_feature = "sha2",
+    target_endian = "little"
+)))]
 pub(crate) const HMAC_OUTER_BIT_LEN_BE: [u8; 8] = (768u64).to_be_bytes();
 
 /// 16-byte lowercase ASCII hex alphabet loaded directly into NEON table registers.

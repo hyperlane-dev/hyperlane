@@ -1,0 +1,24 @@
+[package]
+name = "hyperlane-plugin-subresource-integrity"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path W3C Subresource Integrity (SRI) and Integrity-Policy / Integrity-Policy-Report-Only enterprise middleware plugin for Hyperlane with hardware-accelerated SHA-256/384/512 digest verification, stack SIMD Base64 encoding, 64-shard XxHash3_64 digest cache, 256-bit path/extension prefilter masks, frozen HTTP/1.1 400/403/422 wire frames, keep-alive Context slot reuse, zero-future synchronous hooks, five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "sri", "integrity", "security", "hyperlane"]
+categories = ["authentication", "network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

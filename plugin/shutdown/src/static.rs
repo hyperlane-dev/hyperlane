@@ -7,6 +7,7 @@ pub(crate) static SHUTDOWN_PLUGIN: OnceLock<ShutdownPlugin> = OnceLock::new();
 pub(crate) static NEXT_SHUTDOWN_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// Cached per-thread shard index (`usize::MAX` until lazily assigned once per thread).
-    pub(crate) static LOCAL_SHUTDOWN_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Cached per-thread shard index assigned once round-robin per OS thread.
+    pub(crate) static LOCAL_SHUTDOWN_SHARD: usize =
+        NEXT_SHUTDOWN_SHARD.fetch_add(1, Ordering::Relaxed) & (SHUTDOWN_SHARD_COUNT - 1);
 }

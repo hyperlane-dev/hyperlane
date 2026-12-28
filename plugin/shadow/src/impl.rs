@@ -129,31 +129,55 @@ impl ShadowEngineInner {
     fn matches_route(&self, path: &str) -> bool {
         let Self {
             include_prefixes,
+            include_mask,
+            include_has_root,
+            include_min_len,
             exclude_small,
             exclude_set,
+            exclude_exact_mask,
+            exclude_exact_min_len,
+            exclude_exact_max_len,
             exclude_prefixes,
+            exclude_prefix_mask,
+            exclude_prefix_has_root,
+            exclude_prefix_min_len,
             ..
         } = self;
-        if !include_prefixes.is_empty()
-            && !include_prefixes
-                .iter()
-                .any(|prefix: &String| matches_segment_prefix(path, prefix))
-        {
-            return false;
-        }
-        if let Some(set) = exclude_set {
-            if set.contains(path) {
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        let b1: u8 = if plen >= 2 { pb[1] } else { 0 };
+        if !include_prefixes.is_empty() {
+            if plen < *include_min_len || (!*include_has_root && !mask256_has(include_mask, b1)) {
                 return false;
             }
-        } else if exclude_small
-            .iter()
-            .any(|excluded: &String| excluded.as_str() == path)
-        {
-            return false;
+            if !include_prefixes
+                .iter()
+                .any(|prefix: &String| matches_segment_prefix(path, prefix))
+            {
+                return false;
+            }
         }
-        !exclude_prefixes
-            .iter()
-            .any(|prefix: &String| matches_segment_prefix(path, prefix))
+        if plen >= *exclude_exact_min_len
+            && plen <= *exclude_exact_max_len
+            && (plen == 1 || mask256_has(exclude_exact_mask, b1))
+        {
+            if let Some(set) = exclude_set {
+                if set.contains(path) {
+                    return false;
+                }
+            } else if exclude_small
+                .iter()
+                .any(|excluded: &String| excluded.len() == plen && excluded.as_str() == path)
+            {
+                return false;
+            }
+        }
+        exclude_prefixes.is_empty()
+            || plen < *exclude_prefix_min_len
+            || (!*exclude_prefix_has_root && !mask256_has(exclude_prefix_mask, b1))
+            || !exclude_prefixes
+                .iter()
+                .any(|prefix: &String| matches_segment_prefix(path, prefix))
     }
 
     /// Reports whether `headers` satisfy every configured `required_headers` cohort rule.
@@ -183,17 +207,119 @@ impl ShadowEngineInner {
         true
     }
 
-    /// Evaluates whether the current request falls within `sample_bps` using zero-float arithmetic.
+    /// Scans `marker_header`, optional sampling header, `source_correlation_header`, and single required header in one length-prefiltered pass.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a RequestHeaders` - Incoming request headers.
+    ///
+    /// # Returns
+    ///
+    /// - `(bool, Option<&'a str>, Option<&'a str>, bool)` - `(has_marker, deterministic_header_val, source_correlation_val, single_req_ok)`.
+    #[inline(always)]
+    fn scan_hot_headers<'a>(
+        &self,
+        headers: &'a RequestHeaders,
+    ) -> (bool, Option<&'a str>, Option<&'a str>, bool) {
+        let Self {
+            marker_header,
+            sampling_strategy,
+            source_correlation_header,
+            required_headers,
+            hot_hdr_len_mask,
+            ..
+        } = self;
+        let single_req: Option<&CompiledHeaderFilter> = if required_headers.len() == 1 {
+            Some(&required_headers[0])
+        } else {
+            None
+        };
+        if headers.is_empty() {
+            return (false, None, None, single_req.is_none());
+        }
+        let sample_hdr: Option<&str> = match sampling_strategy {
+            ShadowSamplingStrategy::DeterministicHeader(name) => Some(name.as_str()),
+            ShadowSamplingStrategy::Random | ShadowSamplingStrategy::DeterministicPath => None,
+        };
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mb: &[u8] = marker_header.as_bytes();
+            let mlen: usize = mb.len();
+            let sb: &[u8] = sample_hdr.map_or(&[], str::as_bytes);
+            let slen: usize = sb.len();
+            let cb: &[u8] = source_correlation_header.as_bytes();
+            let clen: usize = cb.len();
+            let rb: &[u8] = single_req.map_or(&[], |(n, _): &CompiledHeaderFilter| n.as_bytes());
+            let rlen: usize = rb.len();
+            let mut sample_val: Option<&'a str> = None;
+            let mut corr_val: Option<&'a str> = None;
+            let mut req_ok: bool = single_req.is_none();
+            for (name, values) in headers {
+                let nb: &[u8] = name.as_bytes();
+                let nlen: usize = nb.len();
+                if (*hot_hdr_len_mask & len_mask_bit(nlen)) == 0 {
+                    continue;
+                }
+                if nlen == mlen
+                    && (nb == mb || name.eq_ignore_ascii_case(marker_header))
+                    && !values.is_empty()
+                {
+                    return (true, None, None, false);
+                }
+                if let Some((rn, expected)) = single_req
+                    && nlen == rlen
+                    && (nb == rb || name.eq_ignore_ascii_case(rn))
+                    && let Some(actual) = values.front()
+                {
+                    req_ok = expected
+                        .as_ref()
+                        .is_none_or(|exp: &String| actual.as_str() == exp.as_str());
+                }
+                if let Some(sh) = sample_hdr
+                    && nlen == slen
+                    && (nb == sb || name.eq_ignore_ascii_case(sh))
+                {
+                    sample_val = values.front().map(String::as_str);
+                }
+                if nlen == clen
+                    && (nb == cb || name.eq_ignore_ascii_case(source_correlation_header))
+                {
+                    corr_val = values.front().map(String::as_str);
+                }
+            }
+            return (false, sample_val, corr_val, req_ok);
+        }
+        let has_marker: bool = find_header_value_ci(headers, marker_header).is_some();
+        if has_marker {
+            return (true, None, None, false);
+        }
+        let req_ok: bool = match single_req {
+            None => true,
+            Some((rn, expected)) => {
+                find_header_value_ci(headers, rn).is_some_and(|actual: &str| {
+                    expected
+                        .as_ref()
+                        .is_none_or(|exp: &String| actual == exp.as_str())
+                })
+            }
+        };
+        let sample_val: Option<&'a str> =
+            sample_hdr.and_then(|sh: &str| find_header_value_ci(headers, sh));
+        let corr_val: Option<&'a str> = find_header_value_ci(headers, source_correlation_header);
+        (false, sample_val, corr_val, req_ok)
+    }
+
+    /// Evaluates whether the current request falls within `sample_bps` using a pre-scanned sampling header value.
     ///
     /// # Arguments
     ///
     /// - `&Request` - Incoming HTTP request.
+    /// - `Option<&str>` - Pre-scanned deterministic sampling header value, if any.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when the request is selected for mirroring.
     #[inline(always)]
-    fn should_sample(&self, request: &Request) -> bool {
+    fn should_sample_with_header(&self, request: &Request, sample_hdr_val: Option<&str>) -> bool {
         let Self {
             sample_bps,
             sampling_strategy,
@@ -211,9 +337,9 @@ impl ShadowEngineInner {
             ShadowSamplingStrategy::DeterministicPath => {
                 hash_bytes_xxh3(request.get_path().as_bytes())
             }
-            ShadowSamplingStrategy::DeterministicHeader(header_name) => {
-                let key_bytes: &[u8] = find_header_value_ci(request.get_headers(), header_name)
-                    .map_or_else(|| request.get_path().as_bytes(), str::as_bytes);
+            ShadowSamplingStrategy::DeterministicHeader(_) => {
+                let key_bytes: &[u8] =
+                    sample_hdr_val.map_or_else(|| request.get_path().as_bytes(), str::as_bytes);
                 hash_bytes_xxh3(key_bytes)
             }
         };
@@ -233,17 +359,26 @@ impl ShadowEngineInner {
     fn should_strip_header(&self, name: &str) -> bool {
         let Self {
             strip_headers,
+            strip_len_mask,
+            strip_first_mask,
             target_header,
             correlation_header,
             ..
         } = self;
+        let nb: &[u8] = name.as_bytes();
+        if nb.is_empty()
+            || (*strip_len_mask & len_mask_bit(nb.len())) == 0
+            || (*strip_first_mask & first_byte_ci_mask_bit(nb[0])) == 0
+        {
+            return false;
+        }
         if name.eq_ignore_ascii_case(target_header) || name.eq_ignore_ascii_case(correlation_header)
         {
             return true;
         }
         strip_headers
             .iter()
-            .any(|strip: &String| strip.eq_ignore_ascii_case(name))
+            .any(|strip: &String| strip.len() == nb.len() && strip.eq_ignore_ascii_case(name))
     }
 
     /// Constructs a sanitized and transformed [`ShadowRequest`] snapshot from `request`.
@@ -251,25 +386,28 @@ impl ShadowEngineInner {
     /// # Arguments
     ///
     /// - `&Request` - Eligible primary HTTP request.
+    /// - `Option<&str>` - Pre-scanned source correlation header value, if present.
     ///
     /// # Returns
     ///
     /// - `ShadowRequest` - Owned shadow request ready for non-blocking queue dispatch.
-    fn build_shadow_request(&self, request: &Request) -> ShadowRequest {
+    fn build_shadow_request(
+        &self,
+        request: &Request,
+        source_corr_val: Option<&str>,
+    ) -> ShadowRequest {
         let Self {
             target,
             inject_headers,
             marker_header,
             target_header,
             correlation_header,
-            source_correlation_header,
             ..
         } = self;
-        let correlation_id: String =
-            match find_header_value_ci(request.get_headers(), source_correlation_header) {
-                Some(existing) if !existing.is_empty() => existing.to_owned(),
-                _ => format_hex_u64(next_thread_random_u64()),
-            };
+        let correlation_id: String = match source_corr_val {
+            Some(existing) if !existing.is_empty() => existing.to_owned(),
+            _ => format_hex_u64(next_thread_random_u64()),
+        };
         let req_headers: &RequestHeaders = request.get_headers();
         let mut headers: Vec<(String, String)> =
             Vec::with_capacity(req_headers.len() + inject_headers.len() + 3);
@@ -386,9 +524,21 @@ impl ShadowEngine {
             other => other,
         };
         let compiled_include_prefixes: Box<[String]> = compile_prefixes(&include_prefixes)?;
+        let (include_mask, include_has_root, include_min_len): ([u64; 4], bool, usize) =
+            build_prefix_prefilter(&compiled_include_prefixes);
         let (exclude_small, exclude_set): CompiledExcludePaths =
             compile_exclude_paths(&exclude_paths)?;
+        let (exclude_exact_mask, exclude_exact_min_len, exclude_exact_max_len): (
+            [u64; 4],
+            usize,
+            usize,
+        ) = build_exact_prefilter(&exclude_paths);
         let compiled_exclude_prefixes: Box<[String]> = compile_prefixes(&exclude_prefixes)?;
+        let (exclude_prefix_mask, exclude_prefix_has_root, exclude_prefix_min_len): (
+            [u64; 4],
+            bool,
+            usize,
+        ) = build_prefix_prefilter(&compiled_exclude_prefixes);
         let mut compiled_required: Vec<CompiledHeaderFilter> =
             Vec::with_capacity(required_headers.len());
         for (name, expected) in required_headers {
@@ -429,6 +579,26 @@ impl ShadowEngine {
                 return Err(ShadowError::InvalidHeaderName(header_name.clone()));
             }
         }
+        let target_header_lower: String = target_header.to_ascii_lowercase();
+        let correlation_header_lower: String = correlation_header.to_ascii_lowercase();
+        let marker_header_lower: String = marker_header.to_ascii_lowercase();
+        let source_corr_lower: String = source_correlation_header.to_ascii_lowercase();
+        let mut strip_len_mask: u64 =
+            len_mask_bit(target_header_lower.len()) | len_mask_bit(correlation_header_lower.len());
+        let mut strip_first_mask: u64 = first_byte_ci_mask_bit(target_header_lower.as_bytes()[0])
+            | first_byte_ci_mask_bit(correlation_header_lower.as_bytes()[0]);
+        for name in &compiled_strip {
+            strip_len_mask |= len_mask_bit(name.len());
+            strip_first_mask |= first_byte_ci_mask_bit(name.as_bytes()[0]);
+        }
+        let mut hot_hdr_len_mask: u64 =
+            len_mask_bit(marker_header_lower.len()) | len_mask_bit(source_corr_lower.len());
+        if let ShadowSamplingStrategy::DeterministicHeader(ref sh) = compiled_strategy {
+            hot_hdr_len_mask |= len_mask_bit(sh.len());
+        }
+        if compiled_required.len() == 1 {
+            hot_hdr_len_mask |= len_mask_bit(compiled_required[0].0.len());
+        }
         let (queue_tx, queue_rx): (Sender<ShadowRequest>, Receiver<ShadowRequest>) =
             mpsc::channel(queue_capacity);
         let telemetry: Box<[ShadowTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
@@ -443,16 +613,28 @@ impl ShadowEngine {
                 max_body_bytes,
                 allowed_methods,
                 include_prefixes: compiled_include_prefixes,
+                include_mask,
+                include_has_root,
+                include_min_len,
                 exclude_small,
                 exclude_set,
+                exclude_exact_mask,
+                exclude_exact_min_len,
+                exclude_exact_max_len,
                 exclude_prefixes: compiled_exclude_prefixes,
+                exclude_prefix_mask,
+                exclude_prefix_has_root,
+                exclude_prefix_min_len,
                 required_headers: compiled_required.into_boxed_slice(),
                 strip_headers: compiled_strip.into_boxed_slice(),
+                strip_len_mask,
+                strip_first_mask,
+                hot_hdr_len_mask,
                 inject_headers: compiled_inject.into_boxed_slice(),
-                marker_header: marker_header.to_ascii_lowercase(),
-                target_header: target_header.to_ascii_lowercase(),
-                correlation_header: correlation_header.to_ascii_lowercase(),
-                source_correlation_header: source_correlation_header.to_ascii_lowercase(),
+                marker_header: marker_header_lower,
+                target_header: target_header_lower,
+                correlation_header: correlation_header_lower,
+                source_correlation_header: source_corr_lower,
                 queue_tx,
                 queue_rx: Mutex::new(queue_rx),
                 sink,
@@ -479,7 +661,13 @@ impl ShadowEngine {
         let stripe: &ShadowTelemetryStripe = inner.stripe();
         stripe.evaluated.fetch_add(1, Ordering::Relaxed);
         let request: &Request = ctx.get_request();
-        if find_header_value_ci(request.get_headers(), &inner.marker_header).is_some() {
+        let (has_marker, sample_hdr_val, source_corr_val, single_req_ok): (
+            bool,
+            Option<&str>,
+            Option<&str>,
+            bool,
+        ) = inner.scan_hot_headers(request.get_headers());
+        if has_marker {
             stripe.skipped_loop.fetch_add(1, Ordering::Relaxed);
             return ShadowDecision::SkippedLoop;
         }
@@ -492,9 +680,12 @@ impl ShadowEngine {
             stripe.skipped_route.fetch_add(1, Ordering::Relaxed);
             return ShadowDecision::SkippedRoute;
         }
-        if !inner.required_headers.is_empty()
-            && !inner.matches_required_headers(request.get_headers())
-        {
+        let req_headers_ok: bool = if inner.required_headers.len() <= 1 {
+            single_req_ok
+        } else {
+            inner.matches_required_headers(request.get_headers())
+        };
+        if !req_headers_ok {
             stripe.skipped_header.fetch_add(1, Ordering::Relaxed);
             return ShadowDecision::SkippedHeader;
         }
@@ -504,7 +695,7 @@ impl ShadowEngine {
                 .fetch_add(1, Ordering::Relaxed);
             return ShadowDecision::SkippedBodyTooLarge;
         }
-        if !inner.should_sample(request) {
+        if !inner.should_sample_with_header(request, sample_hdr_val) {
             stripe.skipped_sample.fetch_add(1, Ordering::Relaxed);
             return ShadowDecision::SkippedSample;
         }
@@ -527,7 +718,8 @@ impl ShadowEngine {
                     stripe.dropped_full.fetch_add(1, Ordering::Relaxed);
                     return ShadowDecision::DroppedFull;
                 }
-                let shadow_req: ShadowRequest = inner.build_shadow_request(request);
+                let shadow_req: ShadowRequest =
+                    inner.build_shadow_request(request, source_corr_val);
                 if let Some(ref sink) = inner.sink {
                     sink.on_shadow_request(&shadow_req);
                 }
@@ -736,7 +928,7 @@ impl ShadowPlugin {
     /// - `Option<ShadowDecisionRecord>` - Recorded decision metadata, if present.
     #[inline(always)]
     pub fn decision(ctx: &Context) -> Option<ShadowDecisionRecord> {
-        ctx.try_get_attribute::<ShadowDecisionRecord, _>(ATTR_SHADOW_DECISION)
+        read_shadow_decision(ctx)
     }
 }
 

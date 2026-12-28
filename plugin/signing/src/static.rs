@@ -34,4 +34,18 @@ thread_local! {
     /// Per-thread telemetry stripe index avoiding atomic contention across workers.
     pub(crate) static THREAD_TELEMETRY_STRIPE: usize =
         NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & TELEMETRY_STRIPE_MASK;
+
+    /// Per-thread single-entry HMAC-SHA256 key cache avoiding repeated ipad/opad compressions.
+    pub(crate) static THREAD_SIGNING_KEY_CACHE: RefCell<CachedSigningKey> =
+        const {
+            RefCell::new(CachedSigningKey {
+                key_bytes: [0u8; 64],
+                key_len: u8::MAX,
+                compiled: CompiledKey {
+                    ipad_state: SHA256_INIT,
+                    opad_state: SHA256_INIT,
+                    expires_at: None,
+                },
+            })
+        };
 }

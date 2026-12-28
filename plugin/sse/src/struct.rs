@@ -96,6 +96,8 @@ pub(crate) struct SseTopicRing {
     pub(crate) capacity: usize,
     /// Whether this topic has been explicitly removed and closed.
     pub(crate) closed: bool,
+    /// Whether any subscriber has registered a waiter on `TopicState::notify` since last wake.
+    pub(crate) has_waiters: bool,
 }
 
 /// Shared staggered multi-bucket heartbeat ticker driving thousands of idle SSE streams from one timer.

@@ -46,7 +46,7 @@ pub(crate) fn hash_bytes_xxh3(bytes: &[u8]) -> u64 {
     XxHash3_64::oneshot(bytes)
 }
 
-/// Formats a 64-bit integer into a 16-character lowercase hexadecimal correlation identifier.
+/// Formats a 64-bit integer into a 16-character lowercase hexadecimal correlation identifier via 2-byte LUT.
 ///
 /// # Arguments
 ///
@@ -58,27 +58,116 @@ pub(crate) fn hash_bytes_xxh3(bytes: &[u8]) -> u64 {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn format_hex_u64(value: u64) -> String {
+    let bytes: [u8; 8] = value.to_be_bytes();
+    let p0: [u8; 2] = HEX_ENCODE_PAIRS[bytes[0] as usize];
+    let p1: [u8; 2] = HEX_ENCODE_PAIRS[bytes[1] as usize];
+    let p2: [u8; 2] = HEX_ENCODE_PAIRS[bytes[2] as usize];
+    let p3: [u8; 2] = HEX_ENCODE_PAIRS[bytes[3] as usize];
+    let p4: [u8; 2] = HEX_ENCODE_PAIRS[bytes[4] as usize];
+    let p5: [u8; 2] = HEX_ENCODE_PAIRS[bytes[5] as usize];
+    let p6: [u8; 2] = HEX_ENCODE_PAIRS[bytes[6] as usize];
+    let p7: [u8; 2] = HEX_ENCODE_PAIRS[bytes[7] as usize];
     let buf: [u8; 16] = [
-        HEX_LOWER[((value >> 60) & 0x0f) as usize],
-        HEX_LOWER[((value >> 56) & 0x0f) as usize],
-        HEX_LOWER[((value >> 52) & 0x0f) as usize],
-        HEX_LOWER[((value >> 48) & 0x0f) as usize],
-        HEX_LOWER[((value >> 44) & 0x0f) as usize],
-        HEX_LOWER[((value >> 40) & 0x0f) as usize],
-        HEX_LOWER[((value >> 36) & 0x0f) as usize],
-        HEX_LOWER[((value >> 32) & 0x0f) as usize],
-        HEX_LOWER[((value >> 28) & 0x0f) as usize],
-        HEX_LOWER[((value >> 24) & 0x0f) as usize],
-        HEX_LOWER[((value >> 20) & 0x0f) as usize],
-        HEX_LOWER[((value >> 16) & 0x0f) as usize],
-        HEX_LOWER[((value >> 12) & 0x0f) as usize],
-        HEX_LOWER[((value >> 8) & 0x0f) as usize],
-        HEX_LOWER[((value >> 4) & 0x0f) as usize],
-        HEX_LOWER[(value & 0x0f) as usize],
+        p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], p4[0], p4[1], p5[0], p5[1], p6[0],
+        p6[1], p7[0], p7[1],
     ];
-    // SAFETY: Every byte in `buf` comes from ASCII `HEX_LOWER`.
+    // SAFETY: Every byte in `buf` comes from ASCII `HEX_ENCODE_PAIRS`.
     let text: &str = unsafe { from_utf8_unchecked(&buf) };
     text.to_owned()
+}
+
+/// Computes a 64-bit length mask bit for `len` (bit 0 marks lengths `>= 64`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_mask_bit(len: usize) -> u64 {
+    if len < 64 { 1u64 << len } else { 1u64 }
+}
+
+/// Computes a 64-bit folded ASCII-lowercase first-byte mask bit.
+///
+/// # Arguments
+///
+/// - `u8` - Leading ASCII byte.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit folded mask.
+#[inline(always)]
+pub(crate) fn first_byte_ci_mask_bit(byte: u8) -> u64 {
+    1u64 << (byte.to_ascii_lowercase() & 63)
+}
+
+/// Builds a 256-bit byte-1 prefilter mask, root flag, and minimum length for normalized path prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Normalized path prefixes.
+///
+/// # Returns
+///
+/// - `([u64; 4], bool, usize)` - `(mask, has_root, min_len)`.
+pub(crate) fn build_prefix_prefilter(prefixes: &[String]) -> ([u64; 4], bool, usize) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut has_root: bool = false;
+    let mut min_len: usize = usize::MAX;
+    for prefix in prefixes {
+        let pb: &[u8] = prefix.as_bytes();
+        min_len = min_len.min(pb.len());
+        if pb.len() <= 1 {
+            has_root = true;
+        } else {
+            let b: u8 = pb[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, has_root, min_len)
+}
+
+/// Builds a 256-bit byte-1 prefilter mask and `(min_len, max_len)` bounds for exact paths.
+///
+/// # Arguments
+///
+/// - `&[String]` - Validated exact paths.
+///
+/// # Returns
+///
+/// - `([u64; 4], usize, usize)` - `(mask, min_len, max_len)`.
+pub(crate) fn build_exact_prefilter(paths: &[String]) -> ([u64; 4], usize, usize) {
+    let mut mask: [u64; 4] = [0u64; 4];
+    let mut min_len: usize = usize::MAX;
+    let mut max_len: usize = 0;
+    for path in paths {
+        let pb: &[u8] = path.as_bytes();
+        min_len = min_len.min(pb.len());
+        max_len = max_len.max(pb.len());
+        if pb.len() >= 2 {
+            let b: u8 = pb[1];
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    (mask, min_len, max_len)
+}
+
+/// Tests whether `byte` is marked in a 256-bit four-word mask.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit mask.
+/// - `u8` - Byte value to test.
+///
+/// # Returns
+///
+/// - `bool` - `true` when marked.
+#[inline(always)]
+pub(crate) fn mask256_has(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
 }
 
 /// Validates an HTTP header name using 16-byte NEON/SSE2 fast scanning with an RFC 9110 `tchar` fallback.
@@ -447,10 +536,7 @@ pub(crate) fn compile_prefixes(prefixes: &[String]) -> Result<Box<[String]>, Sha
     Ok(out.into_boxed_slice())
 }
 
-/// Returns the first value of a request header matched case-insensitively without allocating.
-///
-/// Uses an `O(1)` direct lookup on normalized lowercase keys before falling back to a
-/// case-insensitive scan for manually constructed mixed-case headers.
+/// Returns the first value of a request header matched case-insensitively without hashing compact maps.
 ///
 /// # Arguments
 ///
@@ -469,15 +555,52 @@ pub(crate) fn find_header_value_ci<'a>(
     if headers.is_empty() {
         return None;
     }
+    let lb: &[u8] = lower_name.as_bytes();
+    let llen: usize = lb.len();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (name, values) in headers {
+            let nb: &[u8] = name.as_bytes();
+            if nb.len() == llen && (nb == lb || name.eq_ignore_ascii_case(lower_name)) {
+                return values.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
     if let Some(values) = headers.get(lower_name) {
         return values.front().map(String::as_str);
     }
     for (name, values) in headers {
-        if name.eq_ignore_ascii_case(lower_name) {
+        if name.len() == llen && name.eq_ignore_ascii_case(lower_name) {
             return values.front().map(String::as_str);
         }
     }
     None
+}
+
+/// Borrows [`ShadowDecisionRecord`] from `ctx` avoiding SipHash and key formatting on compact maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Request context.
+///
+/// # Returns
+///
+/// - `Option<ShadowDecisionRecord>` - Copied decision record, if present.
+#[inline(always)]
+pub(crate) fn read_shadow_decision(ctx: &Context) -> Option<ShadowDecisionRecord> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_SHADOW_DECISION_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)?
+    } else {
+        attrs.get(ATTR_SHADOW_DECISION_MAP_KEY)?
+    };
+    slot.downcast_ref::<ShadowDecisionRecord>().copied()
 }
 
 /// Stores [`ShadowDecisionRecord`] in `ctx`, reusing any unique existing `Arc` slot in place.
@@ -492,7 +615,7 @@ pub(crate) fn put_shadow_decision(ctx: &mut Context, record: ShadowDecisionRecor
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= 2 {
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
@@ -516,7 +639,7 @@ pub(crate) fn put_shadow_decision(ctx: &mut Context, record: ShadowDecisionRecor
         attrs.insert(ATTR_SHADOW_DECISION_MAP_KEY.to_owned(), Arc::new(record));
 }
 
-/// Serializes request query parameters into a canonical `k=v&...` string without leading `?`.
+/// Serializes request query parameters into a canonical `k=v&...` string without intermediate heap sort storage for `<= 16` pairs.
 ///
 /// # Arguments
 ///
@@ -529,7 +652,9 @@ pub(crate) fn serialize_query(querys: &RequestQuerys) -> String {
     if querys.is_empty() {
         return String::new();
     }
-    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(querys.len());
+    let mut stack: [(&str, &str); STACK_QUERY_SORT_CAP] = [("", ""); STACK_QUERY_SORT_CAP];
+    let mut stack_len: usize = 0;
+    let mut overflow: Option<Vec<(&str, &str)>> = None;
     let mut total_len: usize = 0;
     for (key, values) in querys {
         for value in values {
@@ -540,12 +665,29 @@ pub(crate) fn serialize_query(querys: &RequestQuerys) -> String {
             if !value.is_empty() {
                 total_len += 1 + value.len();
             }
-            pairs.push((key.as_str(), value.as_str()));
+            let pair: (&str, &str) = (key.as_str(), value.as_str());
+            if let Some(ref mut vec) = overflow {
+                vec.push(pair);
+            } else if stack_len < STACK_QUERY_SORT_CAP {
+                stack[stack_len] = pair;
+                stack_len += 1;
+            } else {
+                let mut vec: Vec<(&str, &str)> = Vec::with_capacity(STACK_QUERY_SORT_CAP * 2);
+                vec.extend_from_slice(&stack[..stack_len]);
+                vec.push(pair);
+                overflow = Some(vec);
+            }
         }
     }
-    pairs.sort_unstable();
+    let pairs: &mut [(&str, &str)] = match overflow {
+        Some(ref mut vec) => vec.as_mut_slice(),
+        None => &mut stack[..stack_len],
+    };
+    if pairs.len() > 1 {
+        pairs.sort_unstable();
+    }
     let mut out: String = String::with_capacity(total_len);
-    for (idx, (key, value)) in pairs.iter().enumerate() {
+    for (idx, &(key, value)) in pairs.iter().enumerate() {
         if idx > 0 {
             out.push('&');
         }

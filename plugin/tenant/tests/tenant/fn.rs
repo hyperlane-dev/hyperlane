@@ -642,4 +642,98 @@ fn test_tenant_wave20_full_coverage() {
         take_tenant_reject(&mut wrong_ctx),
         Some(TenantRejectKind::Unknown)
     );
+
+    let ka_plugin: TenantPlugin = TenantPlugin::new(
+        TenantConfig::default()
+            .with_require_known(false)
+            .with_tenant(TenantRecord::active("acme-co", "pro"))
+            .with_tenant(TenantRecord::active("beta-co", "pro")),
+        None,
+    );
+    let mut ka_ctx: Context = Context::default();
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "acme-co");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "  beta-co  ");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "unreg-1");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "unreg-1");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "unreg-2");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "acxxxxx");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    let shared_tc: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_TENANT_CONTEXT_MAP_KEY)
+            .unwrap(),
+    );
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "unreg-3");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    drop(shared_tc);
+    let _: Option<ArcAnySendSync> = ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), Arc::new(1u8));
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "unreg-4");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        dyn_plugin.try_resolve_into_context_sync(&mut ctx_dyn_ok),
+        Some(Status::Continue)
+    );
+    let shared_dyn: ArcAnySendSync = Arc::clone(
+        ctx_dyn_ok
+            .get_attributes()
+            .get(ATTR_TENANT_CONTEXT_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        dyn_plugin.try_resolve_into_context_sync(&mut ctx_dyn_ok),
+        Some(Status::Continue)
+    );
+    drop(shared_dyn);
+    let _: Option<ArcAnySendSync> = ctx_dyn_ok
+        .get_mut_attributes()
+        .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert_eq!(
+        dyn_plugin.try_resolve_into_context_sync(&mut ctx_dyn_ok),
+        Some(Status::Continue)
+    );
+    assert!(TenantPlugin::is_valid_tenant_id("0123456789"));
+    assert!(!TenantPlugin::is_valid_tenant_id("01234567!9"));
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "");
+    assert_eq!(ka_plugin.try_resolve_into_context_sync(&mut ka_ctx), None);
+    put_req_header(ka_ctx.get_mut_request(), "x-tenant-id", "beta-co  ");
+    assert_eq!(
+        ka_plugin.try_resolve_into_context_sync(&mut ka_ctx),
+        Some(Status::Continue)
+    );
 }

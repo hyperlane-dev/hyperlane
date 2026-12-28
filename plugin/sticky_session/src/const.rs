@@ -154,9 +154,6 @@ pub(crate) const HMAC_B64URL_LEN: usize = 43;
 /// Maximum stack buffer size for `<backend_id>.<exp_unix_secs>` HMAC signing message (`64 + 1 + 20 = 85`).
 pub(crate) const SIGN_MSG_STACK_CAP: usize = 96;
 
-/// Stack buffer capacity for formatting `Set-Cookie` header values without intermediate heap buffers.
-pub(crate) const SET_COOKIE_STACK_CAP: usize = 384;
-
 /// ASCII byte constants for fast delimiter parsing.
 pub(crate) const BYTE_DOT: u8 = b'.';
 
@@ -187,6 +184,11 @@ pub(crate) const HTTP_TOKEN_EXTRA_BYTES: &[u8] = b"!#$%&'*+-.^_`|~";
 /// RFC 4648 Base64URL alphabet without padding.
 pub(crate) const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Byte-shuffle indices packing four 3-byte big-endian groups into four little-endian `u32` lanes on ARM64 NEON.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const B64URL_SHUFFLE_NEON: [u8; 16] =
+    [2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255];
 
 /// Two-digit ASCII decimal lookup pairs for `00..=99`.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
