@@ -54,7 +54,7 @@ pub(crate) struct CachedHealthSnapshot {
     /// Prebuilt HTTP/1.1 GET response bytes for zero-allocation probe serving.
     pub(crate) http11_wire: Arc<[u8]>,
     /// Prebuilt HTTP/1.1 HEAD response bytes for zero-allocation probe serving.
-    pub(crate) http11_head_wire: Arc<[u8]>,
+    pub(crate) http11_head_wire: &'static [u8],
 }
 
 /// Endpoint paths, timeout, and snapshot cache configuration for [`HealthPlugin`].

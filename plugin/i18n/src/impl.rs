@@ -831,7 +831,15 @@ impl I18nEngineInner {
             excluded_methods_mask,
             excluded_paths_small,
             excluded_paths_set,
+            excluded_path_mask,
+            excluded_path_len_mask,
+            excluded_path_min_len,
+            excluded_path_max_len,
+            excluded_path_has_root,
             excluded_prefixes,
+            excluded_prefix_mask,
+            excluded_prefix_min_len,
+            excluded_prefix_has_root,
             ..
         } = self;
         if !*has_exclusions {
@@ -840,19 +848,40 @@ impl I18nEngineInner {
         if (*excluded_methods_mask & method_to_bit(method)) != 0 {
             return true;
         }
-        if let Some(set) = excluded_paths_set {
-            if set.contains(path) {
-                return true;
-            }
-        } else if excluded_paths_small
-            .iter()
-            .any(|exact: &String| exact.as_str() == path)
-        {
+        let pb: &[u8] = path.as_bytes();
+        let plen: usize = pb.len();
+        if *excluded_path_has_root && plen == 1 && pb[0] == BYTE_SLASH {
             return true;
         }
-        excluded_prefixes
-            .iter()
-            .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+        if plen >= *excluded_path_min_len
+            && plen <= *excluded_path_max_len
+            && (*excluded_path_len_mask & len_bit(plen)) != 0
+            && mask256_contains(excluded_path_mask, pb[1])
+        {
+            if let Some(set) = excluded_paths_set {
+                if set.contains(path) {
+                    return true;
+                }
+            } else if excluded_paths_small
+                .iter()
+                .any(|exact: &String| exact.as_bytes() == pb)
+            {
+                return true;
+            }
+        }
+        if !excluded_prefixes.is_empty() {
+            if *excluded_prefix_has_root {
+                return true;
+            }
+            if plen >= *excluded_prefix_min_len && mask256_contains(excluded_prefix_mask, pb[1]) {
+                for prefix in excluded_prefixes.iter() {
+                    if matches_segment_prefix(path, prefix.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Matches a raw client BCP-47 tag slice against compiled locale maps in exact -> script -> region -> base order.
@@ -867,15 +896,33 @@ impl I18nEngineInner {
     #[inline]
     pub(crate) fn match_tag_bytes(&self, raw: &[u8]) -> Option<(usize, LocaleMatchKind)> {
         let Self {
+            exact_small,
             exact_map,
             lang_script_map,
             lang_region_map,
             base_lang_map,
             ..
         } = self;
+        let raw_len: usize = raw.len();
+        if !exact_small.is_empty() && raw_len > 0 && raw_len <= MAX_BCP47_TAG_BYTES {
+            for entry in exact_small.iter() {
+                let c_bytes: &[u8] = entry.canonical.as_bytes();
+                if c_bytes.len() == raw_len && (c_bytes == raw || entry.lower.as_bytes() == raw) {
+                    return Some((entry.idx, LocaleMatchKind::Exact));
+                }
+            }
+        }
         let mut norm_buf: MaybeUninit<[u8; MAX_BCP47_TAG_BYTES]> = MaybeUninit::uninit();
         let norm: &str = normalize_tag_stack(raw, &mut norm_buf)?;
-        if let Some(&idx) = exact_map.get(norm) {
+        if !exact_small.is_empty() {
+            let norm_bytes: &[u8] = norm.as_bytes();
+            let norm_len: usize = norm_bytes.len();
+            for entry in exact_small.iter() {
+                if entry.lower.len() == norm_len && entry.lower.as_bytes() == norm_bytes {
+                    return Some((entry.idx, LocaleMatchKind::Exact));
+                }
+            }
+        } else if let Some(&idx) = exact_map.get(norm) {
             return Some((idx, LocaleMatchKind::Exact));
         }
         let (lang, opt_script, opt_region): (&str, Option<&str>, Option<&str>) =
@@ -1117,6 +1164,42 @@ impl I18nEngineInner {
 
 /// Inherent compilation, locale negotiation, middleware execution, and telemetry APIs for [`I18nEngine`].
 impl I18nEngine {
+    /// Constructs a pre-allocated shared [`ResolvedLocale`] attribute value for steady-state zero-alloc caching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Canonical BCP-47 locale tag.
+    /// - `&str` - Lowercased ISO 639 primary language subtag.
+    /// - `Option<&str>` - Optional ISO 15924 script subtag.
+    /// - `Option<&str>` - Optional ISO 3166-1 / UN M.49 region subtag.
+    /// - `LocaleDirection` - Text direction.
+    /// - `LocaleSource` - Negotiation signal source.
+    /// - `LocaleMatchKind` - Specificity match tier.
+    ///
+    /// # Returns
+    ///
+    /// - `ArcAnySendSync` - Shared `Arc<ResolvedLocale>` boxed as [`ArcAnySendSync`].
+    fn make_resolved_arc(
+        tag: &str,
+        language: &str,
+        script: Option<&str>,
+        region: Option<&str>,
+        direction: LocaleDirection,
+        source: LocaleSource,
+        match_kind: LocaleMatchKind,
+    ) -> ArcAnySendSync {
+        Arc::new(ResolvedLocale {
+            tag: tag.to_owned(),
+            language: language.to_owned(),
+            script: script.map(str::to_owned),
+            region: region.map(str::to_owned),
+            direction,
+            source,
+            match_kind,
+            quality: MAX_QUALITY_VALUE,
+        })
+    }
+
     /// Validates and compiles `config` into an immutable zero-allocation-hot-path [`I18nEngine`].
     ///
     /// # Arguments
@@ -1180,12 +1263,18 @@ impl I18nEngine {
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut base_lang_map: HashMapXxHash3_64<String, usize> =
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut exact_small_vec: Vec<SmallExactLocale> = Vec::new();
         for raw_tag in config.get_supported_locales() {
             let parsed: ParsedBcp47 = parse_bcp47_tag(raw_tag.as_str())?;
             if exact_map.contains_key(parsed.lower.as_str()) {
                 continue;
             }
             let idx: usize = locales.len();
+            exact_small_vec.push(SmallExactLocale {
+                canonical: parsed.canonical.as_str().into(),
+                lower: parsed.lower.as_str().into(),
+                idx,
+            });
             let _: Option<usize> = exact_map.insert(parsed.lower, idx);
             if let Some(ls) = parsed.lang_script_key {
                 let _: &mut usize = lang_script_map.entry(ls).or_insert(idx);
@@ -1194,26 +1283,60 @@ impl I18nEngine {
                 let _: &mut usize = lang_region_map.entry(lr).or_insert(idx);
             }
             let _: &mut usize = base_lang_map.entry(parsed.language.clone()).or_insert(idx);
-            let arc_al_exact: ArcAnySendSync = Arc::new(ResolvedLocale {
-                tag: parsed.canonical.clone(),
-                language: parsed.language.clone(),
-                script: parsed.script.clone(),
-                region: parsed.region.clone(),
-                direction: parsed.direction,
-                source: LocaleSource::AcceptLanguage,
-                match_kind: LocaleMatchKind::Exact,
-                quality: MAX_QUALITY_VALUE,
-            });
-            let arc_default: ArcAnySendSync = Arc::new(ResolvedLocale {
-                tag: parsed.canonical.clone(),
-                language: parsed.language.clone(),
-                script: parsed.script.clone(),
-                region: parsed.region.clone(),
-                direction: parsed.direction,
-                source: LocaleSource::Default,
-                match_kind: LocaleMatchKind::Fallback,
-                quality: MAX_QUALITY_VALUE,
-            });
+            let arc_al_exact: ArcAnySendSync = Self::make_resolved_arc(
+                &parsed.canonical,
+                &parsed.language,
+                parsed.script.as_deref(),
+                parsed.region.as_deref(),
+                parsed.direction,
+                LocaleSource::AcceptLanguage,
+                LocaleMatchKind::Exact,
+            );
+            let arc_al_base: ArcAnySendSync = Self::make_resolved_arc(
+                &parsed.canonical,
+                &parsed.language,
+                parsed.script.as_deref(),
+                parsed.region.as_deref(),
+                parsed.direction,
+                LocaleSource::AcceptLanguage,
+                LocaleMatchKind::BaseLanguage,
+            );
+            let arc_query_exact: ArcAnySendSync = Self::make_resolved_arc(
+                &parsed.canonical,
+                &parsed.language,
+                parsed.script.as_deref(),
+                parsed.region.as_deref(),
+                parsed.direction,
+                LocaleSource::Query,
+                LocaleMatchKind::Exact,
+            );
+            let arc_cookie_exact: ArcAnySendSync = Self::make_resolved_arc(
+                &parsed.canonical,
+                &parsed.language,
+                parsed.script.as_deref(),
+                parsed.region.as_deref(),
+                parsed.direction,
+                LocaleSource::Cookie,
+                LocaleMatchKind::Exact,
+            );
+            let arc_header_exact: ArcAnySendSync = Self::make_resolved_arc(
+                &parsed.canonical,
+                &parsed.language,
+                parsed.script.as_deref(),
+                parsed.region.as_deref(),
+                parsed.direction,
+                LocaleSource::Header,
+                LocaleMatchKind::Exact,
+            );
+            let arc_default: ArcAnySendSync = Self::make_resolved_arc(
+                &parsed.canonical,
+                &parsed.language,
+                parsed.script.as_deref(),
+                parsed.region.as_deref(),
+                parsed.direction,
+                LocaleSource::Default,
+                LocaleMatchKind::Fallback,
+            );
             locales.push(CompiledLocale {
                 canonical: parsed.canonical,
                 language: parsed.language,
@@ -1221,9 +1344,19 @@ impl I18nEngine {
                 region: parsed.region,
                 direction: parsed.direction,
                 arc_al_exact,
+                arc_al_base,
+                arc_query_exact,
+                arc_cookie_exact,
+                arc_header_exact,
                 arc_default,
             });
         }
+        let exact_small: Box<[SmallExactLocale]> =
+            if exact_small_vec.len() <= LOCALE_SMALL_TABLE_MAX {
+                exact_small_vec.into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         let default_parsed: ParsedBcp47 = parse_bcp47_tag(config.get_default_locale().as_str())?;
         let Some(&default_idx) = exact_map.get(default_parsed.lower.as_str()) else {
             return Err(I18nError::DefaultLocaleNotSupported(
@@ -1232,13 +1365,46 @@ impl I18nEngine {
         };
         let mut norm_excluded_paths: Vec<String> =
             Vec::with_capacity(config.get_excluded_paths().len());
+        let mut excluded_path_mask: [u64; 4] = [0u64; 4];
+        let mut excluded_path_len_mask: u64 = 0;
+        let mut excluded_path_min_len: usize = usize::MAX;
+        let mut excluded_path_max_len: usize = 0;
+        let mut excluded_path_has_root: bool = false;
         for raw in config.get_excluded_paths() {
-            norm_excluded_paths.push(normalize_route_path(raw.as_str())?);
+            let norm: String = normalize_route_path(raw.as_str())?;
+            let nb: &[u8] = norm.as_bytes();
+            let nlen: usize = nb.len();
+            if nlen == 1 {
+                excluded_path_has_root = true;
+            } else {
+                mask256_set(&mut excluded_path_mask, nb[1]);
+                excluded_path_len_mask |= len_bit(nlen);
+                if nlen < excluded_path_min_len {
+                    excluded_path_min_len = nlen;
+                }
+                if nlen > excluded_path_max_len {
+                    excluded_path_max_len = nlen;
+                }
+            }
+            norm_excluded_paths.push(norm);
         }
         let mut norm_excluded_prefixes: Vec<String> =
             Vec::with_capacity(config.get_excluded_prefixes().len());
+        let mut excluded_prefix_mask: [u64; 4] = [0u64; 4];
+        let mut excluded_prefix_min_len: usize = usize::MAX;
+        let mut excluded_prefix_has_root: bool = false;
         for raw in config.get_excluded_prefixes() {
-            norm_excluded_prefixes.push(normalize_route_path(raw.as_str())?);
+            let norm: String = normalize_route_path(raw.as_str())?;
+            let nb: &[u8] = norm.as_bytes();
+            if nb.len() == 1 {
+                excluded_prefix_has_root = true;
+            } else {
+                mask256_set(&mut excluded_prefix_mask, nb[1]);
+                if nb.len() < excluded_prefix_min_len {
+                    excluded_prefix_min_len = nb.len();
+                }
+            }
+            norm_excluded_prefixes.push(norm);
         }
         let mut excluded_methods_mask: u16 = 0;
         for method in config.get_excluded_methods() {
@@ -1267,6 +1433,7 @@ impl I18nEngine {
             inner: Arc::new(I18nEngineInner {
                 mode: config.get_mode(),
                 locales: locales.into_boxed_slice(),
+                exact_small,
                 default_idx,
                 exact_map,
                 lang_script_map,
@@ -1288,7 +1455,15 @@ impl I18nEngine {
                 excluded_methods_mask,
                 excluded_paths_small,
                 excluded_paths_set,
+                excluded_path_mask,
+                excluded_path_len_mask,
+                excluded_path_min_len,
+                excluded_path_max_len,
+                excluded_path_has_root,
                 excluded_prefixes: norm_excluded_prefixes.into_boxed_slice(),
+                excluded_prefix_mask,
+                excluded_prefix_min_len,
+                excluded_prefix_has_root,
                 has_exclusions,
                 telemetry,
             }),
@@ -1418,6 +1593,18 @@ impl I18nEngine {
             (LocaleSource::AcceptLanguage, LocaleMatchKind::Exact, MAX_QUALITY_VALUE) => {
                 Arc::clone(&entry.arc_al_exact)
             }
+            (LocaleSource::AcceptLanguage, LocaleMatchKind::BaseLanguage, MAX_QUALITY_VALUE) => {
+                Arc::clone(&entry.arc_al_base)
+            }
+            (LocaleSource::Query, LocaleMatchKind::Exact, MAX_QUALITY_VALUE) => {
+                Arc::clone(&entry.arc_query_exact)
+            }
+            (LocaleSource::Cookie, LocaleMatchKind::Exact, MAX_QUALITY_VALUE) => {
+                Arc::clone(&entry.arc_cookie_exact)
+            }
+            (LocaleSource::Header, LocaleMatchKind::Exact, MAX_QUALITY_VALUE) => {
+                Arc::clone(&entry.arc_header_exact)
+            }
             (LocaleSource::Default, LocaleMatchKind::Fallback, MAX_QUALITY_VALUE) => {
                 Arc::clone(&entry.arc_default)
             }
@@ -1459,22 +1646,18 @@ impl I18nEngine {
         if inner.mode != I18nMode::Enforce || (!inner.set_content_language && !inner.inject_vary) {
             return false;
         }
-        let attr: Option<ArcAnySendSync> = ctx.get_attributes().get(ATTR_I18N_LOCALE).cloned();
-        let Some(resolved) = attr
-            .as_ref()
-            .and_then(|any: &ArcAnySendSync| any.downcast_ref::<ResolvedLocale>())
-        else {
+        let mut tag_buf: [MaybeUninit<u8>; MAX_BCP47_TAG_BYTES] =
+            [const { MaybeUninit::uninit() }; MAX_BCP47_TAG_BYTES];
+        let Some(tag_str) = read_resolved_locale_tag_stack(ctx, &mut tag_buf) else {
             return false;
         };
-        let mut modified: bool = false;
-        let response: &mut Response = ctx.get_mut_response();
-        if inner.set_content_language && !response.get_headers().contains_key(CONTENT_LANGUAGE) {
-            response.set_header(CONTENT_LANGUAGE, resolved.get_tag().as_str());
-            modified = true;
-        }
-        if inner.inject_vary && merge_vary_accept_language(response) {
-            modified = true;
-        }
+        let cl_opt: Option<&str> = if inner.set_content_language {
+            Some(tag_str)
+        } else {
+            None
+        };
+        let modified: bool =
+            apply_i18n_response_headers(ctx.get_mut_response(), cl_opt, inner.inject_vary);
         if modified {
             let stripe: &I18nTelemetryStripe = current_telemetry_stripe(&inner.telemetry);
             let _: u64 = stripe

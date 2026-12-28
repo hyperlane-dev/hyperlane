@@ -870,23 +870,20 @@ impl HstsEngine {
             }
             return true;
         }
-        if inner.skip_if_present
-            && response_has_header_ci(ctx.get_response().get_headers(), HSTS_HEADER)
-        {
-            inner.stripe().skipped.fetch_add(1, Ordering::Relaxed);
+        let (hsts_emitted, alt_svc_emitted): (bool, bool) = upsert_hsts_response_headers(
+            ctx.get_mut_response(),
+            inner.hsts_header.as_str(),
+            inner.alt_svc_header.as_deref(),
+            inner.skip_if_present,
+        );
+        let stripe: &HstsTelemetryStripe = inner.stripe();
+        if !hsts_emitted {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let response: &mut Response = ctx.get_mut_response();
-        response.set_header(HSTS_HEADER, inner.hsts_header.as_str());
-        inner.stripe().hsts_applied.fetch_add(1, Ordering::Relaxed);
-        if let Some(alt_svc) = inner.alt_svc_header.as_deref()
-            && !response_has_header_ci(response.get_headers(), ALT_SVC_HEADER)
-        {
-            response.set_header(ALT_SVC_HEADER, alt_svc);
-            inner
-                .stripe()
-                .alt_svc_applied
-                .fetch_add(1, Ordering::Relaxed);
+        stripe.hsts_applied.fetch_add(1, Ordering::Relaxed);
+        if alt_svc_emitted {
+            stripe.alt_svc_applied.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -1018,13 +1015,42 @@ impl ServerHook for HstsRequestHook {
         let Some(engine) = GLOBAL_HSTS_ENGINE.get() else {
             return Status::Continue;
         };
-        let Some(location) = find_attr_ref(ctx.get_attributes(), HSTS_REDIRECT_TARGET_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
-            .cloned()
-        else {
+        let mut loc_buf: [MaybeUninit<u8>; STACK_WIRE_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_WIRE_CAP];
+        let loc_copy: Option<Result<usize, String>> =
+            find_attr_ref(ctx.get_attributes(), HSTS_REDIRECT_TARGET_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+                .map(|s: &String| {
+                    let bytes: &[u8] = s.as_bytes();
+                    if bytes.len() <= STACK_WIRE_CAP {
+                        // SAFETY: `bytes.len() <= STACK_WIRE_CAP` and `s` is valid UTF-8.
+                        unsafe {
+                            copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                loc_buf.as_mut_ptr().cast::<u8>(),
+                                bytes.len(),
+                            );
+                        }
+                        Ok(bytes.len())
+                    } else {
+                        Err(s.clone())
+                    }
+                });
+        let Some(staged) = loc_copy else {
             return Status::Continue;
         };
-        send_redirect_response(engine.redirect_status(), &location, stream, ctx).await;
+        match staged {
+            Ok(len) => {
+                // SAFETY: First `len` bytes of `loc_buf` were copied from a valid UTF-8 `String`.
+                let location: &str = unsafe {
+                    from_utf8_unchecked(from_raw_parts(loc_buf.as_ptr().cast::<u8>(), len))
+                };
+                send_redirect_response(engine.redirect_status(), location, stream, ctx).await;
+            }
+            Err(owned) => {
+                send_redirect_response(engine.redirect_status(), &owned, stream, ctx).await;
+            }
+        }
         Status::Reject
     }
 }

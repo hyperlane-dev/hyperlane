@@ -523,6 +523,12 @@ async fn test_health_hook_subprocess_child_cached() {
     });
     let _: &HealthPlugin =
         HealthPlugin::init(HealthConfig::default().with_cache_ttl_ms(1_000), reg);
+    let mut collide_ctx: Context = Context::default();
+    collide_ctx.get_mut_request().set_path("/lxxxz".to_owned());
+    assert_eq!(
+        HealthHook::try_handle_sync(&mut stream, &mut collide_ctx),
+        Some(Status::Continue)
+    );
     for method in [Method::Get, Method::Head] {
         let mut prebuilt_ctx: Context = Context::default();
         prebuilt_ctx

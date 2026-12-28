@@ -186,6 +186,14 @@ pub(crate) struct CompiledLocale {
     pub(crate) direction: LocaleDirection,
     /// Pre-cached `Arc<ResolvedLocale>` for `(AcceptLanguage, Exact, 1000)` fast path.
     pub(crate) arc_al_exact: ArcAnySendSync,
+    /// Pre-cached `Arc<ResolvedLocale>` for `(AcceptLanguage, BaseLanguage, 1000)` fast path.
+    pub(crate) arc_al_base: ArcAnySendSync,
+    /// Pre-cached `Arc<ResolvedLocale>` for `(Query, Exact, 1000)` fast path.
+    pub(crate) arc_query_exact: ArcAnySendSync,
+    /// Pre-cached `Arc<ResolvedLocale>` for `(Cookie, Exact, 1000)` fast path.
+    pub(crate) arc_cookie_exact: ArcAnySendSync,
+    /// Pre-cached `Arc<ResolvedLocale>` for `(Header, Exact, 1000)` fast path.
+    pub(crate) arc_header_exact: ArcAnySendSync,
     /// Pre-cached `Arc<ResolvedLocale>` for `(Default, Fallback, 1000)` fast path.
     pub(crate) arc_default: ArcAnySendSync,
 }
@@ -214,12 +222,24 @@ pub(crate) struct I18nTelemetryStripe {
     pub(crate) response_headers_applied: AtomicU64,
 }
 
+/// Flat exact-match locale entry bypassing hash lookup on small locale tables.
+pub(crate) struct SmallExactLocale {
+    /// Canonical BCP-47 locale tag.
+    pub(crate) canonical: Box<str>,
+    /// Lowercased BCP-47 locale tag.
+    pub(crate) lower: Box<str>,
+    /// Locale index into `I18nEngineInner::locales`.
+    pub(crate) idx: usize,
+}
+
 /// Shared immutable compiled state backing [`I18nEngine`].
 pub(crate) struct I18nEngineInner {
     /// Operating mode (`Enforce` or `Monitor`).
     pub(crate) mode: I18nMode,
     /// Compiled supported locales in preference order.
     pub(crate) locales: Box<[CompiledLocale]>,
+    /// Flat exact-match slice bypassing hash lookups when `locales.len() <= LOCALE_SMALL_TABLE_MAX`.
+    pub(crate) exact_small: Box<[SmallExactLocale]>,
     /// Index of the default fallback locale in `locales`.
     pub(crate) default_idx: usize,
     /// `O(1)` exact lowercased BCP-47 tag lookup (`lowercased_tag -> locale_idx`).
@@ -258,8 +278,24 @@ pub(crate) struct I18nEngineInner {
     pub(crate) excluded_paths_small: Box<[String]>,
     /// Hash set of excluded exact paths (`> EXCLUDE_HASH_THRESHOLD`).
     pub(crate) excluded_paths_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over byte 1 of non-root exact excluded paths.
+    pub(crate) excluded_path_mask: [u64; 4],
+    /// 64-bit saturating length bitmask over exact excluded paths.
+    pub(crate) excluded_path_len_mask: u64,
+    /// Minimum exact excluded path byte length.
+    pub(crate) excluded_path_min_len: usize,
+    /// Maximum exact excluded path byte length.
+    pub(crate) excluded_path_max_len: usize,
+    /// Whether root `"/"` is in exact excluded paths.
+    pub(crate) excluded_path_has_root: bool,
     /// Normalized segment-bounded excluded path prefixes.
     pub(crate) excluded_prefixes: Box<[String]>,
+    /// 256-bit prefilter mask over byte 1 of non-root excluded prefixes.
+    pub(crate) excluded_prefix_mask: [u64; 4],
+    /// Minimum non-root excluded prefix byte length.
+    pub(crate) excluded_prefix_min_len: usize,
+    /// Whether root `"/"` is in excluded prefixes.
+    pub(crate) excluded_prefix_has_root: bool,
     /// Precomputed flag indicating whether any exclusion is configured.
     pub(crate) has_exclusions: bool,
     /// 32 cache-line-aligned atomic telemetry stripes.

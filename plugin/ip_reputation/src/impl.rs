@@ -559,7 +559,6 @@ impl IpReputationStats {
         let Self { stripes } = self;
         let mut snap: IpReputationStatsSnapshot = IpReputationStatsSnapshot::default();
         for stripe in stripes.iter() {
-            snap.total_requests += stripe.total_requests.load(Ordering::Relaxed);
             snap.allowed += stripe.allowed.load(Ordering::Relaxed);
             snap.tagged += stripe.tagged.load(Ordering::Relaxed);
             snap.challenged += stripe.challenged.load(Ordering::Relaxed);
@@ -569,6 +568,12 @@ impl IpReputationStats {
             snap.monitored += stripe.monitored.load(Ordering::Relaxed);
             snap.proxy_resolved += stripe.proxy_resolved.load(Ordering::Relaxed);
         }
+        snap.total_requests = snap.allowed
+            + snap.tagged
+            + snap.challenged
+            + snap.blocked
+            + snap.bypassed
+            + snap.monitored;
         snap
     }
 
@@ -576,7 +581,6 @@ impl IpReputationStats {
     pub(crate) fn reset(&self) {
         let Self { stripes } = self;
         for stripe in stripes.iter() {
-            stripe.total_requests.store(0, Ordering::Relaxed);
             stripe.allowed.store(0, Ordering::Relaxed);
             stripe.tagged.store(0, Ordering::Relaxed);
             stripe.challenged.store(0, Ordering::Relaxed);
@@ -875,7 +879,6 @@ impl IpReputationPlugin {
     ) -> Option<Status> {
         let Self { inner } = self;
         let stripe: &IpReputationStatsStripe = inner.stats.stripe();
-        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
             put_summary_slot(
@@ -893,23 +896,25 @@ impl IpReputationPlugin {
             );
             return Some(Status::Continue);
         }
-        let lookup_path: &str = normalize_request_path(ctx.get_request().get_path().as_str());
-        if is_path_excluded(&inner.exclusions, lookup_path) {
-            stripe.bypassed.fetch_add(1, Ordering::Relaxed);
-            put_summary_slot(
-                ctx,
-                IpReputationSummary {
-                    client_ip: None,
-                    threat_score: 0,
-                    category_flags: 0,
-                    action: IpReputationAction::Allow,
-                    allowlisted: false,
-                    bypassed: true,
-                    monitored: false,
-                    via_proxy: false,
-                },
-            );
-            return Some(Status::Continue);
+        if inner.exclusions.has_exclusions {
+            let lookup_path: &str = normalize_request_path(ctx.get_request().get_path().as_str());
+            if is_path_excluded(&inner.exclusions, lookup_path) {
+                stripe.bypassed.fetch_add(1, Ordering::Relaxed);
+                put_summary_slot(
+                    ctx,
+                    IpReputationSummary {
+                        client_ip: None,
+                        threat_score: 0,
+                        category_flags: 0,
+                        action: IpReputationAction::Allow,
+                        allowlisted: false,
+                        bypassed: true,
+                        monitored: false,
+                        via_proxy: false,
+                    },
+                );
+                return Some(Status::Continue);
+            }
         }
         let (client_ip, via_proxy): ResolvedClientIp = resolve_client_ip(
             peer_ip,
@@ -985,9 +990,7 @@ impl IpReputationPlugin {
             let mut cat_buf: [MaybeUninit<u8>; CATEGORY_STACK_CAP] =
                 [const { MaybeUninit::uninit() }; CATEGORY_STACK_CAP];
             let cat_str: &str = format_categories_stack(flags, &mut cat_buf);
-            let req_headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
-            set_request_header_in_place(req_headers, HEADER_X_IP_REPUTATION_SCORE, score_str);
-            set_request_header_in_place(req_headers, HEADER_X_IP_REPUTATION_CATEGORIES, cat_str);
+            set_reputation_tag_headers(ctx.get_mut_request().get_mut_headers(), score_str, cat_str);
             stripe.tagged.fetch_add(1, Ordering::Relaxed);
             put_summary_slot(
                 ctx,

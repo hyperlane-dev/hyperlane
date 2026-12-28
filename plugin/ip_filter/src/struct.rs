@@ -56,11 +56,23 @@ pub struct IpFilterConfig {
     pub(crate) reject_body: Vec<u8>,
 }
 
-/// Flat CSR `/8` radix table of sorted disjoint IPv4 `(start, end)` intervals.
+/// Borrowed proxy header queues extracted in a single pass over incoming request headers.
+pub(crate) struct ScannedProxyHeaders<'a> {
+    /// Borrowed `X-Forwarded-For` header values, if present.
+    pub(crate) xff: Option<&'a VecDeque<String>>,
+    /// Borrowed `Forwarded` header values, if present and trusted.
+    pub(crate) fwd: Option<&'a VecDeque<String>>,
+    /// Borrowed `X-Real-IP` header values, if present and trusted.
+    pub(crate) xri: Option<&'a VecDeque<String>>,
+}
+
+/// Flat CSR `/8` radix table of sorted disjoint IPv4 `(start, end)` intervals with 32-byte L1-hot bitmaps.
 #[derive(Clone, Debug)]
 pub(crate) struct V4CidrCsr {
     /// 256-bit bitmap marking IPv4 `/8` blocks fully covered (`O(1)` single bit test).
     pub(crate) full_slash8: [u64; 4],
+    /// 256-bit bitmap marking IPv4 `/8` blocks having partial intervals (`O(1)` negative rejection without touching `offsets`).
+    pub(crate) partial_slash8: [u64; 4],
     /// Bucket boundary offsets (`offsets[b]..offsets[b + 1]`).
     pub(crate) offsets: Box<[u32; CIDR_OFFSET_LEN]>,
     /// Contiguous sorted disjoint IPv4 intervals across all `/8` buckets.
@@ -118,6 +130,8 @@ pub struct CompiledIpFilter {
     pub(crate) allowlist: CidrTable,
     /// 256-bit 2-byte mixed prefilter mask over non-root exact exempt paths.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// 64-bit saturating length bitmask over non-root exact exempt paths.
+    pub(crate) exempt_len_mask: u64,
     /// Minimum byte length among non-root exact exempt paths.
     pub(crate) min_exempt_len: usize,
     /// Maximum byte length among exact exempt paths.

@@ -643,6 +643,7 @@ async fn test_idempotency_config_store_and_trait_edge_cases() {
         poison_store.acquire_sync("POST|/poison|other", 1, 5_000),
         IdempotencyLookup::Acquired
     ));
+    poison_store.complete_sync(poison_key.to_owned(), 7, Arc::clone(&small_resp), 60_000);
     let poison_clone: InMemoryIdempotencyStore = poison_store.clone();
     let handle: thread::JoinHandle<()> = thread::spawn(move || {
         let _guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, IdempotencySlot>> =
@@ -657,6 +658,73 @@ async fn test_idempotency_config_store_and_trait_edge_cases() {
     poison_store.complete_sync(poison_key.to_owned(), 7, Arc::clone(&small_resp), 60_000);
     poison_store.release_sync(poison_key);
     let _: usize = poison_store.purge_expired();
+
+    let evict_comp_store: InMemoryIdempotencyStore = InMemoryIdempotencyStore::new(1, 1024 * 1024);
+    evict_comp_store.complete_sync(k_s0_a.clone(), 1, Arc::clone(&small_resp), 60_000);
+    assert!(matches!(
+        evict_comp_store.acquire_sync(&k_s0_a, 1, 5_000),
+        IdempotencyLookup::Replayed(_)
+    ));
+    assert!(matches!(
+        evict_comp_store.acquire_sync(&k_s0_b, 2, 5_000),
+        IdempotencyLookup::Acquired
+    ));
+    assert_eq!(evict_comp_store.len(), 1usize);
+
+    let evict_inflight_comp: InMemoryIdempotencyStore =
+        InMemoryIdempotencyStore::new(1, 1024 * 1024);
+    assert!(matches!(
+        evict_inflight_comp.acquire_sync(&k_s0_a, 1, 5_000),
+        IdempotencyLookup::Acquired
+    ));
+    evict_inflight_comp.complete_sync(k_s0_b.clone(), 2, Arc::clone(&small_resp), 60_000);
+    assert_eq!(evict_inflight_comp.len(), 1usize);
+
+    let re_complete_big_resp: Arc<StoredIdempotentResponse> = Arc::new(
+        StoredIdempotentResponse::from_parts(HttpStatus::Ok.code(), Vec::new(), vec![b'q'; 200]),
+    );
+    let small_fp: usize = estimate_response_bytes(&k_s0_a, &small_resp);
+    let big_fp: usize = estimate_response_bytes(&k_s0_a, &re_complete_big_resp);
+    let re_complete_store: InMemoryIdempotencyStore =
+        InMemoryIdempotencyStore::new(10, small_fp + big_fp - 10);
+    re_complete_store.complete_sync(k_s0_a.clone(), 1, Arc::clone(&small_resp), 60_000);
+    re_complete_store.complete_sync(k_s0_b.clone(), 2, Arc::clone(&small_resp), 60_000);
+    re_complete_store.complete_sync(k_s0_a.clone(), 1, Arc::clone(&re_complete_big_resp), 60_000);
+    assert_eq!(re_complete_store.len(), 1usize);
+
+    let purge_comp_store: InMemoryIdempotencyStore = InMemoryIdempotencyStore::new(8, 1024 * 1024);
+    purge_comp_store.complete_sync(k_s0_a.clone(), 1, Arc::clone(&small_resp), 0);
+    assert!(matches!(
+        purge_comp_store.acquire_sync(&k_s0_b, 2, 0),
+        IdempotencyLookup::Acquired
+    ));
+    thread::sleep(Duration::from_millis(2));
+    assert_eq!(purge_comp_store.purge_expired(), 2usize);
+
+    let evict_hit_store: InMemoryIdempotencyStore = InMemoryIdempotencyStore::new(1, 1024 * 1024);
+    assert!(matches!(
+        evict_hit_store.acquire_sync(&k_s0_a, 1, 5_000),
+        IdempotencyLookup::Acquired
+    ));
+    assert!(matches!(
+        evict_hit_store.acquire_sync(&k_s0_a, 1, 5_000),
+        IdempotencyLookup::InFlight
+    ));
+    assert!(matches!(
+        evict_hit_store.acquire_sync(&k_s0_a, 99, 5_000),
+        IdempotencyLookup::FingerprintMismatch
+    ));
+    let shared_read_inflight: InMemoryIdempotencyStore =
+        InMemoryIdempotencyStore::new(8, 1024 * 1024);
+    shared_read_inflight.complete_sync(k_s0_a.clone(), 1, Arc::clone(&small_resp), 60_000);
+    assert!(matches!(
+        shared_read_inflight.acquire_sync(&k_s0_b, 2, 5_000),
+        IdempotencyLookup::Acquired
+    ));
+    assert!(matches!(
+        shared_read_inflight.acquire_sync(&k_s0_b, 2, 5_000),
+        IdempotencyLookup::InFlight
+    ));
 }
 
 #[test]

@@ -994,4 +994,234 @@ fn wave9_i18n_slot_reuse_and_long_vary() {
     );
     assert!(parse_bcp47_tag("abcdefghi-us").is_err());
     assert!(parse_bcp47_tag("en-").is_err());
+
+    let mut many_ex_cfg: I18nConfig = I18nConfig::default()
+        .with_supported_locales(["en-US", "fr-FR"])
+        .with_default_locale("en-US")
+        .with_excluded_path("/")
+        .with_excluded_prefix("/admin");
+    for i in 0..10usize {
+        many_ex_cfg = many_ex_cfg.with_excluded_path(format!("/skip-{i:02}"));
+    }
+    let many_ex_eng: I18nEngine = I18nEngine::compile(many_ex_cfg).unwrap();
+    assert!(many_ex_eng.inner.is_excluded("/", &Method::Get));
+    assert!(!many_ex_eng.inner.is_excluded("x", &Method::Get));
+    assert!(many_ex_eng.inner.is_excluded("/skip-03", &Method::Get));
+    assert!(!many_ex_eng.inner.is_excluded("/skip-99", &Method::Get));
+    assert!(!many_ex_eng.inner.is_excluded("/zzzzzzz", &Method::Get));
+    assert!(many_ex_eng.inner.is_excluded("/admin/x", &Method::Get));
+    assert!(!many_ex_eng.inner.is_excluded("/admin2", &Method::Get));
+    assert!(!many_ex_eng.inner.is_excluded("/other", &Method::Get));
+    let small_ex_eng: I18nEngine = I18nEngine::compile(
+        I18nConfig::default()
+            .with_supported_locales(["en-US", "fr-FR"])
+            .with_default_locale("en-US")
+            .with_excluded_path("/ab")
+            .with_excluded_path("/skip1")
+            .with_excluded_path("/abcdef")
+            .with_excluded_prefix("/internal")
+            .with_excluded_prefix("/ok")
+            .with_excluded_prefix("/longer-prefix"),
+    )
+    .unwrap();
+    assert!(small_ex_eng.inner.is_excluded("/skip1", &Method::Get));
+    assert!(!small_ex_eng.inner.is_excluded("/skip2", &Method::Get));
+    assert!(!small_ex_eng.inner.is_excluded("/abcd", &Method::Get));
+    assert!(small_ex_eng.inner.is_excluded("/ok/1", &Method::Get));
+    assert!(small_ex_eng.inner.match_tag_bytes(b"").is_none());
+    assert!(
+        small_ex_eng
+            .inner
+            .match_tag_bytes(&[b'a'; MAX_BCP47_TAG_BYTES + 1])
+            .is_none()
+    );
+    let root_pfx_eng: I18nEngine = I18nEngine::compile(
+        I18nConfig::default()
+            .with_supported_locales(["en-US", "fr-FR"])
+            .with_default_locale("en-US")
+            .with_excluded_prefix("/"),
+    )
+    .unwrap();
+    assert!(root_pfx_eng.inner.is_excluded("/anything", &Method::Get));
+    let mut ctx_lower_tag: Context = Context::default();
+    ctx_lower_tag.get_mut_request().set_path("/docs".to_owned());
+    put_req_header(ctx_lower_tag.get_mut_request(), ACCEPT_LANGUAGE, "fr-fr");
+    assert_eq!(
+        engine.apply_request(&mut ctx_lower_tag).unwrap().get_tag(),
+        "fr-FR"
+    );
+
+    let mut req_large: Request = Request::default();
+    for i in 0..20usize {
+        put_req_header(&mut req_large, &format!("x-h-{i}"), "v");
+    }
+    assert_eq!(
+        last_header_value(req_large.get_headers(), "x-h-1"),
+        Some("v")
+    );
+    assert_eq!(
+        last_header_value(req_large.get_headers(), "x-missing"),
+        None
+    );
+    set_request_header(&mut req_large, "x-h-1", "v2");
+    set_request_header(&mut req_large, "x-new", "nv");
+    assert_eq!(
+        last_header_value(req_large.get_headers(), "x-h-1"),
+        Some("v2")
+    );
+    assert_eq!(
+        last_header_value(req_large.get_headers(), "x-new"),
+        Some("nv")
+    );
+
+    let mut r_empty_none: Response = Response::default();
+    assert!(!apply_i18n_response_headers(&mut r_empty_none, None, false));
+    let mut r_empty_cl: Response = Response::default();
+    assert!(apply_i18n_response_headers(
+        &mut r_empty_cl,
+        Some("en-US"),
+        false
+    ));
+    let mut r_empty_v: Response = Response::default();
+    assert!(apply_i18n_response_headers(&mut r_empty_v, None, true));
+
+    let mut r_compact_both_present: Response = Response::default();
+    r_compact_both_present
+        .set_header(CONTENT_LANGUAGE, "fr-FR")
+        .set_header(VARY, "Accept-Language");
+    assert!(!apply_i18n_response_headers(
+        &mut r_compact_both_present,
+        Some("en-US"),
+        true
+    ));
+    let mut r_compact_star: Response = Response::default();
+    r_compact_star.set_header(VARY, "*");
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_star,
+        Some("en-US"),
+        true
+    ));
+    let mut r_compact_ws: Response = Response::default();
+    r_compact_ws.set_header(VARY, "   ");
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_ws,
+        Some("en-US"),
+        true
+    ));
+    let mut r_compact_padded: Response = Response::default();
+    r_compact_padded.get_mut_headers().insert(
+        VARY.to_owned(),
+        VecDeque::from(["Origin".to_owned(), "  Accept-Encoding  ".to_owned()]),
+    );
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_padded,
+        None,
+        true
+    ));
+    assert_eq!(
+        r_compact_padded.try_get_header_back(VARY).as_deref(),
+        Some("Accept-Encoding, Accept-Language")
+    );
+    let mut r_compact_empty_dq: Response = Response::default();
+    r_compact_empty_dq
+        .get_mut_headers()
+        .insert(VARY.to_owned(), VecDeque::new());
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_empty_dq,
+        None,
+        true
+    ));
+    let mut r_compact_only_cl: Response = Response::default();
+    r_compact_only_cl.set_header("x-a", "1");
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_only_cl,
+        Some("en-US"),
+        false
+    ));
+    let mut r_compact_only_v: Response = Response::default();
+    r_compact_only_v.set_header("x-a", "1");
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_only_v,
+        None,
+        true
+    ));
+    let mut r_compact_both_new: Response = Response::default();
+    r_compact_both_new.set_header("x-a", "1");
+    assert!(apply_i18n_response_headers(
+        &mut r_compact_both_new,
+        Some("en-US"),
+        true
+    ));
+
+    let mut r_large: Response = Response::default();
+    for i in 0..20usize {
+        r_large.set_header(format!("x-r-{i}"), "1");
+    }
+    assert!(apply_i18n_response_headers(
+        &mut r_large,
+        Some("en-US"),
+        true
+    ));
+    assert!(!apply_i18n_response_headers(
+        &mut r_large,
+        Some("en-US"),
+        true
+    ));
+    assert!(!apply_i18n_response_headers(
+        &mut r_large,
+        Some("en-US"),
+        false
+    ));
+    let mut r_large_v: Response = Response::default();
+    for i in 0..20usize {
+        r_large_v.set_header(format!("x-r-{i}"), "1");
+    }
+    r_large_v.set_header(VARY, "Accept-Encoding");
+    assert!(apply_i18n_response_headers(&mut r_large_v, None, true));
+    let mut r_large_ws: Response = Response::default();
+    for i in 0..20usize {
+        r_large_ws.set_header(format!("x-rw-{i}"), "1");
+    }
+    r_large_ws.set_header(VARY, "   ");
+    assert!(apply_i18n_response_headers(&mut r_large_ws, None, true));
+    let mut r_large_long: Response = Response::default();
+    for i in 0..20usize {
+        r_large_long.set_header(format!("x-rl-{i}"), "1");
+    }
+    r_large_long.set_header(VARY, "X-".repeat(VARY_STACK_MERGE_CAP));
+    assert!(apply_i18n_response_headers(&mut r_large_long, None, true));
+
+    let mut ctx_attr_large: Context = Context::default();
+    let mut tag_buf: [MaybeUninit<u8>; MAX_BCP47_TAG_BYTES] =
+        [const { MaybeUninit::uninit() }; MAX_BCP47_TAG_BYTES];
+    assert!(read_resolved_locale_tag_stack(&ctx_attr_large, &mut tag_buf).is_none());
+    assert!(read_resolved_locale(&ctx_attr_large).is_none());
+    ctx_attr_large.set_attribute("other", 1u8);
+    assert!(read_resolved_locale_tag_stack(&ctx_attr_large, &mut tag_buf).is_none());
+    assert!(read_resolved_locale(&ctx_attr_large).is_none());
+    for i in 0..20usize {
+        ctx_attr_large.set_attribute(format!("k-{i}"), i);
+    }
+    assert!(read_resolved_locale_tag_stack(&ctx_attr_large, &mut tag_buf).is_none());
+    assert!(read_resolved_locale(&ctx_attr_large).is_none());
+    let arc_loc: ArcAnySendSync = Arc::new(ResolvedLocale {
+        tag: "en-US".to_owned(),
+        language: "en".to_owned(),
+        script: None,
+        region: Some("US".to_owned()),
+        direction: LocaleDirection::Ltr,
+        source: LocaleSource::Default,
+        match_kind: LocaleMatchKind::Fallback,
+        quality: 1000,
+    });
+    store_resolved_locale_arc(&mut ctx_attr_large, Arc::clone(&arc_loc));
+    store_resolved_locale_arc(&mut ctx_attr_large, Arc::clone(&arc_loc));
+    assert_eq!(
+        read_resolved_locale_tag_stack(&ctx_attr_large, &mut tag_buf),
+        Some("en-US")
+    );
+    assert_eq!(
+        read_resolved_locale(&ctx_attr_large).unwrap().get_tag(),
+        "en-US"
+    );
 }

@@ -466,7 +466,7 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         let key_len: usize = map_key.len();
         for (k, v) in attrs.iter() {
             if k.len() == key_len && k == map_key {
@@ -571,7 +571,7 @@ pub(crate) fn stage_redirect_location_reuse(
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
         None
-    } else if attrs.len() <= SMALL_MAP_CAP_LIMIT {
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         let key_len: usize = map_key.len();
         let mut found: Option<&mut ArcAnySendSync> = None;
         for (k, v) in attrs.iter_mut() {
@@ -612,6 +612,35 @@ pub(crate) fn stage_redirect_location_reuse(
     let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(url));
 }
 
+/// Parses RFC 7239 `Forwarded` header parameters for `proto=https` on the cold proxy fallback path.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Forwarded` header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the first `proto=` directive specifies `https`.
+#[cold]
+#[inline(never)]
+pub(crate) fn parse_forwarded_proto_https(forwarded: &str) -> bool {
+    for element in forwarded.split(',') {
+        for param in element.split(';') {
+            let trimmed: &str = param.trim();
+            if trimmed.len() > FORWARDED_PROTO_PREFIX.len()
+                && trimmed[..FORWARDED_PROTO_PREFIX.len()]
+                    .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX)
+            {
+                let val: &str = trimmed[FORWARDED_PROTO_PREFIX.len()..]
+                    .trim()
+                    .trim_matches('"');
+                return val.eq_ignore_ascii_case(SCHEME_HTTPS);
+            }
+        }
+    }
+    false
+}
+
 /// Checks whether a request header value matches `"https"` via HTTP/3, TLS context attribute,
 /// or (when `trust_proxy_headers` is enabled) `X-Forwarded-Proto` / RFC 7239 `Forwarded`.
 ///
@@ -643,54 +672,42 @@ pub(crate) fn is_request_https(ctx: &Context, trust_proxy_headers: bool) -> bool
     if headers.is_empty() {
         return false;
     }
-    let (xfp_opt, fwd_opt): (Option<&str>, Option<&str>) = if headers.len() <= SMALL_MAP_CAP_LIMIT {
-        let mut xfp: Option<&str> = None;
-        let mut fwd: Option<&str> = None;
-        for (k, vals) in headers.iter() {
-            let klen: usize = k.len();
-            if klen == X_FORWARDED_PROTO_HEADER.len() && k == X_FORWARDED_PROTO_HEADER {
-                xfp = vals.back().map(String::as_str);
-                break;
+    let (xfp_opt, fwd_opt): (Option<&str>, Option<&str>) =
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut xfp: Option<&str> = None;
+            let mut fwd: Option<&str> = None;
+            for (k, vals) in headers.iter() {
+                let klen: usize = k.len();
+                if klen == X_FORWARDED_PROTO_HEADER.len() && k == X_FORWARDED_PROTO_HEADER {
+                    xfp = vals.back().map(String::as_str);
+                    break;
+                }
+                if klen == FORWARDED_HEADER.len() && k == FORWARDED_HEADER {
+                    fwd = vals.back().map(String::as_str);
+                }
             }
-            if klen == FORWARDED_HEADER.len() && k == FORWARDED_HEADER {
-                fwd = vals.back().map(String::as_str);
-            }
-        }
-        (xfp, fwd)
-    } else {
-        let xfp: Option<&str> = headers
-            .get(X_FORWARDED_PROTO_HEADER)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            .map(String::as_str);
-        let fwd: Option<&str> = if xfp.is_none() {
-            headers
-                .get(FORWARDED_HEADER)
-                .and_then(|vals: &VecDeque<String>| vals.back())
-                .map(String::as_str)
+            (xfp, fwd)
         } else {
-            None
+            let xfp: Option<&str> = headers
+                .get(X_FORWARDED_PROTO_HEADER)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+                .map(String::as_str);
+            let fwd: Option<&str> = if xfp.is_none() {
+                headers
+                    .get(FORWARDED_HEADER)
+                    .and_then(|vals: &VecDeque<String>| vals.back())
+                    .map(String::as_str)
+            } else {
+                None
+            };
+            (xfp, fwd)
         };
-        (xfp, fwd)
-    };
     if let Some(proto) = xfp_opt {
         let first: &str = proto.split(',').next().unwrap_or(proto).trim();
         return first.eq_ignore_ascii_case(SCHEME_HTTPS);
     }
     if let Some(forwarded) = fwd_opt {
-        for element in forwarded.split(',') {
-            for param in element.split(';') {
-                let trimmed: &str = param.trim();
-                if trimmed.len() > FORWARDED_PROTO_PREFIX.len()
-                    && trimmed[..FORWARDED_PROTO_PREFIX.len()]
-                        .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX)
-                {
-                    let val: &str = trimmed[FORWARDED_PROTO_PREFIX.len()..]
-                        .trim()
-                        .trim_matches('"');
-                    return val.eq_ignore_ascii_case(SCHEME_HTTPS);
-                }
-            }
-        }
+        return parse_forwarded_proto_https(forwarded);
     }
     false
 }
@@ -755,10 +772,9 @@ pub(crate) fn build_redirect_location(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn response_has_header_ci(headers: &ResponseHeaders, name: &str) -> bool {
-    let name_len: usize = name.len();
-    if headers.len() <= SMALL_MAP_CAP_LIMIT {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
         for existing in headers.keys() {
-            if existing.len() == name_len && existing.eq_ignore_ascii_case(name) {
+            if existing.eq_ignore_ascii_case(name) {
                 return true;
             }
         }
@@ -769,7 +785,86 @@ pub(crate) fn response_has_header_ci(headers: &ResponseHeaders, name: &str) -> b
     }
     headers
         .keys()
-        .any(|existing: &String| existing.len() == name_len && existing.eq_ignore_ascii_case(name))
+        .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+}
+
+/// Fused single-pass upsert for `Strict-Transport-Security` and optional `Alt-Svc` on non-empty compact response maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Precompiled frozen `Strict-Transport-Security` header value.
+/// - `Option<&str>` - Optional precompiled frozen `Alt-Svc` header value.
+/// - `bool` - Whether an existing `Strict-Transport-Security` header skips emission.
+///
+/// # Returns
+///
+/// - `(bool, bool)` - `(hsts_emitted, alt_svc_emitted)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn upsert_hsts_response_headers(
+    response: &mut Response,
+    hsts_header: &str,
+    alt_svc_header: Option<&str>,
+    skip_if_present: bool,
+) -> (bool, bool) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let mut hsts_found: bool = false;
+        let mut hsts_exact_updated: bool = false;
+        let mut alt_svc_found: bool = false;
+        for (existing, vals) in headers.iter_mut() {
+            if existing.eq_ignore_ascii_case(HSTS_HEADER) {
+                if skip_if_present {
+                    return (false, false);
+                }
+                hsts_found = true;
+                if existing.as_str() == HSTS_HEADER {
+                    if let Some(first) = vals.front_mut() {
+                        if first.as_str() != hsts_header {
+                            first.clear();
+                            first.push_str(hsts_header);
+                        }
+                        vals.truncate(1);
+                    } else {
+                        vals.push_back(hsts_header.to_owned());
+                    }
+                    hsts_exact_updated = true;
+                }
+            } else if alt_svc_header.is_some() && existing.eq_ignore_ascii_case(ALT_SVC_HEADER) {
+                alt_svc_found = true;
+            }
+        }
+        if !hsts_exact_updated {
+            if !hsts_found
+                && let Some(alt_svc) = alt_svc_header
+                && !alt_svc_found
+            {
+                response
+                    .set_headers_batch(&[(HSTS_HEADER, hsts_header), (ALT_SVC_HEADER, alt_svc)]);
+                return (true, true);
+            }
+            response.set_header(HSTS_HEADER, hsts_header);
+        }
+        if let Some(alt_svc) = alt_svc_header
+            && !alt_svc_found
+        {
+            response.set_header(ALT_SVC_HEADER, alt_svc);
+            return (true, true);
+        }
+        return (true, false);
+    }
+    if skip_if_present && response_has_header_ci(headers, HSTS_HEADER) {
+        return (false, false);
+    }
+    response.set_header(HSTS_HEADER, hsts_header);
+    if let Some(alt_svc) = alt_svc_header
+        && !response_has_header_ci(response.get_headers(), ALT_SVC_HEADER)
+    {
+        response.set_header(ALT_SVC_HEADER, alt_svc);
+        return (true, true);
+    }
+    (true, false)
 }
 
 /// Returns the calling thread's telemetry stripe index (`0..TELEMETRY_STRIPE_COUNT`).

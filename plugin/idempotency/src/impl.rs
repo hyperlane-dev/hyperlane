@@ -230,6 +230,7 @@ impl InMemoryIdempotencyStore {
         let shards: Box<[IdempotencyShard; IDEMPOTENCY_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| IdempotencyShard {
                 map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                completed_count: AtomicUsize::new(0),
             }));
         Self {
             inner: Arc::new(InMemoryIdempotencyStoreInner {
@@ -294,9 +295,10 @@ impl InMemoryIdempotencyStore {
     ) -> IdempotencyLookup {
         let Self { inner } = self;
         let idx: usize = idempotency_shard_index(key);
+        let shard: &IdempotencyShard = &inner.shards[idx];
         let now_ms: u64 = idempotency_now_ms();
-        if inner.entry_count.load(Ordering::Relaxed) > 0
-            && let Ok(read_guard) = inner.shards[idx].map.read()
+        if shard.completed_count.load(Ordering::Relaxed) > 0
+            && let Ok(read_guard) = shard.map.read()
             && let Some(existing) = read_guard.get(key)
             && now_ms < existing.expires_at_ms
         {
@@ -313,39 +315,49 @@ impl InMemoryIdempotencyStore {
         let Ok(mut map): Result<
             RwLockWriteGuard<'_, HashMapXxHash3_64<String, IdempotencySlot>>,
             _,
-        > = inner.shards[idx].map.write() else {
+        > = shard.map.write() else {
             return IdempotencyLookup::Acquired;
         };
-        if let Some(existing) = map.get_mut(key) {
-            if now_ms < existing.expires_at_ms {
-                if existing.fingerprint != fingerprint {
-                    return IdempotencyLookup::FingerprintMismatch;
-                }
-                return match &existing.state {
-                    IdempotencySlotState::InFlight => IdempotencyLookup::InFlight,
-                    IdempotencySlotState::Completed(resp) => {
-                        IdempotencyLookup::Replayed(Arc::clone(resp))
-                    }
-                };
-            }
-            let prev_footprint: usize = existing.footprint_bytes;
-            let footprint: usize = key.len() + ENTRY_OVERHEAD_BYTES;
-            existing.fingerprint = fingerprint;
-            existing.state = IdempotencySlotState::InFlight;
-            existing.expires_at_ms = now_ms.saturating_add(in_flight_ttl_ms);
-            existing.footprint_bytes = footprint;
-            if footprint >= prev_footprint {
-                inner
-                    .total_bytes
-                    .fetch_add(footprint - prev_footprint, Ordering::Relaxed);
-            } else {
-                inner
-                    .total_bytes
-                    .fetch_sub(prev_footprint - footprint, Ordering::Relaxed);
-            }
-            return IdempotencyLookup::Acquired;
-        }
         let footprint: usize = key.len() + ENTRY_OVERHEAD_BYTES;
+        let need_evict: bool = inner.entry_count.load(Ordering::Relaxed) >= inner.max_entries
+            || inner.total_bytes.load(Ordering::Relaxed) + footprint > inner.max_bytes;
+        if !need_evict {
+            match map.entry(key.to_owned()) {
+                Entry::Occupied(mut occ) => {
+                    return Self::resolve_existing_slot(
+                        occ.get_mut(),
+                        shard,
+                        inner,
+                        fingerprint,
+                        now_ms,
+                        in_flight_ttl_ms,
+                        footprint,
+                    );
+                }
+                Entry::Vacant(vacant) => {
+                    let _: &mut IdempotencySlot = vacant.insert(IdempotencySlot {
+                        fingerprint,
+                        state: IdempotencySlotState::InFlight,
+                        expires_at_ms: now_ms.saturating_add(in_flight_ttl_ms),
+                        footprint_bytes: footprint,
+                    });
+                    inner.entry_count.fetch_add(1, Ordering::Relaxed);
+                    inner.total_bytes.fetch_add(footprint, Ordering::Relaxed);
+                    return IdempotencyLookup::Acquired;
+                }
+            }
+        }
+        if let Some(existing) = map.get_mut(key) {
+            return Self::resolve_existing_slot(
+                existing,
+                shard,
+                inner,
+                fingerprint,
+                now_ms,
+                in_flight_ttl_ms,
+                footprint,
+            );
+        }
         while (inner.entry_count.load(Ordering::Relaxed) >= inner.max_entries
             || inner.total_bytes.load(Ordering::Relaxed) + footprint > inner.max_bytes)
             && let Some((evict_key, evict_footprint)) = map
@@ -353,7 +365,15 @@ impl InMemoryIdempotencyStore {
                 .min_by_key(|(_, slot): &(&String, &IdempotencySlot)| slot.expires_at_ms)
                 .map(|(k, slot): (&String, &IdempotencySlot)| (k.clone(), slot.footprint_bytes))
         {
-            let _: Option<IdempotencySlot> = map.remove(&evict_key);
+            if map
+                .remove(&evict_key)
+                .is_some_and(|removed: IdempotencySlot| {
+                    matches!(removed.state, IdempotencySlotState::Completed(_))
+                })
+            {
+                let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+                shard.completed_count.store(cur - 1, Ordering::Relaxed);
+            }
             inner.entry_count.fetch_sub(1, Ordering::Relaxed);
             inner
                 .total_bytes
@@ -370,6 +390,64 @@ impl InMemoryIdempotencyStore {
         );
         inner.entry_count.fetch_add(1, Ordering::Relaxed);
         inner.total_bytes.fetch_add(footprint, Ordering::Relaxed);
+        IdempotencyLookup::Acquired
+    }
+
+    /// Evaluates or reclaims an existing [`IdempotencySlot`] while holding the shard write lock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut IdempotencySlot` - Mutable existing slot.
+    /// - `&IdempotencyShard` - Owning shard.
+    /// - `&InMemoryIdempotencyStoreInner` - Owning store inner state.
+    /// - `u64` - Request fingerprint.
+    /// - `u64` - Current timestamp in milliseconds.
+    /// - `u64` - In-flight TTL in milliseconds.
+    /// - `usize` - Footprint in bytes for an acquired in-flight entry.
+    ///
+    /// # Returns
+    ///
+    /// - `IdempotencyLookup` - Live conflict/replay result or `Acquired` after expiry reclamation.
+    #[inline]
+    fn resolve_existing_slot(
+        existing: &mut IdempotencySlot,
+        shard: &IdempotencyShard,
+        inner: &InMemoryIdempotencyStoreInner,
+        fingerprint: u64,
+        now_ms: u64,
+        in_flight_ttl_ms: u64,
+        footprint: usize,
+    ) -> IdempotencyLookup {
+        if now_ms < existing.expires_at_ms {
+            if existing.fingerprint != fingerprint {
+                return IdempotencyLookup::FingerprintMismatch;
+            }
+            return match &existing.state {
+                IdempotencySlotState::InFlight => IdempotencyLookup::InFlight,
+                IdempotencySlotState::Completed(resp) => {
+                    IdempotencyLookup::Replayed(Arc::clone(resp))
+                }
+            };
+        }
+        let was_completed: bool = matches!(existing.state, IdempotencySlotState::Completed(_));
+        let prev_footprint: usize = existing.footprint_bytes;
+        existing.fingerprint = fingerprint;
+        existing.state = IdempotencySlotState::InFlight;
+        existing.expires_at_ms = now_ms.saturating_add(in_flight_ttl_ms);
+        existing.footprint_bytes = footprint;
+        if was_completed {
+            let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+            shard.completed_count.store(cur - 1, Ordering::Relaxed);
+        }
+        if footprint >= prev_footprint {
+            inner
+                .total_bytes
+                .fetch_add(footprint - prev_footprint, Ordering::Relaxed);
+        } else {
+            inner
+                .total_bytes
+                .fetch_sub(prev_footprint - footprint, Ordering::Relaxed);
+        }
         IdempotencyLookup::Acquired
     }
 
@@ -396,14 +474,16 @@ impl InMemoryIdempotencyStore {
             return;
         }
         let idx: usize = idempotency_shard_index(&key);
+        let shard: &IdempotencyShard = &inner.shards[idx];
         let now_ms: u64 = idempotency_now_ms();
         let Ok(mut map): Result<
             RwLockWriteGuard<'_, HashMapXxHash3_64<String, IdempotencySlot>>,
             _,
-        > = inner.shards[idx].map.write() else {
+        > = shard.map.write() else {
             return;
         };
         if let Some(existing) = map.get_mut(&key) {
+            let was_completed: bool = matches!(existing.state, IdempotencySlotState::Completed(_));
             let prev_footprint: usize = existing.footprint_bytes;
             let projected_bytes: usize = inner
                 .total_bytes
@@ -415,6 +495,10 @@ impl InMemoryIdempotencyStore {
                 existing.state = IdempotencySlotState::Completed(response);
                 existing.expires_at_ms = now_ms.saturating_add(ttl_ms);
                 existing.footprint_bytes = footprint;
+                if !was_completed {
+                    let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+                    shard.completed_count.store(cur + 1, Ordering::Relaxed);
+                }
                 if footprint >= prev_footprint {
                     inner
                         .total_bytes
@@ -427,6 +511,10 @@ impl InMemoryIdempotencyStore {
                 return;
             }
             let _: Option<IdempotencySlot> = map.remove(&key);
+            if was_completed {
+                let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+                shard.completed_count.store(cur - 1, Ordering::Relaxed);
+            }
             inner.entry_count.fetch_sub(1, Ordering::Relaxed);
             inner
                 .total_bytes
@@ -439,7 +527,15 @@ impl InMemoryIdempotencyStore {
                 .min_by_key(|(_, slot): &(&String, &IdempotencySlot)| slot.expires_at_ms)
                 .map(|(k, slot): (&String, &IdempotencySlot)| (k.clone(), slot.footprint_bytes))
         {
-            let _: Option<IdempotencySlot> = map.remove(&evict_key);
+            if map
+                .remove(&evict_key)
+                .is_some_and(|removed: IdempotencySlot| {
+                    matches!(removed.state, IdempotencySlotState::Completed(_))
+                })
+            {
+                let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+                shard.completed_count.store(cur - 1, Ordering::Relaxed);
+            }
             inner.entry_count.fetch_sub(1, Ordering::Relaxed);
             inner
                 .total_bytes
@@ -454,6 +550,8 @@ impl InMemoryIdempotencyStore {
                 footprint_bytes: footprint,
             },
         );
+        let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+        shard.completed_count.store(cur + 1, Ordering::Relaxed);
         inner.entry_count.fetch_add(1, Ordering::Relaxed);
         inner.total_bytes.fetch_add(footprint, Ordering::Relaxed);
     }
@@ -574,15 +672,25 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 if map.is_empty() {
                     continue;
                 }
+                let mut completed_evicted: usize = 0;
                 map.retain(|_: &String, slot: &mut IdempotencySlot| {
                     if now_ms >= slot.expires_at_ms {
                         evicted += 1;
                         freed += slot.footprint_bytes;
+                        if matches!(slot.state, IdempotencySlotState::Completed(_)) {
+                            completed_evicted += 1;
+                        }
                         false
                     } else {
                         true
                     }
                 });
+                if completed_evicted > 0 {
+                    let cur: usize = shard.completed_count.load(Ordering::Relaxed);
+                    shard
+                        .completed_count
+                        .store(cur - completed_evicted, Ordering::Relaxed);
+                }
             }
         }
         if evicted > 0 {

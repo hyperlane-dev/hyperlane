@@ -158,8 +158,6 @@ pub struct IpReputationStatsSnapshot {
 #[repr(align(128))]
 #[derive(Debug, Default)]
 pub(crate) struct IpReputationStatsStripe {
-    /// Total requests inspected on this stripe.
-    pub(crate) total_requests: AtomicU64,
     /// Total allowed requests on this stripe.
     pub(crate) allowed: AtomicU64,
     /// Total tagged requests on this stripe.

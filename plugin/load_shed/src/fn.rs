@@ -208,7 +208,7 @@ pub(crate) fn path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
     if min_len >= 3 {
         (usize::from(bytes[1])
             .wrapping_mul(31)
-            .wrapping_add(usize::from(bytes[2])))
+            .wrapping_add(usize::from(bytes[min_len - 1])))
             & 0xFF
     } else {
         usize::from(bytes[1])
@@ -244,6 +244,20 @@ pub(crate) fn build_path_mix_mask(entries: &[&str]) -> ([u64; 4], usize, bool) {
         }
     }
     (mask, min_len, has_root)
+}
+
+/// Maps a byte length into its saturating 64-bit length mask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
 }
 
 /// Reports whether `path` passes the 256-bit mixed prefilter mask and minimum non-root length.

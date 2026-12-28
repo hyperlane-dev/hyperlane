@@ -37,6 +37,12 @@ pub(crate) const WIRE_HEALTH_200_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-ty
 /// Pre-baked HTTP/1.1 `503 Service Unavailable` JSON response prefix up to the `content-length` value.
 pub(crate) const WIRE_HEALTH_503_PREFIX: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncache-control: no-store\r\nconnection: keep-alive\r\ncontent-length: ";
 
+/// Pre-baked frozen HTTP/1.1 `200 OK` `HEAD` probe response wire frame.
+pub(crate) const WIRE_HEALTH_200_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncache-control: no-store\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n";
+
+/// Pre-baked frozen HTTP/1.1 `503 Service Unavailable` `HEAD` probe response wire frame.
+pub(crate) const WIRE_HEALTH_503_HEAD: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncache-control: no-store\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n";
+
 /// HTTP/1.1 header terminator (`\r\n\r\n`).
 pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
 

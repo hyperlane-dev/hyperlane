@@ -276,6 +276,7 @@ impl CidrTable {
                 V4CidrIndex::Inline { los, his }
             } else {
                 let mut full_slash8: [u64; 4] = [0u64; 4];
+                let mut partial_slash8: [u64; 4] = [0u64; 4];
                 let mut offsets: Box<[u32; CIDR_OFFSET_LEN]> = Box::new([0u32; CIDR_OFFSET_LEN]);
                 let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(v4_raw.len());
                 for &(lo, hi) in &v4_raw {
@@ -289,6 +290,7 @@ impl CidrTable {
                         if c_lo == b_lo && c_hi == b_hi {
                             full_slash8[b >> 6] |= 1u64 << (b & 63);
                         } else {
+                            partial_slash8[b >> 6] |= 1u64 << (b & 63);
                             offsets[b + 1] += 1;
                             intervals.push((c_lo, c_hi));
                         }
@@ -299,6 +301,7 @@ impl CidrTable {
                 }
                 V4CidrIndex::Radix(Box::new(V4CidrCsr {
                     full_slash8,
+                    partial_slash8,
                     offsets,
                     intervals: intervals.into_boxed_slice(),
                 }))
@@ -440,14 +443,16 @@ impl CidrTable {
             V4CidrIndex::Radix(csr) => {
                 let bits: u32 = u32::from(ip);
                 let bucket: usize = (bits >> 24) as usize;
-                if (csr.full_slash8[bucket >> 6] & (1u64 << (bucket & 63))) != 0 {
+                let word: usize = bucket >> 6;
+                let mask: u64 = 1u64 << (bucket & 63);
+                if (csr.full_slash8[word] & mask) != 0 {
                     return true;
+                }
+                if (csr.partial_slash8[word] & mask) == 0 {
+                    return false;
                 }
                 let start: usize = csr.offsets[bucket] as usize;
                 let end: usize = csr.offsets[bucket + 1] as usize;
-                if start == end {
-                    return false;
-                }
                 intervals_contain_v4(&csr.intervals[start..end], bits)
             }
         }
@@ -721,6 +726,7 @@ impl CompiledIpFilter {
         unique_exempt.sort_unstable();
         unique_exempt.dedup();
         let mut exempt_first_mask: [u64; 4] = [0u64; 4];
+        let mut exempt_len_mask: u64 = 0;
         let mut min_exempt_len: usize = usize::MAX;
         let mut max_exempt_len: usize = 0;
         let mut has_root_exact: bool = false;
@@ -729,6 +735,7 @@ impl CompiledIpFilter {
             if pb.len() == 1 && pb[0] == ASCII_SLASH {
                 has_root_exact = true;
             } else if pb.len() >= 2 {
+                exempt_len_mask |= len_bit(pb.len());
                 if pb.len() < min_exempt_len {
                     min_exempt_len = pb.len();
                 }
@@ -802,6 +809,7 @@ impl CompiledIpFilter {
             denylist,
             allowlist,
             exempt_first_mask,
+            exempt_len_mask,
             min_exempt_len,
             max_exempt_len,
             prefix_first_mask,
@@ -853,6 +861,7 @@ impl CompiledIpFilter {
             exempt_small,
             exempt_set,
             exempt_first_mask,
+            exempt_len_mask,
             min_exempt_len,
             max_exempt_len,
             exempt_prefixes,
@@ -874,7 +883,10 @@ impl CompiledIpFilter {
         if *has_root_exact && plen == 1 && pb[0] == ASCII_SLASH {
             return true;
         }
-        if plen >= *min_exempt_len && plen <= *max_exempt_len {
+        if plen >= *min_exempt_len
+            && plen <= *max_exempt_len
+            && (*exempt_len_mask & len_bit(plen)) != 0
+        {
             let bit: usize = path_mix_bit(pb, *min_exempt_len);
             if (exempt_first_mask[bit >> 6] & (1u64 << (bit & 63))) != 0 {
                 if let Some(set) = exempt_set {
@@ -937,7 +949,12 @@ impl CompiledIpFilter {
             });
         }
         let max_hops: usize = *max_trusted_hops;
-        if let Some(xff_vals) = find_header_values(headers, X_FORWARDED_FOR)
+        let ScannedProxyHeaders {
+            xff: xff_opt,
+            fwd: fwd_opt,
+            xri: xri_opt,
+        } = scan_proxy_headers(headers, *trust_forwarded_header, *trust_x_real_ip);
+        if let Some(xff_vals) = xff_opt
             && let Some(resolved) = peel_xff_right_to_left(xff_vals, trusted_proxies, max_hops)
         {
             return Some(ClientIp {
@@ -946,8 +963,7 @@ impl CompiledIpFilter {
                 via_proxy: true,
             });
         }
-        if *trust_forwarded_header
-            && let Some(fwd_vals) = find_header_values(headers, FORWARDED)
+        if let Some(fwd_vals) = fwd_opt
             && let Some(resolved) =
                 peel_forwarded_right_to_left(fwd_vals, trusted_proxies, max_hops)
         {
@@ -957,8 +973,7 @@ impl CompiledIpFilter {
                 via_proxy: true,
             });
         }
-        if *trust_x_real_ip
-            && let Some(real_vals) = find_header_values(headers, X_REAL_IP)
+        if let Some(real_vals) = xri_opt
             && let Some(raw_val) = real_vals.back()
             && let Some(resolved) = parse_forwarded_ip_token(raw_val)
         {

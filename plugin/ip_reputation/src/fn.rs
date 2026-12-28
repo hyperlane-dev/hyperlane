@@ -613,11 +613,23 @@ pub(crate) fn lookup_v4_dir16_threat(table: &V4Dir16ThreatTable, ip: u32) -> (u8
     }
     let bucket: &V4LongThreatBucket = &table.long_buckets[(entry & !DIR16_INDIRECT_BIT) as usize];
     let intervals: &[V4ThreatInterval] = &bucket.intervals;
-    let idx: usize = intervals.partition_point(|&(start, _, _, _): &V4ThreatInterval| start <= ip);
-    if idx > 0 {
-        let (_, end, score, flags): V4ThreatInterval = intervals[idx - 1];
-        if ip <= end {
-            return (score, flags, true);
+    if intervals.len() <= 8 {
+        for &(start, end, score, flags) in intervals {
+            if ip < start {
+                break;
+            }
+            if ip <= end {
+                return (score, flags, true);
+            }
+        }
+    } else {
+        let idx: usize =
+            intervals.partition_point(|&(start, _, _, _): &V4ThreatInterval| start <= ip);
+        if idx > 0 {
+            let (_, end, score, flags): V4ThreatInterval = intervals[idx - 1];
+            if ip <= end {
+                return (score, flags, true);
+            }
         }
     }
     let base: u32 = bucket.base_packed;
@@ -723,6 +735,17 @@ pub(crate) fn contains_v4_dir16_bool(table: &V4Dir16BoolTable, ip: u32) -> bool 
         return entry != 0;
     }
     let intervals: &[(u32, u32)] = &table.long_buckets[(entry & !DIR16_INDIRECT_BIT) as usize];
+    if intervals.len() <= 8 {
+        for &(start, end) in intervals {
+            if ip < start {
+                return false;
+            }
+            if ip <= end {
+                return true;
+            }
+        }
+        return false;
+    }
     let idx: usize = intervals.partition_point(|&(start, _): &(u32, u32)| start <= ip);
     idx > 0 && ip <= intervals[idx - 1].1
 }
@@ -1655,6 +1678,66 @@ pub(crate) fn build_frozen_wire_pair(
     full.extend_from_slice(&head);
     full.extend_from_slice(body);
     (Arc::from(full), Arc::from(head))
+}
+
+/// Inserts or updates both `X-IP-Reputation-Score` and `X-IP-Reputation-Categories` in a single pass on compact request header maps.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Incoming request header map.
+/// - `&str` - Formatted decimal threat score string.
+/// - `&str` - Formatted comma-separated category list string.
+#[cold]
+#[inline(never)]
+pub(crate) fn set_reputation_tag_headers(
+    headers: &mut RequestHeaders,
+    score_str: &str,
+    cat_str: &str,
+) {
+    if !headers.is_empty() && headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        let mut score_done: bool = false;
+        let mut cat_done: bool = false;
+        for (k, vals) in headers.iter_mut() {
+            let target_val: Option<&str> = if k.as_str() == HEADER_X_IP_REPUTATION_SCORE {
+                score_done = true;
+                Some(score_str)
+            } else if k.as_str() == HEADER_X_IP_REPUTATION_CATEGORIES {
+                cat_done = true;
+                Some(cat_str)
+            } else {
+                None
+            };
+            if let Some(val) = target_val {
+                if let Some(first) = vals.front_mut() {
+                    if first.as_str() != val {
+                        first.clear();
+                        first.push_str(val);
+                    }
+                    vals.truncate(1);
+                } else {
+                    vals.push_back(val.to_owned());
+                }
+                if score_done && cat_done {
+                    return;
+                }
+            }
+        }
+        if !score_done {
+            let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+            deque.push_back(score_str.to_owned());
+            let _: Option<VecDeque<String>> =
+                headers.insert(HEADER_X_IP_REPUTATION_SCORE.to_owned(), deque);
+        }
+        if !cat_done {
+            let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+            deque.push_back(cat_str.to_owned());
+            let _: Option<VecDeque<String>> =
+                headers.insert(HEADER_X_IP_REPUTATION_CATEGORIES.to_owned(), deque);
+        }
+        return;
+    }
+    set_request_header_in_place(headers, HEADER_X_IP_REPUTATION_SCORE, score_str);
+    set_request_header_in_place(headers, HEADER_X_IP_REPUTATION_CATEGORIES, cat_str);
 }
 
 /// Inserts or updates a lowercase request header in place, avoiding SipHash on compact maps and reusing `String` capacity.

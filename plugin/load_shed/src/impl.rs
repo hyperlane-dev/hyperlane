@@ -465,6 +465,7 @@ impl FastDiv64 {
     }
 }
 
+/// Inherent implementation of [`CoDelState`].
 impl CoDelState {
     /// Records a completed request's sojourn latency at monotonic timestamp `now_us`.
     ///
@@ -488,9 +489,9 @@ impl CoDelState {
     ) {
         let Self {
             first_above_us,
-            drop_next_us,
             ewma_sojourn_us,
             drop_state,
+            ..
         } = self;
         let prev_ewma: u64 = ewma_sojourn_us.load(Ordering::Relaxed);
         let next_ewma: u64 = if prev_ewma == 0 {
@@ -510,6 +511,24 @@ impl CoDelState {
             }
             return;
         }
+        self.record_above_target_cold(now_us, interval_us);
+    }
+
+    /// Cold path advancing CoDel above-target sojourn tracking and `interval / sqrt(count)` escalation.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in microseconds since engine epoch.
+    /// - `u64` - Configured CoDel observation interval in microseconds.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_above_target_cold(&self, now_us: u64, interval_us: u64) {
+        let Self {
+            first_above_us,
+            drop_next_us,
+            drop_state,
+            ..
+        } = self;
         let first_above: u64 = first_above_us.load(Ordering::Relaxed);
         if first_above == 0 {
             let next_first: u64 = now_us.saturating_add(interval_us).max(1);
@@ -582,14 +601,17 @@ impl LoadShedEngineInner {
             exempt_small,
             exempt_set,
             exempt_first_mask,
+            exempt_len_mask,
             exempt_min_len,
             exempt_max_len,
             has_root_exempt,
             has_exempt_paths,
             ..
         } = self;
+        let plen: usize = path.len();
         if !*has_exempt_paths
-            || path.len() > *exempt_max_len
+            || plen > *exempt_max_len
+            || (*exempt_len_mask & len_bit(plen)) == 0
             || !path_mix_may_match(path, exempt_first_mask, *exempt_min_len, *has_root_exempt)
         {
             return false;
@@ -597,7 +619,6 @@ impl LoadShedEngineInner {
         if let Some(set) = exempt_set {
             return set.contains(path);
         }
-        let plen: usize = path.len();
         exempt_small
             .iter()
             .any(|exact: &String| exact.len() == plen && exact.as_str() == path)
@@ -671,9 +692,6 @@ impl LoadShedEngineInner {
     ) -> LoadShedDecision {
         let Self {
             soft_inflight,
-            hard_inflight,
-            protect_critical,
-            red_span_div,
             in_flight,
             codel,
             ..
@@ -686,6 +704,37 @@ impl LoadShedEngineInner {
                 protected_critical: false,
             };
         }
+        self.evaluate_pressure_cold(priority, current_inflight, roll_bp_opt)
+    }
+
+    /// Cold admission evaluator engaged only when in-flight concurrency exceeds soft threshold or CoDel is dropping.
+    ///
+    /// # Arguments
+    ///
+    /// - `LoadPriority` - Classified request priority.
+    /// - `usize` - Observed active in-flight concurrency count.
+    /// - `Option<u64>` - Optional explicit RED roll in `0..RED_BASIS_POINTS`.
+    ///
+    /// # Returns
+    ///
+    /// - `LoadShedDecision` - Admission or shedding decision with reason.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn evaluate_pressure_cold(
+        &self,
+        priority: LoadPriority,
+        current_inflight: usize,
+        roll_bp_opt: Option<u64>,
+    ) -> LoadShedDecision {
+        let Self {
+            soft_inflight,
+            hard_inflight,
+            protect_critical,
+            red_span_div,
+            codel,
+            ..
+        } = self;
+        let soft_inflight: usize = *soft_inflight;
         let protect_critical: bool = *protect_critical;
         let hard_inflight: usize = *hard_inflight;
         if current_inflight >= hard_inflight {
@@ -946,11 +995,16 @@ impl LoadShedEngine {
             .collect();
         let has_exempt_paths: bool = !exempt_clean.is_empty();
         let exempt_max_len: usize = exempt_clean.iter().map(String::len).max().unwrap_or(0);
+        let mut exempt_len_mask: u64 = 0;
+        for path in &exempt_clean {
+            exempt_len_mask |= len_bit(path.len());
+        }
         let exempt_refs: Vec<&str> = exempt_clean.iter().map(String::as_str).collect();
         let (exempt_first_mask, exempt_min_len, has_root_exempt): ([u64; 4], usize, bool) =
             build_path_mix_mask(&exempt_refs);
         let has_route_rules: bool = !route_rules.is_empty();
         let fixed_default_priority: bool = !has_route_rules && !config.get_honor_priority_header();
+        let emit_headers: bool = config.get_emit_headers();
         let soft_inflight: usize = config.get_soft_inflight();
         let hard_inflight: usize = config.get_hard_inflight();
         let protect_critical: bool = config.get_protect_critical();
@@ -989,9 +1043,11 @@ impl LoadShedEngine {
                 exempt_small,
                 exempt_set,
                 exempt_first_mask,
+                exempt_len_mask,
                 exempt_min_len,
                 exempt_max_len,
                 has_root_exempt,
+                emit_headers,
                 soft_inflight,
                 hard_inflight,
                 protect_critical,
@@ -1261,21 +1317,21 @@ impl LoadShedEngine {
             return;
         }
         let Self { inner } = self;
-        let emit_headers: bool = inner.config.get_emit_headers();
-        let is_dropping: bool = if emit_headers {
-            inner.codel.drop_state.dropping.load(Ordering::Acquire)
-        } else {
-            false
-        };
-        let priority: LoadPriority = if let Some(slot) =
+        let emit_headers: bool = inner.emit_headers;
+        let (priority, is_dropping): (LoadPriority, bool) = if let Some(slot) =
             find_attr_mut(ctx.get_mut_attributes(), ATTR_LOAD_SHED_TICKET)
             && let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<ContextLoadShedSlot>()
             && existing.active
         {
             let prio: LoadPriority = existing.priority;
+            let dropping: bool = if emit_headers {
+                inner.codel.drop_state.dropping.load(Ordering::Relaxed)
+            } else {
+                false
+            };
             existing.release_active();
-            prio
+            (prio, dropping)
         } else {
             return;
         };
