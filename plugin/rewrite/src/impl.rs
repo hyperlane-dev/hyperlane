@@ -391,6 +391,7 @@ impl CompiledRewrite {
         let mut prebuilt_exact_wires: Vec<Vec<u8>> = Vec::new();
         let mut exact_min_len: usize = usize::MAX;
         let mut exact_max_len: usize = 0;
+        let mut exact_len_mask: u64 = 0;
         let mut exact_non_root_min_len: usize = usize::MAX;
         let mut has_short_exact: bool = false;
         for rule in config.get_exact_rules() {
@@ -402,6 +403,7 @@ impl CompiledRewrite {
             let from_len: usize = from_bytes.len();
             exact_min_len = exact_min_len.min(from_len);
             exact_max_len = exact_max_len.max(from_len);
+            exact_len_mask |= 1u64 << from_len.min(63);
             if from_len < 2 {
                 has_short_exact = true;
             } else {
@@ -439,6 +441,18 @@ impl CompiledRewrite {
                 exact_mix_mask[bit >> 6] |= 1u64 << (bit & 63);
             }
         }
+        let exact_small: Box<[(Box<str>, CompiledExactTarget)]> =
+            if exact_map.len() <= EXACT_LINEAR_LIMIT {
+                exact_map
+                    .iter()
+                    .map(|(k, v): (&String, &CompiledExactTarget)| {
+                        (k.clone().into_boxed_str(), v.clone())
+                    })
+                    .collect::<Vec<(Box<str>, CompiledExactTarget)>>()
+                    .into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         let mut prefix_rules: Vec<CompiledPrefixRule> =
             Vec::with_capacity(config.get_prefix_rules().len());
         let mut prefix_min_len: usize = usize::MAX;
@@ -575,9 +589,11 @@ impl CompiledRewrite {
             canonical_http_origin,
             exact_min_len,
             exact_max_len,
+            exact_len_mask,
             exact_mix_mask,
             exact_non_root_min_len,
             has_short_exact,
+            exact_small,
             exact_map,
             prebuilt_exact_wires: prebuilt_exact_wires.into_boxed_slice(),
             prefix_min_len,
@@ -661,6 +677,72 @@ impl CompiledRewrite {
         None
     }
 
+    /// Looks up an exact-path rule using 64-bit length mask, 256-bit mixed mask, and linear/hash dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized incoming path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledExactTarget>` - Matching exact rule target, if present.
+    #[inline(always)]
+    fn lookup_exact(&self, working_path: &str) -> Option<&CompiledExactTarget> {
+        let Self {
+            exact_min_len,
+            exact_max_len,
+            exact_len_mask,
+            exact_mix_mask,
+            exact_non_root_min_len,
+            has_short_exact,
+            exact_small,
+            exact_map,
+            ..
+        } = self;
+        let path_len: usize = working_path.len();
+        if exact_map.is_empty()
+            || (*exact_len_mask & (1u64 << path_len.min(63))) == 0
+            || path_len < *exact_min_len
+            || path_len > *exact_max_len
+            || !path_mix_may_match(
+                working_path.as_bytes(),
+                exact_mix_mask,
+                *exact_non_root_min_len,
+                *has_short_exact,
+            )
+        {
+            return None;
+        }
+        if !exact_small.is_empty() {
+            let wb: &[u8] = working_path.as_bytes();
+            for (k, target) in exact_small.iter() {
+                if k.len() == path_len && k.as_bytes() == wb {
+                    return Some(target);
+                }
+            }
+            return None;
+        }
+        exact_map.get(working_path)
+    }
+
+    /// Reports whether `ctx` is eligible for zero-copy HTTP/1.1 fast-wire redirect emission.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when direct HTTP/1.1 redirect framing is safe.
+    #[inline(always)]
+    fn can_fast_wire_redirect(ctx: &Context) -> bool {
+        let resp: &Response = ctx.get_response();
+        ctx.get_request().get_version().is_http1_1()
+            && resp.get_version().is_http1_1()
+            && resp.get_headers().is_empty()
+            && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK)
+    }
+
     /// Returns the source [`RewriteConfig`].
     ///
     /// # Returns
@@ -741,12 +823,6 @@ impl CompiledRewrite {
             canonical_host_lower,
             canonical_https_origin,
             canonical_http_origin,
-            exact_min_len,
-            exact_max_len,
-            exact_mix_mask,
-            exact_non_root_min_len,
-            has_short_exact,
-            exact_map,
             regex_rules,
             ..
         } = self;
@@ -850,18 +926,7 @@ impl CompiledRewrite {
             return RewriteOutcome::Unchanged;
         }
         let working_path: &str = normalized_path.as_ref();
-        let path_len: usize = working_path.len();
-        if !exact_map.is_empty()
-            && path_len >= *exact_min_len
-            && path_len <= *exact_max_len
-            && path_mix_may_match(
-                working_path.as_bytes(),
-                exact_mix_mask,
-                *exact_non_root_min_len,
-                *has_short_exact,
-            )
-            && let Some(hit) = exact_map.get(working_path)
-        {
+        if let Some(hit) = self.lookup_exact(working_path) {
             match hit.action {
                 RewriteAction::Redirect(status) => {
                     let location: String =
@@ -946,20 +1011,9 @@ impl CompiledRewrite {
             canonical_host_lower,
             canonical_https_origin,
             canonical_http_origin,
-            exact_min_len,
-            exact_max_len,
-            exact_mix_mask,
-            exact_non_root_min_len,
-            has_short_exact,
-            exact_map,
             regex_rules,
             ..
         } = self;
-        let resp: &Response = ctx.get_response();
-        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
-            && resp.get_version().is_http1_1()
-            && resp.get_headers().is_empty()
-            && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK);
         let force_https: bool = config.get_force_https();
         if force_https || canonical_host_lower.is_some() {
             let headers: &RequestHeaders = ctx.get_request().get_headers();
@@ -982,6 +1036,7 @@ impl CompiledRewrite {
                 (None, _) => false,
             };
             if needs_https || needs_host_redirect {
+                let can_fast_wire: bool = Self::can_fast_wire_redirect(ctx);
                 let is_https: bool = match req_https {
                     Some(v) => v,
                     None => is_request_https(headers, config.get_trust_forwarded_proto()),
@@ -1093,12 +1148,21 @@ impl CompiledRewrite {
             }
         }
         let original_path: &str = ctx.get_request().get_path();
-        let after_slash: Cow<'_, str> = if config.get_collapse_duplicate_slashes() {
-            collapse_slashes(original_path)
+        let original_bytes: &[u8] = original_path.as_bytes();
+        let first_dup: usize =
+            if config.get_collapse_duplicate_slashes() && original_bytes.len() >= 2 {
+                find_first_dup_slash_simd(original_bytes)
+            } else {
+                original_bytes.len()
+            };
+        let slash_collapsed: bool = first_dup < original_bytes.len();
+        let mut slash_stack: [MaybeUninit<u8>; STACK_PATH_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_PATH_CAP];
+        let after_slash: Cow<'_, str> = if slash_collapsed {
+            collapse_slashes_from_dup(original_path, first_dup, &mut slash_stack)
         } else {
             Cow::Borrowed(original_path)
         };
-        let slash_collapsed: bool = matches!(after_slash, Cow::Owned(_));
         let (normalized_path, trailing_changed): (Cow<'_, str>, bool) =
             normalize_trailing_slash_borrowed(after_slash, config.get_trailing_slash());
         let normalized_changed: bool = slash_collapsed || trailing_changed;
@@ -1108,6 +1172,7 @@ impl CompiledRewrite {
             if has_unsafe_header_chars(normalized_path.as_ref()) {
                 return None;
             }
+            let can_fast_wire: bool = Self::can_fast_wire_redirect(ctx);
             let has_q: bool = normalized_path.as_bytes().contains(&BYTE_QUESTION);
             let target_owned: String = normalized_path.into_owned();
             return Some(Self::build_redirect_pending(
@@ -1120,20 +1185,10 @@ impl CompiledRewrite {
             ));
         }
         let working_path: &str = normalized_path.as_ref();
-        let path_len: usize = working_path.len();
-        if !exact_map.is_empty()
-            && path_len >= *exact_min_len
-            && path_len <= *exact_max_len
-            && path_mix_may_match(
-                working_path.as_bytes(),
-                exact_mix_mask,
-                *exact_non_root_min_len,
-                *has_short_exact,
-            )
-            && let Some(hit) = exact_map.get(working_path)
-        {
+        if let Some(hit) = self.lookup_exact(working_path) {
             return match hit.action {
                 RewriteAction::Redirect(status) => {
+                    let can_fast_wire: bool = Self::can_fast_wire_redirect(ctx);
                     if can_fast_wire
                         && hit.prebuilt_wire_idx != PREBUILT_WIRE_NONE
                         && !has_query_to_append(ctx, hit.preserve_query, hit.has_query)
@@ -1157,19 +1212,131 @@ impl CompiledRewrite {
         }
         let mut matched: Option<(String, RewriteAction, bool, bool)> = None;
         if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
+            if !normalized_changed && matches!(rule.action, RewriteAction::InternalRewrite) {
+                let to_str: &str = &rule.to;
+                apply_internal_rewrite_with(ctx, |old: &str, dst: &mut String| {
+                    let rest: &str = &old[rest_start..];
+                    if to_str.is_empty() && rest.is_empty() {
+                        dst.push('/');
+                    } else {
+                        dst.reserve(to_str.len() + rest.len());
+                        dst.push_str(to_str);
+                        dst.push_str(rest);
+                    }
+                });
+                return None;
+            }
             let rest: &str = &working_path[rest_start..];
             let replaced: String = join_prefix_replacement(&rule.to, rest);
             let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
                 && (rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION));
             matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
-        if matched.is_none()
-            && !regex_rules.is_empty()
-            && let Some((replaced, action, preserve_query)) = self.match_regex_rules(working_path)
-        {
-            let has_q: bool = matches!(action, RewriteAction::Redirect(_))
-                && replaced.as_bytes().contains(&BYTE_QUESTION);
-            matched = Some((replaced, action, preserve_query, has_q));
+        if matched.is_none() && !regex_rules.is_empty() {
+            let Self {
+                regex_all_prefixed,
+                regex_prefix_mask,
+                regex_min_len,
+                general_regex_set,
+                ..
+            } = self;
+            if !*regex_all_prefixed
+                || path_mix_may_match(
+                    working_path.as_bytes(),
+                    regex_prefix_mask,
+                    *regex_min_len,
+                    false,
+                )
+            {
+                let mut general_checked: bool = false;
+                let mut general_any_match: bool = true;
+                for rule in regex_rules {
+                    match &rule.matcher {
+                        CompiledRegexMatcher::ExactLiteral {
+                            needle,
+                            replacement,
+                        } => {
+                            if working_path == needle.as_str() {
+                                if matches!(rule.action, RewriteAction::InternalRewrite) {
+                                    apply_internal_rewrite_copy(ctx, replacement);
+                                    return None;
+                                }
+                                let has_q: bool = replacement.as_bytes().contains(&BYTE_QUESTION);
+                                matched = Some((
+                                    replacement.clone(),
+                                    rule.action,
+                                    rule.preserve_query,
+                                    has_q,
+                                ));
+                                break;
+                            }
+                        }
+                        CompiledRegexMatcher::PrefixSuffixCapture {
+                            prefix,
+                            suffix,
+                            kind,
+                            repl_prefix,
+                            repl_suffix,
+                        } => {
+                            if working_path.len() >= prefix.len() + suffix.len()
+                                && let Some(after_prefix) =
+                                    working_path.strip_prefix(prefix.as_str())
+                                && let Some(captured) = after_prefix.strip_suffix(suffix.as_str())
+                                && matches_capture_kind(captured, *kind)
+                            {
+                                if !normalized_changed
+                                    && matches!(rule.action, RewriteAction::InternalRewrite)
+                                {
+                                    let cap_start: usize = prefix.len();
+                                    let cap_end: usize = cap_start + captured.len();
+                                    let rp: &str = repl_prefix.as_str();
+                                    let rs: &str = repl_suffix.as_str();
+                                    apply_internal_rewrite_with(
+                                        ctx,
+                                        |old: &str, dst: &mut String| {
+                                            let cap: &str = &old[cap_start..cap_end];
+                                            dst.reserve(rp.len() + cap.len() + rs.len());
+                                            dst.push_str(rp);
+                                            dst.push_str(cap);
+                                            dst.push_str(rs);
+                                        },
+                                    );
+                                    return None;
+                                }
+                                let mut out: String = String::with_capacity(
+                                    repl_prefix.len() + captured.len() + repl_suffix.len(),
+                                );
+                                out.push_str(repl_prefix);
+                                out.push_str(captured);
+                                out.push_str(repl_suffix);
+                                let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
+                                    && out.as_bytes().contains(&BYTE_QUESTION);
+                                matched = Some((out, rule.action, rule.preserve_query, has_q));
+                                break;
+                            }
+                        }
+                        CompiledRegexMatcher::General { .. } => {
+                            if !general_checked {
+                                general_checked = true;
+                                if let Some(set) = general_regex_set {
+                                    general_any_match = set.is_match(working_path);
+                                }
+                            }
+                            if !general_any_match {
+                                continue;
+                            }
+                            if let Some(replaced) =
+                                match_compiled_regex(&rule.matcher, working_path)
+                            {
+                                let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
+                                    && replaced.as_bytes().contains(&BYTE_QUESTION);
+                                matched = Some((replaced, rule.action, rule.preserve_query, has_q));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some((target, action, preserve_query, has_q)) = matched {
             return match action {
@@ -1177,6 +1344,7 @@ impl CompiledRewrite {
                     if has_unsafe_header_chars(&target) {
                         return None;
                     }
+                    let can_fast_wire: bool = Self::can_fast_wire_redirect(ctx);
                     Some(Self::build_redirect_pending(
                         ctx,
                         status,
@@ -1193,8 +1361,33 @@ impl CompiledRewrite {
             };
         }
         if normalized_changed {
-            let new_path: String = normalized_path.into_owned();
-            apply_internal_rewrite_owned(ctx, new_path);
+            if slash_collapsed {
+                match normalized_path {
+                    Cow::Borrowed(s) => {
+                        let s_len: usize = s.len();
+                        let s_ptr: *const u8 = s.as_ptr();
+                        // SAFETY: `s` borrows from `slash_stack`, which outlives `apply_internal_rewrite_copy`.
+                        let stack_copy: &str =
+                            unsafe { from_utf8_unchecked(from_raw_parts(s_ptr, s_len)) };
+                        apply_internal_rewrite_copy(ctx, stack_copy);
+                    }
+                    Cow::Owned(new_path) => {
+                        apply_internal_rewrite_owned(ctx, new_path);
+                    }
+                }
+            } else {
+                let new_len: usize = normalized_path.len();
+                let is_append: bool = new_len > original_bytes.len();
+                apply_internal_rewrite_with(ctx, |old: &str, dst: &mut String| {
+                    if is_append {
+                        dst.reserve(old.len() + 1);
+                        dst.push_str(old);
+                        dst.push('/');
+                    } else {
+                        dst.push_str(&old[..new_len]);
+                    }
+                });
+            }
         }
         None
     }

@@ -964,4 +964,247 @@ fn test_security_large_host_allowlist_and_csrf_exempt_hash_sets() {
             .get_headers()
             .contains_key(X_CONTENT_TYPE_OPTIONS)
     );
+
+    assert_eq!(find_semicolon_simd(b"abc;defghij"), 3);
+    assert_eq!(find_semicolon_simd(b"abcdefghij;k"), 10);
+    assert_eq!(find_semicolon_simd(b"abcdefghijk"), 11);
+    assert!(has_ctl_bytes_simd(b"abc\x01defghi"));
+    assert!(has_ctl_bytes_simd(b"abcdefghi\x01k"));
+    assert!(!has_ctl_bytes_simd(b"abcdefghij"));
+
+    assert_eq!(
+        find_cookie_value("csrf=\u{00a0}tok\u{00a0}", "csrf", true),
+        Some("tok")
+    );
+    assert_eq!(
+        find_cookie_value("csrf=tok\u{00a0}", "csrf", true),
+        Some("tok")
+    );
+    assert_eq!(
+        find_cookie_value("csrf=\u{00e9}tok", "csrf", true),
+        Some("\u{00e9}tok")
+    );
+    assert_eq!(
+        find_cookie_value("csrf\u{00a0}=tok", "csrf", true),
+        Some("tok")
+    );
+    assert_eq!(find_cookie_value("csrf\u{00a0}=\x01", "csrf", true), None);
+    assert_eq!(find_cookie_value("csrf\u{00a0}x=tok", "csrf", true), None);
+    assert_eq!(find_cookie_value("csrf\u{00a0}noeq", "csrf", true), None);
+    assert_eq!(
+        find_cookie_value("\u{00a0}csrf=tok", "csrf", true),
+        Some("tok")
+    );
+    assert_eq!(find_cookie_value("\u{00a0}csrf=\x01", "csrf", true), None);
+    assert_eq!(find_cookie_value("\u{00a0}other=tok", "csrf", true), None);
+    assert_eq!(find_cookie_value("\u{00a0}noeq", "csrf", true), None);
+
+    let mut small_resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    small_resp_hdrs.insert("x-hit".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert!(resp_headers_contains_key(&small_resp_hdrs, "x-hit"));
+
+    assert!(SecurityPlugin::constant_time_eq(
+        b"0123456789",
+        b"0123456789"
+    ));
+    assert!(!SecurityPlugin::constant_time_eq(
+        b"0123456789",
+        b"012345678X"
+    ));
+    assert!(SecurityPlugin::constant_time_eq(b"abc", b"abc"));
+    assert!(!SecurityPlugin::constant_time_eq(b"abc", b"abd"));
+
+    assert!(!SecurityPlugin::has_path_traversal(
+        "/aaaaaaaaaaaa.txt/bbbbbbbbbbbbbbbb"
+    ));
+    assert!(SecurityPlugin::has_path_traversal(
+        "/aaaaaaaaaaaa../bbbbbbbbbbbbbbbb"
+    ));
+    assert!(!SecurityPlugin::has_path_traversal(
+        "/aaaaaaaaaaaaaaaa/bbbbbbbbbbbb.txt"
+    ));
+    assert!(SecurityPlugin::has_path_traversal(
+        "/aaaaaaaaaaaaaaaa/bbbbbbbbbbbb.."
+    ));
+
+    let long_exempt: String = format!("/{}", "e".repeat(70));
+    let mut long_csrf_cfg: SecurityConfig = SecurityConfig::default();
+    let mut long_csrf: CsrfConfig = CsrfConfig::enabled(b"long-exempt-secret".to_vec());
+    long_csrf.set_exempt_paths(vec![long_exempt.clone()]);
+    long_csrf_cfg.set_csrf(long_csrf);
+    long_csrf_cfg
+        .get_mut_guard()
+        .set_allowed_hosts(vec!["api.example.test".to_owned()]);
+    let long_csrf_plugin: SecurityPlugin = SecurityPlugin::new(long_csrf_cfg, Vec::new());
+    let mut long_exempt_ctx: Context = Context::default();
+    long_exempt_ctx.get_mut_request().set_method(Method::Post);
+    long_exempt_ctx.get_mut_request().set_path(long_exempt);
+    long_exempt_ctx.get_mut_request().get_mut_headers().insert(
+        HOST.to_owned(),
+        VecDeque::from(["API.EXAMPLE.TEST".to_owned()]),
+    );
+    assert!(long_csrf_plugin.inspect_request(&long_exempt_ctx).is_ok());
+
+    let mut small_order_req1: Request = Request::default();
+    small_order_req1
+        .get_mut_headers()
+        .insert(HOST.to_owned(), VecDeque::from(["h".to_owned()]));
+    small_order_req1
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["c=1".to_owned()]));
+    small_order_req1
+        .get_mut_headers()
+        .insert("x-csrf-token".to_owned(), VecDeque::from(["t".to_owned()]));
+    let s_all1: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&small_order_req1, true, true, "x-csrf-token");
+    assert!(s_all1.host.is_some() && s_all1.cookie.is_some() && s_all1.csrf_header.is_some());
+    let mut small_order_req2: Request = Request::default();
+    small_order_req2
+        .get_mut_headers()
+        .insert("x-csrf-token".to_owned(), VecDeque::from(["t".to_owned()]));
+    small_order_req2
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["c=1".to_owned()]));
+    small_order_req2
+        .get_mut_headers()
+        .insert(HOST.to_owned(), VecDeque::from(["h".to_owned()]));
+    let s_all2: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&small_order_req2, true, true, "x-csrf-token");
+    assert!(s_all2.host.is_some() && s_all2.cookie.is_some() && s_all2.csrf_header.is_some());
+    let mut small_order_req3: Request = Request::default();
+    small_order_req3
+        .get_mut_headers()
+        .insert(HOST.to_owned(), VecDeque::from(["h".to_owned()]));
+    small_order_req3
+        .get_mut_headers()
+        .insert("x-csrf-token".to_owned(), VecDeque::from(["t".to_owned()]));
+    small_order_req3
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["c=1".to_owned()]));
+    let s_all3: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&small_order_req3, true, true, "x-csrf-token");
+    assert!(s_all3.host.is_some() && s_all3.cookie.is_some() && s_all3.csrf_header.is_some());
+
+    let mut single_xpb_resp: Response = Response::default();
+    single_hdr_plugin.ensure_response_headers(&mut single_xpb_resp);
+    single_xpb_resp.set_header(X_POWERED_BY, "drop-me");
+    single_hdr_plugin.ensure_response_headers(&mut single_xpb_resp);
+    assert!(!single_xpb_resp.get_headers().contains_key(X_POWERED_BY));
+
+    let mut large_ens_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_ens_resp.set_header(format!("x-pad-{i}"), "1");
+    }
+    edge_plugin.ensure_response_headers(&mut large_ens_resp);
+    large_ens_resp.set_header(X_POWERED_BY, "drop-large");
+    edge_plugin.ensure_response_headers(&mut large_ens_resp);
+    assert!(!large_ens_resp.get_headers().contains_key(X_POWERED_BY));
+    edge_plugin.ensure_response_headers(&mut large_ens_resp);
+
+    let mut large_keep_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_keep_resp.set_header(format!("x-pad-{i}"), "1");
+    }
+    keep_xpb_plugin.ensure_response_headers(&mut large_keep_resp);
+    large_keep_resp.set_header(X_POWERED_BY, "keep-large");
+    keep_xpb_plugin.ensure_response_headers(&mut large_keep_resp);
+    assert!(large_keep_resp.get_headers().contains_key(X_POWERED_BY));
+
+    let mut large_single_resp: Response = Response::default();
+    for i in 0..20usize {
+        large_single_resp.set_header(format!("x-pad-{i}"), "1");
+    }
+    single_hdr_plugin.ensure_response_headers(&mut large_single_resp);
+    single_hdr_plugin.ensure_response_headers(&mut large_single_resp);
+
+    let mut host_miss_only: Request = Request::default();
+    host_miss_only
+        .get_mut_headers()
+        .insert("x-4b".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert!(
+        scan_security_headers(&host_miss_only, true, false, "x-csrf-token")
+            .host
+            .is_none()
+    );
+    let mut csrf_miss_only: Request = Request::default();
+    csrf_miss_only
+        .get_mut_headers()
+        .insert("accept".to_owned(), VecDeque::from(["v".to_owned()]));
+    csrf_miss_only
+        .get_mut_headers()
+        .insert("x-other-csrf".to_owned(), VecDeque::from(["v".to_owned()]));
+    let sm_miss: ScannedSecurityHeaders<'_> =
+        scan_security_headers(&csrf_miss_only, false, true, "x-csrf-token");
+    assert!(sm_miss.cookie.is_none() && sm_miss.csrf_header.is_none());
+    for pad in 0..6usize {
+        for i in 0..8usize {
+            let csrf_name: String = format!("x-csrf-t{i}");
+            let mut order_req: Request = Request::default();
+            for p in 0..pad {
+                order_req
+                    .get_mut_headers()
+                    .insert(format!("x-p-{p}"), VecDeque::from(["1".to_owned()]));
+            }
+            order_req
+                .get_mut_headers()
+                .insert(COOKIE.to_owned(), VecDeque::from(["c=1".to_owned()]));
+            order_req
+                .get_mut_headers()
+                .insert(csrf_name.clone(), VecDeque::from(["t".to_owned()]));
+            let s_ord: ScannedSecurityHeaders<'_> =
+                scan_security_headers(&order_req, false, true, &csrf_name);
+            assert!(s_ord.cookie.is_some() && s_ord.csrf_header.is_some());
+        }
+    }
+
+    let mut two_hdr_cfg: SecurityConfig = SecurityConfig::default();
+    let _: &mut SecurityHeadersConfig = two_hdr_cfg
+        .get_mut_headers()
+        .set_remove_powered_by(false)
+        .set_hsts(None)
+        .set_content_security_policy(None)
+        .set_referrer_policy(None)
+        .set_permissions_policy(None)
+        .set_coop(None)
+        .set_coep(None)
+        .set_corp(None)
+        .set_x_content_type_options(Some("nosniff".to_owned()))
+        .set_x_frame_options(Some("DENY".to_owned()));
+    let two_hdr_plugin: SecurityPlugin = SecurityPlugin::new(two_hdr_cfg.clone(), Vec::new());
+    let mut two_hdr_rm_cfg: SecurityConfig = two_hdr_cfg;
+    let _: &mut SecurityHeadersConfig =
+        two_hdr_rm_cfg.get_mut_headers().set_remove_powered_by(true);
+    let two_hdr_rm_plugin: SecurityPlugin = SecurityPlugin::new(two_hdr_rm_cfg, Vec::new());
+    for pad in 0..8usize {
+        let mut sm_ens: Response = Response::default();
+        for p in 0..pad {
+            sm_ens.set_header(format!("x-pad-ord-{p}"), "1");
+        }
+        two_hdr_plugin.apply_headers(&mut sm_ens);
+        two_hdr_plugin.ensure_response_headers(&mut sm_ens);
+        two_hdr_rm_plugin.ensure_response_headers(&mut sm_ens);
+    }
+    let mut sm_same_len: Response = Response::default();
+    let first_len: usize = two_hdr_plugin.compiled_headers[0].0.len();
+    sm_same_len.set_header("z".repeat(first_len), "1");
+    sm_same_len.set_header("x-other-hdr", "1");
+    two_hdr_plugin.ensure_response_headers(&mut sm_same_len);
+
+    let mut large_no_first: Response = Response::default();
+    for i in 0..20usize {
+        large_no_first.set_header(format!("x-nf-{i}"), "1");
+    }
+    edge_plugin.ensure_response_headers(&mut large_no_first);
+    let mut large_first_only: Response = Response::default();
+    for i in 0..20usize {
+        large_first_only.set_header(format!("x-fo-{i}"), "1");
+    }
+    let first_hdr_name: String = edge_plugin.compiled_headers[0].0.to_owned();
+    large_first_only.set_header(first_hdr_name, "1");
+    edge_plugin.ensure_response_headers(&mut large_first_only);
+
+    let mut large_exact_len: Response = Response::default();
+    large_exact_len.get_mut_headers().reserve(32);
+    edge_plugin.apply_headers(&mut large_exact_len);
+    edge_plugin.ensure_response_headers(&mut large_exact_len);
 }

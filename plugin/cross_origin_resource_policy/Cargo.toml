@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-cross-origin-resource-policy"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path Fetch/WHATWG Cross-Origin-Resource-Policy (CORP) middleware plugin for Hyperlane validating Sec-Fetch-Site, Origin, Referer, Host, Sec-Fetch-Mode, and Sec-Fetch-Dest headers against same-origin, same-site, and cross-origin policies with segment-bounded 256-bit prefiltered path overrides, trusted origin/site allowlists, monitor-only audit mode, Vary header management, NEON/SSE2/SSSE3/SWAR ASCII scanners, frozen HTTP/1.1 403/400 full and HEAD wire frames, keep-alive Context slot reuse, zero-future synchronous hooks, 5 enterprise presets, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "corp", "security", "fetch-metadata", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

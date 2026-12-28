@@ -283,6 +283,10 @@ pub(crate) struct PrefixMask256 {
 
 /// Compiled exact excluded-path lookup table switching from linear scan to `HashSet` above 16 entries.
 pub(crate) struct ExactPathTable {
+    /// 64-bit length bitmask over excluded exact paths for 1-cycle rejection.
+    pub(crate) len_mask: u64,
+    /// 256-bit prefilter mask over byte 1 of non-root exact paths.
+    pub(crate) first_byte_mask: PrefixMask256,
     /// Linear scan list used when `<= 16` exact paths are configured.
     pub(crate) flat: Vec<String>,
     /// Hash set used when `> 16` exact paths are configured.
@@ -311,7 +315,7 @@ pub(crate) struct LeaderSlotGuard {
     pub(crate) completed: AtomicBool,
 }
 
-/// Per-request bridge state stored in [`Context`] under [`REQUEST_STATE_ATTR`].
+/// Per-request bridge state stored in [`Context`] under [`REQUEST_STATE_ATTR_MAP_KEY`].
 pub(crate) struct RequestCoalesceState {
     /// Active leader guard when this request owns a singleflight slot.
     pub(crate) leader_guard: Option<LeaderSlotGuard>,
@@ -319,6 +323,18 @@ pub(crate) struct RequestCoalesceState {
     pub(crate) status_label: &'static str,
     /// Whether this request should stamp diagnostic response headers in the response hook.
     pub(crate) stamp_response: bool,
+}
+
+/// Keep-alive reusable attribute slot holding an optional per-request [`RequestCoalesceState`].
+pub(crate) struct CoalesceStateSlot {
+    /// Active per-request bridge state, or `None` after consumption by the response hook.
+    pub(crate) state: Option<RequestCoalesceState>,
+}
+
+/// Keep-alive reusable attribute slot bridging an async [`RequestIngressAction`] from `try_handle_sync` to `handle`.
+pub(crate) struct PendingActionSlot {
+    /// Pending async action staged by `try_handle_sync`, or `None`.
+    pub(crate) action: Option<RequestIngressAction>,
 }
 
 /// Immutable compiled policy, 64-shard singleflight table, and 32-stripe telemetry shared by [`RequestCoalesceEngine`].

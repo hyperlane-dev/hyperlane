@@ -1076,11 +1076,8 @@ impl RobotsEngine {
         evaluate_policy_doc(inner.policy_by_idx(idx), user_agent, path)
     }
 
-    /// Evaluates incoming request `ctx` for `/robots.txt` serving and optional active crawler enforcement.
-    ///
-    /// Returns `Ok(Status::Continue)` when downstream handling should proceed, `Ok(Status::Reject)`
-    /// when a structured non-HTTP/1.1 response has been populated in `ctx.response`, or
-    /// `Err(action)` when HTTP/1.1 should flush a frozen pre-serialized wire buffer asynchronously.
+    /// Evaluates incoming request `ctx` for `/robots.txt` serving and active crawler enforcement,
+    /// returning both the pipeline action and the recorded [`RobotsDecision`] without re-reading attributes.
     ///
     /// # Arguments
     ///
@@ -1088,11 +1085,11 @@ impl RobotsEngine {
     ///
     /// # Returns
     ///
-    /// - `Result<Status, PendingWireAction>` - Synchronous status or pending frozen wire flush.
-    pub(crate) fn evaluate_request_internal(
+    /// - `(Result<Status, PendingWireAction>, RobotsDecision)` - Pipeline action and classification decision.
+    pub(crate) fn evaluate_request_with_decision(
         &self,
         ctx: &mut Context,
-    ) -> Result<Status, PendingWireAction> {
+    ) -> (Result<Status, PendingWireAction>, RobotsDecision) {
         let Self { inner } = self;
         let stripe: &RobotsTelemetryStripe = inner.stripe();
         let path: &str = ctx.get_request().get_path();
@@ -1106,7 +1103,11 @@ impl RobotsEngine {
             inner
                 .resolve_host_policy_idx(request_header_back(ctx.get_request().get_headers(), HOST))
         };
-        if inner.serve_robots_txt && (is_get || is_head) && path == inner.robots_path {
+        if inner.serve_robots_txt
+            && (is_get || is_head)
+            && path.len() == inner.robots_path.len()
+            && path == inner.robots_path
+        {
             let policy: &CompiledPolicyDoc = inner.policy_by_idx(host_idx);
             let is_not_modified: bool = inner.emit_etag
                 && request_header_back(ctx.get_request().get_headers(), IF_NONE_MATCH)
@@ -1117,7 +1118,10 @@ impl RobotsEngine {
                     .fetch_add(1, Ordering::Relaxed);
                 set_decision_attr_reusing_slot(ctx, RobotsDecision::ServedNotModified);
                 if is_http11 {
-                    return Err(PendingWireAction::ServeNotModified(host_idx));
+                    return (
+                        Err(PendingWireAction::ServeNotModified(host_idx)),
+                        RobotsDecision::ServedNotModified,
+                    );
                 }
                 inner.write_structured_robots_response(
                     ctx.get_mut_response(),
@@ -1125,55 +1129,97 @@ impl RobotsEngine {
                     true,
                     is_head,
                 );
-                return Ok(Status::Reject);
+                return (Ok(Status::Reject), RobotsDecision::ServedNotModified);
             }
             stripe.robots_txt_served.fetch_add(1, Ordering::Relaxed);
             set_decision_attr_reusing_slot(ctx, RobotsDecision::ServedRobotsTxt);
             if is_http11 {
-                return Err(if is_head {
+                let act: PendingWireAction = if is_head {
                     PendingWireAction::ServeHead(host_idx)
                 } else {
                     PendingWireAction::ServeGet(host_idx)
-                });
+                };
+                return (Err(act), RobotsDecision::ServedRobotsTxt);
             }
             inner.write_structured_robots_response(ctx.get_mut_response(), policy, false, is_head);
-            return Ok(Status::Reject);
+            return (Ok(Status::Reject), RobotsDecision::ServedRobotsTxt);
         }
         if inner.is_excluded(method, path) {
             stripe.skipped.fetch_add(1, Ordering::Relaxed);
             set_decision_attr_reusing_slot(ctx, RobotsDecision::Skipped);
-            return Ok(Status::Continue);
+            return (Ok(Status::Continue), RobotsDecision::Skipped);
         }
         if !inner.enforce_crawlers {
             set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
-            return Ok(Status::Continue);
+            return (Ok(Status::Continue), RobotsDecision::Allowed);
         }
         let policy: &CompiledPolicyDoc = inner.policy_by_idx(host_idx);
         if !policy.has_disallow_rules {
             set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
-            return Ok(Status::Continue);
+            return (Ok(Status::Continue), RobotsDecision::Allowed);
         }
         let user_agent: &str =
             request_header_back(ctx.get_request().get_headers(), USER_AGENT).unwrap_or_default();
-        let eval: RobotsEvaluation = evaluate_policy_doc(policy, user_agent, path);
-        let allowed: bool = eval.get_allowed();
-        set_evaluation_attr_reusing_slot(ctx, eval);
+        let (allowed, matched_agent, matched_rule): (bool, Option<&str>, Option<&str>) =
+            evaluate_policy_doc_borrowed(policy, user_agent, path);
         if allowed {
-            set_decision_attr_reusing_slot(ctx, RobotsDecision::Allowed);
-            return Ok(Status::Continue);
+            set_eval_and_decision_reusing_slot(
+                ctx,
+                true,
+                matched_agent,
+                matched_rule,
+                RobotsDecision::Allowed,
+            );
+            return (Ok(Status::Continue), RobotsDecision::Allowed);
         }
         if inner.mode == RobotsMode::Monitor {
             stripe.crawlers_monitored.fetch_add(1, Ordering::Relaxed);
-            set_decision_attr_reusing_slot(ctx, RobotsDecision::Monitored);
-            return Ok(Status::Continue);
+            set_eval_and_decision_reusing_slot(
+                ctx,
+                false,
+                matched_agent,
+                matched_rule,
+                RobotsDecision::Monitored,
+            );
+            return (Ok(Status::Continue), RobotsDecision::Monitored);
         }
         stripe.crawlers_blocked.fetch_add(1, Ordering::Relaxed);
-        set_decision_attr_reusing_slot(ctx, RobotsDecision::Blocked);
+        set_eval_and_decision_reusing_slot(
+            ctx,
+            false,
+            matched_agent,
+            matched_rule,
+            RobotsDecision::Blocked,
+        );
         if is_http11 && !is_head {
-            return Err(PendingWireAction::BlockCrawler);
+            return (
+                Err(PendingWireAction::BlockCrawler),
+                RobotsDecision::Blocked,
+            );
         }
         inner.write_structured_blocked_response(ctx.get_mut_response(), is_head);
-        Ok(Status::Reject)
+        (Ok(Status::Reject), RobotsDecision::Blocked)
+    }
+
+    /// Evaluates incoming request `ctx` for `/robots.txt` serving and optional active crawler enforcement.
+    ///
+    /// Returns `Ok(Status::Continue)` when downstream handling should proceed, `Ok(Status::Reject)`
+    /// when a structured non-HTTP/1.1 response has been populated in `ctx.response`, or
+    /// `Err(action)` when HTTP/1.1 should flush a frozen pre-serialized wire buffer asynchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, PendingWireAction>` - Synchronous status or pending frozen wire flush.
+    #[inline]
+    pub(crate) fn evaluate_request_internal(
+        &self,
+        ctx: &mut Context,
+    ) -> Result<Status, PendingWireAction> {
+        self.evaluate_request_with_decision(ctx).0
     }
 
     /// Evaluates `ctx` for `/robots.txt` serving and active crawler enforcement, returning the recorded [`RobotsDecision`].
@@ -1186,11 +1232,7 @@ impl RobotsEngine {
     ///
     /// - `RobotsDecision` - Classification outcome recorded on `ctx`.
     pub fn evaluate_request(&self, ctx: &mut Context) -> RobotsDecision {
-        let _: Result<Status, PendingWireAction> = self.evaluate_request_internal(ctx);
-        find_attr_ref(ctx, ROBOTS_DECISION_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RobotsDecision>())
-            .copied()
-            .unwrap_or(RobotsDecision::Allowed)
+        self.evaluate_request_with_decision(ctx).1
     }
 
     /// Stamps matching compiled `X-Robots-Tag` headers onto `ctx.response` with zero heap allocation on non-matching paths.
@@ -1252,8 +1294,7 @@ impl RobotsEngine {
             let Some(default_val) = inner.default_tag_value.as_deref() else {
                 return 0;
             };
-            ctx.get_mut_response()
-                .add_header(HEADER_X_ROBOTS_TAG, default_val);
+            add_robots_tag_header_reuse(ctx.get_mut_response(), default_val);
             inner
                 .stripe()
                 .x_robots_tagged
@@ -1262,10 +1303,10 @@ impl RobotsEngine {
         }
         let resp: &mut Response = ctx.get_mut_response();
         for &idx in &matched_indices[..matched_len] {
-            resp.add_header(HEADER_X_ROBOTS_TAG, &inner.tag_rules[idx].header_value);
+            add_robots_tag_header_reuse(resp, &inner.tag_rules[idx].header_value);
         }
         for idx in extra_indices {
-            resp.add_header(HEADER_X_ROBOTS_TAG, &inner.tag_rules[idx].header_value);
+            add_robots_tag_header_reuse(resp, &inner.tag_rules[idx].header_value);
         }
         inner
             .stripe()

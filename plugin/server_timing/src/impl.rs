@@ -490,7 +490,7 @@ impl ServerTimingEngineInner {
     pub(crate) fn apply_response_zero_clone(&self, ctx: &mut Context) {
         let Self {
             include_total,
-            total_metric_name,
+            total_dur_prefix,
             total_desc_suffix,
             precision_digits,
             header_mode,
@@ -501,7 +501,7 @@ impl ServerTimingEngineInner {
             ..
         } = self;
         let mut stack_buf: [MaybeUninit<u8>; STACK_HEADER_CAP] =
-            [MaybeUninit::uninit(); STACK_HEADER_CAP];
+            [const { MaybeUninit::uninit() }; STACK_HEADER_CAP];
         let mut heap_buf: Option<Vec<u8>> = None;
         let mut stack_written: usize = 0;
         let allowed: bool;
@@ -520,7 +520,7 @@ impl ServerTimingEngineInner {
                 let total_micros: u64 = state.started_at.elapsed().as_micros() as u64;
                 let max_cap: usize = estimate_header_capacity(
                     *include_total,
-                    total_metric_name.as_ref(),
+                    total_dur_prefix.as_ref(),
                     total_desc_suffix.as_deref(),
                     &state.metrics,
                 );
@@ -530,7 +530,7 @@ impl ServerTimingEngineInner {
                         write_server_timing_header_raw(
                             base,
                             *include_total,
-                            total_metric_name.as_ref(),
+                            total_dur_prefix.as_ref(),
                             total_desc_suffix.as_deref(),
                             total_micros,
                             *precision_digits,
@@ -543,7 +543,7 @@ impl ServerTimingEngineInner {
                         let n: usize = write_server_timing_header_raw(
                             buf.as_mut_ptr(),
                             *include_total,
-                            total_metric_name.as_ref(),
+                            total_dur_prefix.as_ref(),
                             total_desc_suffix.as_deref(),
                             total_micros,
                             *precision_digits,
@@ -716,11 +716,15 @@ impl ServerTimingEngine {
             || !excluded_prefixes.is_empty();
         let telemetry: Box<[ServerTimingTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| ServerTimingTelemetryStripe::default()));
+        let mut total_dur_prefix: Vec<u8> =
+            Vec::with_capacity(total_name_raw.len() + PARAM_DUR_PREFIX.len());
+        total_dur_prefix.extend_from_slice(total_name_raw.as_bytes());
+        total_dur_prefix.extend_from_slice(PARAM_DUR_PREFIX);
         Ok(Self {
             inner: Arc::new(ServerTimingEngineInner {
                 enabled: config.get_enabled(),
                 include_total: config.get_include_total(),
-                total_metric_name: total_name_raw.into(),
+                total_dur_prefix: total_dur_prefix.into_boxed_slice(),
                 total_desc_suffix,
                 precision_digits,
                 max_metrics,
@@ -761,13 +765,13 @@ impl ServerTimingEngine {
         let path_ok: bool = inner.is_path_allowed(ctx.get_request().get_path().as_str());
         if !path_ok {
             let _: u64 = stripe.skipped_path.fetch_add(1, Ordering::Relaxed);
-            upsert_timing_state(ctx, Instant::now(), false, 0);
+            upsert_disallowed_timing_state(ctx);
             return;
         }
         let opt_in_ok: bool = inner.is_opt_in_satisfied(ctx.get_request().get_headers());
         if !opt_in_ok {
             let _: u64 = stripe.skipped_opt_in.fetch_add(1, Ordering::Relaxed);
-            upsert_timing_state(ctx, Instant::now(), false, 0);
+            upsert_disallowed_timing_state(ctx);
             return;
         }
         let _: u64 = stripe.allowed_requests.fetch_add(1, Ordering::Relaxed);
@@ -802,7 +806,7 @@ impl ServerTimingEngine {
         let Self { inner } = self;
         let max_cap: usize = estimate_header_capacity(
             inner.include_total,
-            inner.total_metric_name.as_ref(),
+            inner.total_dur_prefix.as_ref(),
             inner.total_desc_suffix.as_deref(),
             metrics,
         );
@@ -811,7 +815,7 @@ impl ServerTimingEngine {
             let written: usize = write_server_timing_header_raw(
                 out.as_mut_ptr(),
                 inner.include_total,
-                inner.total_metric_name.as_ref(),
+                inner.total_dur_prefix.as_ref(),
                 inner.total_desc_suffix.as_deref(),
                 total_micros,
                 inner.precision_digits,

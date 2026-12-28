@@ -28,18 +28,25 @@ pub(crate) fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Returns current UNIX wall-clock milliseconds truncated to 48 bits.
+/// Returns current UNIX wall-clock milliseconds truncated to 48 bits using a monotonic clock anchor.
 ///
 /// # Returns
 ///
 /// - `u64` - Milliseconds since `UNIX_EPOCH` masked to 48 bits.
 #[inline(always)]
 pub(crate) fn current_unix_millis() -> u64 {
-    let millis: u128 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    (millis as u64) & 0x0000_FFFF_FFFF_FFFF
+    let (base_instant, base_ms): &(Instant, u64) = CLOCK_ANCHOR.get_or_init(|| {
+        let now_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        (Instant::now(), now_ms)
+    });
+    let elapsed: Duration = base_instant.elapsed();
+    base_ms
+        .wrapping_add(elapsed.as_secs().wrapping_mul(1_000))
+        .wrapping_add(u64::from(elapsed.subsec_millis()))
+        & 0x0000_FFFF_FFFF_FFFF
 }
 
 /// Maps an HTTP [`Method`] to its single-bit exclusion mask.
@@ -208,7 +215,39 @@ pub(crate) fn excluded_mask_may_match(path: &str, mask: &[u64; 4], has_root: boo
     ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
 }
 
-/// Validates that all bytes in `bytes` belong to strict safe ASCII `[A-Za-z0-9._-]` using 6-instruction NEON nibble LUTs or SSE2 SIMD.
+/// Branchlessly validates short byte slices (`< 16` bytes) against `[A-Za-z0-9._-]` in 4-byte unrolled chunks.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate short byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff every byte is valid.
+#[inline(always)]
+fn is_valid_request_id_short(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    while i + 4 <= len {
+        let ok0: bool =
+            VALID_ID_BYTE_LUT[bytes[i] as usize] & VALID_ID_BYTE_LUT[bytes[i + 1] as usize];
+        let ok1: bool =
+            VALID_ID_BYTE_LUT[bytes[i + 2] as usize] & VALID_ID_BYTE_LUT[bytes[i + 3] as usize];
+        if !(ok0 & ok1) {
+            return false;
+        }
+        i += 4;
+    }
+    while i < len {
+        if !VALID_ID_BYTE_LUT[bytes[i] as usize] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates that all bytes in `bytes` belong to strict safe ASCII `[A-Za-z0-9._-]` using 6-instruction NEON/SSSE3 nibble LUTs or SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -225,9 +264,10 @@ pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
     {
         if len >= 16 {
             let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
             unsafe {
-                let hi_lut: uint8x16_t = vld1q_u8(ID_HI_LUT_NEON.as_ptr());
-                let lo_lut: uint8x16_t = vld1q_u8(ID_LO_LUT_NEON.as_ptr());
+                let hi_lut: uint8x16_t = vld1q_u8(ID_HI_LUT_SIMD.as_ptr());
+                let lo_lut: uint8x16_t = vld1q_u8(ID_LO_LUT_SIMD.as_ptr());
                 let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
                 let mut i: usize = 0;
                 while i + 16 < len {
@@ -249,9 +289,41 @@ pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
                 return vminvq_u8(ok) != 0;
             }
         }
-        bytes.iter().all(|&b: &u8| VALID_ID_BYTE_LUT[b as usize])
+        is_valid_request_id_short(bytes)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSSE3 is enabled at compile time and every 16-byte load stays within `0..len`.
+            unsafe {
+                let hi_lut: __m128i = _mm_loadu_si128(ID_HI_LUT_SIMD.as_ptr().cast::<__m128i>());
+                let lo_lut: __m128i = _mm_loadu_si128(ID_LO_LUT_SIMD.as_ptr().cast::<__m128i>());
+                let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+                let v_zero: __m128i = _mm_setzero_si128();
+                let mut i: usize = 0;
+                while i + 16 < len {
+                    let c: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let hi: __m128i = _mm_and_si128(_mm_srli_epi16(c, 4), mask_lo);
+                    let lo: __m128i = _mm_and_si128(c, mask_lo);
+                    let ok: __m128i =
+                        _mm_and_si128(_mm_shuffle_epi8(hi_lut, hi), _mm_shuffle_epi8(lo_lut, lo));
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(ok, v_zero)) != 0 {
+                        return false;
+                    }
+                    i += 16;
+                }
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let hi: __m128i = _mm_and_si128(_mm_srli_epi16(tail, 4), mask_lo);
+                let lo: __m128i = _mm_and_si128(tail, mask_lo);
+                let ok: __m128i =
+                    _mm_and_si128(_mm_shuffle_epi8(hi_lut, hi), _mm_shuffle_epi8(lo_lut, lo));
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(ok, v_zero)) == 0;
+            }
+        }
+        is_valid_request_id_short(bytes)
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
     {
         if len >= 16 {
             let ptr: *const u8 = bytes.as_ptr();
@@ -264,7 +336,7 @@ pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
             let v_dot: __m128i = unsafe { _mm_set1_epi8(BYTE_DOT as i8) };
             let v_under: __m128i = unsafe { _mm_set1_epi8(BYTE_UNDERSCORE as i8) };
             let mut i: usize = 0;
-            while i + 16 <= len {
+            while i + 16 < len {
                 let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
                 let folded: __m128i = unsafe { _mm_or_si128(chunk, v_20) };
                 let is_alpha: __m128i =
@@ -296,29 +368,11 @@ pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
                 unsafe { _mm_or_si128(_mm_or_si128(is_alpha, is_digit), is_punct) };
             return unsafe { _mm_movemask_epi8(valid) } == 0xFFFF;
         }
-        bytes.iter().all(|&b: &u8| VALID_ID_BYTE_LUT[b as usize])
+        is_valid_request_id_short(bytes)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let mut i: usize = 0;
-        while i + 8 <= len {
-            let chunk: &[u8] = &bytes[i..i + 8];
-            let mut ok: bool = true;
-            for &b in chunk {
-                ok &= VALID_ID_BYTE_LUT[b as usize];
-            }
-            if !ok {
-                return false;
-            }
-            i += 8;
-        }
-        while i < len {
-            if !VALID_ID_BYTE_LUT[bytes[i] as usize] {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        is_valid_request_id_short(bytes)
     }
 }
 
@@ -340,22 +394,84 @@ pub(crate) fn is_valid_request_id(candidate: &str, min_length: usize, max_length
     len >= min_length && len <= max_length && is_valid_request_id_bytes(bytes)
 }
 
-/// Writes two lowercase hexadecimal ASCII bytes for `byte` into `buf` at `offset`.
+/// Encodes 16 raw bytes into 32 lowercase hexadecimal ASCII bytes using NEON/SSSE3/SSE2 SIMD.
 ///
 /// # Arguments
 ///
-/// - `&mut [MaybeUninit<u8>]` - Uninitialized destination buffer with at least `offset + 2` bytes.
-/// - `usize` - Destination byte offset.
-/// - `u8` - Source byte value.
+/// - `&[u8; 16]` - 16 raw binary bytes.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 32 lowercase ASCII hexadecimal bytes.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn write_hex_pair(buf: &mut [MaybeUninit<u8>], offset: usize, byte: u8) {
-    let idx: usize = (byte as usize) * 2;
-    buf[offset].write(HEX_PAIR_LUT[idx]);
-    buf[offset + 1].write(HEX_PAIR_LUT[idx + 1]);
+fn encode_hex_16_simd(raw: &[u8; 16]) -> [u8; 32] {
+    let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory on `aarch64`; `raw` is 16 bytes and `out` is 32 bytes.
+    unsafe {
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_LUT.as_ptr());
+        let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+        let v: uint8x16_t = vld1q_u8(raw.as_ptr());
+        let hi: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v));
+        let lo: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v, mask_lo));
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        vst1q_u8(dst, vzip1q_u8(hi, lo));
+        vst1q_u8(dst.add(16), vzip2q_u8(hi, lo));
+        out.assume_init()
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    // SAFETY: SSSE3 is enabled at compile time; `raw` is 16 bytes and `out` is 32 bytes.
+    unsafe {
+        let lut: __m128i = _mm_loadu_si128(HEX_LOWER_LUT.as_ptr().cast::<__m128i>());
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let v: __m128i = _mm_loadu_si128(raw.as_ptr().cast::<__m128i>());
+        let hi: __m128i = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo));
+        let lo: __m128i = _mm_shuffle_epi8(lut, _mm_and_si128(v, mask_lo));
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi8(hi, lo));
+        _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm_unpackhi_epi8(hi, lo));
+        out.assume_init()
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
+    // SAFETY: SSE2 is mandatory on `x86_64`; `raw` is 16 bytes and `out` is 32 bytes.
+    unsafe {
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+        let v_nine: __m128i = _mm_set1_epi8(9);
+        let v_alpha: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+        let v: __m128i = _mm_loadu_si128(raw.as_ptr().cast::<__m128i>());
+        let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+        let lo_n: __m128i = _mm_and_si128(v, mask_lo);
+        let hi: __m128i = _mm_add_epi8(
+            _mm_add_epi8(hi_n, v_zero),
+            _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_alpha),
+        );
+        let lo: __m128i = _mm_add_epi8(
+            _mm_add_epi8(lo_n, v_zero),
+            _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_alpha),
+        );
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi8(hi, lo));
+        _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm_unpackhi_epi8(hi, lo));
+        out.assume_init()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        // SAFETY: `raw` is 16 bytes and `out` is 32 bytes.
+        unsafe {
+            for (i, &byte) in raw.iter().enumerate() {
+                let idx: usize = (byte as usize) * 2;
+                dst.add(i * 2).write(HEX_PAIR_LUT[idx]);
+                dst.add(i * 2 + 1).write(HEX_PAIR_LUT[idx + 1]);
+            }
+            out.assume_init()
+        }
+    }
 }
 
-/// Formats a canonical 36-byte RFC 9562 UUIDv7 directly into an uninitialized stack buffer.
+/// Formats a canonical 36-byte RFC 9562 UUIDv7 directly into an uninitialized stack buffer using 16-byte SIMD hex encoding.
 ///
 /// # Arguments
 ///
@@ -366,29 +482,26 @@ pub(crate) fn write_hex_pair(buf: &mut [MaybeUninit<u8>], offset: usize, byte: u
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn write_uuid_v7_into(ms: u64, seq: u16, rand64: u64, buf: &mut [MaybeUninit<u8>]) {
-    let ms_bytes: [u8; 8] = ms.to_be_bytes();
-    let ver_seq: [u8; 2] = (UUID_V7_VERSION_BITS | (seq & UUID_V7_SEQ_MASK)).to_be_bytes();
-    let var_rand: [u8; 8] = (UUID_VARIANT_BITS | (rand64 & UUID_VARIANT_MASK)).to_be_bytes();
-    write_hex_pair(buf, 0, ms_bytes[2]);
-    write_hex_pair(buf, 2, ms_bytes[3]);
-    write_hex_pair(buf, 4, ms_bytes[4]);
-    write_hex_pair(buf, 6, ms_bytes[5]);
-    buf[8].write(BYTE_DASH);
-    write_hex_pair(buf, 9, ms_bytes[6]);
-    write_hex_pair(buf, 11, ms_bytes[7]);
-    buf[13].write(BYTE_DASH);
-    write_hex_pair(buf, 14, ver_seq[0]);
-    write_hex_pair(buf, 16, ver_seq[1]);
-    buf[18].write(BYTE_DASH);
-    write_hex_pair(buf, 19, var_rand[0]);
-    write_hex_pair(buf, 21, var_rand[1]);
-    buf[23].write(BYTE_DASH);
-    write_hex_pair(buf, 24, var_rand[2]);
-    write_hex_pair(buf, 26, var_rand[3]);
-    write_hex_pair(buf, 28, var_rand[4]);
-    write_hex_pair(buf, 30, var_rand[5]);
-    write_hex_pair(buf, 32, var_rand[6]);
-    write_hex_pair(buf, 34, var_rand[7]);
+    let hi64: u64 = (ms << 16) | u64::from(UUID_V7_VERSION_BITS | (seq & UUID_V7_SEQ_MASK));
+    let lo64: u64 = UUID_VARIANT_BITS | (rand64 & UUID_VARIANT_MASK);
+    let mut raw: [u8; 16] = [0u8; 16];
+    raw[0..8].copy_from_slice(&hi64.to_be_bytes());
+    raw[8..16].copy_from_slice(&lo64.to_be_bytes());
+    let hex: [u8; 32] = encode_hex_16_simd(&raw);
+    let src: *const u8 = hex.as_ptr();
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: Caller provides at least `UUID_V7_STR_LEN` (36) bytes; all offsets stay within `0..36`.
+    unsafe {
+        copy_nonoverlapping(src, dst, 8);
+        dst.add(8).write(BYTE_DASH);
+        copy_nonoverlapping(src.add(8), dst.add(9), 4);
+        dst.add(13).write(BYTE_DASH);
+        copy_nonoverlapping(src.add(12), dst.add(14), 4);
+        dst.add(18).write(BYTE_DASH);
+        copy_nonoverlapping(src.add(16), dst.add(19), 4);
+        dst.add(23).write(BYTE_DASH);
+        copy_nonoverlapping(src.add(20), dst.add(24), 12);
+    }
 }
 
 /// Formats a canonical 26-byte Crockford Base32 ULID directly into an uninitialized stack buffer using pure 64-bit shifts.
@@ -564,7 +677,7 @@ pub(crate) fn next_ulid_from_state(now_ms: u64, state: &mut RequestIdRngState) -
     format_ulid(state.ulid_last_ms, state.ulid_rand_hi, state.ulid_rand_lo)
 }
 
-/// Fills `dst` with random Base62 characters (`[0-9A-Za-z]`) drawn from `state`.
+/// Fills `dst` with random Base62 characters (`[0-9A-Za-z]`) drawn from `state` using division-free 2-char lookup pairs.
 ///
 /// # Arguments
 ///
@@ -574,19 +687,29 @@ pub(crate) fn next_ulid_from_state(now_ms: u64, state: &mut RequestIdRngState) -
 pub(crate) fn fill_random_base62(dst: &mut [MaybeUninit<u8>], state: &mut RequestIdRngState) {
     let mut pos: usize = 0;
     let total: usize = dst.len();
-    while pos < total {
-        let mut word: u64 = state.next_u64();
-        let batch: usize = (total - pos).min(10);
-        for _ in 0..batch {
-            let idx: usize = (word % 62) as usize;
-            word /= 62;
-            dst[pos].write(BASE62_LUT[idx]);
-            pos += 1;
+    while pos + 2 <= total {
+        let word: u64 = state.next_u64();
+        let lo_idx: usize = (((word & 0xFFFF_FFFF) * 3844) >> 32) as usize;
+        let pair0: [u8; 2] = BASE62_PAIR_LUT[lo_idx];
+        dst[pos].write(pair0[0]);
+        dst[pos + 1].write(pair0[1]);
+        pos += 2;
+        if pos + 2 <= total {
+            let hi_idx: usize = (((word >> 32) * 3844) >> 32) as usize;
+            let pair1: [u8; 2] = BASE62_PAIR_LUT[hi_idx];
+            dst[pos].write(pair1[0]);
+            dst[pos + 1].write(pair1[1]);
+            pos += 2;
         }
+    }
+    if pos < total {
+        let word: u64 = state.next_u64();
+        let idx: usize = (((word & 0xFFFF_FFFF) * 62) >> 32) as usize;
+        dst[pos].write(BASE62_LUT[idx]);
     }
 }
 
-/// Fills `dst` with random lowercase hexadecimal characters (`[0-9a-f]`) drawn from `state`.
+/// Fills `dst` with random lowercase hexadecimal characters (`[0-9a-f]`) drawn from `state` using 2-char byte-pair lookups.
 ///
 /// # Arguments
 ///
@@ -598,10 +721,17 @@ pub(crate) fn fill_random_hex(dst: &mut [MaybeUninit<u8>], state: &mut RequestId
     let total: usize = dst.len();
     while pos < total {
         let mut word: u64 = state.next_u64();
-        let batch: usize = (total - pos).min(16);
-        for _ in 0..batch {
+        let mut bytes_left: usize = 8;
+        while bytes_left > 0 && pos + 2 <= total {
+            let pair: usize = ((word & 0xFF) as usize) * 2;
+            word >>= 8;
+            dst[pos].write(HEX_PAIR_LUT[pair]);
+            dst[pos + 1].write(HEX_PAIR_LUT[pair + 1]);
+            pos += 2;
+            bytes_left -= 1;
+        }
+        if bytes_left > 0 && pos < total {
             dst[pos].write(HEX_LOWER_LUT[(word & 0x0F) as usize]);
-            word >>= 4;
             pos += 1;
         }
     }
@@ -785,7 +915,7 @@ pub(crate) fn generate_request_id(strategy: &RequestIdStrategy) -> String {
     }
 }
 
-/// Returns the shared static [`ArcAnySendSync`] marker for `decision` with zero per-request allocation.
+/// Returns a reference to the shared static [`ArcAnySendSync`] marker for `decision` with zero atomic traffic.
 ///
 /// # Arguments
 ///
@@ -793,9 +923,9 @@ pub(crate) fn generate_request_id(strategy: &RequestIdStrategy) -> String {
 ///
 /// # Returns
 ///
-/// - `ArcAnySendSync` - Cloned handle to the static decision marker.
+/// - `&'static ArcAnySendSync` - Borrowed reference to the static decision marker.
 #[inline(always)]
-pub(crate) fn static_decision_marker(decision: RequestIdDecision) -> ArcAnySendSync {
+pub(crate) fn static_decision_marker_ref(decision: RequestIdDecision) -> &'static ArcAnySendSync {
     let slot: &'static OnceLock<ArcAnySendSync> = match decision {
         RequestIdDecision::Generated => &DECISION_GENERATED,
         RequestIdDecision::Propagated => &DECISION_PROPAGATED,
@@ -803,7 +933,93 @@ pub(crate) fn static_decision_marker(decision: RequestIdDecision) -> ArcAnySendS
         RequestIdDecision::InvalidRejected => &DECISION_INVALID_REJECTED,
         RequestIdDecision::Skipped => &DECISION_SKIPPED,
     };
-    Arc::clone(slot.get_or_init(|| Arc::new(decision)))
+    slot.get_or_init(|| Arc::new(decision))
+}
+
+/// Updates both the request ID string attribute and decision marker in a single pass over `ctx` attributes,
+/// reusing heap buffers and skipping atomic `Arc` refcount traffic when the decision marker is unchanged.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key for the request ID string.
+/// - `&str` - Active request ID slice.
+/// - `RequestIdDecision` - Outcome recorded for this request.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_id_and_decision_reuse(
+    ctx: &mut Context,
+    id_map_key: &str,
+    id_value: &str,
+    decision: RequestIdDecision,
+) {
+    let marker_ref: &'static ArcAnySendSync = static_decision_marker_ref(decision);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let id_key_len: usize = id_map_key.len();
+        let dec_key_len: usize = DECISION_ATTR_MAP_KEY.len();
+        let mut found_id: bool = false;
+        let mut found_dec: bool = false;
+        for (k, slot) in attrs.iter_mut() {
+            let klen: usize = k.len();
+            if klen == id_key_len && k.as_str() == id_map_key {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(buf) = any_mut.downcast_mut::<String>()
+                {
+                    if buf.as_str() != id_value {
+                        buf.clear();
+                        buf.push_str(id_value);
+                    }
+                } else {
+                    *slot = Arc::new(id_value.to_owned());
+                }
+                found_id = true;
+                if found_dec {
+                    return;
+                }
+            } else if klen == dec_key_len && k.as_str() == DECISION_ATTR_MAP_KEY {
+                if !Arc::ptr_eq(slot, marker_ref) {
+                    *slot = Arc::clone(marker_ref);
+                }
+                found_dec = true;
+                if found_id {
+                    return;
+                }
+            }
+        }
+        if !found_id {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(id_map_key.to_owned(), Arc::new(id_value.to_owned()));
+        }
+        if !found_dec {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(DECISION_ATTR_MAP_KEY.to_owned(), Arc::clone(marker_ref));
+        }
+        return;
+    }
+    if let Some(slot) = attrs.get_mut(id_map_key) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(buf) = any_mut.downcast_mut::<String>()
+        {
+            if buf.as_str() != id_value {
+                buf.clear();
+                buf.push_str(id_value);
+            }
+        } else {
+            *slot = Arc::new(id_value.to_owned());
+        }
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(id_map_key.to_owned(), Arc::new(id_value.to_owned()));
+    }
+    if let Some(slot) = attrs.get_mut(DECISION_ATTR_MAP_KEY) {
+        if !Arc::ptr_eq(slot, marker_ref) {
+            *slot = Arc::clone(marker_ref);
+        }
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(DECISION_ATTR_MAP_KEY.to_owned(), Arc::clone(marker_ref));
+    }
 }
 
 /// Borrows a [`Context`] attribute by preformatted map key avoiding SipHash on small maps.
@@ -826,8 +1042,9 @@ pub(crate) fn find_attr_ref<'a>(
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter() {
-            if k == map_key {
+            if k.len() == key_len && k.as_str() == map_key {
                 return Some(v);
             }
         }
@@ -836,64 +1053,34 @@ pub(crate) fn find_attr_ref<'a>(
     attrs.get(map_key)
 }
 
-/// Inserts or updates a [`Context`] attribute slot in place, reusing the existing key on keep-alive connections.
+/// Inserts or updates a [`Context`] attribute slot in place, skipping atomic refcount traffic when unchanged.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `&str` - Preformatted external attribute map key.
-/// - `ArcAnySendSync` - Attribute value to store.
+/// - `&'static ArcAnySendSync` - Static attribute value handle to store.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+pub(crate) fn set_attr_reuse_ref(ctx: &mut Context, map_key: &str, value: &'static ArcAnySendSync) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let key_len: usize = map_key.len();
         for (k, v) in attrs.iter_mut() {
-            if k == map_key {
-                *v = value;
+            if k.len() == key_len && k.as_str() == map_key {
+                if !Arc::ptr_eq(v, value) {
+                    *v = Arc::clone(value);
+                }
                 return;
             }
         }
     } else if let Some(slot) = attrs.get_mut(map_key) {
-        *slot = value;
-        return;
-    }
-    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
-}
-
-/// Stores a request ID string in `ctx` attributes, reusing any unique `Arc<String>` heap buffer in place on keep-alive connections.
-///
-/// # Arguments
-///
-/// - `&mut Context` - Active request context.
-/// - `&str` - Preformatted external attribute map key.
-/// - `&str` - Active request ID slice.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_attr_string_reuse(ctx: &mut Context, map_key: &str, value: &str) {
-    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    let existing: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-        attrs
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
-            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
-    } else {
-        attrs.get_mut(map_key)
-    };
-    if let Some(slot) = existing {
-        if let Some(any_mut) = Arc::get_mut(slot)
-            && let Some(buf) = any_mut.downcast_mut::<String>()
-        {
-            if buf.as_str() != value {
-                buf.clear();
-                buf.push_str(value);
-            }
-            return;
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
         }
-        *slot = Arc::new(value.to_owned());
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(value.to_owned()));
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
 }
 
 /// Writes or updates a single-value request header in place, reusing existing key, `VecDeque`, and `String` capacity.
@@ -968,7 +1155,7 @@ pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, lower_key: &s
     let _: Option<VecDeque<String>> = headers.insert(lower_key.to_owned(), vals);
 }
 
-/// Records `decision` into `ctx` attributes using a static marker with keep-alive slot reuse.
+/// Records `decision` into `ctx` attributes using a static marker with zero keep-alive atomic traffic.
 ///
 /// # Arguments
 ///
@@ -977,7 +1164,11 @@ pub(crate) fn set_resp_header_reuse(headers: &mut ResponseHeaders, lower_key: &s
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_decision(ctx: &mut Context, decision: RequestIdDecision) {
-    set_attr_reuse(ctx, DECISION_ATTR_MAP_KEY, static_decision_marker(decision));
+    set_attr_reuse_ref(
+        ctx,
+        DECISION_ATTR_MAP_KEY,
+        static_decision_marker_ref(decision),
+    );
 }
 
 /// Stashes a pending `400 Bad Request` rejection marker in `ctx` across `try_handle_sync -> handle`.
@@ -988,8 +1179,8 @@ pub(crate) fn store_decision(ctx: &mut Context, decision: RequestIdDecision) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_pending_reject(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true)));
-    set_attr_reuse(ctx, PENDING_REJECT_MAP_KEY, marker);
+    let marker: &'static ArcAnySendSync = PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true));
+    set_attr_reuse_ref(ctx, PENDING_REJECT_MAP_KEY, marker);
 }
 
 /// Consumes any staged `400 Bad Request` rejection marker from `ctx`.

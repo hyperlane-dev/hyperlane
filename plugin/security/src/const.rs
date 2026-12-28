@@ -57,9 +57,6 @@ pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 /// Stack buffer length for lowercasing `Host` headers during `O(1)` hash-set lookup.
 pub(crate) const STACK_HOST_LOWER_LEN: usize = 128;
 
-/// Semicolon delimiter separating cookie pairs in a `Cookie` header.
-pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
-
 /// Equals delimiter separating cookie name and value.
 pub(crate) const COOKIE_KV_DELIMITER: char = '=';
 
@@ -102,8 +99,11 @@ pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     table
 };
 
-/// 16-byte lowercase ASCII hex alphabet loaded directly into NEON table registers.
-#[cfg(target_arch = "aarch64")]
+/// 16-byte lowercase ASCII hex alphabet loaded directly into NEON/SSSE3 table registers.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
 pub(crate) const HEX_LOWER_ALPHABET: [u8; 16] = *b"0123456789abcdef";
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
@@ -120,6 +120,15 @@ pub(crate) const SWAR_PERCENT: u64 = 0x2525_2525_2525_2525;
 
 /// SWAR broadcast of `'\\'` (`0x5C`) for 8-byte parallel path-traversal prefiltering.
 pub(crate) const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// SWAR broadcast of `';'` (`0x3B`) for 8-byte parallel cookie pair scanning.
+pub(crate) const SWAR_SEMICOLON: u64 = 0x3B3B_3B3B_3B3B_3B3B;
+
+/// SWAR broadcast of `0x20` for 8-byte parallel ASCII control-byte detection.
+pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast of `0x7F` for 8-byte parallel ASCII `DEL` detection.
+pub(crate) const SWAR_DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 /// 256-entry RFC 6265 / RFC 2616 cookie token character validity lookup table.
 pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {

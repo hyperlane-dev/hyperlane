@@ -518,6 +518,7 @@ jobs:
             "hyperlane-plugin-cors"
             "hyperlane-plugin-cost-attribution"
             "hyperlane-plugin-cross-origin-isolation"
+            "hyperlane-plugin-cross-origin-resource-policy"
             "hyperlane-plugin-csp"
             "hyperlane-plugin-csrf"
             "hyperlane-plugin-decompression"

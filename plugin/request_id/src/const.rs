@@ -74,11 +74,11 @@ pub(crate) const BYTE_SLASH: u8 = b'/';
 pub(crate) const BYTE_DASH: u8 = b'-';
 
 /// ASCII dot byte (`'.'`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
 pub(crate) const BYTE_DOT: u8 = b'.';
 
 /// ASCII underscore byte (`'_'`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
 pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 
 /// ASCII space byte (`' '`).
@@ -163,15 +163,36 @@ pub(crate) const CROCKFORD_B32_LUT: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWX
 pub(crate) const BASE62_LUT: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-/// NEON high-nibble class mask for exact `[A-Za-z0-9._-]` request ID byte validation.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const ID_HI_LUT_NEON: [u8; 16] = [
+/// Two-character Base62 lookup table (`62 * 62 = 3844` pairs) eliminating integer division on Base62 generation.
+pub(crate) const BASE62_PAIR_LUT: [[u8; 2]; 3844] = {
+    let mut table: [[u8; 2]; 3844] = [[0u8; 2]; 3844];
+    let mut i: usize = 0;
+    while i < 62 {
+        let mut j: usize = 0;
+        while j < 62 {
+            table[i * 62 + j] = [BASE62_LUT[i], BASE62_LUT[j]];
+            j += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
+/// SIMD high-nibble class mask for exact `[A-Za-z0-9._-]` request ID byte validation (NEON & SSSE3).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const ID_HI_LUT_SIMD: [u8; 16] = [
     0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// NEON low-nibble class mask for exact `[A-Za-z0-9._-]` request ID byte validation.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const ID_LO_LUT_NEON: [u8; 16] = [
+/// SIMD low-nibble class mask for exact `[A-Za-z0-9._-]` request ID byte validation (NEON & SSSE3).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const ID_LO_LUT_SIMD: [u8; 16] = [
     0x1A, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1C, 0x04, 0x04, 0x05, 0x05, 0x0C,
 ];
 

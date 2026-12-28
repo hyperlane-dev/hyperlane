@@ -45,6 +45,68 @@ pub(crate) fn parse_cron_u8(raw: &str) -> Result<u8, SchedulerError> {
     }
 }
 
+/// Parses a single comma-delimited cron sub-expression (`*`, `*/step`, `a-b`, `a-b/step`, `v`) into bits ORed into `mask`.
+///
+/// # Arguments
+///
+/// - `&str` - Single field atom without commas.
+/// - `u8` - Inclusive minimum allowed value.
+/// - `u8` - Inclusive maximum allowed value.
+/// - `bool` - Whether `7` is normalized to `0` (for day-of-week Sunday).
+///
+/// # Returns
+///
+/// - `Result<u64, SchedulerError>` - Bitmask for this atom.
+#[inline(always)]
+fn parse_cron_atom(
+    part: &str,
+    min_val: u8,
+    max_val: u8,
+    wrap_seven: bool,
+) -> Result<u64, SchedulerError> {
+    let bytes: &[u8] = part.as_bytes();
+    if bytes.len() == 1 && bytes[0] == b'*' {
+        let count: u32 = u32::from(max_val - min_val) + 1;
+        return Ok(((1u64 << count) - 1) << u32::from(min_val));
+    }
+    let (base, step, has_step): (&str, u8, bool) = match part.split_once('/') {
+        Some((b, s)) => {
+            let st: u8 = parse_cron_u8(s)?;
+            if st == 0 {
+                return Err(SchedulerError::InvalidCron);
+            }
+            (b, st, true)
+        }
+        None => (part, 1, false),
+    };
+    let (start, end): (u8, u8) = if base == "*" {
+        (min_val, max_val)
+    } else if let Some((lo_s, hi_s)) = base.split_once('-') {
+        let lo: u8 = parse_cron_u8(lo_s)?;
+        let hi: u8 = parse_cron_u8(hi_s)?;
+        (lo, hi)
+    } else {
+        let single: u8 = parse_cron_u8(base)?;
+        let hi: u8 = if has_step { max_val } else { single };
+        (single, hi)
+    };
+    let limit_hi: u8 = if wrap_seven { 7 } else { max_val };
+    if (start < min_val || end > limit_hi) || start > end {
+        return Err(SchedulerError::InvalidCron);
+    }
+    let mut mask: u64 = 0;
+    let mut cur: u8 = start;
+    while cur <= end {
+        let bit: u8 = if wrap_seven && cur == 7 { 0 } else { cur };
+        mask |= 1u64 << u32::from(bit);
+        match cur.checked_add(step) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    Ok(mask)
+}
+
 /// Parses a single cron field (`*`, `*/step`, `a-b`, `a-b/step`, `v1,v2`) into a bitmask.
 ///
 /// # Arguments
@@ -57,6 +119,7 @@ pub(crate) fn parse_cron_u8(raw: &str) -> Result<u8, SchedulerError> {
 /// # Returns
 ///
 /// - `Result<u64, SchedulerError>` - Bitmask of allowed values.
+#[inline]
 pub(crate) fn parse_cron_field(
     raw: &str,
     min_val: u8,
@@ -66,42 +129,12 @@ pub(crate) fn parse_cron_field(
     if raw.is_empty() {
         return Err(SchedulerError::InvalidCron);
     }
+    if !raw.as_bytes().contains(&b',') {
+        return parse_cron_atom(raw, min_val, max_val, wrap_seven);
+    }
     let mut mask: u64 = 0;
     for part in raw.split(',') {
-        let (base, step, has_step): (&str, u8, bool) = match part.split_once('/') {
-            Some((b, s)) => {
-                let st: u8 = parse_cron_u8(s)?;
-                if st == 0 {
-                    return Err(SchedulerError::InvalidCron);
-                }
-                (b, st, true)
-            }
-            None => (part, 1, false),
-        };
-        let (start, end): (u8, u8) = if base == "*" {
-            (min_val, max_val)
-        } else if let Some((lo_s, hi_s)) = base.split_once('-') {
-            let lo: u8 = parse_cron_u8(lo_s)?;
-            let hi: u8 = parse_cron_u8(hi_s)?;
-            (lo, hi)
-        } else {
-            let single: u8 = parse_cron_u8(base)?;
-            let hi: u8 = if has_step { max_val } else { single };
-            (single, hi)
-        };
-        let limit_hi: u8 = if wrap_seven { 7 } else { max_val };
-        if (start < min_val || end > limit_hi) || start > end {
-            return Err(SchedulerError::InvalidCron);
-        }
-        let mut cur: u8 = start;
-        while cur <= end {
-            let bit: u8 = if wrap_seven && cur == 7 { 0 } else { cur };
-            mask |= 1u64 << u32::from(bit);
-            match cur.checked_add(step) {
-                Some(next) => cur = next,
-                None => break,
-            }
-        }
+        mask |= parse_cron_atom(part, min_val, max_val, wrap_seven)?;
     }
     Ok(mask)
 }
@@ -138,27 +171,18 @@ pub(crate) fn civil_from_days(z: i64) -> (i32, u8, u8) {
     (year, m, d)
 }
 
-/// Converts a UTC `(year, month, day)` triple into Unix epoch days using Howard Hinnant's inverse civil formula.
+/// Reports whether `year` is a Gregorian leap year.
 ///
 /// # Arguments
 ///
 /// - `i32` - Gregorian calendar year.
-/// - `u8` - Month in `1..=12`.
-/// - `u8` - Day of month in `1..=31`.
 ///
 /// # Returns
 ///
-/// - `i64` - Signed days since `1970-01-01`.
-#[inline]
-pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let y: i64 = i64::from(year) - i64::from(month <= 2);
-    let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe: u64 = (y - era * 400) as u64;
-    let m: u64 = u64::from(month);
-    let mp: u64 = if m > 2 { m - 3 } else { m + 9 };
-    let doy: u64 = (153 * mp + 2) / 5 + u64::from(day) - 1;
-    let doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+/// - `bool` - `true` when `year` has 366 days.
+#[inline(always)]
+pub(crate) fn is_leap_year(year: i32) -> bool {
+    (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 /// Returns the number of calendar days in `(year, month)` under the proleptic Gregorian calendar.
@@ -173,10 +197,30 @@ pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 /// - `u8` - Days in the specified month (`28..=31`).
 #[inline(always)]
 pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {
-    if month == 2 && ((year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) {
+    if month == 2 && is_leap_year(year) {
         return 29;
     }
     DAYS_IN_MONTH_LUT[usize::from(month)]
+}
+
+/// Returns the 0-based day-of-year offset for the first day of `month` (`1..=12`) in `year`.
+///
+/// # Arguments
+///
+/// - `i32` - Gregorian calendar year.
+/// - `u8` - Month in `1..=12`.
+///
+/// # Returns
+///
+/// - `i64` - Days elapsed since Jan 1 of `year`.
+#[inline(always)]
+pub(crate) fn day_of_year_month_start(year: i32, month: u8) -> i64 {
+    let base: i64 = i64::from(CUMULATIVE_DAYS_BEFORE_MONTH[usize::from(month)]);
+    if month > 2 && is_leap_year(year) {
+        base + 1
+    } else {
+        base
+    }
 }
 
 /// Returns current Unix epoch seconds using a process-wide monotonic anchor.

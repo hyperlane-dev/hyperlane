@@ -37,6 +37,10 @@ pub(crate) const ACTIVE_HANDLE_PRUNE_THRESHOLD: usize = 16;
 /// Non-leap days per calendar month indexed by `1..=12`.
 pub(crate) const DAYS_IN_MONTH_LUT: [u8; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
+/// Cumulative days before the start of month `1..=12` in a non-leap year.
+pub(crate) const CUMULATIVE_DAYS_BEFORE_MONTH: [u16; 13] =
+    [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
 /// Bitmask covering all 31 day-of-month bits (`1..=31`).
 pub(crate) const ALL_DAYS_MASK: u32 = 0xFFFF_FFFE;
 

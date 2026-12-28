@@ -35,6 +35,7 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
+    any::Any,
     array::from_fn,
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
@@ -42,7 +43,8 @@ use std::{
     fmt::{self, Display, Formatter},
     hash::Hasher,
     mem::MaybeUninit,
-    slice::from_raw_parts,
+    ptr::copy_nonoverlapping,
+    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -53,7 +55,10 @@ use std::{
 };
 
 #[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+use std::arch::aarch64::{
+    uint8x16_t, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+    vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -62,9 +67,10 @@ use std::arch::x86_64::{
 
 use {
     hyperlane::{
-        AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, Context, Method,
-        RETRY_AFTER, Request, RequestHeaders, RequestQuerys, Response, ResponseError,
-        ResponseHeaders, ServerHook, Status, Stream, request_middleware, response_middleware,
+        AUTHORIZATION, ArcAnySendSync, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+        Context, Method, RETRY_AFTER, Request, RequestHeaders, RequestQuerys, Response,
+        ResponseError, ResponseHeaders, ServerHook, Status, Stream, request_middleware,
+        response_middleware,
     },
     lombok_macros::*,
     tokio::{

@@ -1363,4 +1363,417 @@ fn test_rewrite_wave19_prefilters_and_slots() {
     assert!(take_pending_redirect(&mut ctx_big_slot).is_none());
     stash_pending_redirect(&mut ctx_big_slot, PendingRedirect::PrebuiltExact(0));
     assert!(take_pending_redirect(&mut ctx_big_slot).is_some());
+
+    assert!(is_valid_wire_header_value_bytes(b"abcd\tfghij"));
+    assert!(!is_valid_wire_header_value_bytes(b"abcd\x0bfghij"));
+    assert_eq!(find_first_dup_slash_simd(b"/abcdef//x"), 7);
+    assert_eq!(find_first_dup_slash_simd(b"/abcdefg//"), 8);
+    assert_eq!(find_first_dup_slash_simd(b"/ab//cdefg"), 3);
+    assert_eq!(find_first_dup_slash_simd(b"/abcdefghi"), 10);
+    let mut stack_buf: [MaybeUninit<u8>; STACK_PATH_CAP] =
+        [const { MaybeUninit::uninit() }; STACK_PATH_CAP];
+    assert_eq!(
+        collapse_slashes_from_dup("///a//b", 0, &mut stack_buf).as_ref(),
+        "/a/b"
+    );
+    let long_dup: String = format!("///{}//x", "a".repeat(260));
+    assert_eq!(
+        collapse_slashes_from_dup(&long_dup, 0, &mut stack_buf).as_ref(),
+        format!("/{}/x", "a".repeat(260))
+    );
+
+    let mut rw_with_ctx: Context = Context::default();
+    rw_with_ctx.get_mut_request().set_path("/old1".to_owned());
+    apply_internal_rewrite_with(&mut rw_with_ctx, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+        dst.push_str("/x");
+    });
+    assert_eq!(rw_with_ctx.get_request().get_path(), "/old1/x");
+    apply_internal_rewrite_with(&mut rw_with_ctx, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+    });
+    let pinned_orig: ArcAnySendSync = Arc::clone(
+        rw_with_ctx
+            .get_attributes()
+            .get(ATTR_ORIGINAL_PATH_MAP_KEY)
+            .unwrap(),
+    );
+    apply_internal_rewrite_with(&mut rw_with_ctx, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+    });
+    drop(pinned_orig);
+    rw_with_ctx
+        .get_mut_attributes()
+        .insert(ATTR_ORIGINAL_PATH_MAP_KEY.to_owned(), Arc::new(99u32));
+    apply_internal_rewrite_with(&mut rw_with_ctx, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+    });
+    let mut rw_with_small_miss: Context = Context::default();
+    rw_with_small_miss.set_attribute("other", 1u8);
+    rw_with_small_miss
+        .get_mut_request()
+        .set_path("/sm".to_owned());
+    apply_internal_rewrite_with(&mut rw_with_small_miss, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+    });
+    let mut rw_with_big: Context = Context::default();
+    for i in 0..24usize {
+        rw_with_big.set_attribute(format!("rb-{i}"), i);
+    }
+    rw_with_big.get_mut_request().set_path("/bg".to_owned());
+    apply_internal_rewrite_with(&mut rw_with_big, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+    });
+    apply_internal_rewrite_with(&mut rw_with_big, |old: &str, dst: &mut String| {
+        dst.push_str(old);
+    });
+
+    let long_exact_66: String = format!("/{}", "e".repeat(65));
+    let long_exact_eng: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default().with_exact_rewrite(long_exact_66.clone(), "/ok"),
+    )
+    .unwrap();
+    let mut le_short: Context = Context::default();
+    le_short
+        .get_mut_request()
+        .set_path(format!("/{}", "e".repeat(63)));
+    assert_eq!(
+        long_exact_eng.apply(&mut le_short),
+        RewriteOutcome::Unchanged
+    );
+    let mut le_long: Context = Context::default();
+    le_long
+        .get_mut_request()
+        .set_path(format!("/{}", "e".repeat(70)));
+    assert_eq!(
+        long_exact_eng.apply(&mut le_long),
+        RewriteOutcome::Unchanged
+    );
+    let mut le_small_miss: Context = Context::default();
+    le_small_miss
+        .get_mut_request()
+        .set_path(format!("/e{}x", "e".repeat(63)));
+    assert_eq!(
+        long_exact_eng.apply(&mut le_small_miss),
+        RewriteOutcome::Unchanged
+    );
+
+    let mut many_exact_cfg: RewriteConfig = RewriteConfig::default();
+    for i in 0..12usize {
+        many_exact_cfg = many_exact_cfg.with_exact_rewrite(format!("/exact-{i:02}"), "/hit");
+    }
+    let many_exact_eng: CompiledRewrite = CompiledRewrite::compile(many_exact_cfg).unwrap();
+    let mut me_hit: Context = Context::default();
+    me_hit.get_mut_request().set_path("/exact-05".to_owned());
+    assert_eq!(
+        many_exact_eng.apply(&mut me_hit),
+        RewriteOutcome::Rewritten("/hit".to_owned())
+    );
+    let mut me_miss: Context = Context::default();
+    me_miss.get_mut_request().set_path("/exact-99".to_owned());
+    assert_eq!(
+        many_exact_eng.apply(&mut me_miss),
+        RewriteOutcome::Unchanged
+    );
+
+    let hook_eng: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_collapse_duplicate_slashes(true)
+            .with_trailing_slash(TrailingSlashMode::Enforce, RewriteAction::InternalRewrite)
+            .with_prefix_rule("/strip-me", "", RewriteAction::InternalRewrite)
+            .with_prefix_rule("/v1", "/v2", RewriteAction::InternalRewrite)
+            .with_regex_rule(
+                "^/exact-re-int$",
+                "/exact-int-dest",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/exact-re-redir$",
+                "/exact-redir-dest?a=1",
+                RewriteAction::Redirect(RedirectStatus::Found302),
+            )
+            .with_regex_rule(
+                "^/users/([0-9]+)/profile$",
+                "/u/$1/p",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/go/([a-z]+)$",
+                "/dest/$1?from=go",
+                RewriteAction::Redirect(RedirectStatus::Found302),
+            )
+            .with_regex_rule(
+                "^/gen/([a-z]+)/([0-9]+)$",
+                "/g/$2/$1",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/genbad/(.+)/([0-9]+)$",
+                "/bad/$1/$2",
+                RewriteAction::Redirect(RedirectStatus::Found302),
+            ),
+    )
+    .unwrap();
+    let mut h_p_empty: Context = Context::default();
+    h_p_empty.get_mut_request().set_path("/strip-me".to_owned());
+    assert!(hook_eng.evaluate_hook_sync(&mut h_p_empty).is_none());
+    let mut h_p_nonempty: Context = Context::default();
+    h_p_nonempty
+        .get_mut_request()
+        .set_path("/v1/items/".to_owned());
+    assert!(hook_eng.evaluate_hook_sync(&mut h_p_nonempty).is_none());
+    let mut h_re_ex_int: Context = Context::default();
+    h_re_ex_int
+        .get_mut_request()
+        .set_path("/exact-re-int".to_owned());
+    let h_re_ex_int_eng: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_prefix_rule("/strip-me", "", RewriteAction::InternalRewrite)
+            .with_prefix_rule("/v1", "/v2", RewriteAction::InternalRewrite)
+            .with_regex_rule(
+                "^/exact-re-int$",
+                "/exact-int-dest",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/exact-re-redir$",
+                "/exact-redir-dest?a=1",
+                RewriteAction::Redirect(RedirectStatus::Found302),
+            )
+            .with_regex_rule(
+                "^/users/([0-9]+)/profile$",
+                "/u/$1/p",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/go/([a-z]+)$",
+                "/dest/$1?from=go",
+                RewriteAction::Redirect(RedirectStatus::Found302),
+            )
+            .with_regex_rule(
+                "^/gen/([a-z]+)/([0-9]+)$",
+                "/g/$2/$1",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/genbad/(.+)/([0-9]+)$",
+                "/bad/$1/$2",
+                RewriteAction::Redirect(RedirectStatus::Found302),
+            ),
+    )
+    .unwrap();
+    assert!(h_re_ex_int_eng.evaluate_hook_sync(&mut h_p_empty).is_none());
+    assert_eq!(h_p_empty.get_request().get_path(), "/");
+    let mut h_p2: Context = Context::default();
+    h_p2.get_mut_request().set_path("/v1/items".to_owned());
+    assert!(h_re_ex_int_eng.evaluate_hook_sync(&mut h_p2).is_none());
+    assert_eq!(h_p2.get_request().get_path(), "/v2/items");
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_re_ex_int)
+            .is_none()
+    );
+    assert_eq!(h_re_ex_int.get_request().get_path(), "/exact-int-dest");
+    let mut h_re_ex_red: Context = Context::default();
+    h_re_ex_red
+        .get_mut_request()
+        .set_version(HttpVersion::Http1_1)
+        .set_path("/exact-re-redir".to_owned());
+    h_re_ex_red
+        .get_mut_response()
+        .set_version(HttpVersion::Http1_1);
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_re_ex_red)
+            .is_some()
+    );
+    let mut h_cap_int: Context = Context::default();
+    h_cap_int
+        .get_mut_request()
+        .set_path("/users/42/profile".to_owned());
+    assert!(h_re_ex_int_eng.evaluate_hook_sync(&mut h_cap_int).is_none());
+    assert_eq!(h_cap_int.get_request().get_path(), "/u/42/p");
+    let mut h_cap_red: Context = Context::default();
+    h_cap_red
+        .get_mut_request()
+        .set_version(HttpVersion::Http1_1)
+        .set_path("/go/home".to_owned());
+    h_cap_red
+        .get_mut_response()
+        .set_version(HttpVersion::Http1_1);
+    assert!(h_re_ex_int_eng.evaluate_hook_sync(&mut h_cap_red).is_some());
+    let mut h_gen_int: Context = Context::default();
+    h_gen_int
+        .get_mut_request()
+        .set_path("/gen/abc/7".to_owned());
+    assert!(h_re_ex_int_eng.evaluate_hook_sync(&mut h_gen_int).is_none());
+    assert_eq!(h_gen_int.get_request().get_path(), "/g/7/abc");
+    let mut h_gen_bad: Context = Context::default();
+    h_gen_bad
+        .get_mut_request()
+        .set_path("/genbad/a\r\nb/7".to_owned());
+    assert!(h_re_ex_int_eng.evaluate_hook_sync(&mut h_gen_bad).is_none());
+    let mut h_gen_miss: Context = Context::default();
+    h_gen_miss
+        .get_mut_request()
+        .set_path("/gen/123/abc".to_owned());
+    assert_eq!(
+        h_re_ex_int_eng.apply(&mut h_gen_miss),
+        RewriteOutcome::Unchanged
+    );
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_gen_miss)
+            .is_none()
+    );
+
+    let mut h_cap_norm: Context = Context::default();
+    h_cap_norm
+        .get_mut_request()
+        .set_path("//users/42/profile/".to_owned());
+    let norm_cap_eng: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_collapse_duplicate_slashes(true)
+            .with_trailing_slash(TrailingSlashMode::Strip, RewriteAction::InternalRewrite)
+            .with_regex_rule(
+                "^/users/([0-9]+)/profile$",
+                "/u/$1/p",
+                RewriteAction::InternalRewrite,
+            ),
+    )
+    .unwrap();
+    assert!(norm_cap_eng.evaluate_hook_sync(&mut h_cap_norm).is_none());
+    assert_eq!(h_cap_norm.get_request().get_path(), "/u/42/p");
+
+    let mut h_strip_only: Context = Context::default();
+    h_strip_only.get_mut_request().set_path("/docs/".to_owned());
+    assert!(norm_cap_eng.evaluate_hook_sync(&mut h_strip_only).is_none());
+    assert_eq!(h_strip_only.get_request().get_path(), "/docs");
+
+    let mut h_append_only: Context = Context::default();
+    h_append_only.get_mut_request().set_path("/docs".to_owned());
+    assert!(hook_eng.evaluate_hook_sync(&mut h_append_only).is_none());
+    assert_eq!(h_append_only.get_request().get_path(), "/docs/");
+
+    let mut h_p_empty_fresh: Context = Context::default();
+    h_p_empty_fresh
+        .get_mut_request()
+        .set_path("/strip-me".to_owned());
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_p_empty_fresh)
+            .is_none()
+    );
+    assert_eq!(h_p_empty_fresh.get_request().get_path(), "/");
+    let mut h_p_strip_rest: Context = Context::default();
+    h_p_strip_rest
+        .get_mut_request()
+        .set_path("/strip-me/more".to_owned());
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_p_strip_rest)
+            .is_none()
+    );
+    assert_eq!(h_p_strip_rest.get_request().get_path(), "/more");
+    let mut h_cap_short: Context = Context::default();
+    h_cap_short.get_mut_request().set_path("/u".to_owned());
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_cap_short)
+            .is_none()
+    );
+    let mut h_cap_bad_pfx: Context = Context::default();
+    h_cap_bad_pfx
+        .get_mut_request()
+        .set_path("/other/12345/profile".to_owned());
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_cap_bad_pfx)
+            .is_none()
+    );
+    let mut h_cap_bad_sfx: Context = Context::default();
+    h_cap_bad_sfx
+        .get_mut_request()
+        .set_path("/users/42/settings".to_owned());
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_cap_bad_sfx)
+            .is_none()
+    );
+    let mut h_cap_bad_kind: Context = Context::default();
+    h_cap_bad_kind
+        .get_mut_request()
+        .set_path("/users/abc/profile".to_owned());
+    assert!(
+        h_re_ex_int_eng
+            .evaluate_hook_sync(&mut h_cap_bad_kind)
+            .is_none()
+    );
+    let mut h_gen_miss2: Context = Context::default();
+    h_gen_miss2
+        .get_mut_request()
+        .set_path("/no-match-general-123".to_owned());
+    assert_eq!(
+        h_re_ex_int_eng.apply(&mut h_gen_miss2),
+        RewriteOutcome::Unchanged
+    );
+    let one_gen_eng: CompiledRewrite =
+        CompiledRewrite::compile(RewriteConfig::default().with_regex_rule(
+            "^/single/([a-z]+)/([0-9]+)$",
+            "/s/$1/$2",
+            RewriteAction::InternalRewrite,
+        ))
+        .unwrap();
+    let mut one_gen_miss: Context = Context::default();
+    one_gen_miss
+        .get_mut_request()
+        .set_path("/single/999/abc".to_owned());
+    assert_eq!(
+        one_gen_eng.apply(&mut one_gen_miss),
+        RewriteOutcome::Unchanged
+    );
+    let two_gen_eng: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_regex_rule(
+                "^/g1/([a-z]+)/([0-9]+)$",
+                "/r1/$1/$2",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/g2/([a-z]+)/([0-9]+)$",
+                "/r2/$1/$2",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/g3/([a-z]+)/([0-9]+)$",
+                "/r3/$1/$2",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/g4/([a-z]+)/([0-9]+)$",
+                "/r4/$1/$2",
+                RewriteAction::InternalRewrite,
+            )
+            .with_regex_rule(
+                "^/g5/([a-z]+)/([0-9]+)$",
+                "/r5/$1/$2",
+                RewriteAction::InternalRewrite,
+            ),
+    )
+    .unwrap();
+    let mut two_gen_miss: Context = Context::default();
+    two_gen_miss
+        .get_mut_request()
+        .set_path("/g1/999/abc".to_owned());
+    assert_eq!(
+        two_gen_eng.apply(&mut two_gen_miss),
+        RewriteOutcome::Unchanged
+    );
+    assert!(two_gen_eng.evaluate_hook_sync(&mut two_gen_miss).is_none());
+
+    let mut h_long_dup: Context = Context::default();
+    h_long_dup
+        .get_mut_request()
+        .set_path(format!("///{}/", "q".repeat(270)));
+    assert!(norm_cap_eng.evaluate_hook_sync(&mut h_long_dup).is_none());
 }

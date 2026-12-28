@@ -166,12 +166,15 @@ impl CronMask {
         } else {
             (start.div_euclid(86_400), start.rem_euclid(86_400) as u32)
         };
+        let first_hour: u32 = hours.trailing_zeros();
+        let first_min: u32 = minutes.trailing_zeros();
+        let w2: u16 = u16::from(*weekdays) | (u16::from(*weekdays) << 7);
+        let mut dow: u8 = if epoch_days >= -4 {
+            ((epoch_days + 4) as u64 % 7) as u8
+        } else {
+            (epoch_days + 4).rem_euclid(7) as u8
+        };
         if *months == ALL_MONTHS_MASK && *days == ALL_DAYS_MASK {
-            let dow: u8 = if epoch_days >= -4 {
-                ((epoch_days + 4) as u64 % 7) as u8
-            } else {
-                (epoch_days + 4).rem_euclid(7) as u8
-            };
             if (*weekdays & (1u8 << u32::from(dow))) != 0 {
                 let total_mins: u32 = sod / 60;
                 let hour: u32 = total_mins / 60;
@@ -194,37 +197,49 @@ impl CronMask {
                         let next_hours: u32 = *hours >> (eff_hour + 1);
                         if next_hours != 0 {
                             let nh: u32 = eff_hour + 1 + next_hours.trailing_zeros();
-                            let nm: u32 = (*minutes).trailing_zeros();
                             return Some(
-                                epoch_days * 86_400 + i64::from(nh) * 3600 + i64::from(nm) * 60,
+                                epoch_days * 86_400
+                                    + i64::from(nh) * 3600
+                                    + i64::from(first_min) * 60,
                             );
                         }
                     }
                 }
             }
+            let dow_delta: u32 = (w2 >> (u32::from(dow) + 1)).trailing_zeros() + 1;
+            let target_days: i64 = epoch_days + i64::from(dow_delta);
+            return Some(
+                target_days * 86_400 + i64::from(first_hour) * 3600 + i64::from(first_min) * 60,
+            );
         }
         let limit: i64 = start + 527_040 * 60;
         let limit_days: i64 = (limit - 1).div_euclid(86_400);
         let (mut year, mut month, mut day): (i32, u8, u8) = civil_from_days(epoch_days);
-        let w2: u16 = u16::from(*weekdays) | (u16::from(*weekdays) << 7);
+        let first_month: u8 = months.trailing_zeros() as u8;
         while epoch_days <= limit_days {
             let remaining_months: u16 = *months >> u32::from(month);
             if (remaining_months & 1) == 0 {
-                if remaining_months == 0 {
+                let old_doy: i64 = day_of_year_month_start(year, month) + i64::from(day - 1);
+                let delta_days: i64 = if remaining_months == 0 {
+                    let year_days: i64 = if is_leap_year(year) { 366 } else { 365 };
                     year += 1;
-                    month = (*months).trailing_zeros() as u8;
+                    month = first_month;
+                    (year_days - old_doy) + day_of_year_month_start(year, month)
                 } else {
                     month += remaining_months.trailing_zeros() as u8;
-                }
+                    day_of_year_month_start(year, month) - old_doy
+                };
                 day = 1;
                 sod = 0;
-                epoch_days = days_from_civil(year, month, 1);
+                epoch_days += delta_days;
+                dow = ((u64::from(dow) + delta_days as u64) % 7) as u8;
                 continue;
             }
             let dim: u8 = days_in_month(year, month);
             let valid_month_days: u32 = *days & (u32::MAX >> (31 - u32::from(dim)));
             let remaining_days: u32 = valid_month_days >> u32::from(day);
             if remaining_days == 0 {
+                let adv: i64 = i64::from(dim - day + 1);
                 if month == 12 {
                     year += 1;
                     month = 1;
@@ -233,22 +248,30 @@ impl CronMask {
                 }
                 day = 1;
                 sod = 0;
-                epoch_days = days_from_civil(year, month, 1);
+                epoch_days += adv;
+                dow = ((u64::from(dow) + adv as u64) % 7) as u8;
                 continue;
             }
             let day_delta: u32 = remaining_days.trailing_zeros();
             if day_delta > 0 {
                 day += day_delta as u8;
                 epoch_days += i64::from(day_delta);
+                dow = ((u32::from(dow) + day_delta) % 7) as u8;
                 sod = 0;
             }
-            let dow: u8 = (epoch_days + 4).rem_euclid(7) as u8;
             if (*weekdays & (1u8 << u32::from(dow))) == 0 {
                 let dow_delta: u32 = (w2 >> (u32::from(dow) + 1)).trailing_zeros() + 1;
                 if u32::from(day) + dow_delta <= u32::from(dim) {
                     day += dow_delta as u8;
                     epoch_days += i64::from(dow_delta);
+                    let next_dow: u8 = dow + dow_delta as u8;
+                    dow = if next_dow >= 7 {
+                        next_dow - 7
+                    } else {
+                        next_dow
+                    };
                 } else {
+                    let adv: i64 = i64::from(dim - day + 1);
                     if month == 12 {
                         year += 1;
                         month = 1;
@@ -256,18 +279,19 @@ impl CronMask {
                         month += 1;
                     }
                     day = 1;
-                    epoch_days = days_from_civil(year, month, 1);
+                    epoch_days += adv;
+                    dow = ((u64::from(dow) + adv as u64) % 7) as u8;
                 }
                 sod = 0;
                 continue;
             }
-            let hour: u32 = sod / 3600;
-            let minute: u32 = (sod % 3600) / 60;
+            let total_mins: u32 = sod / 60;
+            let hour: u32 = total_mins / 60;
+            let minute: u32 = total_mins - hour * 60;
             let remaining_hours: u32 = *hours >> hour;
             if remaining_hours == 0 {
                 if day < dim {
                     day += 1;
-                    epoch_days += 1;
                 } else {
                     if month == 12 {
                         year += 1;
@@ -276,8 +300,9 @@ impl CronMask {
                         month += 1;
                     }
                     day = 1;
-                    epoch_days = days_from_civil(year, month, 1);
                 }
+                epoch_days += 1;
+                dow = if dow == 6 { 0 } else { dow + 1 };
                 sod = 0;
                 continue;
             }
@@ -289,7 +314,6 @@ impl CronMask {
                 if eff_hour + 1 >= 24 {
                     if day < dim {
                         day += 1;
-                        epoch_days += 1;
                     } else {
                         if month == 12 {
                             year += 1;
@@ -298,8 +322,9 @@ impl CronMask {
                             month += 1;
                         }
                         day = 1;
-                        epoch_days = days_from_civil(year, month, 1);
                     }
+                    epoch_days += 1;
+                    dow = if dow == 6 { 0 } else { dow + 1 };
                     sod = 0;
                 } else {
                     sod = (eff_hour + 1) * 3600;
@@ -489,14 +514,21 @@ impl Scheduler {
     pub fn start(self) -> SchedulerHandle {
         let Self { jobs } = self;
         let (stop_tx, stop_rx): (Sender<bool>, Receiver<bool>) = watch::channel(false);
-        let mut metrics: Vec<(String, Arc<JobMetrics>)> = Vec::with_capacity(jobs.len());
-        for job in &jobs {
-            metrics.push((job.name.clone(), Arc::clone(&job.metrics)));
-        }
-        if metrics.len() > LINEAR_METRICS_SEARCH_LIMIT {
-            metrics.sort_by(
-                |a: &(String, Arc<JobMetrics>), b: &(String, Arc<JobMetrics>)| a.0.cmp(&b.0),
-            );
+        let mut metrics: Vec<(String, Arc<JobMetrics>)> = Vec::new();
+        let mut metrics_map: Option<HashMapXxHash3_64<String, Arc<JobMetrics>>> = None;
+        if jobs.len() > LINEAR_METRICS_SEARCH_LIMIT {
+            let mut map: HashMapXxHash3_64<String, Arc<JobMetrics>> =
+                HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+            for job in &jobs {
+                let _: Option<Arc<JobMetrics>> =
+                    map.insert(job.name.clone(), Arc::clone(&job.metrics));
+            }
+            metrics_map = Some(map);
+        } else {
+            metrics.reserve(jobs.len());
+            for job in &jobs {
+                metrics.push((job.name.clone(), Arc::clone(&job.metrics)));
+            }
         }
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
         if !jobs.is_empty() {
@@ -506,6 +538,7 @@ impl Scheduler {
             stop_tx,
             tasks,
             metrics,
+            metrics_map,
         }
     }
 }
@@ -522,18 +555,19 @@ impl SchedulerHandle {
     ///
     /// - `Option<JobMetricsSnapshot>` - Atomic counter snapshot.
     pub fn job_metrics(&self, name: &str) -> Option<JobMetricsSnapshot> {
-        let Self { metrics, .. } = self;
-        if metrics.len() <= LINEAR_METRICS_SEARCH_LIMIT {
-            let nlen: usize = name.len();
-            return metrics
-                .iter()
-                .find(|(n, _): &&(String, Arc<JobMetrics>)| n.len() == nlen && n.as_str() == name)
-                .map(|(_, m): &(String, Arc<JobMetrics>)| m.snapshot());
+        let Self {
+            metrics,
+            metrics_map,
+            ..
+        } = self;
+        if let Some(map) = metrics_map {
+            return map.get(name).map(|m: &Arc<JobMetrics>| m.snapshot());
         }
+        let nlen: usize = name.len();
         metrics
-            .binary_search_by(|(n, _): &(String, Arc<JobMetrics>)| n.as_str().cmp(name))
-            .ok()
-            .map(|idx: usize| metrics[idx].1.snapshot())
+            .iter()
+            .find(|(n, _): &&(String, Arc<JobMetrics>)| n.len() == nlen && n.as_str() == name)
+            .map(|(_, m): &(String, Arc<JobMetrics>)| m.snapshot())
     }
 
     /// Signals all scheduled loops to exit and awaits completion of in-flight executions.

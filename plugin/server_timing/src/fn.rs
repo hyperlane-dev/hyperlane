@@ -24,81 +24,70 @@ pub(crate) fn current_telemetry_stripe() -> usize {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_invalid_header_bytes_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     #[cfg(target_arch = "aarch64")]
-    {
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            unsafe {
-                let v_sp: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
-                let v_del: uint8x16_t = vdupq_n_u8(BYTE_DEL);
-                let mut i: usize = 0;
-                while i + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-                    let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, v_sp), vcgeq_u8(chunk, v_del));
-                    if vmaxvq_u8(bad) != 0 {
-                        return true;
-                    }
-                    i += 16;
+    if len >= 16 {
+        unsafe {
+            let v_sp: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let v_del: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, v_sp), vcgeq_u8(chunk, v_del));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
                 }
-                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
-                let bad: uint8x16_t = vorrq_u8(vcltq_u8(tail, v_sp), vcgeq_u8(tail, v_del));
-                return vmaxvq_u8(bad) != 0;
+                i += 16;
             }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let bad: uint8x16_t = vorrq_u8(vcltq_u8(tail, v_sp), vcgeq_u8(tail, v_del));
+            return vmaxvq_u8(bad) != 0;
         }
-        bytes
-            .iter()
-            .any(|&b: &u8| !(BYTE_SPACE..BYTE_DEL).contains(&b))
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            unsafe {
-                let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
-                let v_lo: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(BYTE_SPACE as i8));
-                let v_hi: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x7E));
-                let mut i: usize = 0;
-                while i + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-                    let biased: __m128i = _mm_add_epi8(chunk, v_bias);
-                    let bad: __m128i =
-                        _mm_or_si128(_mm_cmplt_epi8(biased, v_lo), _mm_cmpgt_epi8(biased, v_hi));
-                    if _mm_movemask_epi8(bad) != 0 {
-                        return true;
-                    }
-                    i += 16;
-                }
-                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
-                let biased: __m128i = _mm_add_epi8(tail, v_bias);
+    if len >= 16 {
+        unsafe {
+            let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
+            let v_lo: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(BYTE_SPACE as i8));
+            let v_hi: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x7E));
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let biased: __m128i = _mm_add_epi8(chunk, v_bias);
                 let bad: __m128i =
                     _mm_or_si128(_mm_cmplt_epi8(biased, v_lo), _mm_cmpgt_epi8(biased, v_hi));
-                return _mm_movemask_epi8(bad) != 0;
+                if _mm_movemask_epi8(bad) != 0 {
+                    return true;
+                }
+                i += 16;
             }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let biased: __m128i = _mm_add_epi8(tail, v_bias);
+            let bad: __m128i =
+                _mm_or_si128(_mm_cmplt_epi8(biased, v_lo), _mm_cmpgt_epi8(biased, v_hi));
+            return _mm_movemask_epi8(bad) != 0;
         }
-        bytes
-            .iter()
-            .any(|&b: &u8| !(BYTE_SPACE..BYTE_DEL).contains(&b))
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        for &block in chunks {
-            let word: u64 = u64::from_le_bytes(block);
-            let non_ascii: u64 = word & SWAR_HI_BITS;
-            let low_ctl: u64 = word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
-            let del_xor: u64 = word ^ SWAR_DEL;
-            let is_del: u64 = del_xor.wrapping_sub(SWAR_LO_ONES) & !del_xor & SWAR_HI_BITS;
-            let invalid_lo: u64 = non_ascii | low_ctl;
-            if (invalid_lo | is_del) != 0 {
-                return true;
-            }
+    if len >= 8 {
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let bad0: u64 = (w0 & SWAR_HI_BITS)
+            | (w0.wrapping_sub(SWAR_SPACES) & !w0 & SWAR_HI_BITS)
+            | ((w0 ^ SWAR_DEL).wrapping_sub(SWAR_LO_ONES) & !(w0 ^ SWAR_DEL) & SWAR_HI_BITS);
+        if bad0 != 0 || len == 8 {
+            return bad0 != 0;
         }
-        tail.iter()
-            .any(|&b: &u8| !(BYTE_SPACE..BYTE_DEL).contains(&b))
+        let w1: u64 = u64::from_le(unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() });
+        let bad1: u64 = (w1 & SWAR_HI_BITS)
+            | (w1.wrapping_sub(SWAR_SPACES) & !w1 & SWAR_HI_BITS)
+            | ((w1 ^ SWAR_DEL).wrapping_sub(SWAR_LO_ONES) & !(w1 ^ SWAR_DEL) & SWAR_HI_BITS);
+        return bad1 != 0;
     }
+    bytes
+        .iter()
+        .any(|&b: &u8| !(BYTE_SPACE..BYTE_DEL).contains(&b))
 }
 
-/// Checks whether `bytes` contains `"` or `\` using 16-byte NEON/SSE2 SIMD (or scalar fallback).
+/// Checks whether `bytes` contains `"` or `\` using 16-byte NEON/SSE2 SIMD or 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -111,64 +100,65 @@ pub(crate) fn has_invalid_header_bytes_simd(bytes: &[u8]) -> bool {
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_quote_or_backslash_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     #[cfg(target_arch = "aarch64")]
-    {
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            unsafe {
-                let v_q: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
-                let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
-                let mut i: usize = 0;
-                while i + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-                    let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_q), vceqq_u8(chunk, v_bs));
-                    if vmaxvq_u8(hit) != 0 {
-                        return true;
-                    }
-                    i += 16;
+    if len >= 16 {
+        unsafe {
+            let v_q: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+            let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_q), vceqq_u8(chunk, v_bs));
+                if vmaxvq_u8(hit) != 0 {
+                    return true;
                 }
-                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
-                let hit: uint8x16_t = vorrq_u8(vceqq_u8(tail, v_q), vceqq_u8(tail, v_bs));
-                return vmaxvq_u8(hit) != 0;
+                i += 16;
             }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let hit: uint8x16_t = vorrq_u8(vceqq_u8(tail, v_q), vceqq_u8(tail, v_bs));
+            return vmaxvq_u8(hit) != 0;
         }
-        bytes
-            .iter()
-            .any(|&b: &u8| b == BYTE_QUOTE || b == BYTE_BACKSLASH)
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            unsafe {
-                let v_q: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
-                let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
-                let mut i: usize = 0;
-                while i + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-                    let hit: __m128i =
-                        _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_bs));
-                    if _mm_movemask_epi8(hit) != 0 {
-                        return true;
-                    }
-                    i += 16;
-                }
-                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+    if len >= 16 {
+        unsafe {
+            let v_q: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+            let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let mut i: usize = 0;
+            while i + 16 < len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
                 let hit: __m128i =
-                    _mm_or_si128(_mm_cmpeq_epi8(tail, v_q), _mm_cmpeq_epi8(tail, v_bs));
-                return _mm_movemask_epi8(hit) != 0;
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_bs));
+                if _mm_movemask_epi8(hit) != 0 {
+                    return true;
+                }
+                i += 16;
             }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let hit: __m128i = _mm_or_si128(_mm_cmpeq_epi8(tail, v_q), _mm_cmpeq_epi8(tail, v_bs));
+            return _mm_movemask_epi8(hit) != 0;
         }
-        bytes
-            .iter()
-            .any(|&b: &u8| b == BYTE_QUOTE || b == BYTE_BACKSLASH)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        bytes
-            .iter()
-            .any(|&b: &u8| b == BYTE_QUOTE || b == BYTE_BACKSLASH)
+    if len >= 8 {
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let q0: u64 = w0 ^ SWAR_QUOTE;
+        let b0: u64 = w0 ^ SWAR_BACKSLASH;
+        let hit0: u64 = (q0.wrapping_sub(SWAR_LO_ONES) & !q0 & SWAR_HI_BITS)
+            | (b0.wrapping_sub(SWAR_LO_ONES) & !b0 & SWAR_HI_BITS);
+        if hit0 != 0 || len == 8 {
+            return hit0 != 0;
+        }
+        let w1: u64 = u64::from_le(unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() });
+        let q1: u64 = w1 ^ SWAR_QUOTE;
+        let b1: u64 = w1 ^ SWAR_BACKSLASH;
+        let hit1: u64 = (q1.wrapping_sub(SWAR_LO_ONES) & !q1 & SWAR_HI_BITS)
+            | (b1.wrapping_sub(SWAR_LO_ONES) & !b1 & SWAR_HI_BITS);
+        return hit1 != 0;
     }
+    bytes
+        .iter()
+        .any(|&b: &u8| b == BYTE_QUOTE || b == BYTE_BACKSLASH)
 }
 
 /// Builds a 256-bit first-segment byte prefilter mask over byte 1 of normalized paths starting with `'/'`.
@@ -224,7 +214,7 @@ pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -
     ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
 }
 
-/// Validates that every byte in non-empty `bytes` is an RFC 7230 `tchar` using 6-instruction NEON nibble LUTs.
+/// Validates that every byte in non-empty `bytes` is an RFC 7230 `tchar` using 6-instruction NEON/SSSE3 nibble LUTs.
 ///
 /// # Arguments
 ///
@@ -236,38 +226,76 @@ pub(crate) fn path_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn all_tchar_bytes_fast(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    {
-        let len: usize = bytes.len();
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            unsafe {
-                let hi_lut: uint8x16_t = vld1q_u8(TCHAR_HI_LUT_NEON.as_ptr());
-                let lo_lut: uint8x16_t = vld1q_u8(TCHAR_LO_LUT_NEON.as_ptr());
-                let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
-                let mut idx: usize = 0;
-                while idx + 16 < len {
-                    let c: uint8x16_t = vld1q_u8(ptr.add(idx));
-                    let ok: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
-                        vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
-                    );
-                    if vminvq_u8(ok) == 0 {
-                        return false;
-                    }
-                    idx += 16;
-                }
-                let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let hi_lut: uint8x16_t = vld1q_u8(TCHAR_HI_LUT_SIMD.as_ptr());
+            let lo_lut: uint8x16_t = vld1q_u8(TCHAR_LO_LUT_SIMD.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let ok: uint8x16_t = vandq_u8(
                     vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
                     vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
                 );
-                return vminvq_u8(ok) != 0;
+                if vminvq_u8(ok) == 0 {
+                    return false;
+                }
+                idx += 16;
             }
+            let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let ok: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+            );
+            return vminvq_u8(ok) != 0;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    if has_invalid_header_bytes_simd(bytes) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let hi_lut: __m128i = _mm_loadu_si128(TCHAR_HI_LUT_SIMD.as_ptr().cast::<__m128i>());
+            let lo_lut: __m128i = _mm_loadu_si128(TCHAR_LO_LUT_SIMD.as_ptr().cast::<__m128i>());
+            let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+            let v_zero: __m128i = _mm_setzero_si128();
+            let v_msb: __m128i = _mm_set1_epi8(i8::MIN);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let c: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hi_n: __m128i = _mm_or_si128(
+                    _mm_and_si128(_mm_srli_epi16(c, 4), mask_lo),
+                    _mm_and_si128(c, v_msb),
+                );
+                let ok: __m128i = _mm_and_si128(
+                    _mm_shuffle_epi8(hi_lut, hi_n),
+                    _mm_shuffle_epi8(lo_lut, _mm_and_si128(c, mask_lo)),
+                );
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(ok, v_zero)) != 0 {
+                    return false;
+                }
+                idx += 16;
+            }
+            let c: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let hi_n: __m128i = _mm_or_si128(
+                _mm_and_si128(_mm_srli_epi16(c, 4), mask_lo),
+                _mm_and_si128(c, v_msb),
+            );
+            let ok: __m128i = _mm_and_si128(
+                _mm_shuffle_epi8(hi_lut, hi_n),
+                _mm_shuffle_epi8(lo_lut, _mm_and_si128(c, mask_lo)),
+            );
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(ok, v_zero)) == 0;
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "ssse3")
+    )))]
+    if len >= 16 && has_invalid_header_bytes_simd(bytes) {
         return false;
     }
     bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
@@ -438,8 +466,10 @@ pub(crate) fn request_header_back<'a>(
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = lower_key.as_bytes();
+        let klen: usize = kb.len();
         for (k, vals) in headers.iter() {
-            if k == lower_key {
+            if k.len() == klen && k.as_bytes() == kb {
                 return vals.back().map(String::as_str);
             }
         }
@@ -465,8 +495,10 @@ pub(crate) fn request_header_back<'a>(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn response_has_header(headers: &ResponseHeaders, lower_key: &str) -> bool {
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let kb: &[u8] = lower_key.as_bytes();
+        let klen: usize = kb.len();
         for (k, vals) in headers.iter() {
-            if k == lower_key {
+            if k.len() == klen && k.as_bytes() == kb {
                 return !vals.is_empty();
             }
         }
@@ -494,8 +526,10 @@ pub(crate) fn find_timing_state_ref<'a>(ctx: &'a Context) -> Option<&'a ServerTi
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let target: &[u8] = ATTR_SERVER_TIMING_STATE_MAP_KEY.as_bytes();
+        let tlen: usize = target.len();
         for (k, arc) in attrs.iter() {
-            if k == ATTR_SERVER_TIMING_STATE_MAP_KEY {
+            if k.len() == tlen && k.as_bytes() == target {
                 return arc.downcast_ref::<ServerTimingState>();
             }
         }
@@ -504,6 +538,56 @@ pub(crate) fn find_timing_state_ref<'a>(ctx: &'a Context) -> Option<&'a ServerTi
     attrs
         .get(ATTR_SERVER_TIMING_STATE_MAP_KEY)
         .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<ServerTimingState>())
+}
+
+/// Acquires a recycled `String` from the thread-local pool and copies `src` into it without heap allocation.
+///
+/// # Arguments
+///
+/// - `&str` - Source string slice to copy.
+///
+/// # Returns
+///
+/// - `String` - Populated string reusing pooled heap capacity when available.
+#[inline(always)]
+fn alloc_pooled_string(src: &str) -> String {
+    THREAD_STRING_POOL.with(|cell: &RefCell<Vec<String>>| {
+        let mut pool: RefMut<'_, Vec<String>> = cell.borrow_mut();
+        if let Some(mut buf) = pool.pop() {
+            buf.push_str(src);
+            return buf;
+        }
+        src.to_owned()
+    })
+}
+
+/// Drains `metrics` and returns bounded `String` buffers into the per-thread pool for zero-alloc keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Vec<ServerTimingMetric>` - Completed request metrics vector to clear and recycle.
+#[inline]
+fn recycle_metrics_into_pool(metrics: &mut Vec<ServerTimingMetric>) {
+    THREAD_STRING_POOL.with(|cell: &RefCell<Vec<String>>| {
+        let mut pool: RefMut<'_, Vec<String>> = cell.borrow_mut();
+        for mut metric in metrics.drain(..) {
+            let name_cap: usize = metric.name.capacity();
+            if pool.len() < STRING_POOL_MAX_LEN && name_cap > 0 && name_cap <= STRING_POOL_MAX_CAP {
+                metric.name.clear();
+                pool.push(metric.name);
+            }
+            if let Some(mut desc) = metric.description {
+                let desc_cap: usize = desc.capacity();
+                if pool.len() < STRING_POOL_MAX_LEN
+                    && desc_cap > 0
+                    && desc_cap <= STRING_POOL_MAX_CAP
+                {
+                    desc.clear();
+                    pool.push(desc);
+                }
+            }
+        }
+    });
 }
 
 /// Resets or installs a reusable [`ServerTimingState`] inside `ctx` with zero allocation on keep-alive connections.
@@ -523,11 +607,13 @@ pub(crate) fn upsert_timing_state(
     max_metrics: usize,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let target: &[u8] = ATTR_SERVER_TIMING_STATE_MAP_KEY.as_bytes();
+    let tlen: usize = target.len();
     let existing_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
-                k.as_str() == ATTR_SERVER_TIMING_STATE_MAP_KEY
+                k.len() == tlen && k.as_bytes() == target
             })
             .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
     } else {
@@ -540,7 +626,9 @@ pub(crate) fn upsert_timing_state(
             state.started_at = started_at;
             state.allowed = allowed;
             state.max_metrics = max_metrics;
-            state.metrics.clear();
+            if !state.metrics.is_empty() {
+                recycle_metrics_into_pool(&mut state.metrics);
+            }
             state.dropped_metrics = 0;
             return;
         }
@@ -564,6 +652,61 @@ pub(crate) fn upsert_timing_state(
         attrs.insert(ATTR_SERVER_TIMING_STATE_MAP_KEY.to_owned(), Arc::new(state));
 }
 
+/// Resets or installs a disallowed [`ServerTimingState`] without calling `Instant::now()`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+#[inline]
+pub(crate) fn upsert_disallowed_timing_state(ctx: &mut Context) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let target: &[u8] = ATTR_SERVER_TIMING_STATE_MAP_KEY.as_bytes();
+    let tlen: usize = target.len();
+    let existing_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.len() == tlen && k.as_bytes() == target
+            })
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_SERVER_TIMING_STATE_MAP_KEY)
+    };
+    if let Some(slot) = existing_opt {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(state) = any_mut.downcast_mut::<ServerTimingState>()
+        {
+            state.allowed = false;
+            state.max_metrics = 0;
+            if !state.metrics.is_empty() {
+                recycle_metrics_into_pool(&mut state.metrics);
+            }
+            state.dropped_metrics = 0;
+            return;
+        }
+        let anchor: Instant = *DISALLOWED_ANCHOR_INSTANT.get_or_init(Instant::now);
+        *slot = Arc::new(ServerTimingState {
+            started_at: anchor,
+            allowed: false,
+            max_metrics: 0,
+            metrics: Vec::new(),
+            dropped_metrics: 0,
+        });
+        return;
+    }
+    let anchor: Instant = *DISALLOWED_ANCHOR_INSTANT.get_or_init(Instant::now);
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_SERVER_TIMING_STATE_MAP_KEY.to_owned(),
+        Arc::new(ServerTimingState {
+            started_at: anchor,
+            allowed: false,
+            max_metrics: 0,
+            metrics: Vec::new(),
+            dropped_metrics: 0,
+        }),
+    );
+}
+
 /// Mutates the [`ServerTimingState`] attached to `ctx` in place (falling back to cloning if shared) to record one metric.
 ///
 /// # Arguments
@@ -584,11 +727,13 @@ pub(crate) fn record_metric_on_ctx(
     description: Option<&str>,
 ) -> bool {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let target: &[u8] = ATTR_SERVER_TIMING_STATE_MAP_KEY.as_bytes();
+    let tlen: usize = target.len();
     let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         attrs
             .iter_mut()
             .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
-                k.as_str() == ATTR_SERVER_TIMING_STATE_MAP_KEY
+                k.len() == tlen && k.as_bytes() == target
             })
             .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
     } else {
@@ -598,7 +743,9 @@ pub(crate) fn record_metric_on_ctx(
         return false;
     };
     let desc_valid: bool = match description {
-        Some(desc) => scan_description_simd(desc) != DescScanKind::Invalid,
+        Some(desc) => {
+            desc.len() <= MAX_METRIC_DESC_LEN && !has_invalid_header_bytes_simd(desc.as_bytes())
+        }
         None => true,
     };
     let valid: bool = is_valid_tchar_token(name, MAX_METRIC_NAME_LEN) && desc_valid;
@@ -647,9 +794,9 @@ pub(crate) fn push_metric_to_state(
         return false;
     }
     state.metrics.push(ServerTimingMetric {
-        name: name.to_owned(),
+        name: alloc_pooled_string(name),
         duration_micros,
-        description: description.map(str::to_owned),
+        description: description.map(alloc_pooled_string),
     });
     true
 }
@@ -696,7 +843,7 @@ pub(crate) unsafe fn write_u64_raw(base: *mut u8, pos: &mut usize, mut value: u6
         *pos += 2;
         return;
     }
-    let mut tmp: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let mut tmp: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     let mut idx: usize = 20;
     while value >= 100 {
         let pair: usize = ((value % 100) as usize) * 2;
@@ -747,7 +894,27 @@ pub(crate) unsafe fn write_duration_ms_raw(
     if precision == 0 || rem_us == 0 {
         return;
     }
-    let d1: u8 = (rem_us / 100) as u8;
+    if precision == 2 {
+        let centi: usize = ((rem_us * 6554) >> 16) as usize;
+        if centi == 0 {
+            return;
+        }
+        let pair: usize = centi * 2;
+        let d1: u8 = DEC_DIGITS_LUT[pair];
+        let d2: u8 = DEC_DIGITS_LUT[pair + 1];
+        unsafe {
+            base.add(*pos).write(BYTE_DOT);
+            base.add(*pos + 1).write(d1);
+            if d2 != BYTE_ZERO {
+                base.add(*pos + 2).write(d2);
+                *pos += 3;
+            } else {
+                *pos += 2;
+            }
+        }
+        return;
+    }
+    let d1: u8 = ((rem_us * 41) >> 12) as u8;
     let rem_low: usize = ((rem_us - u64::from(d1) * 100) as usize) * 2;
     let frac: [u8; 3] = [
         BYTE_ZERO + d1,
@@ -769,6 +936,31 @@ pub(crate) unsafe fn write_duration_ms_raw(
     let _: [u8; 3] = frac;
 }
 
+/// Classifies a pre-validated printable-ASCII description into `PureToken`, `NeedsQuoting`, or `NeedsEscaping` in one pass.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Pre-validated printable ASCII description bytes.
+///
+/// # Returns
+///
+/// - `DescScanKind` - Classification without re-checking control bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn classify_valid_desc_fast(bytes: &[u8]) -> DescScanKind {
+    if bytes.is_empty() {
+        return DescScanKind::NeedsQuoting;
+    }
+    if all_tchar_bytes_fast(bytes) {
+        return DescScanKind::PureToken;
+    }
+    if has_quote_or_backslash_simd(bytes) {
+        DescScanKind::NeedsEscaping
+    } else {
+        DescScanKind::NeedsQuoting
+    }
+}
+
 /// Writes a formatted `;desc=...` parameter into `base` at `*pos`, quoting and escaping only when needed.
 ///
 /// # Arguments
@@ -779,7 +971,7 @@ pub(crate) unsafe fn write_duration_ms_raw(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn write_desc_param_raw(base: *mut u8, pos: &mut usize, desc: &str) {
-    let kind: DescScanKind = scan_description_simd(desc);
+    let kind: DescScanKind = classify_valid_desc_fast(desc.as_bytes());
     unsafe {
         write_bytes_raw(base, pos, PARAM_DESC_PREFIX);
         match kind {
@@ -818,7 +1010,7 @@ pub(crate) unsafe fn write_desc_param_raw(base: *mut u8, pos: &mut usize, desc: 
 /// # Arguments
 ///
 /// - `bool` - Whether the automatic total metric is included.
-/// - `&str` - Total metric name.
+/// - `&[u8]` - Precomputed `<total_name>;dur=` header prefix bytes.
 /// - `Option<&str>` - Optional pre-formatted `;desc=...` suffix for the total metric.
 /// - `&[ServerTimingMetric]` - Custom stage metrics to serialize.
 ///
@@ -829,14 +1021,13 @@ pub(crate) unsafe fn write_desc_param_raw(base: *mut u8, pos: &mut usize, desc: 
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn estimate_header_capacity(
     include_total: bool,
-    total_name: &str,
+    total_dur_prefix: &[u8],
     total_desc_suffix: Option<&str>,
     metrics: &[ServerTimingMetric],
 ) -> usize {
     let mut cap: usize = 0;
     if include_total {
-        cap +=
-            total_name.len() + PARAM_DUR_PREFIX.len() + 24 + total_desc_suffix.map_or(0, str::len);
+        cap += total_dur_prefix.len() + 24 + total_desc_suffix.map_or(0, str::len);
     }
     for metric in metrics {
         cap += METRIC_SEP.len() + metric.name.len();
@@ -856,7 +1047,7 @@ pub(crate) fn estimate_header_capacity(
 ///
 /// - `*mut u8` - Destination buffer with capacity at least [`estimate_header_capacity`].
 /// - `bool` - Whether to include the automatic total metric.
-/// - `&str` - Total metric name.
+/// - `&[u8]` - Preformatted `"{total_metric_name};dur="` prefix bytes.
 /// - `Option<&str>` - Optional pre-formatted `;desc=...` suffix for total.
 /// - `u64` - Total elapsed request duration in microseconds.
 /// - `u8` - Millisecond fractional precision digits (`0..=3`).
@@ -870,7 +1061,7 @@ pub(crate) fn estimate_header_capacity(
 pub(crate) unsafe fn write_server_timing_header_raw(
     base: *mut u8,
     include_total: bool,
-    total_name: &str,
+    total_dur_prefix: &[u8],
     total_desc_suffix: Option<&str>,
     total_micros: u64,
     precision: u8,
@@ -905,8 +1096,7 @@ pub(crate) unsafe fn write_server_timing_header_raw(
             }
         }
         unsafe {
-            write_bytes_raw(base, &mut pos, total_name.as_bytes());
-            write_bytes_raw(base, &mut pos, PARAM_DUR_PREFIX);
+            write_bytes_raw(base, &mut pos, total_dur_prefix);
             write_duration_ms_raw(base, &mut pos, total_micros, precision);
             if let Some(suffix) = total_desc_suffix {
                 write_bytes_raw(base, &mut pos, suffix.as_bytes());
@@ -914,6 +1104,51 @@ pub(crate) unsafe fn write_server_timing_header_raw(
         }
     }
     pos
+}
+
+/// Applies `server_timing_val` onto `values` in place according to `header_mode`.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Existing `Server-Timing` response header values.
+/// - `&str` - Newly formatted `Server-Timing` value.
+/// - `ServerTimingHeaderMode` - `AppendExisting` or `Replace`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when updated in place; `false` when `values` was empty.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn update_server_timing_slot(
+    values: &mut VecDeque<String>,
+    server_timing_val: &str,
+    header_mode: ServerTimingHeaderMode,
+) -> bool {
+    if header_mode == ServerTimingHeaderMode::AppendExisting {
+        let Some(last) = values.back_mut() else {
+            return false;
+        };
+        let trimmed_empty: bool = last
+            .as_bytes()
+            .iter()
+            .all(|&b: &u8| b == BYTE_SPACE || b == BYTE_TAB);
+        if trimmed_empty {
+            last.clear();
+            last.push_str(server_timing_val);
+        } else {
+            last.reserve(METRIC_SEP.len() + server_timing_val.len());
+            last.push_str(unsafe { from_utf8_unchecked(METRIC_SEP) });
+            last.push_str(server_timing_val);
+        }
+        return true;
+    }
+    let Some(first) = values.front_mut() else {
+        return false;
+    };
+    first.clear();
+    first.push_str(server_timing_val);
+    values.truncate(1);
+    true
 }
 
 /// Applies `header_value` onto `response`'s `Server-Timing` header using either `AppendExisting` or `Replace` semantics.
@@ -948,59 +1183,63 @@ pub(crate) fn stamp_response_headers(
         response.set_header(HEADER_SERVER_TIMING, server_timing_val);
         return false;
     }
-    if header_mode == ServerTimingHeaderMode::AppendExisting {
-        let headers: &mut ResponseHeaders = response.get_mut_headers();
-        let existing_opt: Option<&mut VecDeque<String>> =
-            if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-                headers
-                    .iter_mut()
-                    .find(|(k, _): &(&String, &mut VecDeque<String>)| {
-                        k.as_str() == HEADER_SERVER_TIMING
-                    })
-                    .map(|(_, v): (&String, &mut VecDeque<String>)| v)
-            } else {
-                headers.get_mut(HEADER_SERVER_TIMING)
-            };
-        if let Some(values) = existing_opt
-            && let Some(last) = values.back_mut()
-        {
-            let trimmed_empty: bool = last
-                .as_bytes()
-                .iter()
-                .all(|&b: &u8| b == BYTE_SPACE || b == BYTE_TAB);
-            if trimmed_empty {
-                last.clear();
-                last.push_str(server_timing_val);
-            } else {
-                last.reserve(METRIC_SEP.len() + server_timing_val.len());
-                last.push_str(unsafe { from_utf8_unchecked(METRIC_SEP) });
-                last.push_str(server_timing_val);
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let st_bytes: &[u8] = HEADER_SERVER_TIMING.as_bytes();
+        let st_len: usize = st_bytes.len();
+        let tao_bytes: &[u8] = HEADER_TIMING_ALLOW_ORIGIN.as_bytes();
+        let tao_len: usize = tao_bytes.len();
+        let mut st_updated: bool = false;
+        let mut tao_seen: bool = tao_opt.is_none();
+        let mut tao_emitted: bool = false;
+        for (k, vals) in headers.iter_mut() {
+            let kb: &[u8] = k.as_bytes();
+            let klen: usize = kb.len();
+            if !st_updated && klen == st_len && kb == st_bytes {
+                st_updated = update_server_timing_slot(vals, server_timing_val, header_mode);
+                if st_updated && tao_seen {
+                    break;
+                }
+            } else if let Some(tao) = tao_opt
+                && !tao_seen
+                && klen == tao_len
+                && kb == tao_bytes
+            {
+                tao_seen = true;
+                if !skip_tao_if_present || vals.is_empty() {
+                    if let Some(first) = vals.front_mut() {
+                        first.clear();
+                        first.push_str(tao);
+                        vals.truncate(1);
+                    } else {
+                        vals.push_back(tao.to_owned());
+                    }
+                    tao_emitted = true;
+                }
+                if st_updated {
+                    break;
+                }
             }
-        } else {
+        }
+        if !st_updated {
             response.set_header(HEADER_SERVER_TIMING, server_timing_val);
         }
-    } else {
-        let headers: &mut ResponseHeaders = response.get_mut_headers();
-        let existing_opt: Option<&mut VecDeque<String>> =
-            if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
-                headers
-                    .iter_mut()
-                    .find(|(k, _): &(&String, &mut VecDeque<String>)| {
-                        k.as_str() == HEADER_SERVER_TIMING
-                    })
-                    .map(|(_, v): (&String, &mut VecDeque<String>)| v)
-            } else {
-                headers.get_mut(HEADER_SERVER_TIMING)
-            };
-        if let Some(values) = existing_opt
-            && let Some(first) = values.front_mut()
+        if let Some(tao) = tao_opt
+            && !tao_seen
         {
-            first.clear();
-            first.push_str(server_timing_val);
-            values.truncate(1);
-        } else {
-            response.set_header(HEADER_SERVER_TIMING, server_timing_val);
+            response.set_header(HEADER_TIMING_ALLOW_ORIGIN, tao);
+            return true;
         }
+        return tao_emitted;
+    }
+    let st_updated: bool =
+        headers
+            .get_mut(HEADER_SERVER_TIMING)
+            .is_some_and(|vals: &mut VecDeque<String>| {
+                update_server_timing_slot(vals, server_timing_val, header_mode)
+            });
+    if !st_updated {
+        response.set_header(HEADER_SERVER_TIMING, server_timing_val);
     }
     if let Some(tao) = tao_opt
         && (!skip_tao_if_present

@@ -130,8 +130,8 @@ pub(crate) struct BorrowedRpcRequest<'a> {
     pub(crate) method: Option<Cow<'a, str>>,
     /// Optional positional array or named object parameters.
     pub(crate) params: Option<Value>,
-    /// Correlation identifier (`None` marks a notification).
-    pub(crate) id: Option<RpcId>,
+    /// Borrowed correlation identifier (`None` marks a notification).
+    pub(crate) id: Option<BorrowedRpcId<'a>>,
 }
 
 /// Inline-or-boxed async JSON-RPC handler future eliminating `Box::pin` allocations for small futures.
@@ -143,11 +143,11 @@ pub(crate) struct InlineRpcFuture {
 }
 
 /// Compact outgoing JSON-RPC 2.0 response serialized directly with static envelope framing.
-pub(crate) struct CompactRpcResponse {
+pub(crate) struct CompactRpcResponse<'a> {
     /// Response body payload (`result`, dynamic `error`, or pre-serialized static `error`).
     pub(crate) body: CompactRpcBody,
-    /// Echoed correlation identifier.
-    pub(crate) id: RpcId,
+    /// Echoed borrowed correlation identifier.
+    pub(crate) id: BorrowedRpcId<'a>,
 }
 
 /// Opt-in [`ServerHook`] dispatching HTTP `POST` requests on the configured JSON-RPC endpoint.

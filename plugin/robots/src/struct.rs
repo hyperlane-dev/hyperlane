@@ -210,7 +210,9 @@ pub(crate) struct CompiledPolicyDoc {
     pub(crate) wire_304: Box<[u8]>,
     /// Compiled RFC 9309 user-agent rule groups.
     pub(crate) groups: Box<[CompiledGroup]>,
-    /// Precomputed multi-pattern 2-byte crawler token prefilter.
+    /// Precomputed 64-bit bitmask of wildcard (`User-agent: *`) group indices when `groups.len() <= 64`.
+    pub(crate) wildcard_group_mask: u64,
+    /// Precomputed multi-pattern 3-byte crawler token prefilter.
     pub(crate) prefilter: CompiledAgentPrefilter,
     /// Precomputed flag indicating whether any rule in this policy can disallow a path.
     pub(crate) has_disallow_rules: bool,

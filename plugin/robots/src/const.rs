@@ -247,12 +247,16 @@ e0e1e2e3e4e5e6e7e8e9eaebecedeeef\
 f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast constant with the highest bit set in every byte lane.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast constant of ASCII space (`0x20`) across 8 byte lanes.
+pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast constant of ASCII DEL (`0x7F`) across 8 byte lanes.
+pub(crate) const SWAR_DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 /// Error message when a robots group has no valid user-agent tokens.
 pub(crate) const ERR_EMPTY_USER_AGENT: &str =

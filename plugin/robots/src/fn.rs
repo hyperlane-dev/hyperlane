@@ -61,7 +61,7 @@ pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR scanning.
+/// Finds the first index of `needle` inside `bytes` using overlapping-tail 16-byte NEON/SSE2 and 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -73,14 +73,15 @@ pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
 /// - `Option<usize>` - Byte offset of first match, or `None`.
 #[inline(always)]
 pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
         unsafe {
             let vneedle: uint8x16_t = vdupq_n_u8(needle);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
                 if vmaxvq_u8(eq) != 0 {
@@ -90,60 +91,57 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
                     );
                     return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
                 }
+                if idx + 16 >= len {
+                    return None;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64` and every 16-byte load stays within `0..len`.
         unsafe {
             let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
                 if mask != 0 {
                     return Some(idx + (mask.trailing_zeros() as usize));
                 }
+                if idx + 16 >= len {
+                    return None;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        for (offset, &byte) in bytes[idx..].iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let mut idx: usize = 0;
-        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        for &block in chunks {
-            let word: u64 = u64::from_le_bytes(block);
-            let xored: u64 = word ^ spread;
-            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
-            if has_match != 0 {
-                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
-            }
-            idx += 8;
+    let mut idx: usize = 0;
+    let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for &block in chunks {
+        let word: u64 = u64::from_le_bytes(block);
+        let xored: u64 = word ^ spread;
+        let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+        if has_match != 0 {
+            return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
         }
-        for (offset, &byte) in tail.iter().enumerate() {
-            if byte == needle {
-                return Some(idx + offset);
-            }
-        }
-        None
+        idx += 8;
     }
+    for (offset, &byte) in tail.iter().enumerate() {
+        if byte == needle {
+            return Some(idx + offset);
+        }
+    }
+    None
 }
 
 /// Reports whether `bytes` contains any HTTP control byte (`< 0x20` except `HTAB`, or `0x7F`) using 16-byte SIMD.
@@ -211,7 +209,21 @@ pub(crate) fn has_invalid_header_byte_simd(bytes: &[u8]) -> bool {
             return _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0;
         }
     }
-    for &b in bytes {
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for &block in chunks {
+        let word: u64 = u64::from_le_bytes(block);
+        let low_ctl: u64 = word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
+        let xdel: u64 = word ^ SWAR_DEL;
+        let is_del: u64 = xdel.wrapping_sub(SWAR_LO_ONES) & !xdel & SWAR_HI_BITS;
+        if (low_ctl | is_del) != 0 {
+            for &b in &block {
+                if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
+                    return true;
+                }
+            }
+        }
+    }
+    for &b in tail {
         if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
             return true;
         }
@@ -927,6 +939,14 @@ pub(crate) fn compile_policy_doc(
         build_200_wire(&body, cache_control, emit_etag.then_some(etag.as_str()));
     let wire_304: Box<[u8]> = build_304_wire(cache_control, emit_etag.then_some(etag.as_str()));
     let groups_box: Box<[CompiledGroup]> = compiled_groups.into_boxed_slice();
+    let mut wildcard_group_mask: u64 = 0;
+    if groups_box.len() <= 64 {
+        for (idx, g) in groups_box.iter().enumerate() {
+            if g.is_wildcard {
+                wildcard_group_mask |= 1u64 << idx;
+            }
+        }
+    }
     let prefilter: CompiledAgentPrefilter = compile_agent_prefilter(&groups_box);
     Ok(CompiledPolicyDoc {
         body,
@@ -935,6 +955,7 @@ pub(crate) fn compile_policy_doc(
         wire_200_head,
         wire_304,
         groups: groups_box,
+        wildcard_group_mask,
         prefilter,
         has_disallow_rules,
     })
@@ -1159,7 +1180,7 @@ fn verify_agent_buckets<'a>(
     }
 }
 
-/// Scans 16-byte chunks of `ua_bytes` using x86_64 SSSE3 `pshufb` 2-byte Teddy filtering.
+/// Scans 16-byte chunks of `ua_bytes` using x86_64 SSSE3 `pshufb` 2-byte Teddy filtering with overlapping tail.
 ///
 /// # Safety
 ///
@@ -1174,7 +1195,7 @@ fn verify_agent_buckets<'a>(
 ///
 /// # Returns
 ///
-/// - `usize` - Next unvisited byte offset after the SIMD scan.
+/// - `usize` - Next unvisited byte offset (`limit` after overlapping tail scan).
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn scan_teddy_ssse3<'a>(
@@ -1194,7 +1215,7 @@ unsafe fn scan_teddy_ssse3<'a>(
         let v_b0_hi: __m128i = _mm_loadu_si128(pre.b0_hi.as_ptr().cast::<__m128i>());
         let v_b1_lo: __m128i = _mm_loadu_si128(pre.b1_lo.as_ptr().cast::<__m128i>());
         let v_b1_hi: __m128i = _mm_loadu_si128(pre.b1_hi.as_ptr().cast::<__m128i>());
-        while idx + 16 <= limit {
+        while idx + 16 < limit {
             let f0: __m128i = _mm_or_si128(_mm_loadu_si128(ptr.add(idx).cast::<__m128i>()), v_case);
             let f1: __m128i =
                 _mm_or_si128(_mm_loadu_si128(ptr.add(idx + 1).cast::<__m128i>()), v_case);
@@ -1221,29 +1242,59 @@ unsafe fn scan_teddy_ssse3<'a>(
             }
             idx += 16;
         }
+        let tail_start: usize = limit - 16;
+        let f0: __m128i = _mm_or_si128(
+            _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>()),
+            v_case,
+        );
+        let f1: __m128i = _mm_or_si128(
+            _mm_loadu_si128(ptr.add(tail_start + 1).cast::<__m128i>()),
+            v_case,
+        );
+        let m0: __m128i = _mm_and_si128(
+            _mm_shuffle_epi8(v_b0_lo, _mm_and_si128(f0, v_0f)),
+            _mm_shuffle_epi8(v_b0_hi, _mm_and_si128(_mm_srli_epi16(f0, 4), v_0f)),
+        );
+        let m1: __m128i = _mm_and_si128(
+            _mm_shuffle_epi8(v_b1_lo, _mm_and_si128(f1, v_0f)),
+            _mm_shuffle_epi8(v_b1_hi, _mm_and_si128(_mm_srli_epi16(f1, 4), v_0f)),
+        );
+        let hit: __m128i = _mm_and_si128(m0, m1);
+        let mut non_zero_mask: u32 =
+            (!_mm_movemask_epi8(_mm_cmpeq_epi8(hit, v_zero)) & 0xFFFF) as u32;
+        while non_zero_mask != 0 {
+            let k: usize = non_zero_mask.trailing_zeros() as usize;
+            non_zero_mask &= non_zero_mask - 1;
+            let pos: usize = tail_start + k;
+            if pos >= idx {
+                let exact: u8 = pre.first_mask[(ua_bytes[pos] | ASCII_CASE_BIT) as usize]
+                    & pre.second_mask[(ua_bytes[pos + 1] | ASCII_CASE_BIT) as usize];
+                if exact != 0 {
+                    verify_agent_buckets(policy, ua_bytes, pos, exact, state);
+                }
+            }
+        }
     }
-    idx
+    limit
 }
 
-/// Evaluates `user_agent` and `path` against a compiled [`CompiledPolicyDoc`] following RFC 9309 precedence.
-///
-/// Uses a single-pass 2-byte SIMD Teddy / LUT prefilter to skip non-matching crawler tokens in one scan.
+/// Evaluates `user_agent` and `path` against `policy` returning zero-allocation borrowed agent/rule slices.
 ///
 /// # Arguments
 ///
-/// - `&CompiledPolicyDoc` - Active compiled policy document.
+/// - `&'a CompiledPolicyDoc` - Active compiled policy document.
 /// - `&str` - Raw incoming `User-Agent` header value.
 /// - `&str` - Incoming request path.
 ///
 /// # Returns
 ///
-/// - `RobotsEvaluation` - Permission decision plus matched user-agent group and winning rule pattern.
+/// - `(bool, Option<&'a str>, Option<&'a str>)` - `(allowed, matched_group_agent, matched_rule)`.
 #[inline]
-pub(crate) fn evaluate_policy_doc(
-    policy: &CompiledPolicyDoc,
+pub(crate) fn evaluate_policy_doc_borrowed<'a>(
+    policy: &'a CompiledPolicyDoc,
     user_agent: &str,
     path: &str,
-) -> RobotsEvaluation {
+) -> (bool, Option<&'a str>, Option<&'a str>) {
     let ua_bytes: &[u8] = user_agent.as_bytes();
     let use_mask: bool = policy.groups.len() <= 64;
     let mut state: AgentMatchState<'_> = AgentMatchState {
@@ -1261,7 +1312,7 @@ pub(crate) fn evaluate_policy_doc(
             {
                 if limit >= 16 {
                     let ptr: *const u8 = ua_bytes.as_ptr();
-                    // SAFETY: NEON is mandatory on aarch64 and `idx + 17 <= ua_bytes.len()` holds on every step.
+                    // SAFETY: NEON is mandatory on aarch64 and every load stays within `0..ua_bytes.len()`.
                     unsafe {
                         let v_case: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
                         let v_0f: uint8x16_t = vdupq_n_u8(NIBBLE_LOW_MASK);
@@ -1270,12 +1321,13 @@ pub(crate) fn evaluate_policy_doc(
                         let v_b0_hi: uint8x16_t = vld1q_u8(pre.b0_hi.as_ptr());
                         let v_b1_lo: uint8x16_t = vld1q_u8(pre.b1_lo.as_ptr());
                         let v_b1_hi: uint8x16_t = vld1q_u8(pre.b1_hi.as_ptr());
-                        while idx + 16 <= limit {
-                            let f0: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(idx)), v_case);
-                            let f1: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(idx + 1)), v_case);
+                        let mut cur: uint8x16_t = vorrq_u8(vld1q_u8(ptr), v_case);
+                        while idx + 32 <= ua_bytes.len() {
+                            let next: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(idx + 16)), v_case);
+                            let f1: uint8x16_t = vextq_u8::<1>(cur, next);
                             let m0: uint8x16_t = vandq_u8(
-                                vqtbl1q_u8(v_b0_lo, vandq_u8(f0, v_0f)),
-                                vqtbl1q_u8(v_b0_hi, vshrq_n_u8::<4>(f0)),
+                                vqtbl1q_u8(v_b0_lo, vandq_u8(cur, v_0f)),
+                                vqtbl1q_u8(v_b0_hi, vshrq_n_u8::<4>(cur)),
                             );
                             let m1: uint8x16_t = vandq_u8(
                                 vqtbl1q_u8(v_b1_lo, vandq_u8(f1, v_0f)),
@@ -1306,8 +1358,45 @@ pub(crate) fn evaluate_policy_doc(
                                     }
                                 }
                             }
+                            cur = next;
                             idx += 16;
                         }
+                        let tail_start: usize = limit - 16;
+                        let f0: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(tail_start)), v_case);
+                        let f1: uint8x16_t = vorrq_u8(vld1q_u8(ptr.add(tail_start + 1)), v_case);
+                        let m0: uint8x16_t = vandq_u8(
+                            vqtbl1q_u8(v_b0_lo, vandq_u8(f0, v_0f)),
+                            vqtbl1q_u8(v_b0_hi, vshrq_n_u8::<4>(f0)),
+                        );
+                        let m1: uint8x16_t = vandq_u8(
+                            vqtbl1q_u8(v_b1_lo, vandq_u8(f1, v_0f)),
+                            vqtbl1q_u8(v_b1_hi, vshrq_n_u8::<4>(f1)),
+                        );
+                        let hit: uint8x16_t = vandq_u8(m0, m1);
+                        if vmaxvq_u8(hit) != 0 {
+                            let mask_vec: uint8x16_t = vcgtq_u8(hit, v_zero);
+                            let mut nibbles: u64 = vget_lane_u64(
+                                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask_vec), 4)),
+                                0,
+                            );
+                            while nibbles != 0 {
+                                let k: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                                nibbles &= !(0xFu64 << (k * 4));
+                                let pos: usize = tail_start + k;
+                                if pos >= idx {
+                                    let exact: u8 = pre.first_mask
+                                        [(ua_bytes[pos] | ASCII_CASE_BIT) as usize]
+                                        & pre.second_mask
+                                            [(ua_bytes[pos + 1] | ASCII_CASE_BIT) as usize];
+                                    if exact != 0 {
+                                        verify_agent_buckets(
+                                            policy, ua_bytes, pos, exact, &mut state,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        idx = limit;
                     }
                 }
             }
@@ -1349,16 +1438,42 @@ pub(crate) fn evaluate_policy_doc(
         }
     }
     let best_agent_len: usize = state.best_len;
-    let best_agent_name: Option<&str> = state.best_name;
+    let best_agent_name: Option<&'a str> = state.best_name;
     let best_group_mask: u64 = state.best_group_mask;
     let path_bytes: &[u8] = path.as_bytes();
     let mut matched_any_group: bool = false;
-    let mut winning_rule: Option<&CompiledRulePattern> = None;
-    for (group_idx, group) in policy.groups.iter().enumerate() {
-        let group_matches: bool = if best_agent_len > 0 {
-            if use_mask {
-                (best_group_mask & (1u64 << group_idx)) != 0
-            } else {
+    let mut winning_rule: Option<&'a CompiledRulePattern> = None;
+    if use_mask {
+        let mut active_mask: u64 = if best_agent_len > 0 {
+            best_group_mask
+        } else {
+            policy.wildcard_group_mask
+        };
+        while active_mask != 0 {
+            let group_idx: usize = active_mask.trailing_zeros() as usize;
+            active_mask &= active_mask - 1;
+            matched_any_group = true;
+            for rule in policy.groups[group_idx].rules.iter() {
+                if matches_rfc9309_pattern(rule, path_bytes) {
+                    let replace: bool = match winning_rule {
+                        None => true,
+                        Some(prev) => {
+                            rule.specificity > prev.specificity
+                                || (rule.specificity == prev.specificity
+                                    && rule.allow
+                                    && !prev.allow)
+                        }
+                    };
+                    if replace {
+                        winning_rule = Some(rule);
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        for group in policy.groups.iter() {
+            let group_matches: bool = if best_agent_len > 0 {
                 group
                     .agents_lower
                     .iter()
@@ -1367,49 +1482,67 @@ pub(crate) fn evaluate_policy_doc(
                         agent_bytes.len() == best_agent_len
                             && contains_ascii_icase_simd(ua_bytes, agent_bytes)
                     })
+            } else {
+                group.is_wildcard
+            };
+            if !group_matches {
+                continue;
             }
-        } else {
-            group.is_wildcard
-        };
-        if !group_matches {
-            continue;
-        }
-        matched_any_group = true;
-        for rule in group.rules.iter() {
-            if matches_rfc9309_pattern(rule, path_bytes) {
-                let replace: bool = match winning_rule {
-                    None => true,
-                    Some(prev) => {
-                        rule.specificity > prev.specificity
-                            || (rule.specificity == prev.specificity && rule.allow && !prev.allow)
+            matched_any_group = true;
+            for rule in group.rules.iter() {
+                if matches_rfc9309_pattern(rule, path_bytes) {
+                    let replace: bool = match winning_rule {
+                        None => true,
+                        Some(prev) => {
+                            rule.specificity > prev.specificity
+                                || (rule.specificity == prev.specificity
+                                    && rule.allow
+                                    && !prev.allow)
+                        }
+                    };
+                    if replace {
+                        winning_rule = Some(rule);
                     }
-                };
-                if replace {
-                    winning_rule = Some(rule);
+                    break;
                 }
-                break;
             }
         }
     }
     if !matched_any_group {
-        return RobotsEvaluation {
-            allowed: true,
-            matched_group_agent: None,
-            matched_rule: None,
-        };
+        return (true, None, None);
     }
-    let agent_label: String = best_agent_name.unwrap_or(WILDCARD_TOKEN).to_owned();
+    let agent_label: &'a str = best_agent_name.unwrap_or(WILDCARD_TOKEN);
     match winning_rule {
-        Some(rule) => RobotsEvaluation {
-            allowed: rule.allow,
-            matched_group_agent: Some(agent_label),
-            matched_rule: Some(rule.raw.clone()),
-        },
-        None => RobotsEvaluation {
-            allowed: true,
-            matched_group_agent: Some(agent_label),
-            matched_rule: None,
-        },
+        Some(rule) => (rule.allow, Some(agent_label), Some(rule.raw.as_str())),
+        None => (true, Some(agent_label), None),
+    }
+}
+
+/// Evaluates `user_agent` and `path` against a compiled [`CompiledPolicyDoc`] following RFC 9309 precedence.
+///
+/// Uses a single-pass 2-byte SIMD Teddy / LUT prefilter to skip non-matching crawler tokens in one scan.
+///
+/// # Arguments
+///
+/// - `&CompiledPolicyDoc` - Active compiled policy document.
+/// - `&str` - Raw incoming `User-Agent` header value.
+/// - `&str` - Incoming request path.
+///
+/// # Returns
+///
+/// - `RobotsEvaluation` - Permission decision plus matched user-agent group and winning rule pattern.
+#[inline]
+pub(crate) fn evaluate_policy_doc(
+    policy: &CompiledPolicyDoc,
+    user_agent: &str,
+    path: &str,
+) -> RobotsEvaluation {
+    let (allowed, agent, rule): (bool, Option<&str>, Option<&str>) =
+        evaluate_policy_doc_borrowed(policy, user_agent, path);
+    RobotsEvaluation {
+        allowed,
+        matched_group_agent: agent.map(str::to_owned),
+        matched_rule: rule.map(str::to_owned),
     }
 }
 
@@ -1464,54 +1597,146 @@ pub(crate) fn set_context_attr_reusing_slot(
     let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
 }
 
-/// Stores a [`RobotsEvaluation`] inside `ctx`, mutating any unique existing `Arc` slot in place on keep-alive connections.
+/// Updates an `Option<String>` in place from `value`, reusing existing heap capacity when present.
+///
+/// # Arguments
+///
+/// - `&mut Option<String>` - Existing optional string field.
+/// - `Option<&str>` - Desired slice value.
+#[inline(always)]
+fn update_opt_string_reuse(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst.as_mut(), src) {
+        (Some(buf), Some(s)) => {
+            if buf.as_str() != s {
+                buf.clear();
+                buf.push_str(s);
+            }
+        }
+        (None, Some(s)) => {
+            *dst = Some(s.to_owned());
+        }
+        (_, None) => {
+            *dst = None;
+        }
+    }
+}
+
+/// Updates both the [`RobotsEvaluation`] and [`RobotsDecision`] slots inside `ctx` in a single pass,
+/// reusing `String` heap capacity and skipping atomic `Arc` refcount traffic when the decision is unchanged.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active Hyperlane request context.
-/// - `RobotsEvaluation` - Evaluated crawler rule decision.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_evaluation_attr_reusing_slot(ctx: &mut Context, eval: RobotsEvaluation) {
+/// - `bool` - Whether the crawler request is allowed.
+/// - `Option<&str>` - Borrowed matched user-agent group label.
+/// - `Option<&str>` - Borrowed winning RFC 9309 rule pattern.
+/// - `RobotsDecision` - Classification outcome to record.
+#[inline]
+pub(crate) fn set_eval_and_decision_reusing_slot(
+    ctx: &mut Context,
+    allowed: bool,
+    agent: Option<&str>,
+    rule: Option<&str>,
+    decision: RobotsDecision,
+) {
+    let dec_ref: &'static ArcAnySendSync = decision_slot_ref(decision);
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    let slot_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
-        None
-    } else if attrs.len() <= SMALL_MAP_CAPACITY_LIMIT {
-        let key_len: usize = ROBOTS_EVALUATION_MAP_KEY.len();
-        let mut found: Option<&mut ArcAnySendSync> = None;
+    if attrs.len() <= SMALL_MAP_CAPACITY_LIMIT {
+        let eval_len: usize = ROBOTS_EVALUATION_MAP_KEY.len();
+        let dec_len: usize = ROBOTS_DECISION_MAP_KEY.len();
+        let mut found_eval: bool = false;
+        let mut found_dec: bool = false;
         for (k, slot) in attrs.iter_mut() {
-            if k.len() == key_len && k.as_str() == ROBOTS_EVALUATION_MAP_KEY {
-                found = Some(slot);
-                break;
+            let klen: usize = k.len();
+            if klen == eval_len && k.as_str() == ROBOTS_EVALUATION_MAP_KEY {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<RobotsEvaluation>()
+                {
+                    existing.allowed = allowed;
+                    update_opt_string_reuse(&mut existing.matched_group_agent, agent);
+                    update_opt_string_reuse(&mut existing.matched_rule, rule);
+                } else {
+                    *slot = Arc::new(RobotsEvaluation {
+                        allowed,
+                        matched_group_agent: agent.map(str::to_owned),
+                        matched_rule: rule.map(str::to_owned),
+                    });
+                }
+                found_eval = true;
+                if found_dec {
+                    return;
+                }
+            } else if klen == dec_len && k.as_str() == ROBOTS_DECISION_MAP_KEY {
+                if !Arc::ptr_eq(slot, dec_ref) {
+                    *slot = Arc::clone(dec_ref);
+                }
+                found_dec = true;
+                if found_eval {
+                    return;
+                }
             }
         }
-        found
-    } else {
-        attrs.get_mut(ROBOTS_EVALUATION_MAP_KEY)
-    };
-    if let Some(slot) = slot_opt {
+        if !found_eval {
+            let _: Option<ArcAnySendSync> = attrs.insert(
+                ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+                Arc::new(RobotsEvaluation {
+                    allowed,
+                    matched_group_agent: agent.map(str::to_owned),
+                    matched_rule: rule.map(str::to_owned),
+                }),
+            );
+        }
+        if !found_dec {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ROBOTS_DECISION_MAP_KEY.to_owned(), Arc::clone(dec_ref));
+        }
+        return;
+    }
+    if let Some(slot) = attrs.get_mut(ROBOTS_EVALUATION_MAP_KEY) {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<RobotsEvaluation>()
         {
-            *existing = eval;
-            return;
+            existing.allowed = allowed;
+            update_opt_string_reuse(&mut existing.matched_group_agent, agent);
+            update_opt_string_reuse(&mut existing.matched_rule, rule);
+        } else {
+            *slot = Arc::new(RobotsEvaluation {
+                allowed,
+                matched_group_agent: agent.map(str::to_owned),
+                matched_rule: rule.map(str::to_owned),
+            });
         }
-        *slot = Arc::new(eval);
-        return;
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ROBOTS_EVALUATION_MAP_KEY.to_owned(),
+            Arc::new(RobotsEvaluation {
+                allowed,
+                matched_group_agent: agent.map(str::to_owned),
+                matched_rule: rule.map(str::to_owned),
+            }),
+        );
     }
-    let _: Option<ArcAnySendSync> =
-        attrs.insert(ROBOTS_EVALUATION_MAP_KEY.to_owned(), Arc::new(eval));
+    if let Some(slot) = attrs.get_mut(ROBOTS_DECISION_MAP_KEY) {
+        if !Arc::ptr_eq(slot, dec_ref) {
+            *slot = Arc::clone(dec_ref);
+        }
+    } else {
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(ROBOTS_DECISION_MAP_KEY.to_owned(), Arc::clone(dec_ref));
+    }
 }
 
-/// Stores a [`RobotsDecision`] inside `ctx` using a pre-allocated static [`ArcAnySendSync`] slot.
+/// Returns a reference to the pre-allocated static [`ArcAnySendSync`] slot for `decision`.
 ///
 /// # Arguments
 ///
-/// - `&mut Context` - Active request context.
-/// - `RobotsDecision` - Classification outcome to record.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_decision_attr_reusing_slot(ctx: &mut Context, decision: RobotsDecision) {
+/// - `RobotsDecision` - Decision variant.
+///
+/// # Returns
+///
+/// - `&'static ArcAnySendSync` - Borrowed static decision handle.
+#[inline(always)]
+pub(crate) fn decision_slot_ref(decision: RobotsDecision) -> &'static ArcAnySendSync {
     let cell: &'static OnceLock<ArcAnySendSync> = match decision {
         RobotsDecision::Allowed => &DECISION_SLOT_ALLOWED,
         RobotsDecision::Skipped => &DECISION_SLOT_SKIPPED,
@@ -1520,8 +1745,71 @@ pub(crate) fn set_decision_attr_reusing_slot(ctx: &mut Context, decision: Robots
         RobotsDecision::ServedRobotsTxt => &DECISION_SLOT_SERVED_TXT,
         RobotsDecision::ServedNotModified => &DECISION_SLOT_SERVED_304,
     };
-    let slot: ArcAnySendSync = Arc::clone(cell.get_or_init(|| Arc::new(decision)));
-    set_context_attr_reusing_slot(ctx, ROBOTS_DECISION_MAP_KEY, slot);
+    cell.get_or_init(|| Arc::new(decision))
+}
+
+/// Stores a [`RobotsDecision`] inside `ctx` skipping atomic refcount traffic when the slot is already identical.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `RobotsDecision` - Classification outcome to record.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_decision_attr_reusing_slot(ctx: &mut Context, decision: RobotsDecision) {
+    let marker: &'static ArcAnySendSync = decision_slot_ref(decision);
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.len() <= SMALL_MAP_CAPACITY_LIMIT {
+        let key_len: usize = ROBOTS_DECISION_MAP_KEY.len();
+        for (k, slot) in attrs.iter_mut() {
+            if k.len() == key_len && k.as_str() == ROBOTS_DECISION_MAP_KEY {
+                if !Arc::ptr_eq(slot, marker) {
+                    *slot = Arc::clone(marker);
+                }
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(ROBOTS_DECISION_MAP_KEY) {
+        if !Arc::ptr_eq(slot, marker) {
+            *slot = Arc::clone(marker);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ROBOTS_DECISION_MAP_KEY.to_owned(), Arc::clone(marker));
+}
+
+/// Appends an `X-Robots-Tag` header value onto `response`, reusing existing key/deque on small header maps.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Pre-formatted `X-Robots-Tag` header value.
+#[inline]
+pub(crate) fn add_robots_tag_header_reuse(response: &mut Response, value: &str) {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if !headers.is_empty() {
+        let existing: Option<&mut VecDeque<String>> = if headers.len() <= SMALL_MAP_CAPACITY_LIMIT {
+            let key_len: usize = HEADER_X_ROBOTS_TAG.len();
+            let mut found: Option<&mut VecDeque<String>> = None;
+            for (k, vals) in headers.iter_mut() {
+                if k.len() == key_len && k.as_str() == HEADER_X_ROBOTS_TAG {
+                    found = Some(vals);
+                    break;
+                }
+            }
+            found
+        } else {
+            headers.get_mut(HEADER_X_ROBOTS_TAG)
+        };
+        if let Some(vals) = existing {
+            vals.push_back(value.to_owned());
+            return;
+        }
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(HEADER_X_ROBOTS_TAG.to_owned(), vals);
 }
 
 /// Stashes a pending HTTP/1.1 wire action inside `ctx` for async [`RobotsRequestHook::handle`].

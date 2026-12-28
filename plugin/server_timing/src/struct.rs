@@ -130,8 +130,8 @@ pub(crate) struct ServerTimingEngineInner {
     pub(crate) enabled: bool,
     /// Whether automatic total request duration is emitted.
     pub(crate) include_total: bool,
-    /// Validated RFC 7230 token name for the total metric.
-    pub(crate) total_metric_name: Box<str>,
+    /// Preformatted `"{total_metric_name};dur="` prefix bytes copied in a single memcpy.
+    pub(crate) total_dur_prefix: Box<[u8]>,
     /// Optional pre-formatted `;desc=...` suffix for the total metric.
     pub(crate) total_desc_suffix: Option<Box<str>>,
     /// Fractional decimal digits (`0..=3`) for millisecond durations.

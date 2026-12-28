@@ -765,6 +765,9 @@ fn test_large_maps_and_long_id_response_echo_coverage() {
     assert_eq!(ulid_st.ulid_rand_hi, 0);
     write_next_ulid_from_state(6000, &mut ulid_st, &mut id_buf);
     assert_eq!(ulid_st.ulid_last_ms, 6000);
+    ulid_st.ulid_rand_lo = 1;
+    write_next_ulid_from_state(6000, &mut ulid_st, &mut id_buf);
+    assert_eq!(ulid_st.ulid_rand_lo, 2);
 
     let (l_b62, o_b62): (usize, Option<String>) = generate_request_id_into(
         &RequestIdStrategy::PrefixedBase62 {
@@ -819,16 +822,16 @@ fn test_large_maps_and_long_id_response_echo_coverage() {
     );
 
     let mut reuse_ctx: Context = Context::default();
-    set_attr_string_reuse(&mut reuse_ctx, "k", "same");
-    set_attr_string_reuse(&mut reuse_ctx, "k", "same");
-    set_attr_string_reuse(&mut reuse_ctx, "k", "diff");
+    store_id_and_decision_reuse(&mut reuse_ctx, "k", "same", RequestIdDecision::Generated);
+    store_id_and_decision_reuse(&mut reuse_ctx, "k", "same", RequestIdDecision::Generated);
+    store_id_and_decision_reuse(&mut reuse_ctx, "k", "diff", RequestIdDecision::Propagated);
     let shared_attr: ArcAnySendSync = Arc::clone(reuse_ctx.get_attributes().get("k").unwrap());
-    set_attr_string_reuse(&mut reuse_ctx, "k", "next");
+    store_id_and_decision_reuse(&mut reuse_ctx, "k", "next", RequestIdDecision::Generated);
     drop(shared_attr);
     reuse_ctx
         .get_mut_attributes()
         .insert("k".to_owned(), Arc::new(99u32));
-    set_attr_string_reuse(&mut reuse_ctx, "k", "after");
+    store_id_and_decision_reuse(&mut reuse_ctx, "k", "after", RequestIdDecision::Generated);
 
     let mut req_h: RequestHeaders = RequestHeaders::default();
     set_req_header_reuse(&mut req_h, "x-id", "v1");
@@ -849,4 +852,142 @@ fn test_large_maps_and_long_id_response_echo_coverage() {
         set_resp_header_reuse(&mut resp_h, &format!("x-r-{i}"), "1");
     }
     set_resp_header_reuse(&mut resp_h, "x-id", "r3");
+
+    assert!(!is_valid_request_id_bytes(b"ab!"));
+    assert!(!is_valid_request_id_bytes(b"abcde!"));
+    let mut rng_cov: RequestIdRngState = RequestIdRngState::seeded();
+    let mut odd_buf: [MaybeUninit<u8>; 7] = [MaybeUninit::uninit(); 7];
+    fill_random_base62(&mut odd_buf[..2], &mut rng_cov);
+    fill_random_base62(&mut odd_buf[..3], &mut rng_cov);
+    fill_random_base62(&mut odd_buf[..6], &mut rng_cov);
+    fill_random_hex(&mut odd_buf[..1], &mut rng_cov);
+    fill_random_hex(&mut odd_buf[..3], &mut rng_cov);
+
+    let mut small_order_ctx: Context = Context::default();
+    let _: Option<ArcAnySendSync> = small_order_ctx
+        .get_mut_attributes()
+        .insert(DECISION_ATTR_MAP_KEY.to_owned(), Arc::new(0u8));
+    let _: Option<ArcAnySendSync> = small_order_ctx
+        .get_mut_attributes()
+        .insert("k_small".to_owned(), Arc::new("v0".to_owned()));
+    store_id_and_decision_reuse(
+        &mut small_order_ctx,
+        "k_small",
+        "v1",
+        RequestIdDecision::Generated,
+    );
+    store_id_and_decision_reuse(
+        &mut small_order_ctx,
+        "k_small",
+        "v1",
+        RequestIdDecision::Generated,
+    );
+    let mut small_id_first: Context = Context::default();
+    let _: Option<ArcAnySendSync> = small_id_first
+        .get_mut_attributes()
+        .insert("k_first".to_owned(), Arc::new("a".to_owned()));
+    let _: Option<ArcAnySendSync> = small_id_first
+        .get_mut_attributes()
+        .insert(DECISION_ATTR_MAP_KEY.to_owned(), Arc::new(0u8));
+    store_id_and_decision_reuse(
+        &mut small_id_first,
+        "k_first",
+        "b",
+        RequestIdDecision::Propagated,
+    );
+
+    let mut large_reuse_ctx: Context = Context::default();
+    for i in 0..24usize {
+        large_reuse_ctx.set_attribute(format!("pad-{i}"), i);
+    }
+    assert!(find_attr_ref(large_reuse_ctx.get_attributes(), "missing-key").is_none());
+    store_id_and_decision_reuse(
+        &mut large_reuse_ctx,
+        "large_k",
+        "v1",
+        RequestIdDecision::Generated,
+    );
+    assert!(find_attr_ref(large_reuse_ctx.get_attributes(), "large_k").is_some());
+    store_id_and_decision_reuse(
+        &mut large_reuse_ctx,
+        "large_k",
+        "v1",
+        RequestIdDecision::Generated,
+    );
+    store_id_and_decision_reuse(
+        &mut large_reuse_ctx,
+        "large_k",
+        "v2",
+        RequestIdDecision::Propagated,
+    );
+    let held_large: ArcAnySendSync =
+        Arc::clone(large_reuse_ctx.get_attributes().get("large_k").unwrap());
+    store_id_and_decision_reuse(
+        &mut large_reuse_ctx,
+        "large_k",
+        "v3",
+        RequestIdDecision::Generated,
+    );
+    drop(held_large);
+    large_reuse_ctx
+        .get_mut_attributes()
+        .insert("large_k".to_owned(), Arc::new(123u32));
+    store_id_and_decision_reuse(
+        &mut large_reuse_ctx,
+        "large_k",
+        "v4",
+        RequestIdDecision::Generated,
+    );
+    let skip_arc: &'static ArcAnySendSync =
+        DECISION_SKIPPED.get_or_init(|| Arc::new(RequestIdDecision::Skipped));
+    let gen_arc: &'static ArcAnySendSync =
+        DECISION_GENERATED.get_or_init(|| Arc::new(RequestIdDecision::Generated));
+    set_attr_reuse_ref(&mut large_reuse_ctx, "marker_k", skip_arc);
+    set_attr_reuse_ref(&mut large_reuse_ctx, "marker_k", skip_arc);
+    set_attr_reuse_ref(&mut large_reuse_ctx, "marker_k", gen_arc);
+
+    let mut small_sl_ctx: Context = Context::default();
+    small_sl_ctx
+        .get_mut_attributes()
+        .insert("z".repeat(DECISION_ATTR_MAP_KEY.len()), Arc::new(1u8));
+    small_sl_ctx
+        .get_mut_attributes()
+        .insert("k_sl".to_owned(), Arc::new("v0".to_owned()));
+    assert!(find_attr_ref(small_sl_ctx.get_attributes(), DECISION_ATTR_MAP_KEY).is_none());
+    store_id_and_decision_reuse(
+        &mut small_sl_ctx,
+        "k_sl",
+        "v1",
+        RequestIdDecision::Generated,
+    );
+    let mut small_sl_id_miss: Context = Context::default();
+    small_sl_id_miss
+        .get_mut_attributes()
+        .insert("zzzz".to_owned(), Arc::new("x".to_owned()));
+    store_id_and_decision_reuse(
+        &mut small_sl_id_miss,
+        "k_sl",
+        "v1",
+        RequestIdDecision::Generated,
+    );
+    for pad in 0..8usize {
+        let mut ord_ctx: Context = Context::default();
+        for p in 0..pad {
+            ord_ctx.set_attribute(format!("pad{p}"), p);
+        }
+        ord_ctx
+            .get_mut_attributes()
+            .insert("k_ord".to_owned(), Arc::new("v".to_owned()));
+        ord_ctx
+            .get_mut_attributes()
+            .insert(DECISION_ATTR_MAP_KEY.to_owned(), Arc::clone(skip_arc));
+        store_id_and_decision_reuse(&mut ord_ctx, "k_ord", "v", RequestIdDecision::Skipped);
+    }
+    let mut small_reuse_attr: Context = Context::default();
+    small_reuse_attr
+        .get_mut_attributes()
+        .insert("z_same".to_owned(), Arc::new(1u8));
+    set_attr_reuse_ref(&mut small_reuse_attr, "k_same", skip_arc);
+    set_attr_reuse_ref(&mut small_reuse_attr, "k_same", skip_arc);
+    set_attr_reuse_ref(&mut small_reuse_attr, "k_same", gen_arc);
 }

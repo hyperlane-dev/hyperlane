@@ -98,8 +98,10 @@ pub struct SchedulerHandle {
     pub(crate) stop_tx: Sender<bool>,
     /// Active background loop task handles.
     pub(crate) tasks: Vec<JoinHandle<()>>,
-    /// Per-job named metric handles.
+    /// Per-job named metric handles scanned linearly when `<= LINEAR_METRICS_SEARCH_LIMIT`.
     pub(crate) metrics: Vec<(String, Arc<JobMetrics>)>,
+    /// `O(1)` `XxHash3_64` metrics index built when `metrics.len() > LINEAR_METRICS_SEARCH_LIMIT`.
+    pub(crate) metrics_map: Option<HashMapXxHash3_64<String, Arc<JobMetrics>>>,
 }
 
 /// Monotonic wall-clock anchor avoiding repeated `SystemTime::now()` syscalls.
