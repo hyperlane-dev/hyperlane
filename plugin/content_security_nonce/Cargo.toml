@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-content-security-nonce"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-overhead per-request cryptographic Content-Security-Policy (CSP) nonce generator, header injector, and streaming HTML script/style auto-nonce stamper plugin for Hyperlane combining CSPRNG-seeded thread-local ChaCha20/SplitMix64-hardened 128-bit/192-bit/256-bit nonce generation, ARM64 NEON vqtbl4q_u8 / x86_64 SSSE3 / SWAR stack Base64URL encoding, keep-alive Context attribute slot reuse, pre-frozen CSP directive segment splicing (script-src strict-dynamic, style-src, report-to, report-uri), SIMD Content-Type text/html detection, streaming HTML placeholder replacement and script/style tag auto-nonce injection with body size caps, Enforce/ReportOnly/MonitorOnly modes, segment-bounded path rules and exclusions with 256-bit prefilters, zero-future synchronous hooks (-180 / -88), five enterprise presets, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "csp", "nonce", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+lombok-macros = { workspace = true }

@@ -882,4 +882,134 @@ fn test_wave14_branch_coverage() {
         small_rbac.evaluate(&mut ctx_ex_pref_miss),
         RbacDecision::DeniedForbidden
     );
+    let mut csr_cfg: RbacConfig = RbacConfig::default()
+        .with_mode(RbacMode::Block)
+        .with_default_policy(DefaultPolicy::Deny);
+    for i in 0..20usize {
+        csr_cfg = csr_cfg.with_role(RoleDefinition::new(format!("role{i:02}")).allow("p:ok"));
+    }
+    csr_cfg = csr_cfg.with_role(RoleDefinition::new("longrole00").allow("p:ok"));
+    for i in 0..20usize {
+        csr_cfg = csr_cfg.with_route(
+            RoutePolicy::exact(format!("/exact-{i:02}"))
+                .require_permission("p:ok")
+                .with_methods(METHOD_GET),
+        );
+    }
+    csr_cfg = csr_cfg
+        .with_route(
+            RoutePolicy::exact("/ex")
+                .require_permission("p:ok")
+                .with_methods(METHOD_GET),
+        )
+        .with_route(
+            RoutePolicy::prefix("/alpha")
+                .require_permission("p:ok")
+                .with_methods(METHOD_GET),
+        )
+        .with_route(RoutePolicy::prefix("/beta").require_permission("p:ok"))
+        .with_route(RoutePolicy::prefix("/gamma").require_permission("p:ok"))
+        .with_route(RoutePolicy::prefix("/delta").require_permission("p:ok"))
+        .with_route(RoutePolicy::prefix("/epsilon").require_permission("p:ok"))
+        .with_route(
+            RoutePolicy::prefix("/")
+                .require_permission("p:ok")
+                .with_methods(METHOD_GET),
+        );
+    let csr_rbac: RbacPlugin = RbacPlugin::compile(csr_cfg).unwrap();
+    let mut c_csr1: Context = make_ctx(
+        Method::Get,
+        "/exact-05",
+        &[("x-other", "v"), ("x-roles", "role05")],
+        &[],
+    );
+    assert_eq!(csr_rbac.evaluate(&mut c_csr1), RbacDecision::Allowed);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr1), RbacDecision::Allowed);
+    store_rbac_decision(&mut c_csr1, RbacDecision::DeniedForbidden);
+    assert_eq!(
+        RbacPlugin::decision(&c_csr1),
+        Some(RbacDecision::DeniedForbidden)
+    );
+    let mut c_csr2: Context = make_ctx(Method::Get, "/exact-99", &[("x-roles", "x")], &[]);
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr2),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr3: Context = make_ctx(Method::Get, "/exact-99", &[("x-roles", "role05")], &[]);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr3), RbacDecision::Allowed);
+    let mut c_csr4: Context = make_ctx(Method::Post, "/exact-05", &[("x-roles", "role05")], &[]);
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr4),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr5: Context = make_ctx(Method::Get, "/alpha/1", &[("x-roles", "role05")], &[]);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr5), RbacDecision::Allowed);
+    let mut c_csr5_m: Context = make_ctx(Method::Post, "/alpha/1", &[("x-roles", "role05")], &[]);
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr5_m),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr6: Context = make_ctx(Method::Get, "/alpha_miss", &[("x-roles", "role05")], &[]);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr6), RbacDecision::Allowed);
+    let mut c_csr7: Context = make_ctx(Method::Get, "/", &[("x-roles", "role05")], &[]);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr7), RbacDecision::Allowed);
+    let mut c_csr8: Context = make_ctx(Method::Get, "/exact-05", &[("x-roles", "zzz999")], &[]);
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr8),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr9: Context = make_ctx(Method::Get, "/exact-05", &[("x-roles", "midrole0")], &[]);
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr9),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr9_long: Context = make_ctx(
+        Method::Get,
+        "/exact-05",
+        &[("x-roles", "very_long_role_name_exceeds_max")],
+        &[],
+    );
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr9_long),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr10: Context = make_ctx(Method::Post, "/", &[("x-roles", "role05")], &[]);
+    assert_eq!(
+        csr_rbac.evaluate(&mut c_csr10),
+        RbacDecision::DeniedForbidden
+    );
+    let mut c_csr11: Context = make_ctx(Method::Get, "/exxx", &[("x-roles", "role05")], &[]);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr11), RbacDecision::Allowed);
+    let mut c_csr12: Context = make_ctx(Method::Get, "/zzzzzzzz", &[("x-roles", "role05")], &[]);
+    assert_eq!(csr_rbac.evaluate(&mut c_csr12), RbacDecision::Allowed);
+    let root_only_csr: RbacPlugin = RbacPlugin::compile(
+        RbacConfig::default()
+            .with_role(RoleDefinition::new("r").allow("p:ok"))
+            .with_route(RoutePolicy::prefix("/").require_permission("p:ok"))
+            .with_route(RoutePolicy::prefix("/").require_permission("p:ok"))
+            .with_route(RoutePolicy::prefix("/").require_permission("p:ok"))
+            .with_route(RoutePolicy::prefix("/").require_permission("p:ok"))
+            .with_route(RoutePolicy::prefix("/").require_permission("p:ok")),
+    )
+    .unwrap();
+    let mut c_ro_csr: Context = make_ctx(Method::Get, "/z", &[("x-roles", "r")], &[]);
+    assert_eq!(root_only_csr.evaluate(&mut c_ro_csr), RbacDecision::Allowed);
+    assert!(!path_mix_may_match("/a", &[0u64; 4], 3, false));
+    let mut attr_ctx: Context = Context::default();
+    let same_len_attr: String = "x".repeat(ATTR_RBAC_SUBJECT_MAP_KEY.len());
+    let _: Option<ArcAnySendSync> = attr_ctx
+        .get_mut_attributes()
+        .insert(same_len_attr, Arc::new(1u8));
+    assert!(find_attr_ref(attr_ctx.get_attributes(), ATTR_RBAC_SUBJECT_MAP_KEY).is_none());
+    assert!(find_attr_mut(attr_ctx.get_mut_attributes(), ATTR_RBAC_SUBJECT_MAP_KEY).is_none());
+    assert!(prefix_mask_may_match("/any", &[0u64; 4], true));
+    assert!(!prefix_mask_may_match("/", &[u64::MAX; 4], false));
+    assert!(prefix_mask_may_match("/a", &[u64::MAX; 4], false));
+    assert!(!prefix_mask_may_match("/a", &[0u64; 4], false));
+    let mut ctx_ex_he_miss: Context =
+        make_ctx(Method::Get, "/healthx", &[("x-roles", "admin")], &[]);
+    assert_eq!(
+        small_rbac.evaluate(&mut ctx_ex_he_miss),
+        RbacDecision::DeniedForbidden
+    );
 }

@@ -72,11 +72,21 @@ pub(crate) struct PaddedAtomicUsize {
     pub(crate) value: AtomicUsize,
 }
 
+/// Hybrid SoA small-vector / overflow-map shard table packing keys tightly in one cache line on sparse shards.
+pub(crate) struct RateLimitShardTable {
+    /// Tightly packed `(key_hash, key)` pairs (`32` bytes each) scanned while `len <= SHARD_LINEAR_SCAN_LIMIT`.
+    pub(crate) small_keys: Vec<(u64, String)>,
+    /// Parallel cache-line-aligned [`BucketEntry`] storage indexed by `small_keys` position.
+    pub(crate) small_entries: Vec<BucketEntry>,
+    /// Overflow hash map promoted once a shard exceeds [`SHARD_LINEAR_SCAN_LIMIT`] entries.
+    pub(crate) large: Option<RateLimitShardMap>,
+}
+
 /// Cache-line-aligned rate-limiter shard preventing cross-thread false sharing.
 #[repr(align(128))]
 pub(crate) struct RateLimitShard {
     /// Per-shard read-write lock guarding bucket entries.
-    pub(crate) map: RwLock<RateLimitShardMap>,
+    pub(crate) map: RwLock<RateLimitShardTable>,
 }
 
 /// Lock-free atomic state for one partition key inside [`ShardedRateLimiter`], cache-line padded.

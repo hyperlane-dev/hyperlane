@@ -80,30 +80,6 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     p_bytes.len() == pre_bytes.len() || p_bytes[pre_bytes.len()] == SLASH_BYTE
 }
 
-/// Builds a 256-bit first-segment byte prefilter mask and root-slash flag over normalized prefixes.
-///
-/// # Arguments
-///
-/// - `&[&str]` - Normalized path prefixes starting with `/`.
-///
-/// # Returns
-///
-/// - `([u64; 4], bool)` - `(first_byte_mask, has_root_prefix)`.
-pub(crate) fn build_prefix_mask(prefixes: &[&str]) -> ([u64; 4], bool) {
-    let mut mask: [u64; 4] = [0u64; 4];
-    let mut has_root: bool = false;
-    for &prefix in prefixes {
-        let bytes: &[u8] = prefix.as_bytes();
-        if bytes.len() <= 1 {
-            has_root = true;
-        } else {
-            let b: u8 = bytes[1];
-            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
-    }
-    (mask, has_root)
-}
-
 /// Reports whether `path` passes the 256-bit first-segment byte prefilter.
 ///
 /// # Arguments
@@ -115,6 +91,7 @@ pub(crate) fn build_prefix_mask(prefixes: &[&str]) -> ([u64; 4], bool) {
 /// # Returns
 ///
 /// - `bool` - `true` when `path` may match one of the guarded prefixes.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn prefix_mask_may_match(path: &str, mask: &[u64; 4], has_root: bool) -> bool {
@@ -158,6 +135,102 @@ pub(crate) fn nth_path_segment(path: &str, target_index: usize) -> Option<&str> 
     None
 }
 
+/// Computes a 256-bit mixed prefilter bit index for a non-root `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path bytes starting with `/`.
+/// - `usize` - Minimum normalized length across non-root entries (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn rbac_path_mix_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        usize::from(bytes[1].wrapping_mul(31).wrapping_add(bytes[2]))
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
+/// Builds a 256-bit mixed prefilter mask, minimum non-root length, and root flag over normalized paths.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Normalized path strings starting with `/`.
+///
+/// # Returns
+///
+/// - `([u64; 4], usize, bool)` - `(mix_mask, min_non_root_len, has_root)`.
+pub(crate) fn build_path_mix_mask(entries: &[&str]) -> ([u64; 4], usize, bool) {
+    let mut min_len: usize = usize::MAX;
+    let mut has_root: bool = false;
+    for &entry in entries {
+        let len: usize = entry.len();
+        if len <= 1 {
+            has_root = true;
+        } else if len < min_len {
+            min_len = len;
+        }
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for &entry in entries {
+        let bytes: &[u8] = entry.as_bytes();
+        if bytes.len() > 1 {
+            let bit: usize = rbac_path_mix_bit(bytes, min_len);
+            mask[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    (mask, min_len, has_root)
+}
+
+/// Tests whether `path` passes the 256-bit mixed prefilter mask and minimum non-root length.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&[u64; 4]` - 256-bit mixed prefilter mask.
+/// - `usize` - Minimum normalized non-root length.
+/// - `bool` - Whether a root `"/"` entry is present.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` may match.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_mix_may_match(
+    path: &str,
+    mask: &[u64; 4],
+    min_len: usize,
+    has_root: bool,
+) -> bool {
+    if has_root {
+        return true;
+    }
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.len() < min_len {
+        return false;
+    }
+    let bit: usize = rbac_path_mix_bit(bytes, min_len);
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Maps a byte length into its saturating 64-bit length mask bit (`0..=63`).
+///
+/// # Arguments
+///
+/// - `usize` - Byte length.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit length mask.
+#[inline(always)]
+pub(crate) fn rbac_len_bit(len: usize) -> u64 {
+    1u64 << (len.min(63) as u32)
+}
+
 /// Borrows the last value of a lowercased request header without allocating, avoiding SipHash on small header maps.
 ///
 /// # Arguments
@@ -175,8 +248,9 @@ pub(crate) fn request_header_trimmed<'a>(req: &'a Request, lower_name: &str) -> 
         return None;
     }
     if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nlen: usize = lower_name.len();
         for (key, vals) in headers {
-            if key.as_str() == lower_name {
+            if key.len() == nlen && key.as_str() == lower_name {
                 return vals.back().map(|val: &String| val.trim_ascii());
             }
         }
@@ -326,33 +400,37 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> usize {
     let len: usize = bytes.len();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vneedle: uint8x16_t = vdupq_n_u8(needle);
-        while idx + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
-            if vmaxvq_u8(eq) != 0 {
-                let nibbles: u64 = vget_lane_u64(
-                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
-                    0,
-                );
-                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+    if len >= 16 {
+        unsafe {
+            let ptr: *const u8 = bytes.as_ptr();
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                }
+                idx += 16;
             }
-            idx += 16;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let ptr: *const u8 = bytes.as_ptr();
-        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-        while idx + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
-            if mask != 0 {
-                return idx + (mask.trailing_zeros() as usize);
+    if len >= 16 {
+        unsafe {
+            let ptr: *const u8 = bytes.as_ptr();
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return idx + (mask.trailing_zeros() as usize);
+                }
+                idx += 16;
             }
-            idx += 16;
         }
     }
     while idx < len && bytes[idx] != needle {
@@ -395,8 +473,9 @@ pub(crate) fn find_attr_mut<'a>(
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let klen: usize = key.len();
         for (k, v) in attrs.iter_mut() {
-            if k.as_str() == key {
+            if k.len() == klen && k.as_str() == key {
                 return Some(v);
             }
         }
@@ -425,8 +504,9 @@ pub(crate) fn find_attr_ref<'a>(
         return None;
     }
     if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let klen: usize = key.len();
         for (k, v) in attrs.iter() {
-            if k.as_str() == key {
+            if k.len() == klen && k.as_str() == key {
                 return Some(v);
             }
         }
@@ -447,7 +527,9 @@ pub(crate) fn store_rbac_decision(ctx: &mut Context, decision: RbacDecision) {
         && let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<RbacDecision>()
     {
-        *existing = decision;
+        if *existing != decision {
+            *existing = decision;
+        }
         return;
     }
     ctx.set_attribute(ATTR_RBAC_DECISION, decision);

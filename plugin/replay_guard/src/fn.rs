@@ -245,15 +245,22 @@ pub(crate) fn scan_replay_headers<'a>(
     scope_name: Option<&str>,
 ) -> ScannedReplayHeaders<'a> {
     let mut out: ScannedReplayHeaders<'a> = ScannedReplayHeaders::default();
-    if headers.len() <= 2 {
+    if headers.is_empty() {
+        return out;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        let nlen: usize = nonce_name.len();
+        let tlen: usize = ts_name.len();
         for (k, vals) in headers.iter() {
             let key: &str = k.as_str();
-            if key == nonce_name {
+            let klen: usize = key.len();
+            if klen == nlen && key == nonce_name {
                 out.nonce = vals.back().map(String::as_str);
-            } else if key == ts_name {
+            } else if klen == tlen && key == ts_name {
                 out.timestamp = vals.back().map(String::as_str);
             }
             if let Some(sname) = scope_name
+                && klen == sname.len()
                 && key == sname
             {
                 out.scope_header = vals.back().map(String::as_str);
@@ -579,20 +586,48 @@ pub(crate) fn wyhash_update(seed: u64, data: &[u8]) -> u64 {
     let rem: usize = len - idx;
     let mut tail0: u64 = 0;
     let mut tail1: u64 = 0;
-    let mut k: usize = 0;
-    while k < rem {
-        let b: u64 = data[idx + k] as u64;
-        if k < 8 {
-            tail0 |= b << (k * 8);
-        } else {
-            tail1 |= b << ((k - 8) * 8);
+    if rem >= 8 {
+        tail0 = u64::from_le_bytes([
+            data[idx],
+            data[idx + 1],
+            data[idx + 2],
+            data[idx + 3],
+            data[idx + 4],
+            data[idx + 5],
+            data[idx + 6],
+            data[idx + 7],
+        ]);
+        let mut k: usize = 8;
+        while k < rem {
+            tail1 |= (data[idx + k] as u64) << ((k - 8) * 8);
+            k += 1;
         }
-        k += 1;
+    } else {
+        let mut k: usize = 0;
+        while k < rem {
+            tail0 |= (data[idx + k] as u64) << (k * 8);
+            k += 1;
+        }
     }
     wymix(
         tail0 ^ WYHASH_SECRET2,
         tail1 ^ state ^ ((len as u64).wrapping_mul(WYHASH_SECRET1)),
     )
+}
+
+/// Computes a non-zero 64-bit WYHASH digest for global unscoped nonces using precomputed [`EMPTY_SCOPE_SEED`].
+///
+/// # Arguments
+///
+/// - `&[u8]` - Validated nonce byte slice.
+///
+/// # Returns
+///
+/// - `u64` - Non-zero 64-bit digest bit-identical to `compute_scoped_nonce_hash(&[], nonce_bytes)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn compute_unscoped_nonce_hash(nonce_bytes: &[u8]) -> u64 {
+    wyhash_update(EMPTY_SCOPE_SEED, nonce_bytes) | 1
 }
 
 /// Computes a non-zero 64-bit domain-separated WYHASH digest over `(scope_bytes, nonce_bytes)`.

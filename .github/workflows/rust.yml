@@ -512,6 +512,7 @@ jobs:
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"
             "hyperlane-plugin-content-negotiation"
+            "hyperlane-plugin-content-security-nonce"
             "hyperlane-plugin-content-type-guard"
             "hyperlane-plugin-cookie-prefix-guard"
             "hyperlane-plugin-cors"

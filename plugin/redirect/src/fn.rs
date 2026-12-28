@@ -382,13 +382,34 @@ pub(crate) fn insert_prefix_trie(
     let mut cursor: usize = 0;
     if path != ROOT_PATH {
         for segment in path[1..].split('/') {
-            let existing: Option<usize> = nodes[cursor].children.get(segment).copied();
+            let existing: Option<usize> = if nodes[cursor].children.is_empty() {
+                nodes[cursor]
+                    .small_children
+                    .iter()
+                    .find(|(k, _): &&(Box<str>, usize)| k.as_ref() == segment)
+                    .map(|(_, idx): &(Box<str>, usize)| *idx)
+            } else {
+                nodes[cursor].children.get(segment).copied()
+            };
             cursor = match existing {
                 Some(next) => next,
                 None => {
                     let next_idx: usize = nodes.len();
                     nodes.push(PrefixTrieNode::default());
-                    nodes[cursor].children.insert(segment.to_owned(), next_idx);
+                    if nodes[cursor].children.is_empty() && nodes[cursor].small_children.len() < 4 {
+                        nodes[cursor]
+                            .small_children
+                            .push((segment.to_owned().into_boxed_str(), next_idx));
+                    } else {
+                        if nodes[cursor].children.is_empty() {
+                            let drained: Vec<(Box<str>, usize)> =
+                                take(&mut nodes[cursor].small_children);
+                            for (k, v) in drained {
+                                nodes[cursor].children.insert(k.into_string(), v);
+                            }
+                        }
+                        nodes[cursor].children.insert(segment.to_owned(), next_idx);
+                    }
                     next_idx
                 }
             };
@@ -444,7 +465,22 @@ pub(crate) fn match_prefix_trie(
         if segment.is_empty() {
             break;
         }
-        let Some(&next) = nodes[cursor].children.get(segment) else {
+        let node: &PrefixTrieNode = &nodes[cursor];
+        let next_opt: Option<usize> = if node.children.is_empty() {
+            let sb: &[u8] = segment.as_bytes();
+            let slen: usize = sb.len();
+            let mut found: Option<usize> = None;
+            for (k, idx) in node.small_children.iter() {
+                if k.len() == slen && k.as_bytes() == sb {
+                    found = Some(*idx);
+                    break;
+                }
+            }
+            found
+        } else {
+            node.children.get(segment).copied()
+        };
+        let Some(next) = next_opt else {
             break;
         };
         cursor = next;

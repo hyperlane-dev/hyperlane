@@ -121,11 +121,29 @@ pub(crate) struct ReplayNonceEntry {
     pub(crate) inserted_at_ms: u64,
 }
 
-/// Cache-line-aligned replay shard protecting a bounded nonce table.
+/// Open-addressed O(1) hash-indexed shard table storing bounded nonce replay windows.
+pub(crate) struct ReplayShardTable {
+    /// Contiguous slot array of tracked nonce entries (`len <= per_shard_cap`).
+    pub(crate) entries: Vec<ReplayNonceEntry>,
+    /// Power-of-two open-addressed index (`0` = empty, `slot + 1` = occupied slot index).
+    pub(crate) index: Vec<u32>,
+    /// Minimum `expires_at_ms` across all entries in `entries` (`u64::MAX` when empty).
+    pub(crate) min_expires_at_ms: u64,
+    /// Last inserted timestamp used to maintain O(1) FIFO eviction under monotonic timestamps.
+    pub(crate) last_inserted_ms: u64,
+    /// Last inserted TTL used to maintain O(1) `min_expires_at_ms` under constant TTL.
+    pub(crate) last_ttl_ms: u64,
+    /// Next FIFO ring slot index when `is_monotonic` is `true`.
+    pub(crate) fifo_head: usize,
+    /// `true` while `entries` matches FIFO insertion order with non-decreasing timestamps and constant TTL.
+    pub(crate) is_monotonic: bool,
+}
+
+/// Cache-line-aligned replay shard protecting a bounded O(1) nonce table.
 #[repr(align(128))]
 pub(crate) struct ReplayShard {
-    /// Bounded table of active nonce windows protected by an uncontended shard mutex.
-    pub(crate) entries: Mutex<Vec<ReplayNonceEntry>>,
+    /// Bounded O(1) hash-indexed table of active nonce windows protected by an uncontended shard mutex.
+    pub(crate) entries: Mutex<ReplayShardTable>,
 }
 
 /// Cache-line-aligned atomic telemetry stripe eliminating false sharing across workers.

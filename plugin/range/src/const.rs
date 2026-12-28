@@ -210,3 +210,6 @@ pub(crate) const ERR_DUPLICATE_PATH_PREFIX: &str = "duplicate range route path: 
 
 /// Error text when [`RangePlugin::init`] is called more than once.
 pub(crate) const ERR_ALREADY_INITIALIZED: &str = "range plugin is already initialized";
+
+/// Safe pre-multiply threshold for branch-light decimal `usize` parsing (`(usize::MAX - 9) / 10`).
+pub(crate) const SAFE_MUL10_MAX: usize = (usize::MAX - 9) / 10;

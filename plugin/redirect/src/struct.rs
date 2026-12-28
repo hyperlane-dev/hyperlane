@@ -132,7 +132,9 @@ pub(crate) struct PrefixTrieNode {
     pub(crate) global_rule: Option<usize>,
     /// Host-scoped prefix rules `(lowercased_host, rule_idx)` terminating at this segment.
     pub(crate) host_rules: Vec<(String, usize)>,
-    /// Child path segment transitions (`segment -> child node index`).
+    /// Inline small child transitions (`<= 4`) avoiding `XxHash3_64` per path segment.
+    pub(crate) small_children: Vec<(Box<str>, usize)>,
+    /// Overflow child path segment transitions (`segment -> child node index`).
     pub(crate) children: HashMapXxHash3_64<String, usize>,
 }
 
@@ -241,6 +243,8 @@ pub(crate) struct RedirectEngineInner {
     pub(crate) has_exclusions: bool,
     /// Precomputed flag indicating whether any canonicalization policy is active.
     pub(crate) has_canonicalization: bool,
+    /// Precomputed flag indicating whether request `Host` validation is required on non-matching paths.
+    pub(crate) needs_host: bool,
     /// 32-stripe cache-line-aligned atomic telemetry array.
     pub(crate) telemetry: Box<[RedirectTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }

@@ -311,3 +311,11 @@ pub(crate) const DEBUG_FIELD_MAX_AGE_SECS: &str = "max_age_secs";
 
 /// Debug field label for `per_shard_cap`.
 pub(crate) const DEBUG_FIELD_PER_SHARD_CAP: &str = "per_shard_cap";
+
+/// Precomputed domain-separation WYHASH seed for global unscoped nonces (`scope = &[]`).
+pub(crate) const EMPTY_SCOPE_SEED: u64 = {
+    let w0: u128 = (WYHASH_SECRET2 as u128).wrapping_mul(0u128);
+    let s0: u64 = (w0 as u64) ^ ((w0 >> 64) as u64);
+    let w1: u128 = ((s0 ^ (SCOPE_NONCE_SEP as u64)) as u128).wrapping_mul(WYHASH_SECRET1 as u128);
+    (w1 as u64) ^ ((w1 >> 64) as u64)
+};

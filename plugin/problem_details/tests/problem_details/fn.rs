@@ -328,4 +328,23 @@ async fn test_problem_details_global_singleton_and_hook() {
         find_content_type_back(&big_hdrs),
         Some(PROBLEM_JSON_MEDIA_TYPE)
     );
+    let mut small_hdrs: ResponseHeaders = ResponseHeaders::default();
+    small_hdrs.insert("x-other-type".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(find_content_type_back(&small_hdrs), None);
+    let escaped_pd: ProblemDetails =
+        ProblemDetails::from_status(HttpStatus::NotFound).with_instance("/api/\"quoted\"");
+    let escaped_json: String = String::from_utf8(escaped_pd.to_json_bytes()).unwrap();
+    assert!(escaped_json.contains("\\\"quoted\\\""));
+    let plugin: ProblemDetailsPlugin = ProblemDetailsPlugin::new(ProblemDetailsConfig::default());
+    let mut utf8_ctx: Context = Context::default();
+    utf8_ctx
+        .get_mut_request()
+        .set_path("/caf\u{00e9}".to_owned());
+    utf8_ctx
+        .get_mut_response()
+        .set_status_code(400)
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body("  caf\u{00e9}  ".as_bytes());
+    assert!(plugin.normalize_context(&mut utf8_ctx));
+    assert!(String::from_utf8_lossy(utf8_ctx.get_response().get_body()).contains("caf\u{00e9}"));
 }

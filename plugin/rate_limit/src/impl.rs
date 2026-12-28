@@ -475,6 +475,135 @@ impl BucketEntry {
     }
 }
 
+/// Hybrid SoA small-vector / overflow-map operations for [`RateLimitShardTable`].
+impl RateLimitShardTable {
+    /// Creates an empty shard table without heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty shard table.
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            small_keys: Vec::new(),
+            small_entries: Vec::new(),
+            large: None,
+        }
+    }
+
+    /// Reports whether this shard contains zero tracked keys.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when empty.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            small_keys, large, ..
+        } = self;
+        match large {
+            Some(map) => map.is_empty(),
+            None => small_keys.is_empty(),
+        }
+    }
+
+    /// Looks up `key` using precomputed `key_hash` in the compact key slice or overflow map.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash from [`rate_limit_key_hash`].
+    /// - `&str` - Partition key string.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&BucketEntry>` - Matching bucket entry, if present.
+    #[inline(always)]
+    pub(crate) fn get_hashed(&self, key_hash: u64, key: &str) -> Option<&BucketEntry> {
+        let Self {
+            small_keys,
+            small_entries,
+            large,
+        } = self;
+        if let Some(map) = large {
+            return map.get(key);
+        }
+        let kb: &[u8] = key.as_bytes();
+        let klen: usize = kb.len();
+        for (idx, (h, k)) in small_keys.iter().enumerate() {
+            if *h == key_hash && k.len() == klen && k.as_bytes() == kb {
+                return Some(&small_entries[idx]);
+            }
+        }
+        None
+    }
+
+    /// Inserts a fresh `(key_hash, key, entry)`, promoting to `RateLimitShardMap` past [`SHARD_LINEAR_SCAN_LIMIT`].
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash from [`rate_limit_key_hash`].
+    /// - `String` - Partition key.
+    /// - `BucketEntry` - Newly initialized bucket entry.
+    #[inline]
+    pub(crate) fn insert_hashed(&mut self, key_hash: u64, key: String, entry: BucketEntry) {
+        let Self {
+            small_keys,
+            small_entries,
+            large,
+        } = self;
+        if let Some(map) = large {
+            let _: Option<BucketEntry> = map.insert(key, entry);
+            return;
+        }
+        if small_keys.len() < SHARD_LINEAR_SCAN_LIMIT {
+            small_keys.push((key_hash, key));
+            small_entries.push(entry);
+            return;
+        }
+        let mut map: RateLimitShardMap = RateLimitShardMap::default();
+        map.reserve(small_keys.len() + 1);
+        for ((_, k), e) in small_keys.drain(..).zip(small_entries.drain(..)) {
+            let _: Option<BucketEntry> = map.insert(k, e);
+        }
+        let _: Option<BucketEntry> = map.insert(key, entry);
+        *large = Some(map);
+    }
+
+    /// Retains only entries satisfying `keep`, returning the number of evicted entries.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn FnMut(&BucketEntry) -> bool` - Predicate returning `true` for live entries.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of evicted entries.
+    #[inline]
+    pub(crate) fn retain_entries(&mut self, keep: &mut dyn FnMut(&BucketEntry) -> bool) -> usize {
+        let Self {
+            small_keys,
+            small_entries,
+            large,
+        } = self;
+        if let Some(map) = large {
+            let before: usize = map.len();
+            map.retain(|_: &String, entry: &mut BucketEntry| keep(entry));
+            return before.saturating_sub(map.len());
+        }
+        let before: usize = small_keys.len();
+        let mut i: usize = 0;
+        while i < small_keys.len() {
+            if keep(&small_entries[i]) {
+                i += 1;
+            } else {
+                let _: (u64, String) = small_keys.swap_remove(i);
+                let _: BucketEntry = small_entries.swap_remove(i);
+            }
+        }
+        before.saturating_sub(small_keys.len())
+    }
+}
+
 /// Inherent implementation of [`ShardedRateLimiter`].
 impl ShardedRateLimiter {
     /// Builds a 64-way cache-aligned sharded lock-free [`ShardedRateLimiter`] governed by `policy`.
@@ -499,7 +628,7 @@ impl ShardedRateLimiter {
         let effective_limit: u64 = if is_fixed_window { rpw } else { burst };
         let shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| RateLimitShard {
-                map: RwLock::new(HashMap::default()),
+                map: RwLock::new(RateLimitShardTable::new()),
             }));
         Self {
             inner: Arc::new(ShardedRateLimiterInner {
@@ -644,14 +773,12 @@ impl ShardedRateLimiter {
         stale_cutoff: u64,
         current_win: u64,
     ) -> usize {
-        let Ok(mut map) = shard.map.write() else {
+        let Ok(mut table) = shard.map.write() else {
             return 0;
         };
-        let before: usize = map.len();
-        map.retain(|_: &String, entry: &mut BucketEntry| {
+        table.retain_entries(&mut |entry: &BucketEntry| {
             self.is_entry_live(entry, now_ns, stale_cutoff, current_win)
-        });
-        before.saturating_sub(map.len())
+        })
     }
 
     /// Evaluates one request against `key` under a write lock when the key is absent from the read fast path.
@@ -673,6 +800,7 @@ impl ShardedRateLimiter {
         now_ns: u64,
     ) -> Option<RateLimitDecision> {
         let Self { inner } = self;
+        let key_hash: u64 = rate_limit_key_hash(key);
         let max_keys: usize = inner.policy.get_max_keys();
         if inner.key_count.value.load(Ordering::Relaxed) >= max_keys
             && inner
@@ -683,19 +811,17 @@ impl ShardedRateLimiter {
             let _: usize = self.purge_expired();
             inner.purging.store(false, Ordering::Release);
         }
-        let mut write_map: RwLockWriteGuard<'_, RateLimitShardMap> =
+        let mut write_table: RwLockWriteGuard<'_, RateLimitShardTable> =
             inner.shards[idx].map.write().ok()?;
-        if let Some(existing) = write_map.get(key) {
+        if let Some(existing) = write_table.get_hashed(key_hash, key) {
             return Some(self.eval_entry(existing, now_ns));
         }
         if inner.key_count.value.load(Ordering::Relaxed) >= max_keys {
             let stale_cutoff: u64 = self.stale_cutoff_ns(now_ns);
             let current_win: u64 = inner.window_div.div(now_ns).saturating_add(1);
-            let before: usize = write_map.len();
-            write_map.retain(|_: &String, entry: &mut BucketEntry| {
+            let removed: usize = write_table.retain_entries(&mut |entry: &BucketEntry| {
                 self.is_entry_live(entry, now_ns, stale_cutoff, current_win)
             });
-            let removed: usize = before.saturating_sub(write_map.len());
             if removed > 0 {
                 inner.key_count.value.fetch_sub(removed, Ordering::Relaxed);
             }
@@ -705,7 +831,7 @@ impl ShardedRateLimiter {
         }
         let entry: BucketEntry = BucketEntry::new(now_ns);
         let decision: RateLimitDecision = self.eval_entry(&entry, now_ns);
-        write_map.insert(key.to_owned(), entry);
+        write_table.insert_hashed(key_hash, key.to_owned(), entry);
         inner.key_count.value.fetch_add(1, Ordering::Relaxed);
         Some(decision)
     }
@@ -722,18 +848,17 @@ impl ShardedRateLimiter {
     #[inline]
     pub(crate) fn check_direct(&self, key: &str) -> RateLimitDecision {
         let Self { inner } = self;
-        let now_ns: u64 = inner.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let idx: usize = rate_limit_shard_index(key);
-        if let Ok(read_map) = inner.shards[idx].map.read() {
-            if read_map.len() <= SHARD_LINEAR_SCAN_LIMIT {
-                for (existing_key, existing) in read_map.iter() {
-                    if existing_key.as_str() == key {
-                        return self.eval_entry(existing, now_ns);
-                    }
-                }
-            } else if let Some(existing) = read_map.get(key) {
-                return self.eval_entry(existing, now_ns);
-            }
+        let elapsed: Duration = inner.epoch.elapsed();
+        let now_ns: u64 = elapsed
+            .as_secs()
+            .saturating_mul(NANOS_PER_SEC)
+            .saturating_add(u64::from(elapsed.subsec_nanos()));
+        let key_hash: u64 = rate_limit_key_hash(key);
+        let idx: usize = (key_hash as usize) & (RATE_LIMIT_SHARD_COUNT - 1);
+        if let Ok(read_table) = inner.shards[idx].map.read()
+            && let Some(existing) = read_table.get_hashed(key_hash, key)
+        {
+            return self.eval_entry(existing, now_ns);
         }
         if let Some(decision) = self.check_or_insert_slow(key, idx, now_ns) {
             return decision;
@@ -781,7 +906,7 @@ impl RateLimitStore for ShardedRateLimiter {
             let needs_evict: bool = shard
                 .map
                 .read()
-                .map(|map: RwLockReadGuard<'_, RateLimitShardMap>| !map.is_empty())
+                .map(|table: RwLockReadGuard<'_, RateLimitShardTable>| !table.is_empty())
                 .unwrap_or(false);
             if !needs_evict {
                 continue;

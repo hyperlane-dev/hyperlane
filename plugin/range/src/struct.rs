@@ -104,15 +104,19 @@ pub(crate) struct RangeEngineInner {
     pub(crate) exact_small: Box<[Box<str>]>,
     /// `O(1)` exact-path allow set when exact paths exceed [`SMALL_EXACT_PATHS_LIMIT`].
     pub(crate) exact_paths: HashMapXxHash3_64<String, ()>,
-    /// 256-bit first-segment-byte prefilter mask for exact paths.
+    /// 256-bit mixed prefilter mask for exact paths.
     pub(crate) exact_mask: [u64; 4],
+    /// 64-bit saturating length bitmask over exact paths (`1 << len.min(63)`).
+    pub(crate) exact_len_mask: u64,
     /// Minimum byte length across non-root exact paths.
     pub(crate) exact_min_len: usize,
+    /// Maximum byte length across exact paths.
+    pub(crate) exact_max_len: usize,
     /// Whether exact paths contain root `"/"`.
     pub(crate) exact_has_root: bool,
     /// Flat sorted segment-bounded prefix byte slices.
     pub(crate) prefix_rules: Box<[Box<[u8]>]>,
-    /// 256-bit first-segment-byte prefilter mask for prefix paths.
+    /// 256-bit mixed prefilter mask for prefix paths.
     pub(crate) prefix_mask: [u64; 4],
     /// Minimum byte length across non-root prefix paths.
     pub(crate) prefix_min_len: usize,

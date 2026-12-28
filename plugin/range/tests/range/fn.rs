@@ -1043,4 +1043,87 @@ fn range_wave17_simd_fused_multi_and_large_headers_coverage() {
     assert!(!pfx_only_eng.inner.matches_route("/music"));
     assert!(!pfx_only_eng.inner.matches_route("/music-is-great"));
     assert!(pfx_only_eng.inner.matches_route("/media/video/1.mp4"));
+    assert_eq!(
+        parse_range_header(b"bytes=", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(
+            b"bytes=18446744073709551614-18446744073709551615",
+            100,
+            8,
+            256
+        ),
+        ParsedRangeHeader::Unsatisfiable
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=99999999999999999999-10", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    assert_eq!(
+        parse_range_header(b"bytes=0-99999999999999999999", 100, 8, 256),
+        ParsedRangeHeader::Ignore
+    );
+    let mut r_same: Response = Response::default();
+    r_same.get_mut_headers().insert(
+        CONTENT_RANGE.to_owned(),
+        VecDeque::from(["bytes 0-1/10".to_owned()]),
+    );
+    r_same
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), VecDeque::from(["2".to_owned()]));
+    set_single_range_headers(&mut r_same, "bytes 0-1/10", "2");
+    set_single_range_headers(&mut r_same, "bytes 0-2/10", "3");
+    r_same
+        .get_mut_headers()
+        .get_mut(CONTENT_RANGE)
+        .unwrap()
+        .clear();
+    r_same
+        .get_mut_headers()
+        .get_mut(CONTENT_LENGTH)
+        .unwrap()
+        .clear();
+    set_single_range_headers(&mut r_same, "bytes 0-1/10", "2");
+    let mut r_mc_cr: Response = Response::default();
+    r_mc_cr.get_mut_headers().insert(
+        "Content-Range".to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    set_single_range_headers(&mut r_mc_cr, "bytes 0-1/10", "2");
+    let mut r_mc_cl: Response = Response::default();
+    r_mc_cl.get_mut_headers().insert(
+        "Content-Length".to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    set_single_range_headers(&mut r_mc_cl, "bytes 0-1/10", "2");
+    assert_eq!(path_mix_index(b"/ab", 2), usize::from(b'a'));
+    let mut big_ctx: Context = Context::default();
+    for i in 0..40usize {
+        big_ctx.set_attribute(format!("k-{i}"), i);
+    }
+    assert!(take_pending_416(&mut big_ctx).is_none());
+    store_pending_416(&mut big_ctx, 512, true);
+    assert_eq!(take_pending_416(&mut big_ctx), Some((512, true)));
+    assert!(take_pending_416(&mut big_ctx).is_none());
+    let mut sm_ctx: Context = Context::default();
+    sm_ctx.set_attribute("other", 1u8);
+    assert!(take_pending_416(&mut sm_ctx).is_none());
+    let mut short_ex_cfg: RangeConfig = RangeConfig::default();
+    short_ex_cfg
+        .set_exact_paths(vec!["/a".to_owned(), "/abcd".to_owned()])
+        .set_prefix_paths(vec!["/media".to_owned()]);
+    let short_ex_eng: RangeEngine = RangeEngine::compile(short_ex_cfg).unwrap();
+    assert!(!short_ex_eng.inner.matches_route("/abc"));
+    assert!(!short_ex_eng.inner.matches_route("/axxx"));
+    assert!(!short_ex_eng.inner.matches_route("/ab"));
+    assert!(!short_ex_eng.inner.matches_route("/media_extra"));
+    let mut large_ex_cfg: RangeConfig = RangeConfig::default();
+    let large_ex_paths: Vec<String> = (0..24usize)
+        .map(|i: usize| format!("/zasset-{i:02}"))
+        .collect();
+    large_ex_cfg.set_exact_paths(large_ex_paths);
+    let large_ex_eng: RangeEngine = RangeEngine::compile(large_ex_cfg).unwrap();
+    assert!(large_ex_eng.inner.matches_route("/zasset-05"));
+    assert!(!large_ex_eng.inner.matches_route("/zasset-99"));
 }
