@@ -886,3 +886,223 @@ async fn test_global_plugin_lifecycle_and_hooks() {
     assert!(CostAttributionPlugin::stats().get_total_requests() >= 2);
     assert!(engine.tenant_snapshot("glob2").is_some());
 }
+
+#[test]
+fn test_cost_attribution_r100_coverage_edges() {
+    let mut cfg: CostAttributionConfig = CostAttributionConfig::default();
+    let _: &mut CostAttributionConfig = cfg
+        .set_base_request_units(50)
+        .set_soft_budget_units(Some(50));
+    let eng: CostAttributionEngine = CostAttributionEngine::new(cfg).unwrap();
+
+    let mut ctx_sm: Context = make_ctx("/api/v1", Method::Post, HttpVersion::Http1_1);
+    set_req_header(&mut ctx_sm, "x-tenant-id", "t1");
+    set_req_header(&mut ctx_sm, "content-length", "128");
+    let _: (CostAttributionSummary, bool) = eng.evaluate_request(&mut ctx_sm);
+    ctx_sm.get_mut_response().set_header("x-seed", "1");
+    let _: CostAttributionSummary = eng.evaluate_response_with_compute_ms(&mut ctx_sm, Some(1));
+    let _: (CostAttributionSummary, bool) = eng.evaluate_request(&mut ctx_sm);
+    let _: CostAttributionSummary = eng.evaluate_response_with_compute_ms(&mut ctx_sm, Some(1));
+
+    let mut ctx_sm_ci: Context = make_ctx("/api/v1", Method::Post, HttpVersion::Http1_1);
+    set_req_header(&mut ctx_sm_ci, "X-Tenant-Id", "t2");
+    set_req_header(&mut ctx_sm_ci, "Content-Length", "256");
+    let _: (CostAttributionSummary, bool) = eng.evaluate_request(&mut ctx_sm_ci);
+    let h_ci: &mut ResponseHeaders = ctx_sm_ci.get_mut_response().get_mut_headers();
+    let _: Option<VecDeque<String>> = h_ci.insert(
+        "x-request-cost-units".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = h_ci.insert(
+        "x-tenant-cost-total".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = h_ci.insert(
+        "x-cost-route-tier".to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = h_ci.insert(
+        "x-cost-budget-warning".to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    let _: CostAttributionSummary = eng.evaluate_response_with_compute_ms(&mut ctx_sm_ci, Some(1));
+
+    let mut ctx_sm_empty_dq: Context = make_ctx("/api/v1", Method::Post, HttpVersion::Http1_1);
+    set_req_header(&mut ctx_sm_empty_dq, "x-tenant-id", "t3");
+    let _: (CostAttributionSummary, bool) = eng.evaluate_request(&mut ctx_sm_empty_dq);
+    let _: Option<VecDeque<String>> = ctx_sm_empty_dq
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_REQUEST_COST_UNITS.to_owned(), VecDeque::new());
+    ctx_sm_empty_dq
+        .get_mut_response()
+        .set_header("x-twenty-byte-header", "1")
+        .set_header("x-nineteen-byte-hdr", "1")
+        .set_header("x-seventeen-bytes", "1")
+        .set_header("x-twenty-one-byte-hdr", "1");
+    let _: CostAttributionSummary =
+        eng.evaluate_response_with_compute_ms(&mut ctx_sm_empty_dq, Some(1));
+
+    let mut ctx_no_warn: Context = make_ctx("/api/v1", Method::Post, HttpVersion::Http1_1);
+    let no_warn_eng: CostAttributionEngine =
+        CostAttributionEngine::new(CostAttributionConfig::default()).unwrap();
+    set_req_header(&mut ctx_no_warn, "x-tenant-id", "t4");
+    let _: (CostAttributionSummary, bool) = no_warn_eng.evaluate_request(&mut ctx_no_warn);
+    ctx_no_warn.get_mut_response().set_header("x-seed", "1");
+    let _: CostAttributionSummary =
+        no_warn_eng.evaluate_response_with_compute_ms(&mut ctx_no_warn, Some(1));
+    ctx_no_warn.get_mut_response().get_mut_headers().reserve(32);
+    let _: (CostAttributionSummary, bool) = no_warn_eng.evaluate_request(&mut ctx_no_warn);
+    let _: CostAttributionSummary =
+        no_warn_eng.evaluate_response_with_compute_ms(&mut ctx_no_warn, Some(1));
+
+    let mut ctx_lg: Context = make_ctx("/api/v1", Method::Post, HttpVersion::Http1_1);
+    for i in 0..20usize {
+        set_req_header(&mut ctx_lg, &format!("x-r-{i}"), "1");
+        ctx_lg
+            .get_mut_response()
+            .set_header(format!("x-s-{i}"), "1");
+        ctx_lg.set_attribute(format!("a-{i}"), i);
+    }
+    set_req_header(&mut ctx_lg, "x-tenant-id", "t5");
+    set_req_header(&mut ctx_lg, "content-length", "64");
+    let _: (CostAttributionSummary, bool) = eng.evaluate_request(&mut ctx_lg);
+    let _: CostAttributionSummary = eng.evaluate_response_with_compute_ms(&mut ctx_lg, Some(1));
+
+    let mut lg_hdrs: RequestHeaders = RequestHeaders::default();
+    lg_hdrs.reserve(32);
+    lg_hdrs.insert("x-seed".to_owned(), VecDeque::from(["1".to_owned()]));
+    lg_hdrs.insert("X-Ten-Ci".to_owned(), VecDeque::from(["val".to_owned()]));
+    lg_hdrs.insert("x-empty-v".to_owned(), VecDeque::from(["  ".to_owned()]));
+    lg_hdrs.insert("X-Empty-Ci".to_owned(), VecDeque::from(["  ".to_owned()]));
+    lg_hdrs.insert("x-empty-dq".to_owned(), VecDeque::new());
+    lg_hdrs.insert("X-Empty-Dq-Ci".to_owned(), VecDeque::new());
+    assert_eq!(extract_header_value(&lg_hdrs, "x-ten-ci"), Some("val"));
+    assert_eq!(extract_header_value(&lg_hdrs, "x-empty-v"), None);
+    assert_eq!(extract_header_value(&lg_hdrs, "x-empty-ci"), None);
+    assert_eq!(extract_header_value(&lg_hdrs, "x-empty-dq"), None);
+    assert_eq!(extract_header_value(&lg_hdrs, "x-empty-dq-ci"), None);
+    assert_eq!(extract_header_value(&lg_hdrs, "x-missing"), None);
+    let mut sm_hdrs: RequestHeaders = RequestHeaders::default();
+    sm_hdrs.insert("x-tenant-id".to_owned(), VecDeque::from(["  ".to_owned()]));
+    sm_hdrs.insert(
+        "content-length".to_owned(),
+        VecDeque::from(["bad".to_owned()]),
+    );
+    assert_eq!(
+        extract_tenant_header_and_ingress(&sm_hdrs, "x-tenant-id", 10),
+        (None, 10)
+    );
+    let mut sm_hdrs_empty_dq: RequestHeaders = RequestHeaders::default();
+    sm_hdrs_empty_dq.insert("x-tenant-id".to_owned(), VecDeque::new());
+    sm_hdrs_empty_dq.insert("content-length".to_owned(), VecDeque::new());
+    assert_eq!(
+        extract_tenant_header_and_ingress(&sm_hdrs_empty_dq, "x-tenant-id", 10),
+        (None, 10)
+    );
+    let mut sm_hdrs_ci: RequestHeaders = RequestHeaders::default();
+    sm_hdrs_ci.insert("x-eleven-ch".to_owned(), VecDeque::from(["1".to_owned()]));
+    sm_hdrs_ci.insert(
+        "x-fourteen-chr".to_owned(),
+        VecDeque::from(["1".to_owned()]),
+    );
+    assert_eq!(
+        extract_tenant_header_and_ingress(&sm_hdrs_ci, "x-tenant-id", 10),
+        (None, 10)
+    );
+    assert_eq!(
+        extract_tenant_header_and_ingress(&RequestHeaders::default(), "x-tenant-id", 5),
+        (None, 5)
+    );
+    let mut rh_ci: ResponseHeaders = ResponseHeaders::default();
+    rh_ci.insert("x-test".to_owned(), VecDeque::new());
+    set_response_header_case_insensitive(&mut rh_ci, "x-test", "v1");
+
+    let mut ctx_attrs: Context = Context::default();
+    assert!(find_summary_ref(&ctx_attrs).is_none());
+    ctx_attrs.set_attribute("unrelated", 1u8);
+    assert!(find_summary_ref(&ctx_attrs).is_none());
+    let shared_sum: ArcAnySendSync = Arc::new(CostAttributionSummary::default());
+    let _keep_sum: ArcAnySendSync = Arc::clone(&shared_sum);
+    ctx_attrs
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), shared_sum);
+    set_summary_attr_reusing_slot(&mut ctx_attrs, CostAttributionSummary::default());
+    set_summary_attr_reusing_slot(&mut ctx_attrs, CostAttributionSummary::default());
+    let shared_sum2: ArcAnySendSync = Arc::new(CostAttributionSummary::default());
+    let _keep_sum2: ArcAnySendSync = Arc::clone(&shared_sum2);
+    ctx_attrs
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), shared_sum2);
+    write_summary_fields_in_place(
+        &mut ctx_attrs,
+        "t",
+        "tier",
+        CostAttributionDecision::MeteredWithinBudget,
+        (1, 2, 3, 4, 5, 10000),
+        (false, false, false, false),
+    );
+    fn make_req_state(active: bool) -> RequestCostState {
+        RequestCostState {
+            active,
+            started_at: Instant::now(),
+            tenant_buf: [0u8; MAX_TENANT_ID_LEN],
+            tenant_len: 1,
+            tenant_hash: 1,
+            ingress_bytes: 1,
+            matched_rule_index: None,
+            soft_budget_units: None,
+            hard_budget_units: None,
+            bypassed: false,
+            rejected_on_ingress: false,
+            monitored_hard_exceeded: false,
+        }
+    }
+    let shared_req: ArcAnySendSync = Arc::new(make_req_state(true));
+    let _keep_req: ArcAnySendSync = Arc::clone(&shared_req);
+    ctx_attrs
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_STATE_MAP_KEY.to_owned(), shared_req);
+    assert!(take_request_cost_state(&mut ctx_attrs).is_some());
+    let shared_req2: ArcAnySendSync = Arc::new(make_req_state(false));
+    let _keep_req2: ArcAnySendSync = Arc::clone(&shared_req2);
+    ctx_attrs
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_STATE_MAP_KEY.to_owned(), shared_req2);
+    assert!(take_request_cost_state(&mut ctx_attrs).is_none());
+    set_request_cost_state(&mut ctx_attrs, make_req_state(false));
+    assert!(take_request_cost_state(&mut ctx_attrs).is_none());
+    let mut ctx_wrong: Context = Context::default();
+    ctx_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(1u64));
+    ctx_wrong
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_STATE_MAP_KEY.to_owned(), Arc::new(2u64));
+    set_summary_attr_reusing_slot(&mut ctx_wrong, CostAttributionSummary::default());
+    let mut ctx_wrong2: Context = Context::default();
+    ctx_wrong2
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(1u64));
+    ctx_wrong2
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_STATE_MAP_KEY.to_owned(), Arc::new(2u64));
+    write_summary_fields_in_place(
+        &mut ctx_wrong2,
+        "t",
+        "tier",
+        CostAttributionDecision::MeteredWithinBudget,
+        (1, 2, 3, 4, 5, 10000),
+        (false, false, false, false),
+    );
+    assert!(take_request_cost_state(&mut ctx_wrong2).is_none());
+    set_request_cost_state(&mut ctx_wrong, make_req_state(true));
+    let mut ctx_big_attr: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big_attr.set_attribute(format!("ba-{i}"), i);
+    }
+    assert!(find_summary_ref(&ctx_big_attr).is_none());
+    assert!(take_request_cost_state(&mut ctx_big_attr).is_none());
+    let mut ctx_empty_attr: Context = Context::default();
+    assert!(take_request_cost_state(&mut ctx_empty_attr).is_none());
+}

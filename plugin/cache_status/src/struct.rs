@@ -108,6 +108,14 @@ pub struct CacheStatusMetricsSnapshot {
 pub(crate) struct CacheStatusTelemetryStripe {
     /// Total requests counter.
     pub(crate) total_requests: AtomicU64,
+    /// Coalesced fast-path hit counter (`headers_injected + fast_path_hits + hits_recorded`).
+    pub(crate) fast_path_hit_injected: AtomicU64,
+    /// Coalesced injected hit counter (`headers_injected + hits_recorded`).
+    pub(crate) injected_hits: AtomicU64,
+    /// Coalesced upstream-preserved hit counter (`upstream_preserved + headers_injected + hits_recorded`).
+    pub(crate) upstream_hit_injected: AtomicU64,
+    /// Coalesced auto-derived hit counter (`auto_derived + headers_injected + hits_recorded`).
+    pub(crate) derived_hit_injected: AtomicU64,
     /// Injected headers counter.
     pub(crate) headers_injected: AtomicU64,
     /// Pre-baked frozen fast-path counter.

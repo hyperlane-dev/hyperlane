@@ -1398,11 +1398,11 @@ impl ClearSiteDataEngine {
     #[inline]
     pub fn process_request_sync(&self, ctx: &mut Context) -> Status {
         let stripe: &ClearSiteDataTelemetryStripe = self.stripe();
-        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         let Some(matched_rule) = self.resolve_rule(ctx.get_request()) else {
+            stripe.total_requests.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         };
-        stripe.rule_matched.fetch_add(1, Ordering::Relaxed);
+        stripe.matched_requests.fetch_add(1, Ordering::Relaxed);
         put_matched_decision_ref(ctx, matched_rule.decision_slot_ref());
         Status::Continue
     }
@@ -1452,8 +1452,49 @@ impl ClearSiteDataEngine {
             stripe.skipped_insecure.fetch_add(1, Ordering::Relaxed);
             return Status::Continue;
         }
-        let need_existing: bool =
-            inner.skip_if_present || inner.header_mode == ClearSiteDataHeaderMode::Append;
+        let headers_empty: bool = ctx.get_response().get_headers().is_empty();
+        if headers_empty
+            && let Some(rule_dec) = matched_ref
+            && dynamic_ref.is_none()
+        {
+            let is_wild: bool = rule_dec.is_wildcard;
+            if let Some(static_hdr) = rule_dec.static_header {
+                let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                deque.push_back(static_hdr.to_owned());
+                let _: Option<VecDeque<String>> =
+                    resp_headers.insert(HEADER_CLEAR_SITE_DATA.to_owned(), deque);
+            } else {
+                let mut stack_hdr: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+                let raw_bytes: &[u8] = rule_dec.frozen_header.as_bytes();
+                let raw_len: usize = raw_bytes.len();
+                if raw_len <= 128 {
+                    let dst: *mut u8 = stack_hdr.as_mut_ptr().cast::<u8>();
+                    // SAFETY: `raw_len <= 128` and `raw_bytes` is valid UTF-8.
+                    let copied: &str = unsafe {
+                        ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, raw_len);
+                        from_utf8_unchecked(slice::from_raw_parts(dst.cast_const(), raw_len))
+                    };
+                    let resp_headers: &mut ResponseHeaders =
+                        ctx.get_mut_response().get_mut_headers();
+                    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                    deque.push_back(copied.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        resp_headers.insert(HEADER_CLEAR_SITE_DATA.to_owned(), deque);
+                } else {
+                    let frozen: Arc<str> = Arc::clone(&rule_dec.frozen_header);
+                    set_clear_site_data_header_in_place(ctx.get_mut_response(), frozen.as_ref());
+                }
+            }
+            if is_wild {
+                stripe.wildcard_injected.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            return Status::Continue;
+        }
+        let need_existing: bool = !headers_empty
+            && (inner.skip_if_present || inner.header_mode == ClearSiteDataHeaderMode::Append);
         let existing_ref: Option<&str> = if need_existing {
             existing_clear_site_data_header_ref(ctx.get_response().get_headers())
         } else {
@@ -1469,14 +1510,46 @@ impl ClearSiteDataEngine {
         {
             let is_wild: bool = rule_dec.is_wildcard;
             if let Some(static_hdr) = rule_dec.static_header {
-                set_clear_site_data_header_in_place(ctx.get_mut_response(), static_hdr);
+                if need_existing {
+                    let resp_headers: &mut ResponseHeaders =
+                        ctx.get_mut_response().get_mut_headers();
+                    let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                    deque.push_back(static_hdr.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        resp_headers.insert(HEADER_CLEAR_SITE_DATA.to_owned(), deque);
+                } else {
+                    set_clear_site_data_header_in_place(ctx.get_mut_response(), static_hdr);
+                }
             } else {
-                let frozen: Arc<str> = Arc::clone(&rule_dec.frozen_header);
-                set_clear_site_data_header_in_place(ctx.get_mut_response(), frozen.as_ref());
+                let mut stack_hdr: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+                let raw_bytes: &[u8] = rule_dec.frozen_header.as_bytes();
+                let raw_len: usize = raw_bytes.len();
+                if raw_len <= 128 {
+                    let dst: *mut u8 = stack_hdr.as_mut_ptr().cast::<u8>();
+                    // SAFETY: `raw_len <= 128` and `raw_bytes` is valid UTF-8.
+                    let copied: &str = unsafe {
+                        ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, raw_len);
+                        from_utf8_unchecked(slice::from_raw_parts(dst.cast_const(), raw_len))
+                    };
+                    if need_existing {
+                        let resp_headers: &mut ResponseHeaders =
+                            ctx.get_mut_response().get_mut_headers();
+                        let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                        deque.push_back(copied.to_owned());
+                        let _: Option<VecDeque<String>> =
+                            resp_headers.insert(HEADER_CLEAR_SITE_DATA.to_owned(), deque);
+                    } else {
+                        set_clear_site_data_header_in_place(ctx.get_mut_response(), copied);
+                    }
+                } else {
+                    let frozen: Arc<str> = Arc::clone(&rule_dec.frozen_header);
+                    set_clear_site_data_header_in_place(ctx.get_mut_response(), frozen.as_ref());
+                }
             }
-            stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
             if is_wild {
-                stripe.wildcard_emitted.fetch_add(1, Ordering::Relaxed);
+                stripe.wildcard_injected.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
             }
             return Status::Continue;
         }
@@ -1508,9 +1581,10 @@ impl ClearSiteDataEngine {
             _ => (candidate, candidate_wildcard),
         };
         set_clear_site_data_header_in_place(ctx.get_mut_response(), final_header.as_str());
-        stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
         if final_wildcard {
-            stripe.wildcard_emitted.fetch_add(1, Ordering::Relaxed);
+            stripe.wildcard_injected.fetch_add(1, Ordering::Relaxed);
+        } else {
+            stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
         }
         Status::Continue
     }
@@ -1525,14 +1599,16 @@ impl ClearSiteDataEngine {
         let Self { inner } = self;
         let mut snap: ClearSiteDataMetricsSnapshot = ClearSiteDataMetricsSnapshot::default();
         for stripe in inner.telemetry.iter() {
-            snap.total_requests += stripe.total_requests.load(Ordering::Relaxed);
-            snap.rule_matched += stripe.rule_matched.load(Ordering::Relaxed);
+            let matched: u64 = stripe.matched_requests.load(Ordering::Relaxed);
+            let wild_inj: u64 = stripe.wildcard_injected.load(Ordering::Relaxed);
+            snap.total_requests += stripe.total_requests.load(Ordering::Relaxed) + matched;
+            snap.rule_matched += stripe.rule_matched.load(Ordering::Relaxed) + matched;
             snap.dynamic_triggered += stripe.dynamic_triggered.load(Ordering::Relaxed);
-            snap.headers_injected += stripe.headers_injected.load(Ordering::Relaxed);
+            snap.headers_injected += stripe.headers_injected.load(Ordering::Relaxed) + wild_inj;
             snap.skipped_status += stripe.skipped_status.load(Ordering::Relaxed);
             snap.skipped_insecure += stripe.skipped_insecure.load(Ordering::Relaxed);
             snap.skipped_present += stripe.skipped_present.load(Ordering::Relaxed);
-            snap.wildcard_emitted += stripe.wildcard_emitted.load(Ordering::Relaxed);
+            snap.wildcard_emitted += stripe.wildcard_emitted.load(Ordering::Relaxed) + wild_inj;
         }
         snap
     }

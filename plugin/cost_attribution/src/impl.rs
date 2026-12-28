@@ -732,7 +732,7 @@ impl CompiledRouteRuleTable {
 
 /// Inherent implementation of [`CostAttributionEngineInner`].
 impl CostAttributionEngineInner {
-    /// Extracts and validates the tenant identifier for the active request, falling back to `default_tenant`.
+    /// Extracts and validates the tenant identifier (inline, zero heap alloc) and accounted ingress bytes in a single header pass.
     ///
     /// # Arguments
     ///
@@ -740,30 +740,44 @@ impl CostAttributionEngineInner {
     ///
     /// # Returns
     ///
-    /// - `(String, u64, bool)` - `(tenant_id, non_zero_hash, used_fallback)`.
+    /// - `([u8; MAX_TENANT_ID_LEN], u8, u64, bool, u64)` - `(tenant_buf, tenant_len, tenant_hash, used_fallback, ingress_bytes)`.
     #[inline]
-    pub(crate) fn resolve_tenant(&self, ctx: &Context) -> (String, u64, bool) {
+    pub(crate) fn resolve_tenant_and_ingress(
+        &self,
+        ctx: &Context,
+    ) -> ([u8; MAX_TENANT_ID_LEN], u8, u64, bool, u64) {
         let Self {
             tenant_extractor,
             default_tenant,
             default_tenant_hash,
             ..
         } = self;
-        let candidate: Option<&str> = match tenant_extractor.kind {
-            0 => extract_header_value(ctx.get_request().get_headers(), &tenant_extractor.name),
-            1 => extract_cookie_value(ctx.get_request().get_headers(), &tenant_extractor.name),
-            _ => extract_path_segment(ctx.get_request().get_path(), tenant_extractor.segment_index),
+        let headers: &RequestHeaders = ctx.get_request().get_headers();
+        let body_len: usize = ctx.get_request().get_body().len();
+        let (candidate, ingress_bytes): (Option<&str>, u64) = match tenant_extractor.kind {
+            0 => extract_tenant_header_and_ingress(headers, &tenant_extractor.name, body_len),
+            1 => (
+                extract_cookie_value(headers, &tenant_extractor.name),
+                extract_request_ingress_bytes(headers, body_len),
+            ),
+            _ => (
+                extract_path_segment(ctx.get_request().get_path(), tenant_extractor.segment_index),
+                extract_request_ingress_bytes(headers, body_len),
+            ),
         };
         if let Some(raw) = candidate
             && validate_tenant_id(raw.as_bytes())
         {
             let hash: u64 = fnv1a_hash(raw.as_bytes());
-            return (raw.to_owned(), hash, false);
+            let (buf, len): ([u8; MAX_TENANT_ID_LEN], u8) = pack_tenant_inline(raw.as_bytes());
+            return (buf, len, hash, false, ingress_bytes);
         }
-        (default_tenant.clone(), *default_tenant_hash, true)
+        let (buf, len): ([u8; MAX_TENANT_ID_LEN], u8) =
+            pack_tenant_inline(default_tenant.as_bytes());
+        (buf, len, *default_tenant_hash, true, ingress_bytes)
     }
 
-    /// Resolves effective soft and hard budget ceilings for `tenant`.
+    /// Resolves effective soft and hard budget ceilings for `tenant`, skipping hash lookup when no overrides exist.
     ///
     /// # Arguments
     ///
@@ -780,7 +794,9 @@ impl CostAttributionEngineInner {
             tenant_budgets,
             ..
         } = self;
-        if let Some(&override_budget) = tenant_budgets.get(tenant) {
+        if !tenant_budgets.is_empty()
+            && let Some(&override_budget) = tenant_budgets.get(tenant)
+        {
             return override_budget;
         }
         (*soft_budget_units, *hard_budget_units)
@@ -978,31 +994,33 @@ impl CostAttributionEngineInner {
         }
     }
 
-    /// Atomically adds metered request cost, bytes, compute duration, and optional soft warning to the ledger.
+    /// Atomically charges metered request cost in a single shard probe and returns `(new_total, soft_warned)`.
     ///
     /// # Arguments
     ///
     /// - `&str` - Validated tenant identifier.
     /// - `u64` - Pre-computed FNV-1a hash of `tenant`.
     /// - `(u64, u64, u64, u64)` - `(cost_units, ingress_bytes, egress_bytes, compute_ms)`.
-    /// - `bool` - Whether a soft budget warning was triggered.
+    /// - `Option<u64>` - Active soft budget warning threshold.
     /// - `&CostAttributionTelemetryStripe` - Calling thread's telemetry stripe.
     ///
     /// # Returns
     ///
-    /// - `u64` - Tenant's new cumulative micro-credit total after this charge.
+    /// - `(u64, bool)` - `(new_total_units, soft_budget_warned)`.
     #[inline]
-    pub(crate) fn charge_tenant_ledger(
+    pub(crate) fn charge_tenant_ledger_single_probe(
         &self,
         tenant: &str,
         hash: u64,
         metrics: (u64, u64, u64, u64),
-        warned: bool,
+        soft_budget_units: Option<u64>,
         stripe: &CostAttributionTelemetryStripe,
-    ) -> u64 {
+    ) -> (u64, bool) {
         let (cost_units, ingress_bytes, egress_bytes, compute_ms): (u64, u64, u64, u64) = metrics;
         if let Some(slot) = self.find_or_claim_ledger_slot(tenant, hash) {
             let prev: u64 = slot.total_units.fetch_add(cost_units, Ordering::Relaxed);
+            let new_total: u64 = prev.saturating_add(cost_units);
+            let warned: bool = soft_budget_units.is_some_and(|soft: u64| new_total >= soft);
             slot.request_count.fetch_add(1, Ordering::Relaxed);
             if ingress_bytes > 0 {
                 slot.ingress_bytes
@@ -1018,7 +1036,7 @@ impl CostAttributionEngineInner {
             if warned {
                 slot.warning_count.fetch_add(1, Ordering::Relaxed);
             }
-            return prev.saturating_add(cost_units);
+            return (new_total, warned);
         }
         let Self { ledger_shards, .. } = self;
         let shard_idx: usize = (hash as usize) & LEDGER_SHARD_MASK;
@@ -1030,52 +1048,147 @@ impl CostAttributionEngineInner {
         stripe
             .ledger_overflow_events
             .fetch_add(1, Ordering::Relaxed);
-        prev.saturating_add(cost_units)
+        let new_total: u64 = prev.saturating_add(cost_units);
+        let warned: bool = soft_budget_units.is_some_and(|soft: u64| new_total >= soft);
+        (new_total, warned)
     }
 
-    /// Stamps FinOps chargeback headers (`X-Request-Cost-Units`, `X-Tenant-Cost-Total`, `X-Cost-Route-Tier`,
-    /// and optional `X-Cost-Budget-Warning`) onto `response` when `emit_headers` is enabled.
+    /// Stamps FinOps chargeback headers onto `response` using batch insertion on empty maps or single-pass compact scans.
     ///
     /// # Arguments
     ///
     /// - `&mut Response` - Outgoing HTTP response.
-    /// - `&CostAttributionSummary` - Finalized per-request summary.
+    /// - `u64` - Request micro-credits charged.
+    /// - `u64` - Cumulative tenant micro-credits.
+    /// - `&str` - Route tier label slice.
+    /// - `Option<&str>` - Optional `X-Cost-Budget-Warning` value.
     /// - `&CostAttributionTelemetryStripe` - Calling thread's telemetry stripe.
     #[inline]
-    pub(crate) fn stamp_response_headers(
+    pub(crate) fn stamp_response_headers_fast(
         &self,
         response: &mut Response,
-        summary: &CostAttributionSummary,
+        request_cost_units: u64,
+        tenant_total_units: u64,
+        route_tier: &str,
+        warning_opt: Option<&str>,
         stripe: &CostAttributionTelemetryStripe,
     ) {
         let Self { emit_headers, .. } = self;
         if !*emit_headers {
             return;
         }
-        let headers: &mut ResponseHeaders = response.get_mut_headers();
         let mut cost_buf: DecimalStackBuf = [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
-        let cost_str: &str = format_u64_stack(summary.get_request_cost_units(), &mut cost_buf);
-        set_response_header_case_insensitive(headers, HEADER_REQUEST_COST_UNITS, cost_str);
+        let cost_str: &str = format_u64_stack(request_cost_units, &mut cost_buf);
         let mut total_buf: DecimalStackBuf = [const { MaybeUninit::uninit() }; DECIMAL_STACK_CAP];
-        let total_str: &str = format_u64_stack(summary.get_tenant_total_units(), &mut total_buf);
+        let total_str: &str = format_u64_stack(tenant_total_units, &mut total_buf);
+        if response.get_headers().is_empty() {
+            let headers: &mut ResponseHeaders = response.get_mut_headers();
+            let batch_len: usize = if warning_opt.is_some() { 4 } else { 3 };
+            headers.reserve(batch_len);
+            let mut dq0: VecDeque<String> = VecDeque::with_capacity(1);
+            dq0.push_back(cost_str.to_owned());
+            let _: Option<VecDeque<String>> =
+                headers.insert(HEADER_REQUEST_COST_UNITS.to_owned(), dq0);
+            let mut dq1: VecDeque<String> = VecDeque::with_capacity(1);
+            dq1.push_back(total_str.to_owned());
+            let _: Option<VecDeque<String>> =
+                headers.insert(HEADER_TENANT_COST_TOTAL.to_owned(), dq1);
+            let mut dq2: VecDeque<String> = VecDeque::with_capacity(1);
+            dq2.push_back(route_tier.to_owned());
+            let _: Option<VecDeque<String>> =
+                headers.insert(HEADER_COST_ROUTE_TIER.to_owned(), dq2);
+            if let Some(warn_val) = warning_opt {
+                let mut dq3: VecDeque<String> = VecDeque::with_capacity(1);
+                dq3.push_back(warn_val.to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_COST_BUDGET_WARNING.to_owned(), dq3);
+            }
+            stripe.headers_written.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
+        if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut found_mask: u8 = 0;
+            for (name, values) in headers.iter_mut() {
+                let nlen: usize = name.len();
+                let replacement: Option<(u8, &str)> = if nlen == HEADER_REQUEST_COST_UNITS.len()
+                    && (name.as_str() == HEADER_REQUEST_COST_UNITS
+                        || name.eq_ignore_ascii_case(HEADER_REQUEST_COST_UNITS))
+                {
+                    Some((1, cost_str))
+                } else if nlen == HEADER_TENANT_COST_TOTAL.len()
+                    && (name.as_str() == HEADER_TENANT_COST_TOTAL
+                        || name.eq_ignore_ascii_case(HEADER_TENANT_COST_TOTAL))
+                {
+                    Some((2, total_str))
+                } else if nlen == HEADER_COST_ROUTE_TIER.len()
+                    && (name.as_str() == HEADER_COST_ROUTE_TIER
+                        || name.eq_ignore_ascii_case(HEADER_COST_ROUTE_TIER))
+                {
+                    Some((4, route_tier))
+                } else if let Some(warn_val) = warning_opt
+                    && nlen == HEADER_COST_BUDGET_WARNING.len()
+                    && (name.as_str() == HEADER_COST_BUDGET_WARNING
+                        || name.eq_ignore_ascii_case(HEADER_COST_BUDGET_WARNING))
+                {
+                    Some((8, warn_val))
+                } else {
+                    None
+                };
+                if let Some((bit, val)) = replacement {
+                    found_mask |= bit;
+                    if let Some(first) = values.front_mut() {
+                        if first.as_str() != val {
+                            first.clear();
+                            first.push_str(val);
+                        }
+                        values.truncate(1);
+                    } else {
+                        values.push_back(val.to_owned());
+                    }
+                }
+            }
+            let missing_count: usize = usize::from((found_mask & 1) == 0)
+                + usize::from((found_mask & 2) == 0)
+                + usize::from((found_mask & 4) == 0)
+                + usize::from((found_mask & 8) == 0 && warning_opt.is_some());
+            if missing_count > 0 {
+                headers.reserve(missing_count);
+            }
+            if (found_mask & 1) == 0 {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(cost_str.to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_REQUEST_COST_UNITS.to_owned(), dq);
+            }
+            if (found_mask & 2) == 0 {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(total_str.to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_TENANT_COST_TOTAL.to_owned(), dq);
+            }
+            if (found_mask & 4) == 0 {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(route_tier.to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_COST_ROUTE_TIER.to_owned(), dq);
+            }
+            if (found_mask & 8) == 0
+                && let Some(warn_val) = warning_opt
+            {
+                let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+                dq.push_back(warn_val.to_owned());
+                let _: Option<VecDeque<String>> =
+                    headers.insert(HEADER_COST_BUDGET_WARNING.to_owned(), dq);
+            }
+            stripe.headers_written.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        set_response_header_case_insensitive(headers, HEADER_REQUEST_COST_UNITS, cost_str);
         set_response_header_case_insensitive(headers, HEADER_TENANT_COST_TOTAL, total_str);
-        set_response_header_case_insensitive(
-            headers,
-            HEADER_COST_ROUTE_TIER,
-            summary.get_route_tier(),
-        );
-        if summary.get_decision() == CostAttributionDecision::MonitoredHardExceeded {
-            set_response_header_case_insensitive(
-                headers,
-                HEADER_COST_BUDGET_WARNING,
-                BUDGET_WARNING_HARD_MONITORED,
-            );
-        } else if summary.get_soft_budget_warned() {
-            set_response_header_case_insensitive(
-                headers,
-                HEADER_COST_BUDGET_WARNING,
-                BUDGET_WARNING_SOFT,
-            );
+        set_response_header_case_insensitive(headers, HEADER_COST_ROUTE_TIER, route_tier);
+        if let Some(warn_val) = warning_opt {
+            set_response_header_case_insensitive(headers, HEADER_COST_BUDGET_WARNING, warn_val);
         }
         stripe.headers_written.fetch_add(1, Ordering::Relaxed);
     }
@@ -1262,6 +1375,211 @@ impl CostAttributionEngine {
         })
     }
 
+    /// Zero-clone internal request ingress evaluation writing directly into `ctx`'s keep-alive slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when hard budget enforcement rejects the request.
+    #[inline]
+    pub(crate) fn evaluate_request_in_place(&self, ctx: &mut Context) -> bool {
+        let Self { inner } = self;
+        let stripe: &CostAttributionTelemetryStripe = &inner.telemetry[telemetry_stripe_index()];
+        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
+        if !inner.enabled {
+            stripe.allowed_disabled.fetch_add(1, Ordering::Relaxed);
+            write_summary_fields_in_place(
+                ctx,
+                "",
+                inner.default_tier.as_str(),
+                CostAttributionDecision::AllowDisabled,
+                (0, 0, 0, 0, 0, COST_BPS_SCALE),
+                (false, false, false, false),
+            );
+            return false;
+        }
+        if let Some(existing) = find_summary_ref(ctx)
+            && existing.get_bypassed()
+        {
+            stripe.allowed_excluded.fetch_add(1, Ordering::Relaxed);
+            write_summary_fields_in_place(
+                ctx,
+                "",
+                inner.default_tier.as_str(),
+                CostAttributionDecision::AllowBypassed,
+                (0, 0, 0, 0, 0, COST_BPS_SCALE),
+                (false, false, false, true),
+            );
+            set_request_cost_state(
+                ctx,
+                RequestCostState {
+                    active: true,
+                    started_at: Instant::now(),
+                    tenant_buf: [0u8; MAX_TENANT_ID_LEN],
+                    tenant_len: 0,
+                    tenant_hash: 0,
+                    ingress_bytes: 0,
+                    matched_rule_index: None,
+                    soft_budget_units: None,
+                    hard_budget_units: None,
+                    bypassed: true,
+                    rejected_on_ingress: false,
+                    monitored_hard_exceeded: false,
+                },
+            );
+            return false;
+        }
+        let path: &str = ctx.get_request().get_path();
+        if inner.excluded_paths.contains(path) || inner.excluded_prefixes.matches(path) {
+            stripe.allowed_excluded.fetch_add(1, Ordering::Relaxed);
+            write_summary_fields_in_place(
+                ctx,
+                "",
+                inner.default_tier.as_str(),
+                CostAttributionDecision::AllowExcludedPath,
+                (0, 0, 0, 0, 0, COST_BPS_SCALE),
+                (false, false, false, false),
+            );
+            set_request_cost_state(
+                ctx,
+                RequestCostState {
+                    active: true,
+                    started_at: Instant::now(),
+                    tenant_buf: [0u8; MAX_TENANT_ID_LEN],
+                    tenant_len: 0,
+                    tenant_hash: 0,
+                    ingress_bytes: 0,
+                    matched_rule_index: None,
+                    soft_budget_units: None,
+                    hard_budget_units: None,
+                    bypassed: true,
+                    rejected_on_ingress: false,
+                    monitored_hard_exceeded: false,
+                },
+            );
+            return false;
+        }
+        let (tenant_buf, tenant_len, tenant_hash, used_fallback, ingress_bytes): (
+            [u8; MAX_TENANT_ID_LEN],
+            u8,
+            u64,
+            bool,
+            u64,
+        ) = inner.resolve_tenant_and_ingress(ctx);
+        if used_fallback {
+            stripe.fallback_tenant_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let matched_rule_index: Option<usize> = inner.route_rules.match_index(path);
+        let tier: &str = inner.tier_label(matched_rule_index);
+        let tenant_slice: &str =
+            // SAFETY: `tenant_buf[..tenant_len]` was written from validated ASCII bytes.
+            unsafe { from_utf8_unchecked(&tenant_buf[..usize::from(tenant_len)]) };
+        let (soft_budget_units, hard_budget_units): ResolvedTenantBudget =
+            inner.resolve_budget(tenant_slice);
+        let current_total: u64 = if soft_budget_units.is_some() || hard_budget_units.is_some() {
+            inner.current_tenant_total(tenant_slice, tenant_hash)
+        } else {
+            0
+        };
+        let hard_exceeded: bool = hard_budget_units.is_some_and(|hard: u64| current_total >= hard);
+        if hard_exceeded {
+            if inner.monitor_only {
+                stripe
+                    .monitor_only_violations
+                    .fetch_add(1, Ordering::Relaxed);
+                write_summary_fields_in_place(
+                    ctx,
+                    tenant_slice,
+                    tier,
+                    CostAttributionDecision::MonitoredHardExceeded,
+                    (0, current_total, ingress_bytes, 0, 0, COST_BPS_SCALE),
+                    (true, false, true, false),
+                );
+                set_request_cost_state(
+                    ctx,
+                    RequestCostState {
+                        active: true,
+                        started_at: Instant::now(),
+                        tenant_buf,
+                        tenant_len,
+                        tenant_hash,
+                        ingress_bytes,
+                        matched_rule_index,
+                        soft_budget_units,
+                        hard_budget_units,
+                        bypassed: false,
+                        rejected_on_ingress: false,
+                        monitored_hard_exceeded: true,
+                    },
+                );
+                return false;
+            }
+            stripe.rejected_hard_budget.fetch_add(1, Ordering::Relaxed);
+            inner.record_tenant_rejection(tenant_slice, tenant_hash);
+            write_summary_fields_in_place(
+                ctx,
+                tenant_slice,
+                tier,
+                CostAttributionDecision::RejectedHardBudget,
+                (0, current_total, ingress_bytes, 0, 0, COST_BPS_SCALE),
+                (true, true, false, false),
+            );
+            set_request_cost_state(
+                ctx,
+                RequestCostState {
+                    active: true,
+                    started_at: Instant::now(),
+                    tenant_buf,
+                    tenant_len,
+                    tenant_hash,
+                    ingress_bytes,
+                    matched_rule_index,
+                    soft_budget_units,
+                    hard_budget_units,
+                    bypassed: false,
+                    rejected_on_ingress: true,
+                    monitored_hard_exceeded: false,
+                },
+            );
+            return true;
+        }
+        let soft_warned: bool = soft_budget_units.is_some_and(|soft: u64| current_total >= soft);
+        let decision: CostAttributionDecision = if soft_warned {
+            CostAttributionDecision::MeteredSoftWarning
+        } else {
+            CostAttributionDecision::MeteredWithinBudget
+        };
+        write_summary_fields_in_place(
+            ctx,
+            tenant_slice,
+            tier,
+            decision,
+            (0, current_total, ingress_bytes, 0, 0, COST_BPS_SCALE),
+            (soft_warned, false, false, false),
+        );
+        set_request_cost_state(
+            ctx,
+            RequestCostState {
+                active: true,
+                started_at: Instant::now(),
+                tenant_buf,
+                tenant_len,
+                tenant_hash,
+                ingress_bytes,
+                matched_rule_index,
+                soft_budget_units,
+                hard_budget_units,
+                bypassed: false,
+                rejected_on_ingress: false,
+                monitored_hard_exceeded: false,
+            },
+        );
+        false
+    }
+
     /// Evaluates request ingress: extracts tenant, checks exclusions and hard budget ceiling,
     /// and stages per-request compute timing metadata on `ctx`.
     ///
@@ -1273,238 +1591,78 @@ impl CostAttributionEngine {
     ///
     /// - `(CostAttributionSummary, bool)` - Initial summary and `true` when hard budget enforcement rejects the request.
     pub fn evaluate_request(&self, ctx: &mut Context) -> (CostAttributionSummary, bool) {
-        let Self { inner } = self;
-        let stripe: &CostAttributionTelemetryStripe = &inner.telemetry[telemetry_stripe_index()];
-        stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        if !inner.enabled {
-            stripe.allowed_disabled.fetch_add(1, Ordering::Relaxed);
-            let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-            let _: &mut CostAttributionSummary = summary
-                .set_decision(CostAttributionDecision::AllowDisabled)
-                .set_route_tier(inner.default_tier.clone());
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, false);
-        }
-        if let Some(existing) =
-            ctx.try_get_attribute_ref::<CostAttributionSummary, &str>(COST_ATTRIBUTION_ATTR)
-            && existing.get_bypassed()
-        {
-            stripe.allowed_excluded.fetch_add(1, Ordering::Relaxed);
-            let mut summary: CostAttributionSummary = existing.clone();
-            let _: &mut CostAttributionSummary = summary
-                .set_decision(CostAttributionDecision::AllowBypassed)
-                .set_route_tier(inner.default_tier.clone());
-            set_request_cost_state(
-                ctx,
-                RequestCostState {
-                    started_at: Instant::now(),
-                    tenant: String::new(),
-                    tenant_hash: 0,
-                    ingress_bytes: 0,
-                    matched_rule_index: None,
-                    soft_budget_units: None,
-                    hard_budget_units: None,
-                    bypassed: true,
-                    rejected_on_ingress: false,
-                    monitored_hard_exceeded: false,
-                },
-            );
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, false);
-        }
-        let path: &str = ctx.get_request().get_path();
-        if inner.excluded_paths.contains(path) || inner.excluded_prefixes.matches(path) {
-            stripe.allowed_excluded.fetch_add(1, Ordering::Relaxed);
-            let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-            let _: &mut CostAttributionSummary = summary
-                .set_decision(CostAttributionDecision::AllowExcludedPath)
-                .set_route_tier(inner.default_tier.clone());
-            set_request_cost_state(
-                ctx,
-                RequestCostState {
-                    started_at: Instant::now(),
-                    tenant: String::new(),
-                    tenant_hash: 0,
-                    ingress_bytes: 0,
-                    matched_rule_index: None,
-                    soft_budget_units: None,
-                    hard_budget_units: None,
-                    bypassed: true,
-                    rejected_on_ingress: false,
-                    monitored_hard_exceeded: false,
-                },
-            );
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, false);
-        }
-        let (tenant, tenant_hash, used_fallback): (String, u64, bool) = inner.resolve_tenant(ctx);
-        if used_fallback {
-            stripe.fallback_tenant_count.fetch_add(1, Ordering::Relaxed);
-        }
-        let matched_rule_index: Option<usize> = inner.route_rules.match_index(path);
-        let tier: String = inner.tier_label(matched_rule_index).to_owned();
-        let ingress_bytes: u64 = extract_request_ingress_bytes(
-            ctx.get_request().get_headers(),
-            ctx.get_request().get_body().len(),
-        );
-        let (soft_budget_units, hard_budget_units): ResolvedTenantBudget =
-            inner.resolve_budget(&tenant);
-        let current_total: u64 = inner.current_tenant_total(&tenant, tenant_hash);
-        let hard_exceeded: bool = hard_budget_units.is_some_and(|hard: u64| current_total >= hard);
-        if hard_exceeded {
-            if inner.monitor_only {
-                stripe
-                    .monitor_only_violations
-                    .fetch_add(1, Ordering::Relaxed);
-                let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-                let _: &mut CostAttributionSummary = summary
-                    .set_decision(CostAttributionDecision::MonitoredHardExceeded)
-                    .set_tenant(tenant.clone())
-                    .set_route_tier(tier)
-                    .set_tenant_total_units(current_total)
-                    .set_ingress_bytes(ingress_bytes)
-                    .set_soft_budget_warned(true)
-                    .set_monitor_only(true);
-                set_request_cost_state(
-                    ctx,
-                    RequestCostState {
-                        started_at: Instant::now(),
-                        tenant,
-                        tenant_hash,
-                        ingress_bytes,
-                        matched_rule_index,
-                        soft_budget_units,
-                        hard_budget_units,
-                        bypassed: false,
-                        rejected_on_ingress: false,
-                        monitored_hard_exceeded: true,
-                    },
-                );
-                set_summary_attr_reusing_slot(ctx, summary.clone());
-                return (summary, false);
-            }
-            stripe.rejected_hard_budget.fetch_add(1, Ordering::Relaxed);
-            inner.record_tenant_rejection(&tenant, tenant_hash);
-            let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-            let _: &mut CostAttributionSummary = summary
-                .set_decision(CostAttributionDecision::RejectedHardBudget)
-                .set_tenant(tenant.clone())
-                .set_route_tier(tier)
-                .set_tenant_total_units(current_total)
-                .set_ingress_bytes(ingress_bytes)
-                .set_soft_budget_warned(true)
-                .set_blocked(true);
-            set_request_cost_state(
-                ctx,
-                RequestCostState {
-                    started_at: Instant::now(),
-                    tenant,
-                    tenant_hash,
-                    ingress_bytes,
-                    matched_rule_index,
-                    soft_budget_units,
-                    hard_budget_units,
-                    bypassed: false,
-                    rejected_on_ingress: true,
-                    monitored_hard_exceeded: false,
-                },
-            );
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return (summary, true);
-        }
-        let soft_warned: bool = soft_budget_units.is_some_and(|soft: u64| current_total >= soft);
-        let decision: CostAttributionDecision = if soft_warned {
-            CostAttributionDecision::MeteredSoftWarning
-        } else {
-            CostAttributionDecision::MeteredWithinBudget
-        };
-        let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-        let _: &mut CostAttributionSummary = summary
-            .set_decision(decision)
-            .set_tenant(tenant.clone())
-            .set_route_tier(tier)
-            .set_tenant_total_units(current_total)
-            .set_ingress_bytes(ingress_bytes)
-            .set_soft_budget_warned(soft_warned);
-        set_request_cost_state(
-            ctx,
-            RequestCostState {
-                started_at: Instant::now(),
-                tenant,
-                tenant_hash,
-                ingress_bytes,
-                matched_rule_index,
-                soft_budget_units,
-                hard_budget_units,
-                bypassed: false,
-                rejected_on_ingress: false,
-                monitored_hard_exceeded: false,
-            },
-        );
-        set_summary_attr_reusing_slot(ctx, summary.clone());
-        (summary, false)
+        let rejected: bool = self.evaluate_request_in_place(ctx);
+        let summary: CostAttributionSummary = find_summary_ref(ctx).cloned().unwrap_or_default();
+        (summary, rejected)
     }
 
-    /// Evaluates response egress with an explicit compute duration in milliseconds, charges the
-    /// lock-free 64-shard ledger, stamps FinOps chargeback headers, and updates [`CostAttributionSummary`].
+    /// Zero-clone internal response egress metering updating `ctx`'s keep-alive slots and response headers in place.
     ///
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane request context.
-    /// - `Option<u64>` - Optional explicit wall-clock compute duration in milliseconds (`None` measures elapsed time from request hook).
-    ///
-    /// # Returns
-    ///
-    /// - `CostAttributionSummary` - Finalized per-request cost attribution summary.
-    pub fn evaluate_response_with_compute_ms(
+    /// - `Option<u64>` - Optional explicit compute duration in milliseconds.
+    #[inline]
+    pub(crate) fn evaluate_response_in_place(
         &self,
         ctx: &mut Context,
         explicit_compute_ms: Option<u64>,
-    ) -> CostAttributionSummary {
+    ) {
         let Self { inner } = self;
         let stripe: &CostAttributionTelemetryStripe = &inner.telemetry[telemetry_stripe_index()];
         stripe.total_responses.fetch_add(1, Ordering::Relaxed);
         if !inner.enabled {
-            let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-            let _: &mut CostAttributionSummary = summary
-                .set_decision(CostAttributionDecision::AllowDisabled)
-                .set_route_tier(inner.default_tier.clone());
-            set_summary_attr_reusing_slot(ctx, summary.clone());
-            return summary;
+            write_summary_fields_in_place(
+                ctx,
+                "",
+                inner.default_tier.as_str(),
+                CostAttributionDecision::AllowDisabled,
+                (0, 0, 0, 0, 0, COST_BPS_SCALE),
+                (false, false, false, false),
+            );
+            return;
         }
         let staged: RequestCostState = match take_request_cost_state(ctx) {
             Some(state) => state,
             None => {
-                if let Some(existing) =
-                    ctx.try_get_attribute_ref::<CostAttributionSummary, &str>(COST_ATTRIBUTION_ATTR)
+                if let Some(existing) = find_summary_ref(ctx)
                     && existing.get_bypassed()
                 {
-                    return existing.clone();
+                    return;
                 }
                 let path: &str = ctx.get_request().get_path();
                 if inner.excluded_paths.contains(path) || inner.excluded_prefixes.matches(path) {
-                    let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-                    let _: &mut CostAttributionSummary = summary
-                        .set_decision(CostAttributionDecision::AllowExcludedPath)
-                        .set_route_tier(inner.default_tier.clone());
-                    set_summary_attr_reusing_slot(ctx, summary.clone());
-                    return summary;
+                    write_summary_fields_in_place(
+                        ctx,
+                        "",
+                        inner.default_tier.as_str(),
+                        CostAttributionDecision::AllowExcludedPath,
+                        (0, 0, 0, 0, 0, COST_BPS_SCALE),
+                        (false, false, false, false),
+                    );
+                    return;
                 }
-                let (tenant, tenant_hash, used_fallback): (String, u64, bool) =
-                    inner.resolve_tenant(ctx);
+                let (tenant_buf, tenant_len, tenant_hash, used_fallback, ingress_bytes): (
+                    [u8; MAX_TENANT_ID_LEN],
+                    u8,
+                    u64,
+                    bool,
+                    u64,
+                ) = inner.resolve_tenant_and_ingress(ctx);
                 if used_fallback {
                     stripe.fallback_tenant_count.fetch_add(1, Ordering::Relaxed);
                 }
                 let matched_rule_index: Option<usize> = inner.route_rules.match_index(path);
-                let ingress_bytes: u64 = extract_request_ingress_bytes(
-                    ctx.get_request().get_headers(),
-                    ctx.get_request().get_body().len(),
-                );
+                let tenant_slice: &str =
+                    // SAFETY: `tenant_buf[..tenant_len]` was written from validated ASCII bytes.
+                    unsafe { from_utf8_unchecked(&tenant_buf[..usize::from(tenant_len)]) };
                 let (soft_budget_units, hard_budget_units): ResolvedTenantBudget =
-                    inner.resolve_budget(&tenant);
+                    inner.resolve_budget(tenant_slice);
                 RequestCostState {
+                    active: true,
                     started_at: Instant::now(),
-                    tenant,
+                    tenant_buf,
+                    tenant_len,
                     tenant_hash,
                     ingress_bytes,
                     matched_rule_index,
@@ -1517,10 +1675,7 @@ impl CostAttributionEngine {
             }
         };
         if staged.bypassed || staged.rejected_on_ingress {
-            return ctx
-                .try_get_attribute_ref::<CostAttributionSummary, &str>(COST_ATTRIBUTION_ATTR)
-                .cloned()
-                .unwrap_or_default();
+            return;
         }
         let egress_bytes: u64 = ctx.get_response().get_body().len() as u64;
         let compute_ms: u64 = explicit_compute_ms.unwrap_or_else(|| {
@@ -1549,13 +1704,9 @@ impl CostAttributionEngine {
             .saturating_add(compute_cost);
         let route_weighted: u64 = scale_by_bps(raw_units, multiplier_bps);
         let final_cost_units: u64 = scale_by_bps(route_weighted, status_weight_bps);
-        let prev_total: u64 = inner.current_tenant_total(&staged.tenant, staged.tenant_hash);
-        let projected_total: u64 = prev_total.saturating_add(final_cost_units);
-        let soft_warned: bool = staged
-            .soft_budget_units
-            .is_some_and(|soft: u64| projected_total >= soft);
-        let new_total: u64 = inner.charge_tenant_ledger(
-            &staged.tenant,
+        let tenant_slice: &str = state_tenant_str(&staged);
+        let (new_total, soft_warned): (u64, bool) = inner.charge_tenant_ledger_single_probe(
+            tenant_slice,
             staged.tenant_hash,
             (
                 final_cost_units,
@@ -1563,7 +1714,7 @@ impl CostAttributionEngine {
                 egress_bytes,
                 compute_ms,
             ),
-            soft_warned,
+            staged.soft_budget_units,
             stripe,
         );
         stripe.metered_requests.fetch_add(1, Ordering::Relaxed);
@@ -1597,25 +1748,64 @@ impl CostAttributionEngine {
             } else {
                 CostAttributionDecision::MeteredWithinBudget
             };
-        let tier: String = inner.tier_label(rule_idx).to_owned();
-        let mut summary: CostAttributionSummary = CostAttributionSummary::default();
-        let _: &mut CostAttributionSummary = summary
-            .set_decision(decision)
-            .set_tenant(staged.tenant)
-            .set_route_tier(tier)
-            .set_request_cost_units(final_cost_units)
-            .set_tenant_total_units(new_total)
-            .set_ingress_bytes(staged.ingress_bytes)
-            .set_egress_bytes(egress_bytes)
-            .set_compute_ms(compute_ms)
-            .set_status_weight_bps(status_weight_bps)
-            .set_soft_budget_warned(soft_warned || staged.monitored_hard_exceeded)
-            .set_monitor_only(
+        let tier: &str = inner.tier_label(rule_idx);
+        let effective_soft_warned: bool = soft_warned || staged.monitored_hard_exceeded;
+        let warning_opt: Option<&str> =
+            if decision == CostAttributionDecision::MonitoredHardExceeded {
+                Some(BUDGET_WARNING_HARD_MONITORED)
+            } else if effective_soft_warned {
+                Some(BUDGET_WARNING_SOFT)
+            } else {
+                None
+            };
+        inner.stamp_response_headers_fast(
+            ctx.get_mut_response(),
+            final_cost_units,
+            new_total,
+            tier,
+            warning_opt,
+            stripe,
+        );
+        write_summary_fields_in_place(
+            ctx,
+            tenant_slice,
+            tier,
+            decision,
+            (
+                final_cost_units,
+                new_total,
+                staged.ingress_bytes,
+                egress_bytes,
+                compute_ms,
+                status_weight_bps,
+            ),
+            (
+                effective_soft_warned,
+                false,
                 inner.monitor_only && (staged.monitored_hard_exceeded || hard_reached),
-            );
-        inner.stamp_response_headers(ctx.get_mut_response(), &summary, stripe);
-        set_summary_attr_reusing_slot(ctx, summary.clone());
-        summary
+                false,
+            ),
+        );
+    }
+
+    /// Evaluates response egress with an explicit compute duration in milliseconds, charges the
+    /// lock-free 64-shard ledger, stamps FinOps chargeback headers, and updates [`CostAttributionSummary`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    /// - `Option<u64>` - Optional explicit wall-clock compute duration in milliseconds (`None` measures elapsed time from request hook).
+    ///
+    /// # Returns
+    ///
+    /// - `CostAttributionSummary` - Finalized per-request cost attribution summary.
+    pub fn evaluate_response_with_compute_ms(
+        &self,
+        ctx: &mut Context,
+        explicit_compute_ms: Option<u64>,
+    ) -> CostAttributionSummary {
+        self.evaluate_response_in_place(ctx, explicit_compute_ms);
+        find_summary_ref(ctx).cloned().unwrap_or_default()
     }
 
     /// Evaluates response egress using wall-clock elapsed milliseconds since the request hook ran.
@@ -1842,8 +2032,7 @@ impl CostAttributionEngine {
     /// - `Option<Status>` - `Some(Status::Continue)` when allowed, or `None` to trigger async hard-budget rejection.
     #[inline]
     pub(crate) fn process_request_sync(&self, ctx: &mut Context) -> Option<Status> {
-        let (_, rejected): (CostAttributionSummary, bool) = self.evaluate_request(ctx);
-        if rejected {
+        if self.evaluate_request_in_place(ctx) {
             None
         } else {
             Some(Status::Continue)
@@ -1865,14 +2054,10 @@ impl CostAttributionEngine {
         stream: &mut Stream,
         ctx: &mut Context,
     ) -> Status {
-        let already_rejected: bool = ctx
-            .try_get_attribute_ref::<CostAttributionSummary, &str>(COST_ATTRIBUTION_ATTR)
-            .is_some_and(CostAttributionSummary::get_blocked);
-        if !already_rejected {
-            let (_, rejected): (CostAttributionSummary, bool) = self.evaluate_request(ctx);
-            if !rejected {
-                return Status::Continue;
-            }
+        let already_rejected: bool =
+            find_summary_ref(ctx).is_some_and(CostAttributionSummary::get_blocked);
+        if !already_rejected && !self.evaluate_request_in_place(ctx) {
+            return Status::Continue;
         }
         self.send_reject(stream, ctx).await;
         Status::Reject
@@ -1923,7 +2108,7 @@ impl CostAttributionEngine {
     /// - `Option<Status>` - Always `Some(Status::Continue)`.
     #[inline]
     pub(crate) fn process_response_sync(&self, ctx: &mut Context) -> Option<Status> {
-        let _: CostAttributionSummary = self.evaluate_response(ctx);
+        self.evaluate_response_in_place(ctx, None);
         Some(Status::Continue)
     }
 }
@@ -1970,8 +2155,7 @@ impl CostAttributionPlugin {
     /// - `Option<CostAttributionSummary>` - Recorded summary for the active request.
     #[inline]
     pub fn summary(ctx: &Context) -> Option<CostAttributionSummary> {
-        ctx.try_get_attribute_ref::<CostAttributionSummary, &str>(COST_ATTRIBUTION_ATTR)
-            .cloned()
+        find_summary_ref(ctx).cloned()
     }
 
     /// Marks the active request to bypass cost metering and budget enforcement.

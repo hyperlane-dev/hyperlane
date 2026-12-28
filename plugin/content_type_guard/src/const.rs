@@ -239,6 +239,12 @@ pub(crate) const ERR_INVALID_MEDIA_TYPE: &str = "invalid RFC 9110 media-type pat
 /// Error display prefix for invalid required charset tokens.
 pub(crate) const ERR_INVALID_CHARSET: &str = "invalid RFC 9110 charset token: ";
 
+/// Spaced charset parameter suffix for canonical fast-match strings.
+pub(crate) const CHARSET_SUFFIX_SPACED: &str = "; charset=";
+
+/// Compact charset parameter suffix for fast-match strings without OWS.
+pub(crate) const CHARSET_SUFFIX_COMPACT: &str = ";charset=";
+
 /// Error display prefix for invalid default response `Content-Type` values.
 pub(crate) const ERR_INVALID_DEFAULT_RESPONSE_CT: &str =
     "invalid default response Content-Type value: ";

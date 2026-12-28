@@ -851,7 +851,11 @@ pub(crate) fn compile_policy(
     });
     let mut allowed_slot_attrs: Vec<ArcAnySendSync> = Vec::with_capacity(allowed.len());
     let mut allowed_charset_slot_attrs: Vec<ArcAnySendSync> = Vec::with_capacity(allowed.len());
-    for idx in 0..allowed.len() {
+    let mut allowed_utf8_slot_attrs: Vec<ArcAnySendSync> = Vec::with_capacity(allowed.len());
+    let mut allowed_charset_fast: Vec<Box<str>> = Vec::with_capacity(allowed.len());
+    let mut allowed_charset_compact_fast: Vec<Box<str>> = Vec::with_capacity(allowed.len());
+    let fast_cs: &str = required_charset.as_deref().unwrap_or(CHARSET_UTF8);
+    for (idx, pat) in allowed.iter().enumerate() {
         allowed_slot_attrs.push(Arc::new(GuardContextSlot {
             policy_idx,
             matched_override,
@@ -870,6 +874,27 @@ pub(crate) fn compile_policy(
             owned_charset: None,
             matched_required_charset: true,
         }));
+        allowed_utf8_slot_attrs.push(Arc::new(GuardContextSlot {
+            policy_idx,
+            matched_override,
+            outcome: ContentTypeGuardOutcome::Allowed,
+            allowed_type_idx: Some(idx),
+            owned_media_type: None,
+            owned_charset: Some(Box::from(CHARSET_UTF8)),
+            matched_required_charset: false,
+        }));
+        let mut spaced: String =
+            String::with_capacity(pat.full.len() + CHARSET_SUFFIX_SPACED.len() + fast_cs.len());
+        spaced.push_str(pat.full.as_ref());
+        spaced.push_str(CHARSET_SUFFIX_SPACED);
+        spaced.push_str(fast_cs);
+        allowed_charset_fast.push(spaced.into_boxed_str());
+        let mut compact: String =
+            String::with_capacity(pat.full.len() + CHARSET_SUFFIX_COMPACT.len() + fast_cs.len());
+        compact.push_str(pat.full.as_ref());
+        compact.push_str(CHARSET_SUFFIX_COMPACT);
+        compact.push_str(fast_cs);
+        allowed_charset_compact_fast.push(compact.into_boxed_str());
     }
     Ok(CompiledPolicy {
         allowed_types: allowed.into_boxed_slice(),
@@ -889,6 +914,9 @@ pub(crate) fn compile_policy(
         malformed_slot_attr,
         allowed_slot_attrs: allowed_slot_attrs.into_boxed_slice(),
         allowed_charset_slot_attrs: allowed_charset_slot_attrs.into_boxed_slice(),
+        allowed_utf8_slot_attrs: allowed_utf8_slot_attrs.into_boxed_slice(),
+        allowed_charset_fast: allowed_charset_fast.into_boxed_slice(),
+        allowed_charset_compact_fast: allowed_charset_compact_fast.into_boxed_slice(),
     })
 }
 

@@ -1040,6 +1040,126 @@ fn rebuild_hardened_set_cookie(
     )
 }
 
+/// Finds the first occurrence of `needle` inside `bytes` using NEON/SSE2/SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: uint8x16_t = vdupq_n_u8(needle);
+                let mut off: usize = 0;
+                while off + 16 < len {
+                    let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off)), vneedle);
+                    if vmaxvq_u8(eq) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                            0,
+                        );
+                        return Some(off + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    off += 16;
+                }
+                let tail_start: usize = len - 16;
+                let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(tail_start)), vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(tail_start + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                return None;
+            }
+        }
+        let mut idx: usize = 0;
+        while idx < len {
+            if bytes[idx] == needle {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+                let mut off: usize = 0;
+                while off + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(off).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                    if mask != 0 {
+                        return Some(off + (mask.trailing_zeros() as usize));
+                    }
+                    off += 16;
+                }
+                let tail_start: usize = len - 16;
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(tail_start).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(tail_start + (mask.trailing_zeros() as usize));
+                }
+                return None;
+            }
+        }
+        let mut idx: usize = 0;
+        while idx < len {
+            if bytes[idx] == needle {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        let mut off: usize = 0;
+        while off + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            let xored: u64 = word ^ spread;
+            let hit: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if hit != 0 {
+                return Some(off + ((hit.trailing_zeros() as usize) >> 3));
+            }
+            off += 8;
+        }
+        while off < len {
+            if bytes[off] == needle {
+                return Some(off);
+            }
+            off += 1;
+        }
+        None
+    }
+}
+
 /// Evaluates and optionally hardens a single outbound `Set-Cookie` header value per RFC 6265bis.
 ///
 /// # Arguments
@@ -1060,15 +1180,17 @@ pub(crate) fn evaluate_set_cookie_header(
     enforce_secure: bool,
     default_same_site: Option<CookieSameSite>,
 ) -> SetCookieEvalResult {
-    let (first_part, rest_attrs): (&str, &str) = match raw.find(BYTE_SEMICOLON as char) {
+    let raw_bytes: &[u8] = raw.as_bytes();
+    let (first_part, rest_attrs): (&str, &str) = match find_byte_simd(raw_bytes, BYTE_SEMICOLON) {
         Some(pos) => (&raw[..pos], &raw[pos + 1..]),
         None => (raw, ""),
     };
-    let name_part: &str = match first_part.find(BYTE_EQUALS as char) {
-        Some(eq) => first_part[..eq].trim(),
-        None => first_part.trim(),
+    let first_bytes: &[u8] = first_part.as_bytes();
+    let name_bytes: &[u8] = match find_byte_simd(first_bytes, BYTE_EQUALS) {
+        Some(eq) => first_bytes[..eq].trim_ascii(),
+        None => first_bytes.trim_ascii(),
     };
-    let prefix: CookiePrefixKind = classify_cookie_prefix(name_part.as_bytes());
+    let prefix: CookiePrefixKind = classify_cookie_prefix(name_bytes);
     let mut has_secure: bool = false;
     let mut has_http_only: bool = false;
     let mut has_domain: bool = false;
@@ -1077,47 +1199,57 @@ pub(crate) fn evaluate_set_cookie_header(
     let mut has_same_site: bool = false;
     let mut has_same_site_none: bool = false;
     if !rest_attrs.is_empty() {
-        for attr in rest_attrs.split(BYTE_SEMICOLON as char) {
-            let trimmed: &str = attr.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (attr_name, attr_val): (&str, Option<&str>) =
-                match trimmed.find(BYTE_EQUALS as char) {
-                    Some(eq) => (trimmed[..eq].trim(), Some(trimmed[eq + 1..].trim())),
-                    None => (trimmed, None),
-                };
-            let an: &[u8] = attr_name.as_bytes();
-            match an.len() {
-                4 if eq_ci_4(an, PACKED_PATH_U32) => {
-                    if attr_val == Some(ROOT_PATH) {
-                        has_path_root = true;
-                    } else {
-                        has_non_root_path = true;
-                    }
-                }
-                6 => {
-                    if eq_ci_6(an, PACKED_SECU_U32, PACKED_RE_U16) {
-                        has_secure = true;
-                    } else if eq_ci_6(an, PACKED_DOMA_U32, PACKED_IN_U16) {
-                        has_domain = true;
-                    }
-                }
-                8 => {
-                    if eq_ci_8(an, PACKED_HTTPONLY_U64) {
-                        has_http_only = true;
-                    } else if eq_ci_8(an, PACKED_SAMESITE_U64) {
-                        has_same_site = true;
-                        if let Some(val) = attr_val
-                            && val.len() == 4
-                            && eq_ci_4(val.as_bytes(), PACKED_NONE_U32)
-                        {
-                            has_same_site_none = true;
+        let mut rest: &[u8] = rest_attrs.as_bytes();
+        loop {
+            let (attr_raw, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_SEMICOLON) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let trimmed: &[u8] = attr_raw.trim_ascii();
+            if !trimmed.is_empty() {
+                let (an, attr_val): (&[u8], Option<&[u8]>) =
+                    match find_byte_simd(trimmed, BYTE_EQUALS) {
+                        Some(eq) => (
+                            trimmed[..eq].trim_ascii(),
+                            Some(trimmed[eq + 1..].trim_ascii()),
+                        ),
+                        None => (trimmed, None),
+                    };
+                match an.len() {
+                    4 if eq_ci_4(an, PACKED_PATH_U32) => {
+                        if attr_val == Some(ROOT_PATH.as_bytes()) {
+                            has_path_root = true;
+                        } else {
+                            has_non_root_path = true;
                         }
                     }
+                    6 => {
+                        if eq_ci_6(an, PACKED_SECU_U32, PACKED_RE_U16) {
+                            has_secure = true;
+                        } else if eq_ci_6(an, PACKED_DOMA_U32, PACKED_IN_U16) {
+                            has_domain = true;
+                        }
+                    }
+                    8 => {
+                        if eq_ci_8(an, PACKED_HTTPONLY_U64) {
+                            has_http_only = true;
+                        } else if eq_ci_8(an, PACKED_SAMESITE_U64) {
+                            has_same_site = true;
+                            if let Some(val) = attr_val
+                                && val.len() == 4
+                                && eq_ci_4(val, PACKED_NONE_U32)
+                            {
+                                has_same_site_none = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            if next_rest.is_empty() {
+                break;
+            }
+            rest = next_rest;
         }
     }
     let host_violated: bool = if prefix == CookiePrefixKind::Host {

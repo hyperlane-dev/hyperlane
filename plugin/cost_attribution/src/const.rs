@@ -79,8 +79,15 @@ pub const PREPAID_SOFT_BUDGET_UNITS: u64 = 800_000;
 /// Default hard budget ceiling for `StrictPrepaidBudget` (`1_000_000` micro-credits).
 pub const PREPAID_HARD_BUDGET_UNITS: u64 = 1_000_000;
 
-/// Internal context attribute key storing per-request monotonic start timestamp and matched route metadata.
-pub(crate) const REQUEST_STATE_ATTR: &str = "hyperlane.cost_attribution.req_state";
+/// Preformatted `Context` map key for [`COST_ATTRIBUTION_ATTR`](crate::COST_ATTRIBUTION_ATTR).
+pub(crate) const ATTR_SUMMARY_MAP_KEY: &str = "External(\"hyperlane.cost_attribution.summary\")";
+
+/// Preformatted `Context` map key for [`REQUEST_STATE_ATTR`].
+pub(crate) const ATTR_REQUEST_STATE_MAP_KEY: &str =
+    "External(\"hyperlane.cost_attribution.req_state\")";
+
+/// Maximum `HashMap` capacity treated as compact for linear scans avoiding SipHash overhead.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

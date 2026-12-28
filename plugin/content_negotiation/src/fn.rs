@@ -193,6 +193,26 @@ pub(crate) fn assign_opt_str(dst: &mut Option<String>, src: Option<&str>) {
     }
 }
 
+/// Stores an [`ArcAnySendSync`] attribute reference inside `ctx`, skipping atomic refcount churn when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted `Context` attributes map key.
+/// - `&ArcAnySendSync` - Shared attribute payload reference.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reusing_slot_ref(ctx: &mut Context, map_key: &str, value: &ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_slot_mut(attrs, map_key) {
+        if !Arc::ptr_eq(slot, value) {
+            *slot = Arc::clone(value);
+        }
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::clone(value));
+    }
+}
+
 /// Inserts or updates a [`Context`] attribute slot reusing the existing key on keep-alive connections.
 ///
 /// # Arguments
@@ -1026,6 +1046,9 @@ pub(crate) fn negotiate_media(
     if raw.len() > max_bytes {
         return Err(());
     }
+    if !offers.is_empty() && raw == offers[0].canonical.as_bytes() {
+        return Ok(Some((0, MAX_QUALITY_VALUE)));
+    }
     if !has_comma_or_semi_simd(raw) {
         let mut best: Option<(usize, u8)> = None;
         for (idx, offer) in offers.iter().enumerate() {
@@ -1159,6 +1182,9 @@ pub(crate) fn negotiate_language(
     if raw.len() > max_bytes {
         return Err(());
     }
+    if !offers.is_empty() && raw == offers[0].lower.as_bytes() {
+        return Ok(Some((0, MAX_QUALITY_VALUE)));
+    }
     if !has_comma_or_semi_simd(raw) {
         let mut best: Option<(usize, u8)> = None;
         for (idx, offer) in offers.iter().enumerate() {
@@ -1253,6 +1279,9 @@ pub(crate) fn negotiate_token_with_identity(
     if raw.len() > max_bytes {
         return Err(());
     }
+    if !offers.is_empty() && raw == offers[0].lower.as_bytes() {
+        return Ok(Some((0, MAX_QUALITY_VALUE)));
+    }
     if !has_comma_or_semi_simd(raw) {
         if raw == WILDCARD_TOKEN.as_bytes() {
             return Ok(Some((0, MAX_QUALITY_VALUE)));
@@ -1262,6 +1291,55 @@ pub(crate) fn negotiate_token_with_identity(
             if raw == ob || raw.eq_ignore_ascii_case(ob) {
                 return Ok(Some((idx, MAX_QUALITY_VALUE)));
             }
+        }
+        if allow_implicit_identity && let Some(id_idx) = identity_offer_idx {
+            return Ok(Some((id_idx, 1)));
+        }
+        return Ok(None);
+    }
+    if find_byte_simd(raw, b';').is_none() {
+        let mut best_exact: usize = usize::MAX;
+        let mut saw_wildcard: bool = false;
+        let mut tokens: usize = 0;
+        let can_early_exit: bool = raw.len() < max_tokens.saturating_mul(2);
+        let mut rest: &[u8] = raw;
+        loop {
+            let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b',') {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let token: &[u8] = trim_ows(part);
+            if !token.is_empty() {
+                tokens += 1;
+                if tokens > max_tokens {
+                    return Err(());
+                }
+                if token == WILDCARD_TOKEN.as_bytes() {
+                    saw_wildcard = true;
+                } else {
+                    let limit: usize = best_exact.min(offers.len());
+                    for (idx, offer) in offers[..limit].iter().enumerate() {
+                        let ob: &[u8] = offer.lower.as_bytes();
+                        if token == ob || token.eq_ignore_ascii_case(ob) {
+                            best_exact = idx;
+                            break;
+                        }
+                    }
+                    if best_exact == 0 && can_early_exit {
+                        return Ok(Some((0, MAX_QUALITY_VALUE)));
+                    }
+                }
+            }
+            if next_rest.is_empty() {
+                break;
+            }
+            rest = next_rest;
+        }
+        if best_exact != usize::MAX {
+            return Ok(Some((best_exact, MAX_QUALITY_VALUE)));
+        }
+        if saw_wildcard && !offers.is_empty() {
+            return Ok(Some((0, MAX_QUALITY_VALUE)));
         }
         if allow_implicit_identity && let Some(id_idx) = identity_offer_idx {
             return Ok(Some((id_idx, 1)));
@@ -1433,24 +1511,21 @@ pub(crate) fn lookup_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option
     best
 }
 
-/// Merges `vary_mask` header names into an existing `Response`'s `Vary` header in place using single-pass SIMD comma scanning.
+/// Merges `vary_mask` header names into an existing `Vary` value queue in place using single-pass SIMD comma scanning.
 ///
 /// # Arguments
 ///
-/// - `&mut Response` - Response being finalized.
+/// - `&mut VecDeque<String>` - Existing `Vary` header value queue.
 /// - `u8` - Bitmask of negotiated headers (`VARY_BIT_*`).
-/// - `&str` - Pre-formatted `Vary` header value used when no prior `Vary` exists.
-pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebuilt: &str) {
-    if response.get_headers().is_empty() {
-        response.set_header(VARY, prebuilt);
-        return;
-    }
-    let Some(existing) = response
-        .get_mut_headers()
-        .get_mut(VARY)
-        .and_then(|vals: &mut VecDeque<String>| vals.back_mut())
-    else {
-        response.set_header(VARY, prebuilt);
+/// - `&str` - Pre-formatted `Vary` header value used when the queue is empty.
+#[inline]
+pub(crate) fn merge_vary_deque_in_place(
+    vals: &mut VecDeque<String>,
+    vary_mask: u8,
+    prebuilt: &str,
+) {
+    let Some(existing) = vals.back_mut() else {
+        vals.push_back(prebuilt.to_owned());
         return;
     };
     let mut present_mask: u8 = 0;
@@ -1482,6 +1557,12 @@ pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebui
     if missing_mask == 0 {
         return;
     }
+    if present_mask == 0 && !existing.is_empty() && !prebuilt.is_empty() {
+        existing.reserve(VARY_SEP.len() + prebuilt.len());
+        existing.push_str(VARY_SEP);
+        existing.push_str(prebuilt);
+        return;
+    }
     let pairs: [(u8, &str); 4] = [
         (VARY_BIT_ACCEPT, VARY_NAME_ACCEPT),
         (VARY_BIT_ACCEPT_LANGUAGE, VARY_NAME_ACCEPT_LANGUAGE),
@@ -1496,6 +1577,25 @@ pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebui
             existing.push_str(name);
         }
     }
+}
+
+/// Merges `vary_mask` header names into an existing `Response`'s `Vary` header in place using single-pass SIMD comma scanning.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Response being finalized.
+/// - `u8` - Bitmask of negotiated headers (`VARY_BIT_*`).
+/// - `&str` - Pre-formatted `Vary` header value used when no prior `Vary` exists.
+pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebuilt: &str) {
+    if response.get_headers().is_empty() {
+        response.set_header(VARY, prebuilt);
+        return;
+    }
+    let Some(vals) = response.get_mut_headers().get_mut(VARY) else {
+        response.set_header(VARY, prebuilt);
+        return;
+    };
+    merge_vary_deque_in_place(vals, vary_mask, prebuilt);
 }
 
 /// Returns the current worker thread's cache-line-isolated telemetry stripe index.

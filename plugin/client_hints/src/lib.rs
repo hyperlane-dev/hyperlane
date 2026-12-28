@@ -42,7 +42,7 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
-    mem::{MaybeUninit, replace},
+    mem::MaybeUninit,
     ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,

@@ -545,7 +545,7 @@ impl StackCacheStatusBuf {
         *len = cur + add;
     }
 
-    /// Appends a single ASCII byte into stack storage.
+    /// Appends a single ASCII byte into stack storage directly without `push_str` indirection.
     ///
     /// # Arguments
     ///
@@ -553,10 +553,21 @@ impl StackCacheStatusBuf {
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn push_byte(&mut self, byte: u8) {
-        let arr: [u8; 1] = [byte];
-        // SAFETY: Caller passes valid ASCII byte (`< 0x80`).
-        let text: &str = unsafe { from_utf8_unchecked(&arr) };
-        self.push_str(text);
+        let cur: usize = {
+            let Self { len, overflow, .. } = self;
+            if let Some(spilled) = overflow.as_mut() {
+                spilled.push(byte as char);
+                return;
+            }
+            *len
+        };
+        if cur >= STACK_SERIALIZE_CAP {
+            self.spill(1).push(byte as char);
+            return;
+        }
+        let Self { buf, len, .. } = self;
+        buf[cur].write(byte);
+        *len = cur + 1;
     }
 
     /// Appends printable ASCII `value` with RFC 8941 string escaping (`"` and `\`).
@@ -749,7 +760,15 @@ impl CacheStatusEngine {
     #[cfg_attr(debug_assertions, inline)]
     fn select_rule(&self, path: &str) -> &CompiledCacheStatusRule {
         let Self { inner } = self;
-        if inner.path_rules.is_empty() {
+        let rules_len: usize = inner.path_rules.len();
+        if rules_len == 0 {
+            return &inner.default_rule;
+        }
+        if rules_len == 1 {
+            let only: &CompiledCacheStatusRule = &inner.path_rules[0];
+            if matches_segment_prefix(path, &only.prefix) {
+                return only;
+            }
             return &inner.default_rule;
         }
         if !inner.path_rule_has_root {
@@ -772,7 +791,7 @@ impl CacheStatusEngine {
 
     /// Initializes or resets the per-request [`CacheStatusContext`] slot on `ctx` in zero-future sync mode.
     ///
-    /// Reuses an already-allocated keep-alive context attribute slot in place when present.
+    /// Reuses an already-allocated keep-alive context attribute slot in place with a single map lookup.
     ///
     /// # Arguments
     ///
@@ -785,17 +804,37 @@ impl CacheStatusEngine {
         let Self { inner } = self;
         let stripe: &CacheStatusTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
         if attrs.is_empty() {
             return true;
         }
-        let Some(existing) = find_cache_status_ref(attrs) else {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            attrs
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                    k.as_str() == CACHE_STATUS_ATTR_MAP_KEY
+                })
+                .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+        } else {
+            attrs.get_mut(CACHE_STATUS_ATTR_MAP_KEY)
+        };
+        let Some(slot) = slot_opt else {
             return true;
         };
-        if !existing.get_recorded() {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<CacheStatusContext>()
+        {
+            if existing.get_recorded() {
+                existing.reset_in_place();
+            }
             return true;
         }
-        mutate_cache_status_slot(ctx, &mut CacheStatusContext::reset_in_place);
+        if slot
+            .downcast_ref::<CacheStatusContext>()
+            .is_some_and(CacheStatusContext::get_recorded)
+        {
+            *slot = Arc::new(CacheStatusContext::default());
+        }
         true
     }
 
@@ -826,43 +865,203 @@ impl CacheStatusEngine {
             stripe.skipped_status.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let explicit_ref: Option<&CacheStatusContext> = find_cache_status_ref(ctx.get_attributes())
-            .filter(|s: &&CacheStatusContext| s.get_recorded());
-        let explicit_recorded: bool = explicit_ref.is_some();
-        let (derived_status, has_upstream): (Option<CacheStatusContext>, bool) =
-            inspect_response_headers_single_pass(
-                ctx.get_response().get_headers(),
-                !explicit_recorded && inner.auto_derive_from_headers,
-                rule.preserve_upstream,
-            );
-        if !explicit_recorded && derived_status.is_none() && !has_upstream {
-            set_response_header_single(
-                ctx.get_mut_response(),
-                CACHE_STATUS_HEADER,
-                &rule.frozen_default_header,
-            );
-            stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
-            stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
-            if rule.default_status.get_hit() {
-                stripe.hits_recorded.fetch_add(1, Ordering::Relaxed);
-            }
-            if rule.default_status.try_get_fwd().is_some() {
-                stripe.forwards_recorded.fetch_add(1, Ordering::Relaxed);
+        let explicit_recorded: bool = find_cache_status_ref(ctx.get_attributes())
+            .is_some_and(|s: &CacheStatusContext| s.get_recorded());
+        let headers_empty: bool = ctx.get_response().get_headers().is_empty();
+        if headers_empty && !explicit_recorded {
+            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            let mut list: VecDeque<String> = VecDeque::with_capacity(1);
+            list.push_back(rule.frozen_default_header.clone());
+            let _: Option<VecDeque<String>> = headers.insert(CACHE_STATUS_HEADER.to_owned(), list);
+            let is_hit: bool = rule.default_status.get_hit();
+            let is_fwd: bool = rule.default_status.try_get_fwd().is_some();
+            if is_hit && !is_fwd {
+                stripe
+                    .fast_path_hit_injected
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
+                stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
+                if is_hit {
+                    stripe.hits_recorded.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_fwd {
+                    stripe.forwards_recorded.fetch_add(1, Ordering::Relaxed);
+                }
             }
             return true;
         }
+        let mut single_upstream_buf: [MaybeUninit<u8>; 128] =
+            [const { MaybeUninit::uninit() }; 128];
+        let mut single_upstream_len: usize = 0;
+        let mut has_multi_upstream: bool = false;
+        let mut has_upstream: bool = false;
+        let mut derived_status: Option<CacheStatusContext> = None;
+        if !headers_empty {
+            let want_derive: bool = !explicit_recorded && inner.auto_derive_from_headers;
+            let want_upstream: bool = rule.preserve_upstream;
+            if want_derive || want_upstream {
+                let mut x_cache_raw: Option<&str> = None;
+                let mut age_raw: Option<&str> = None;
+                let mut cc_raw: Option<&str> = None;
+                for (name, vals) in ctx.get_response().get_headers().iter() {
+                    let Some(first) = vals.front().map(String::as_str) else {
+                        continue;
+                    };
+                    match name.len() {
+                        3 if want_derive
+                            && age_raw.is_none()
+                            && name.eq_ignore_ascii_case(AGE_HEADER) =>
+                        {
+                            age_raw = Some(first);
+                        }
+                        7 if want_derive
+                            && x_cache_raw.is_none()
+                            && name.eq_ignore_ascii_case(X_CACHE_HEADER) =>
+                        {
+                            x_cache_raw = Some(first);
+                        }
+                        12 if want_upstream
+                            && (name.as_str() == CACHE_STATUS_HEADER
+                                || name.eq_ignore_ascii_case(CACHE_STATUS_HEADER)) =>
+                        {
+                            if !has_upstream && vals.len() == 1 {
+                                let trimmed: &str = first.trim();
+                                if !trimmed.is_empty() {
+                                    has_upstream = true;
+                                    let tb: &[u8] = trimmed.as_bytes();
+                                    if tb.len() <= 128 {
+                                        // SAFETY: `tb.len() <= 128`, non-overlapping valid UTF-8.
+                                        unsafe {
+                                            ptr::copy_nonoverlapping(
+                                                tb.as_ptr(),
+                                                single_upstream_buf.as_mut_ptr().cast::<u8>(),
+                                                tb.len(),
+                                            );
+                                        }
+                                        single_upstream_len = tb.len();
+                                    } else {
+                                        has_multi_upstream = true;
+                                    }
+                                }
+                            } else {
+                                for v in vals {
+                                    if !v.trim().is_empty() {
+                                        has_upstream = true;
+                                        has_multi_upstream = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        13 if want_derive
+                            && cc_raw.is_none()
+                            && name.eq_ignore_ascii_case(CACHE_CONTROL_HEADER) =>
+                        {
+                            cc_raw = Some(first);
+                        }
+                        _ => {}
+                    }
+                }
+                if want_derive && (x_cache_raw.is_some() || age_raw.is_some() || cc_raw.is_some()) {
+                    derived_status = derive_status_from_extracted(x_cache_raw, age_raw, cc_raw);
+                }
+            }
+        }
+        if !explicit_recorded && derived_status.is_none() && !has_upstream {
+            let resp_headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            if rule.preserve_upstream {
+                let mut list: VecDeque<String> = VecDeque::with_capacity(1);
+                list.push_back(rule.frozen_default_header.clone());
+                let _: Option<VecDeque<String>> =
+                    resp_headers.insert(CACHE_STATUS_HEADER.to_owned(), list);
+            } else {
+                set_response_header_single(
+                    ctx.get_mut_response(),
+                    CACHE_STATUS_HEADER,
+                    &rule.frozen_default_header,
+                );
+            }
+            let is_hit: bool = rule.default_status.get_hit();
+            let is_fwd: bool = rule.default_status.try_get_fwd().is_some();
+            if is_hit && !is_fwd {
+                stripe
+                    .fast_path_hit_injected
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
+                stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
+                if is_hit {
+                    stripe.hits_recorded.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_fwd {
+                    stripe.forwards_recorded.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return true;
+        }
+        if has_upstream && !has_multi_upstream && !explicit_recorded && derived_status.is_none() {
+            let mut appended_in_place: bool = false;
+            let headers_mut: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            if headers_mut.capacity() <= SMALL_MAP_SCAN_LIMIT {
+                for (name, vals) in headers_mut.iter_mut() {
+                    if name.as_str() == CACHE_STATUS_HEADER {
+                        let first: &mut String = &mut vals[0];
+                        let trimmed_len: usize = first.trim().len();
+                        if trimmed_len == first.len() {
+                            first.reserve(LIST_MEMBER_SEP.len() + rule.frozen_default_header.len());
+                            first.push_str(LIST_MEMBER_SEP);
+                            first.push_str(&rule.frozen_default_header);
+                            appended_in_place = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if appended_in_place {
+                let is_hit: bool = rule.default_status.get_hit();
+                let is_fwd: bool = rule.default_status.try_get_fwd().is_some();
+                if is_hit && !is_fwd {
+                    stripe.upstream_hit_injected.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stripe.upstream_preserved.fetch_add(1, Ordering::Relaxed);
+                    stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
+                    if is_hit {
+                        stripe.hits_recorded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if is_fwd {
+                        stripe.forwards_recorded.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                return true;
+            }
+        }
         let mut stack_buf: StackCacheStatusBuf = StackCacheStatusBuf::new();
         if has_upstream {
-            let _: bool =
-                write_upstream_cache_status(ctx.get_response().get_headers(), &mut stack_buf);
+            if !has_multi_upstream {
+                // SAFETY: `single_upstream_buf[..single_upstream_len]` holds valid UTF-8 copied above.
+                let up_slice: &str = unsafe {
+                    from_utf8_unchecked(slice::from_raw_parts(
+                        single_upstream_buf.as_ptr().cast::<u8>(),
+                        single_upstream_len,
+                    ))
+                };
+                stack_buf.push_str(up_slice);
+            } else {
+                let _: bool =
+                    write_upstream_cache_status(ctx.get_response().get_headers(), &mut stack_buf);
+            }
             stack_buf.push_str(LIST_MEMBER_SEP);
-            stripe.upstream_preserved.fetch_add(1, Ordering::Relaxed);
         }
-        let (is_hit, is_fwd): (bool, bool) = if let Some(explicit) = explicit_ref {
+        let mut used_derived: bool = false;
+        let (is_hit, is_fwd): (bool, bool) = if let Some(explicit) =
+            find_cache_status_ref(ctx.get_attributes())
+                .filter(|s: &&CacheStatusContext| s.get_recorded())
+        {
             serialize_cache_status_entry(&rule.formatted_name, explicit, &mut stack_buf);
             (explicit.get_hit(), explicit.try_get_fwd().is_some())
         } else if let Some(ref derived) = derived_status {
-            stripe.auto_derived.fetch_add(1, Ordering::Relaxed);
+            used_derived = true;
             serialize_cache_status_entry(&rule.formatted_name, derived, &mut stack_buf);
             (derived.get_hit(), derived.try_get_fwd().is_some())
         } else {
@@ -872,17 +1071,40 @@ impl CacheStatusEngine {
                 rule.default_status.try_get_fwd().is_some(),
             )
         };
-        set_response_header_single(
-            ctx.get_mut_response(),
-            CACHE_STATUS_HEADER,
-            stack_buf.as_str(),
-        );
-        stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
-        if is_hit {
-            stripe.hits_recorded.fetch_add(1, Ordering::Relaxed);
+        if headers_empty || (!has_upstream && rule.preserve_upstream) {
+            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            let mut list: VecDeque<String> = VecDeque::with_capacity(1);
+            list.push_back(stack_buf.as_str().to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(CACHE_STATUS_HEADER.to_owned(), list);
+        } else {
+            set_response_header_single(
+                ctx.get_mut_response(),
+                CACHE_STATUS_HEADER,
+                stack_buf.as_str(),
+            );
         }
-        if is_fwd {
-            stripe.forwards_recorded.fetch_add(1, Ordering::Relaxed);
+        if is_hit && !is_fwd && !has_upstream && used_derived {
+            stripe.derived_hit_injected.fetch_add(1, Ordering::Relaxed);
+        } else if is_hit && !is_fwd && has_upstream && !used_derived {
+            stripe.upstream_hit_injected.fetch_add(1, Ordering::Relaxed);
+        } else {
+            if has_upstream {
+                stripe.upstream_preserved.fetch_add(1, Ordering::Relaxed);
+            }
+            if used_derived {
+                stripe.auto_derived.fetch_add(1, Ordering::Relaxed);
+            }
+            if is_hit && !is_fwd {
+                stripe.injected_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stripe.headers_injected.fetch_add(1, Ordering::Relaxed);
+                if is_hit {
+                    stripe.hits_recorded.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_fwd {
+                    stripe.forwards_recorded.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         true
     }
@@ -897,13 +1119,26 @@ impl CacheStatusEngine {
         let Self { inner } = self;
         let mut snap: CacheStatusMetricsSnapshot = CacheStatusMetricsSnapshot::default();
         for stripe in inner.telemetry.iter() {
+            let fast_hit_inj: u64 = stripe.fast_path_hit_injected.load(Ordering::Relaxed);
+            let inj_hits: u64 = stripe.injected_hits.load(Ordering::Relaxed);
+            let up_hit_inj: u64 = stripe.upstream_hit_injected.load(Ordering::Relaxed);
+            let der_hit_inj: u64 = stripe.derived_hit_injected.load(Ordering::Relaxed);
             snap.total_requests += stripe.total_requests.load(Ordering::Relaxed);
-            snap.headers_injected += stripe.headers_injected.load(Ordering::Relaxed);
-            snap.fast_path_hits += stripe.fast_path_hits.load(Ordering::Relaxed);
-            snap.hits_recorded += stripe.hits_recorded.load(Ordering::Relaxed);
+            snap.headers_injected += stripe.headers_injected.load(Ordering::Relaxed)
+                + fast_hit_inj
+                + inj_hits
+                + up_hit_inj
+                + der_hit_inj;
+            snap.fast_path_hits += stripe.fast_path_hits.load(Ordering::Relaxed) + fast_hit_inj;
+            snap.hits_recorded += stripe.hits_recorded.load(Ordering::Relaxed)
+                + fast_hit_inj
+                + inj_hits
+                + up_hit_inj
+                + der_hit_inj;
             snap.forwards_recorded += stripe.forwards_recorded.load(Ordering::Relaxed);
-            snap.auto_derived += stripe.auto_derived.load(Ordering::Relaxed);
-            snap.upstream_preserved += stripe.upstream_preserved.load(Ordering::Relaxed);
+            snap.auto_derived += stripe.auto_derived.load(Ordering::Relaxed) + der_hit_inj;
+            snap.upstream_preserved +=
+                stripe.upstream_preserved.load(Ordering::Relaxed) + up_hit_inj;
             snap.skipped_status += stripe.skipped_status.load(Ordering::Relaxed);
         }
         snap
@@ -987,13 +1222,42 @@ impl CacheStatusPlugin {
     ///
     /// - `&mut Context` - Active request context.
     /// - `Option<i64>` - Optional remaining TTL in seconds.
+    #[inline]
     pub fn record_hit(ctx: &mut Context, ttl: Option<i64>) {
-        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
-            slot.reset_in_place();
-            slot.set_recorded(true);
-            slot.set_hit(true);
-            slot.set_ttl(ttl);
-        });
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        let existing_opt: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+            None
+        } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            attrs
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                    k.as_str() == CACHE_STATUS_ATTR_MAP_KEY
+                })
+                .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+        } else {
+            attrs.get_mut(CACHE_STATUS_ATTR_MAP_KEY)
+        };
+        if let Some(slot) = existing_opt {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<CacheStatusContext>()
+            {
+                existing.reset_in_place();
+                existing.set_recorded(true);
+                existing.set_hit(true);
+                existing.set_ttl(ttl);
+                return;
+            }
+            let mut next: CacheStatusContext = CacheStatusContext::hit();
+            next.set_recorded(true);
+            next.set_ttl(ttl);
+            *slot = Arc::new(next);
+            return;
+        }
+        let mut fresh: CacheStatusContext = CacheStatusContext::hit();
+        fresh.set_recorded(true);
+        fresh.set_ttl(ttl);
+        let _: Option<ArcAnySendSync> =
+            attrs.insert(CACHE_STATUS_ATTR_MAP_KEY.to_owned(), Arc::new(fresh));
     }
 
     /// Records a forwarded request (`; fwd=<reason>`) with optional upstream status and storage flag.

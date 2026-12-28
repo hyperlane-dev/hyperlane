@@ -666,6 +666,43 @@ impl CrossOriginIsolationEngine {
         compiled.is_cross_origin_isolated
     }
 
+    /// Records telemetry for a full-header policy emission using the coalesced default-policy fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CrossOriginIsolationTelemetryStripe` - Calling thread's telemetry stripe.
+    /// - `&CompiledPolicy` - Matched compiled policy.
+    /// - `usize` - Policy index (`0` = default policy).
+    #[inline(always)]
+    fn record_full_policy_telemetry(
+        stripe: &CrossOriginIsolationTelemetryStripe,
+        compiled: &CompiledPolicy,
+        policy_idx: usize,
+    ) {
+        if policy_idx == 0 {
+            stripe.default_full_hits.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
+        if compiled.corp_header.is_some() {
+            stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+        }
+        if compiled.coop_header.is_some() {
+            stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+        }
+        if compiled.coep_header.is_some() {
+            stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+        }
+        if compiled.origin_agent_cluster {
+            stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+        }
+        if compiled.report_only_count > 0 {
+            stripe
+                .report_only_injected
+                .fetch_add(compiled.report_only_count, Ordering::Relaxed);
+        }
+    }
+
     /// Synchronously injects pre-formatted Cross-Origin Isolation headers onto the response in `ctx`.
     ///
     /// # Arguments
@@ -675,19 +712,42 @@ impl CrossOriginIsolationEngine {
     /// # Returns
     ///
     /// - `usize` - Number of isolation headers written onto the response.
+    #[inline]
     pub fn apply_response(&self, ctx: &mut Context) -> usize {
         let Self { inner } = self;
         let stripe: &CrossOriginIsolationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
-        stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
         let policy_idx: usize = find_policy_slot(ctx)
             .map(|slot: MatchedPolicySlot| slot.policy_idx)
             .unwrap_or_else(|| self.match_policy_idx(ctx.get_request().get_path()));
         let compiled: &CompiledPolicy = &inner.policies[policy_idx];
         if compiled.is_empty {
+            stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
         let skip_if_present: bool = inner.skip_if_present;
         let response: &mut Response = ctx.get_mut_response();
+        if response.get_headers().is_empty() {
+            let headers: &mut ResponseHeaders = response.get_mut_headers();
+            if !compiled.has_document_headers || !compiled.only_on_html {
+                let count: usize = compiled.all_headers.len();
+                if headers.capacity() < count {
+                    headers.reserve(count);
+                }
+                for (name, val) in compiled.all_headers.iter() {
+                    insert_new_header(headers, name, val.as_ref());
+                }
+                Self::record_full_policy_telemetry(stripe, compiled, policy_idx);
+                return count;
+            }
+            stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
+            stripe.skipped_non_html.fetch_add(1, Ordering::Relaxed);
+            if let Some(corp) = compiled.corp_header.as_deref() {
+                insert_new_header(headers, HEADER_CORP, corp);
+                stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+                return 1;
+            }
+            return 0;
+        }
         let headers: &mut ResponseHeaders = response.get_mut_headers();
         let mut written: usize = 0;
         let mut skipped_present: u64 = 0;
@@ -706,6 +766,10 @@ impl CrossOriginIsolationEngine {
             };
             let mut found_mask: u8 = 0;
             let mut report_only_count: u64 = 0;
+            let mut corp_w: bool = false;
+            let mut coop_w: bool = false;
+            let mut coep_w: bool = false;
+            let mut oac_w: bool = false;
             for (k, existing) in headers.iter_mut() {
                 let klen: usize = k.len();
                 let ks: &str = k.as_str();
@@ -721,7 +785,7 @@ impl CrossOriginIsolationEngine {
                             )
                         {
                             written += 1;
-                            stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+                            oac_w = true;
                         }
                     }
                     26 if emit_docs && ks == HEADER_COOP => {
@@ -735,7 +799,7 @@ impl CrossOriginIsolationEngine {
                             )
                         {
                             written += 1;
-                            stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+                            coop_w = true;
                         }
                     }
                     28 => {
@@ -750,7 +814,7 @@ impl CrossOriginIsolationEngine {
                                 )
                             {
                                 written += 1;
-                                stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+                                corp_w = true;
                             }
                         } else if emit_docs && ks == HEADER_COEP {
                             found_mask |= COI_BIT_COEP;
@@ -763,7 +827,7 @@ impl CrossOriginIsolationEngine {
                                 )
                             {
                                 written += 1;
-                                stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+                                coep_w = true;
                             }
                         }
                     }
@@ -798,12 +862,23 @@ impl CrossOriginIsolationEngine {
                     _ => {}
                 }
             }
+            if found_mask == 0 && (!compiled.has_document_headers || emit_docs) {
+                let count: usize = compiled.all_headers.len();
+                if headers.capacity() < headers.len() + count {
+                    headers.reserve(count);
+                }
+                for (name, val) in compiled.all_headers.iter() {
+                    insert_new_header(headers, name, val.as_ref());
+                }
+                Self::record_full_policy_telemetry(stripe, compiled, policy_idx);
+                return count;
+            }
             if (found_mask & COI_BIT_CORP) == 0
                 && let Some(corp) = compiled.corp_header.as_deref()
             {
                 insert_new_header(headers, HEADER_CORP, corp);
                 written += 1;
-                stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+                corp_w = true;
             }
             if emit_docs {
                 if (found_mask & COI_BIT_COOP) == 0
@@ -811,14 +886,14 @@ impl CrossOriginIsolationEngine {
                 {
                     insert_new_header(headers, HEADER_COOP, coop);
                     written += 1;
-                    stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+                    coop_w = true;
                 }
                 if (found_mask & COI_BIT_COEP) == 0
                     && let Some(coep) = compiled.coep_header.as_deref()
                 {
                     insert_new_header(headers, HEADER_COEP, coep);
                     written += 1;
-                    stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+                    coep_w = true;
                 }
                 if (found_mask & COI_BIT_OAC) == 0 && compiled.origin_agent_cluster {
                     insert_new_header(
@@ -827,7 +902,7 @@ impl CrossOriginIsolationEngine {
                         VALUE_ORIGIN_AGENT_CLUSTER_ENABLED,
                     );
                     written += 1;
-                    stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+                    oac_w = true;
                 }
                 if (found_mask & COI_BIT_COOP_RO) == 0
                     && let Some(coop_ro) = compiled.coop_report_only_header.as_deref()
@@ -843,11 +918,31 @@ impl CrossOriginIsolationEngine {
                     written += 1;
                     report_only_count += 1;
                 }
-                if report_only_count > 0 {
-                    stripe
-                        .report_only_injected
-                        .fetch_add(report_only_count, Ordering::Relaxed);
-                }
+            }
+            if policy_idx == 0
+                && skipped_present == 0
+                && (!compiled.has_document_headers || emit_docs)
+            {
+                stripe.default_full_hits.fetch_add(1, Ordering::Relaxed);
+                return written;
+            }
+            stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
+            if corp_w {
+                stripe.corp_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if coop_w {
+                stripe.coop_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if coep_w {
+                stripe.coep_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if oac_w {
+                stripe.oac_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if report_only_count > 0 {
+                stripe
+                    .report_only_injected
+                    .fetch_add(report_only_count, Ordering::Relaxed);
             }
             if skipped_present > 0 {
                 stripe
@@ -856,6 +951,7 @@ impl CrossOriginIsolationEngine {
             }
             return written;
         }
+        stripe.responses_processed.fetch_add(1, Ordering::Relaxed);
         if let Some(corp) = compiled.corp_header.as_deref()
             && write_isolation_header(
                 headers,
@@ -957,8 +1053,10 @@ impl CrossOriginIsolationEngine {
         let Self { inner } = self;
         let mut snap: CrossOriginIsolationMetricsSnapshot =
             CrossOriginIsolationMetricsSnapshot::default();
+        let mut default_hits: u64 = 0;
         for stripe in inner.telemetry.iter() {
             snap.requests_evaluated += stripe.requests_evaluated.load(Ordering::Relaxed);
+            default_hits += stripe.default_full_hits.load(Ordering::Relaxed);
             snap.responses_processed += stripe.responses_processed.load(Ordering::Relaxed);
             snap.coop_injected += stripe.coop_injected.load(Ordering::Relaxed);
             snap.coep_injected += stripe.coep_injected.load(Ordering::Relaxed);
@@ -968,6 +1066,25 @@ impl CrossOriginIsolationEngine {
             snap.skipped_non_html += stripe.skipped_non_html.load(Ordering::Relaxed);
             snap.skipped_present += stripe.skipped_present.load(Ordering::Relaxed);
         }
+        if default_hits > 0 {
+            let p0: &CompiledPolicy = &inner.policies[0];
+            snap.responses_processed += default_hits;
+            if p0.corp_header.is_some() {
+                snap.corp_injected += default_hits;
+            }
+            if p0.coop_header.is_some() {
+                snap.coop_injected += default_hits;
+            }
+            if p0.coep_header.is_some() {
+                snap.coep_injected += default_hits;
+            }
+            if p0.origin_agent_cluster {
+                snap.oac_injected += default_hits;
+            }
+            if p0.report_only_count > 0 {
+                snap.report_only_injected += default_hits * p0.report_only_count;
+            }
+        }
         snap
     }
 
@@ -976,6 +1093,7 @@ impl CrossOriginIsolationEngine {
         let Self { inner } = self;
         for stripe in inner.telemetry.iter() {
             stripe.requests_evaluated.store(0, Ordering::Relaxed);
+            stripe.default_full_hits.store(0, Ordering::Relaxed);
             stripe.responses_processed.store(0, Ordering::Relaxed);
             stripe.coop_injected.store(0, Ordering::Relaxed);
             stripe.coep_injected.store(0, Ordering::Relaxed);

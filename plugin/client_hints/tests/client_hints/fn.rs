@@ -1188,4 +1188,71 @@ fn client_hints_w15_simd_prefilter_and_large_map_edges() {
         )
         .is_err()
     );
+
+    let tokens_65_short: Vec<Box<str>> = (0..65usize)
+        .map(|i: usize| format!("H{i}").into_boxed_str())
+        .collect();
+    let mut existing_64: String = String::new();
+    for i in 0..64usize {
+        if i > 0 {
+            existing_64.push_str(", ");
+        }
+        existing_64.push_str(&format!("H{i}"));
+    }
+    let mut dq_65_fit: VecDeque<String> = VecDeque::from([existing_64]);
+    assert!(merge_vary_values_single_pass(
+        &mut dq_65_fit,
+        "J",
+        &tokens_65_short
+    ));
+
+    let mut stack_hints: StackClientHints = new_stack_client_hints();
+    let big_a: String = "a".repeat(80);
+    let big_b: String = "b".repeat(80);
+    let big_c: String = "c".repeat(20);
+    stack_hints.ua = Some(push_stack_hint_str(&mut stack_hints, &big_a));
+    stack_hints.platform = Some(push_stack_hint_str(&mut stack_hints, &big_b));
+    stack_hints.arch = Some(push_stack_hint_str(&mut stack_hints, &big_c));
+    stack_hints.hint_count = 3;
+    let mut snap_out: ClientHintsSnapshot = ClientHintsSnapshot::default();
+    copy_stack_into_snapshot(&mut snap_out, &stack_hints);
+    assert_eq!(snap_out.get_ua().as_deref(), Some(big_a.as_str()));
+    assert_eq!(snap_out.get_platform().as_deref(), Some(big_b.as_str()));
+    assert_eq!(snap_out.get_arch().as_deref(), Some(big_c.as_str()));
+
+    let mut ctx_empty_no_ins: Context = Context::default();
+    store_stack_snapshot_in_place(&mut ctx_empty_no_ins, &stack_hints, false);
+    let mut ctx_big_attrs: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big_attrs.set_attribute(format!("k_{i}"), i);
+    }
+    store_stack_snapshot_in_place(&mut ctx_big_attrs, &stack_hints, false);
+    store_stack_snapshot_in_place(&mut ctx_big_attrs, &stack_hints, true);
+    store_stack_snapshot_in_place(&mut ctx_big_attrs, &stack_hints, true);
+    let shared_snap: ArcAnySendSync = Arc::new(ClientHintsSnapshot::default());
+    let _keep_shared: ArcAnySendSync = Arc::clone(&shared_snap);
+    let mut ctx_shared: Context = Context::default();
+    put_snapshot_attr_arc(&mut ctx_shared, shared_snap);
+    store_stack_snapshot_in_place(&mut ctx_shared, &stack_hints, true);
+    let mut ctx_wrong_ty: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_wrong_ty
+        .get_mut_attributes()
+        .insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), Arc::new(99u64));
+    store_stack_snapshot_in_place(&mut ctx_wrong_ty, &stack_hints, true);
+
+    let mut ctx_arc_lg: Context = Context::default();
+    for i in 0..20usize {
+        ctx_arc_lg.set_attribute(format!("a_{i}"), i);
+    }
+    let arc_a: ArcAnySendSync = Arc::new(ClientHintsSnapshot::default());
+    let _arc_keep: ArcAnySendSync = Arc::clone(&arc_a);
+    put_snapshot_attr_arc(&mut ctx_arc_lg, Arc::clone(&arc_a));
+    put_snapshot_attr_arc(&mut ctx_arc_lg, Arc::clone(&arc_a));
+    put_snapshot_attr(&mut ctx_arc_lg, ClientHintsSnapshot::default());
+    put_snapshot_attr(&mut ctx_arc_lg, ClientHintsSnapshot::default());
+    let mut ctx_attr_wrong: Context = Context::default();
+    let _: Option<ArcAnySendSync> = ctx_attr_wrong
+        .get_mut_attributes()
+        .insert(ATTR_SNAPSHOT_MAP_KEY.to_owned(), Arc::new(7u64));
+    put_snapshot_attr(&mut ctx_attr_wrong, ClientHintsSnapshot::default());
 }

@@ -869,20 +869,143 @@ impl ApiVersionEngineInner {
         let policy: &CompiledPolicy = &policies[policy_index];
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         if headers.is_empty() {
+            let mut batch: [(&str, &str); 5] = [("", ""); 5];
+            let mut batch_len: usize = 0;
             if let Some(ver_hdr) = response_version_header.as_deref() {
-                insert_fresh_response_header(headers, ver_hdr, &policy.canonical_version);
+                batch[batch_len] = (ver_hdr, policy.canonical_version.as_str());
+                batch_len += 1;
             }
             if let Some(dep) = policy.deprecation_header.as_deref() {
-                insert_fresh_response_header(headers, DEPRECATION_HEADER, dep);
+                batch[batch_len] = (DEPRECATION_HEADER, dep);
+                batch_len += 1;
             }
             if let Some(sunset) = policy.sunset_header.as_deref() {
-                insert_fresh_response_header(headers, SUNSET_HEADER, sunset);
+                batch[batch_len] = (SUNSET_HEADER, sunset);
+                batch_len += 1;
             }
             if let Some(link) = policy.link_header.as_deref() {
-                insert_fresh_response_header(headers, LINK_HEADER, link);
+                batch[batch_len] = (LINK_HEADER, link);
+                batch_len += 1;
             }
             if let Some(joined) = vary_joined.as_deref() {
-                insert_fresh_response_header(headers, VARY, joined);
+                batch[batch_len] = (VARY, joined);
+                batch_len += 1;
+            }
+            if batch_len > 0 {
+                headers.reserve(batch_len);
+                for &(name, val) in &batch[..batch_len] {
+                    insert_fresh_response_header(headers, name, val);
+                }
+            }
+            return true;
+        }
+        if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+            let ver_hdr_opt: Option<&str> = response_version_header.as_deref();
+            let ver_hdr_len: usize = ver_hdr_opt.map_or(0, str::len);
+            let mut found_mask: u8 = 0;
+            for (k, existing) in headers.iter_mut() {
+                let klen: usize = k.len();
+                let ks: &str = k.as_str();
+                if let Some(ver_hdr) = ver_hdr_opt
+                    && klen == ver_hdr_len
+                    && ks == ver_hdr
+                {
+                    found_mask |= 1;
+                    if let Some(slot) = existing.front_mut() {
+                        if slot.as_str() != policy.canonical_version.as_str() {
+                            slot.clear();
+                            slot.push_str(policy.canonical_version.as_str());
+                        }
+                        existing.truncate(1);
+                    } else {
+                        existing.push_back(policy.canonical_version.clone());
+                    }
+                    continue;
+                }
+                match klen {
+                    4 => {
+                        if ks == VARY {
+                            found_mask |= 16;
+                            if let Some(joined) = vary_joined.as_deref() {
+                                merge_vary_values_in_place(existing, vary_tokens, joined);
+                            }
+                        } else if ks == LINK_HEADER {
+                            found_mask |= 8;
+                            if let Some(link) = policy.link_header.as_deref()
+                                && !existing.iter().any(|v: &String| v == link)
+                            {
+                                existing.push_back(link.to_owned());
+                            }
+                        }
+                    }
+                    6 if ks == SUNSET_HEADER => {
+                        found_mask |= 4;
+                        if let Some(sunset) = policy.sunset_header.as_deref() {
+                            if let Some(slot) = existing.front_mut() {
+                                if slot.as_str() != sunset {
+                                    slot.clear();
+                                    slot.push_str(sunset);
+                                }
+                                existing.truncate(1);
+                            } else {
+                                existing.push_back(sunset.to_owned());
+                            }
+                        }
+                    }
+                    11 if ks == DEPRECATION_HEADER => {
+                        found_mask |= 2;
+                        if let Some(dep) = policy.deprecation_header.as_deref() {
+                            if let Some(slot) = existing.front_mut() {
+                                if slot.as_str() != dep {
+                                    slot.clear();
+                                    slot.push_str(dep);
+                                }
+                                existing.truncate(1);
+                            } else {
+                                existing.push_back(dep.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut missing: [(&str, &str); 5] = [("", ""); 5];
+            let mut missing_len: usize = 0;
+            if (found_mask & 1) == 0
+                && let Some(ver_hdr) = ver_hdr_opt
+            {
+                missing[missing_len] = (ver_hdr, policy.canonical_version.as_str());
+                missing_len += 1;
+            }
+            if (found_mask & 2) == 0
+                && let Some(dep) = policy.deprecation_header.as_deref()
+            {
+                missing[missing_len] = (DEPRECATION_HEADER, dep);
+                missing_len += 1;
+            }
+            if (found_mask & 4) == 0
+                && let Some(sunset) = policy.sunset_header.as_deref()
+            {
+                missing[missing_len] = (SUNSET_HEADER, sunset);
+                missing_len += 1;
+            }
+            if (found_mask & 8) == 0
+                && let Some(link) = policy.link_header.as_deref()
+            {
+                missing[missing_len] = (LINK_HEADER, link);
+                missing_len += 1;
+            }
+            if (found_mask & 16) == 0
+                && let Some(joined) = vary_joined.as_deref()
+            {
+                missing[missing_len] = (VARY, joined);
+                missing_len += 1;
+            }
+            if missing_len > 0 {
+                headers.reserve(missing_len);
+                for &(name, val) in &missing[..missing_len] {
+                    insert_fresh_response_header(headers, name, val);
+                }
             }
             return true;
         }

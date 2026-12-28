@@ -1,0 +1,23 @@
+[package]
+name = "hyperlane-plugin-json-depth-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-DOM streaming SIMD RFC 8259 JSON structural depth, key/array/string/payload DoS, and duplicate-key guard middleware plugin for Hyperlane featuring a 32-byte fixed bitset nesting stack (up to 256 levels), ARM64 NEON / x86_64 SSE2 / 64-bit SWAR string and Content-Type (+json) scanners, stack-allocated XxHash3_64 duplicate-key detection, segment-bounded route overrides with 256-bit prefilter masks, monitor_only mode, X-Json-Guard-Depth telemetry headers, keep-alive Context summary slot reuse, frozen HTTP/1.1 400/413/422 full and HEAD wire frames, zero-future synchronous hooks (-184 / -92), five enterprise presets, and 32-stripe 128-byte-aligned atomic telemetry."""
+keywords = ["http", "json", "security", "dos", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

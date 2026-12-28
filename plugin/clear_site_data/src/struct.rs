@@ -146,6 +146,10 @@ pub(crate) struct ClearSiteDataTelemetryStripe {
     pub(crate) skipped_present: AtomicU64,
     /// Responses emitting wildcard `"*"`.
     pub(crate) wildcard_emitted: AtomicU64,
+    /// Coalesced matched requests counter (`total_requests + rule_matched`).
+    pub(crate) matched_requests: AtomicU64,
+    /// Coalesced wildcard injection counter (`headers_injected + wildcard_emitted`).
+    pub(crate) wildcard_injected: AtomicU64,
 }
 
 /// Precompiled path rule entry ready for zero-allocation evaluation on the hot path.

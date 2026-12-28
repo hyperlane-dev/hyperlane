@@ -672,12 +672,12 @@ impl ContentTypeGuardEngine {
     ) -> Result<Status, Option<Arc<[u8]>>> {
         let Self { inner } = self;
         let stripe: &ContentTypeGuardTelemetryStripe = &inner.telemetry[current_stripe_idx()];
-        stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
         let (policy_idx, matched_override): (usize, bool) =
             self.resolve_policy_index(ctx.get_request().get_path().as_str());
         let policy: &CompiledPolicy = &inner.policies[policy_idx];
         let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
         if (policy.enforced_methods & method_bit) == 0 {
+            stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
             stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
             set_context_attr_reusing_slot_ref(
                 ctx,
@@ -686,20 +686,50 @@ impl ContentTypeGuardEngine {
             );
             return Ok(Status::Continue);
         }
+        let raw_ct_opt: Option<&str> = request_content_type(ctx.get_request());
         if policy.denied_types.is_empty()
-            && policy.required_charset.is_none()
             && !policy.allowed_types.is_empty()
-            && let Some(raw_ct) = request_content_type(ctx.get_request())
+            && let Some(raw_ct) = raw_ct_opt
         {
-            for (idx, pat) in policy.allowed_types.iter().enumerate() {
-                if pat.subtype.is_some() && raw_ct == pat.full.as_ref() {
-                    set_context_attr_reusing_slot_ref(
-                        ctx,
-                        ATTR_MAP_KEY_DECISION,
-                        &policy.allowed_slot_attrs[idx],
-                    );
-                    stripe.requests_allowed.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Status::Continue);
+            if policy.required_charset.is_none() {
+                for (idx, pat) in policy.allowed_types.iter().enumerate() {
+                    if pat.subtype.is_some() {
+                        if raw_ct == pat.full.as_ref() {
+                            set_context_attr_reusing_slot_ref(
+                                ctx,
+                                ATTR_MAP_KEY_DECISION,
+                                &policy.allowed_slot_attrs[idx],
+                            );
+                            stripe.evaluated_and_allowed.fetch_add(1, Ordering::Relaxed);
+                            return Ok(Status::Continue);
+                        }
+                        if raw_ct == policy.allowed_charset_fast[idx].as_ref()
+                            || raw_ct == policy.allowed_charset_compact_fast[idx].as_ref()
+                        {
+                            set_context_attr_reusing_slot_ref(
+                                ctx,
+                                ATTR_MAP_KEY_DECISION,
+                                &policy.allowed_utf8_slot_attrs[idx],
+                            );
+                            stripe.evaluated_and_allowed.fetch_add(1, Ordering::Relaxed);
+                            return Ok(Status::Continue);
+                        }
+                    }
+                }
+            } else {
+                for (idx, pat) in policy.allowed_types.iter().enumerate() {
+                    if pat.subtype.is_some()
+                        && (raw_ct == policy.allowed_charset_fast[idx].as_ref()
+                            || raw_ct == policy.allowed_charset_compact_fast[idx].as_ref())
+                    {
+                        set_context_attr_reusing_slot_ref(
+                            ctx,
+                            ATTR_MAP_KEY_DECISION,
+                            &policy.allowed_charset_slot_attrs[idx],
+                        );
+                        stripe.evaluated_and_allowed.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Status::Continue);
+                    }
                 }
             }
         }
@@ -710,7 +740,7 @@ impl ContentTypeGuardEngine {
             Result<&ArcAnySendSync, ArcAnySendSync>,
         ) = {
             let request: &Request = ctx.get_request();
-            match request_content_type(request) {
+            match raw_ct_opt {
                 None => {
                     if policy.allow_empty_body && request_has_empty_body(request) {
                         (
@@ -806,29 +836,34 @@ impl ContentTypeGuardEngine {
         }
         match outcome {
             ContentTypeGuardOutcome::Allowed => {
-                stripe.requests_allowed.fetch_add(1, Ordering::Relaxed);
+                stripe.evaluated_and_allowed.fetch_add(1, Ordering::Relaxed);
                 Ok(Status::Continue)
             }
             ContentTypeGuardOutcome::Bypassed => {
+                stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
                 stripe.requests_bypassed.fetch_add(1, Ordering::Relaxed);
                 Ok(Status::Continue)
             }
             ContentTypeGuardOutcome::RejectedMissing => {
+                stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_415_total.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_missing.fetch_add(1, Ordering::Relaxed);
                 Err(self.prepare_415_rejection(ctx, policy, stripe))
             }
             ContentTypeGuardOutcome::RejectedMalformed => {
+                stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_415_total.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_malformed.fetch_add(1, Ordering::Relaxed);
                 Err(self.prepare_415_rejection(ctx, policy, stripe))
             }
             ContentTypeGuardOutcome::RejectedUnsupportedMediaType => {
+                stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_415_total.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_media_type.fetch_add(1, Ordering::Relaxed);
                 Err(self.prepare_415_rejection(ctx, policy, stripe))
             }
             ContentTypeGuardOutcome::RejectedCharset => {
+                stripe.requests_evaluated.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_415_total.fetch_add(1, Ordering::Relaxed);
                 stripe.rejected_charset.fetch_add(1, Ordering::Relaxed);
                 Err(self.prepare_415_rejection(ctx, policy, stripe))
@@ -930,7 +965,52 @@ impl ContentTypeGuardEngine {
         let is_415: bool =
             ctx.get_response().get_status_code() == HttpStatus::UnsupportedMediaType.code();
         let skip_if_present: bool = inner.skip_if_present;
-        let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+        let response: &mut Response = ctx.get_mut_response();
+        if response.get_headers().is_empty() {
+            let headers: &mut ResponseHeaders = response.get_mut_headers();
+            if !is_415 && policy.default_response_content_type.is_none() {
+                if policy.emit_nosniff {
+                    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                    values.push_back(VALUE_NOSNIFF.to_owned());
+                    let _: Option<VecDeque<String>> =
+                        headers.insert(HEADER_X_CONTENT_TYPE_OPTIONS.to_owned(), values);
+                    stripe.nosniff_injected.fetch_add(1, Ordering::Relaxed);
+                    return 1;
+                }
+                return 0;
+            }
+            let mut batch: [(&str, &str); 4] = [("", ""); 4];
+            let mut batch_len: usize = 0;
+            if policy.emit_nosniff {
+                batch[batch_len] = (HEADER_X_CONTENT_TYPE_OPTIONS, VALUE_NOSNIFF);
+                batch_len += 1;
+                stripe.nosniff_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(default_ct) = policy.default_response_content_type.as_deref() {
+                batch[batch_len] = (CONTENT_TYPE, default_ct);
+                batch_len += 1;
+                stripe.default_ct_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if is_415 && let Some(hint) = policy.accept_hint_value.as_deref() {
+                batch[batch_len] = (HEADER_ACCEPT_POST, hint);
+                batch_len += 1;
+                if policy.include_accept_patch {
+                    batch[batch_len] = (HEADER_ACCEPT_PATCH, hint);
+                    batch_len += 1;
+                }
+                stripe.accept_post_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if batch_len > 0 {
+                headers.reserve(batch_len);
+                for &(name, val) in &batch[..batch_len] {
+                    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                    values.push_back(val.to_owned());
+                    let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), values);
+                }
+            }
+            return batch_len;
+        }
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
         let mut written: usize = 0;
         if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
             let mut found_mask: u8 = 0;
@@ -980,7 +1060,24 @@ impl ContentTypeGuardEngine {
                     _ => {}
                 }
             }
-            if policy.emit_nosniff && (found_mask & RESP_BIT_NOSNIFF) == 0 {
+            let need_nosniff: bool = policy.emit_nosniff && (found_mask & RESP_BIT_NOSNIFF) == 0;
+            let need_default_ct: bool = (found_mask & RESP_BIT_CONTENT_TYPE) == 0
+                && policy.default_response_content_type.is_some();
+            let need_post: bool = is_415
+                && policy.accept_hint_value.is_some()
+                && (found_mask & RESP_BIT_ACCEPT_POST) == 0;
+            let need_patch: bool = is_415
+                && policy.accept_hint_value.is_some()
+                && policy.include_accept_patch
+                && (found_mask & RESP_BIT_ACCEPT_PATCH) == 0;
+            let missing_count: usize = usize::from(need_nosniff)
+                + usize::from(need_default_ct)
+                + usize::from(need_post)
+                + usize::from(need_patch);
+            if missing_count > 0 {
+                headers.reserve(missing_count);
+            }
+            if need_nosniff {
                 let mut values: VecDeque<String> = VecDeque::with_capacity(1);
                 values.push_back(VALUE_NOSNIFF.to_owned());
                 let _: Option<VecDeque<String>> =
@@ -998,14 +1095,14 @@ impl ContentTypeGuardEngine {
                 stripe.default_ct_injected.fetch_add(1, Ordering::Relaxed);
             }
             if is_415 && let Some(hint) = policy.accept_hint_value.as_deref() {
-                if (found_mask & RESP_BIT_ACCEPT_POST) == 0 {
+                if need_post {
                     let mut values: VecDeque<String> = VecDeque::with_capacity(1);
                     values.push_back(hint.to_owned());
                     let _: Option<VecDeque<String>> =
                         headers.insert(HEADER_ACCEPT_POST.to_owned(), values);
                     post_written = true;
                 }
-                if policy.include_accept_patch && (found_mask & RESP_BIT_ACCEPT_PATCH) == 0 {
+                if need_patch {
                     let mut values: VecDeque<String> = VecDeque::with_capacity(1);
                     values.push_back(hint.to_owned());
                     let _: Option<VecDeque<String>> =
@@ -1060,8 +1157,10 @@ impl ContentTypeGuardEngine {
         let Self { inner } = self;
         let mut snap: ContentTypeGuardMetricsSnapshot = ContentTypeGuardMetricsSnapshot::default();
         for stripe in inner.telemetry.iter() {
-            snap.requests_evaluated += stripe.requests_evaluated.load(Ordering::Relaxed);
-            snap.requests_allowed += stripe.requests_allowed.load(Ordering::Relaxed);
+            let fast_allowed: u64 = stripe.evaluated_and_allowed.load(Ordering::Relaxed);
+            snap.requests_evaluated +=
+                stripe.requests_evaluated.load(Ordering::Relaxed) + fast_allowed;
+            snap.requests_allowed += stripe.requests_allowed.load(Ordering::Relaxed) + fast_allowed;
             snap.requests_bypassed += stripe.requests_bypassed.load(Ordering::Relaxed);
             snap.rejected_415_total += stripe.rejected_415_total.load(Ordering::Relaxed);
             snap.rejected_missing += stripe.rejected_missing.load(Ordering::Relaxed);
@@ -1080,6 +1179,7 @@ impl ContentTypeGuardEngine {
         let Self { inner } = self;
         for stripe in inner.telemetry.iter() {
             stripe.requests_evaluated.store(0, Ordering::Relaxed);
+            stripe.evaluated_and_allowed.store(0, Ordering::Relaxed);
             stripe.requests_allowed.store(0, Ordering::Relaxed);
             stripe.requests_bypassed.store(0, Ordering::Relaxed);
             stripe.rejected_415_total.store(0, Ordering::Relaxed);

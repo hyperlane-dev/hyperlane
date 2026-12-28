@@ -1454,4 +1454,215 @@ fn test_content_negotiation_wave20_full_coverage() {
             .evaluate_context(&mut ctx_diff_slash)
             .is_err()
     );
+
+    let mut big_attr_ctx: Context = make_ctx(Method::Get, "/route-5", HttpVersion::Http1_1);
+    for i in 0..20usize {
+        big_attr_ctx.set_attribute(format!("k_{i}"), i);
+    }
+    assert!(find_attr_ref(big_attr_ctx.get_attributes(), NEGOTIATION_ATTR_MAP_KEY).is_none());
+    let _: Option<ArcAnySendSync> = big_attr_ctx
+        .get_mut_attributes()
+        .insert(NEGOTIATION_ATTR_MAP_KEY.to_owned(), Arc::new(42u64));
+    large_exact_eng.apply_response_headers(&mut big_attr_ctx);
+
+    let long_profile: NegotiationProfile = NegotiationProfile::for_path("/")
+        .with_media_types([
+            "application/vnd.very.long.enterprise.media.type.one.alpha.beta.gamma.delta.epsilon.zeta.eta.theta+json",
+        ])
+        .with_languages([
+            "en-US-x-very-long-private-use-language-tag-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma-tau",
+        ])
+        .with_set_content_type(true)
+        .with_set_content_language(true);
+    let long_eng: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(long_profile),
+    )
+    .unwrap();
+    let mut c_long_res: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        long_eng.evaluate_context(&mut c_long_res),
+        Ok(Status::Continue)
+    );
+    long_eng.apply_response_headers(&mut c_long_res);
+    let mut c_long_res_ne: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        long_eng.evaluate_context(&mut c_long_res_ne),
+        Ok(Status::Continue)
+    );
+    c_long_res_ne
+        .get_mut_response()
+        .set_header(VARY, "Origin")
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_header(CONTENT_LANGUAGE, "fr");
+    long_eng.apply_response_headers(&mut c_long_res_ne);
+    let mut c_long_res_lg: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        long_eng.evaluate_context(&mut c_long_res_lg),
+        Ok(Status::Continue)
+    );
+    c_long_res_lg.get_mut_response().set_header("x-seed", "1");
+    c_long_res_lg
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(32);
+    long_eng.apply_response_headers(&mut c_long_res_lg);
+    long_eng.apply_response_headers(&mut c_long_res_lg);
+
+    let no_vary_prof: NegotiationProfile = NegotiationProfile::for_path("/")
+        .with_media_types(["application/json"])
+        .with_inject_vary(false)
+        .with_set_content_type(false)
+        .with_set_content_language(false);
+    let no_vary_eng: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(no_vary_prof),
+    )
+    .unwrap();
+    let mut c_nv_empty: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        no_vary_eng.evaluate_context(&mut c_nv_empty),
+        Ok(Status::Continue)
+    );
+    no_vary_eng.apply_response_headers(&mut c_nv_empty);
+    let mut c_nv_ne: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        no_vary_eng.evaluate_context(&mut c_nv_ne),
+        Ok(Status::Continue)
+    );
+    c_nv_ne
+        .get_mut_response()
+        .set_header(VARY, "Origin")
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_header(CONTENT_LANGUAGE, "en")
+        .set_header("host", "example.com")
+        .set_header("x-twelve-chr", "1")
+        .set_header("x-sixteen-ch-hdr", "1");
+    no_vary_eng.apply_response_headers(&mut c_nv_ne);
+    let mut c_nv_seed: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        no_vary_eng.evaluate_context(&mut c_nv_seed),
+        Ok(Status::Continue)
+    );
+    c_nv_seed.get_mut_response().set_header("x-seed", "1");
+    no_vary_eng.apply_response_headers(&mut c_nv_seed);
+    let mut c_long_ne_miss: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        long_eng.evaluate_context(&mut c_long_ne_miss),
+        Ok(Status::Continue)
+    );
+    c_long_ne_miss.get_mut_response().set_header("x-seed", "1");
+    long_eng.apply_response_headers(&mut c_long_ne_miss);
+    let mut c_nv_lg: Context = make_ctx(Method::Get, "/x", HttpVersion::Http1_1);
+    assert_eq!(
+        no_vary_eng.evaluate_context(&mut c_nv_lg),
+        Ok(Status::Continue)
+    );
+    c_nv_lg.get_mut_response().set_header("x-seed", "1");
+    c_nv_lg.get_mut_response().get_mut_headers().reserve(32);
+    no_vary_eng.apply_response_headers(&mut c_nv_lg);
+
+    let empty_offers: Vec<CompiledTokenOffer> = Vec::new();
+    assert_eq!(
+        negotiate_token_with_identity(Some("a, b"), &empty_offers, 32, 128, false, None),
+        Ok(None)
+    );
+    let enc_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Encoding, "br").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "gzip").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "identity").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_token_with_identity(Some("deflate, gzip"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(Some((1, 1000)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("gzip, br"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("gzip, BR"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("deflate, *"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("deflate, lz4"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(Some((2, 1)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("a, b, c"), &enc_offers, 2, 128, true, Some(2)),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some(", , br"), &enc_offers, 2, 128, true, Some(2)),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("x, *"), &empty_offers, 32, 128, false, None),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("deflate;q=0.5"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(Some((2, 1)))
+    );
+    assert_eq!(
+        negotiate_media(Some("application/json"), &[], 32, 128),
+        Ok(None)
+    );
+    assert_eq!(negotiate_language(Some("en-US"), &[], 32, 128), Ok(None));
+
+    let mut resp_mv: Response = Response::default();
+    merge_response_vary(&mut resp_mv, VARY_BIT_ACCEPT, "Accept");
+    let mut resp_mv_miss: Response = Response::default();
+    resp_mv_miss.set_header("x-seed", "1");
+    merge_response_vary(&mut resp_mv_miss, VARY_BIT_ACCEPT, "Accept");
+    let mut dq_mv_empty: VecDeque<String> = VecDeque::from(["".to_owned()]);
+    merge_vary_deque_in_place(&mut dq_mv_empty, VARY_BIT_ACCEPT, "Accept");
+    let mut dq_mv_pre_empty: VecDeque<String> = VecDeque::from(["Origin".to_owned()]);
+    merge_vary_deque_in_place(&mut dq_mv_pre_empty, VARY_BIT_ACCEPT, "");
+    let mut trie_nodes: Vec<PrefixTrieNode> = vec![PrefixTrieNode::default()];
+    for i in 0..8usize {
+        insert_prefix_trie(&mut trie_nodes, &format!("/s{i}"), i);
+    }
+    assert_eq!(lookup_prefix_trie(&trie_nodes, "/s3/sub"), Some(3));
+
+    let mut ctx_slot: Context = Context::default();
+    let arc1: ArcAnySendSync = Arc::new(1u8);
+    let arc2: ArcAnySendSync = Arc::new(2u8);
+    set_attr_reusing_slot_ref(&mut ctx_slot, NEGOTIATION_ATTR_MAP_KEY, &arc1);
+    set_attr_reusing_slot_ref(&mut ctx_slot, NEGOTIATION_ATTR_MAP_KEY, &arc1);
+    set_attr_reusing_slot_ref(&mut ctx_slot, NEGOTIATION_ATTR_MAP_KEY, &arc2);
+    set_attr_reusing_slot(&mut ctx_slot, NEGOTIATION_ATTR_MAP_KEY, Arc::new(3u8));
+    let lang_lower: Vec<CompiledTokenOffer> =
+        vec![compile_token_offer(NegotiationDimension::Language, "en-us").unwrap()];
+    assert_eq!(
+        negotiate_language(Some("en-us"), &lang_lower, 32, 128),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token_with_identity(
+            Some("a;q=1, b;q=1, c;q=1"),
+            &enc_offers,
+            2,
+            128,
+            true,
+            Some(2)
+        ),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("identity;q=0"), &enc_offers, 32, 128, true, Some(2)),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("deflate;q=0.5"), &enc_offers, 32, 128, true, None),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token_with_identity(Some("deflate;q=0.5"), &enc_offers, 32, 128, false, Some(2)),
+        Ok(None)
+    );
+    let mut dq_mv_none: VecDeque<String> = VecDeque::new();
+    merge_vary_deque_in_place(&mut dq_mv_none, VARY_BIT_ACCEPT, "Accept");
 }

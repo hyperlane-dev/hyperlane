@@ -846,10 +846,10 @@ pub(crate) fn find_clear_attrs_pair<'a>(
         let mut matched_ref: Option<&'a MatchedClearDecision> = None;
         let mut dynamic_ref: Option<&'a String> = None;
         for (key, slot) in attrs.iter() {
-            let ks: &str = key.as_str();
-            if ks == ATTR_MATCHED_MAP_KEY {
+            let klen: usize = key.len();
+            if klen == ATTR_MATCHED_MAP_KEY.len() && key.as_str() == ATTR_MATCHED_MAP_KEY {
                 matched_ref = slot.downcast_ref::<MatchedClearDecision>();
-            } else if ks == ATTR_DYNAMIC_MAP_KEY {
+            } else if klen == ATTR_DYNAMIC_MAP_KEY.len() && key.as_str() == ATTR_DYNAMIC_MAP_KEY {
                 dynamic_ref = slot.downcast_ref::<String>();
             }
         }
@@ -941,7 +941,8 @@ pub(crate) fn existing_clear_site_data_header_ref(
     }
     for (key, values) in response_headers.iter() {
         if key.len() == HEADER_CLEAR_SITE_DATA.len()
-            && key.eq_ignore_ascii_case(HEADER_CLEAR_SITE_DATA)
+            && (key.as_str() == HEADER_CLEAR_SITE_DATA
+                || key.eq_ignore_ascii_case(HEADER_CLEAR_SITE_DATA))
         {
             return values.back().map(String::as_str);
         }

@@ -194,6 +194,8 @@ pub(crate) struct CompiledMediaPattern {
 pub(crate) struct ContentTypeGuardTelemetryStripe {
     /// Total requests evaluated.
     pub(crate) requests_evaluated: AtomicU64,
+    /// Total requests evaluated and allowed (coalesces 2 hot-path atomics into 1).
+    pub(crate) evaluated_and_allowed: AtomicU64,
     /// Total requests allowed.
     pub(crate) requests_allowed: AtomicU64,
     /// Total requests bypassed.
@@ -252,6 +254,12 @@ pub(crate) struct CompiledPolicy {
     pub(crate) allowed_slot_attrs: Box<[ArcAnySendSync]>,
     /// Pre-allocated `Context` attribute slots for exact `allowed_types[i]` matches satisfying `required_charset`.
     pub(crate) allowed_charset_slot_attrs: Box<[ArcAnySendSync]>,
+    /// Pre-allocated `Context` attribute slots for exact `allowed_types[i]` + `charset=utf-8` when no charset is required.
+    pub(crate) allowed_utf8_slot_attrs: Box<[ArcAnySendSync]>,
+    /// Precomputed canonical `<type/subtype>; charset=<cs>` fast-match strings paired with `allowed_types`.
+    pub(crate) allowed_charset_fast: Box<[Box<str>]>,
+    /// Precomputed compact `<type/subtype>;charset=<cs>` fast-match strings paired with `allowed_types`.
+    pub(crate) allowed_charset_compact_fast: Box<[Box<str>]>,
 }
 
 /// Precompiled segment-bounded prefix override ordered longest-prefix first.

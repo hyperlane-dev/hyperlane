@@ -83,7 +83,9 @@ pub(crate) fn normalize_rule_path(raw: &str) -> CrossOriginIsolationResult<Box<s
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn normalize_request_path(path: &str) -> &str {
-    if path.len() <= 1 {
+    let bytes: &[u8] = path.as_bytes();
+    let len: usize = bytes.len();
+    if len <= 1 || bytes[len - 1] != BYTE_SLASH {
         return path;
     }
     let trimmed: &str = path.trim_end_matches('/');
@@ -308,6 +310,31 @@ pub(crate) fn compile_policy(
         || coep_report_only_header.is_some()
         || origin_agent_cluster;
     let is_empty: bool = !has_document_headers && corp_header.is_none();
+    let mut all_headers_vec: Vec<(&'static str, Box<str>)> = Vec::with_capacity(6);
+    if let Some(ref corp) = corp_header {
+        all_headers_vec.push((HEADER_CORP, corp.clone()));
+    }
+    if let Some(ref coop) = coop_header {
+        all_headers_vec.push((HEADER_COOP, coop.clone()));
+    }
+    if let Some(ref coep) = coep_header {
+        all_headers_vec.push((HEADER_COEP, coep.clone()));
+    }
+    if origin_agent_cluster {
+        all_headers_vec.push((
+            HEADER_ORIGIN_AGENT_CLUSTER,
+            Box::from(VALUE_ORIGIN_AGENT_CLUSTER_ENABLED),
+        ));
+    }
+    let mut report_only_count: u64 = 0;
+    if let Some(ref coop_ro) = coop_report_only_header {
+        all_headers_vec.push((HEADER_COOP_REPORT_ONLY, coop_ro.clone()));
+        report_only_count += 1;
+    }
+    if let Some(ref coep_ro) = coep_report_only_header {
+        all_headers_vec.push((HEADER_COEP_REPORT_ONLY, coep_ro.clone()));
+        report_only_count += 1;
+    }
     let slot_attr: ArcAnySendSync = Arc::new(MatchedPolicySlot {
         policy_idx,
         matched_override,
@@ -323,6 +350,8 @@ pub(crate) fn compile_policy(
         is_cross_origin_isolated,
         has_document_headers,
         is_empty,
+        all_headers: all_headers_vec.into_boxed_slice(),
+        report_only_count,
         slot_attr,
     })
 }

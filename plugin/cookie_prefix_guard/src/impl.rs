@@ -544,12 +544,8 @@ impl CookiePrefixGuardEngine {
         let need_rebuild_track: bool = (!is_secure
             && effective_prefix_action == InboundPrefixAction::Strip)
             || effective_malformed_action == MalformedCookieAction::Strip;
-        let mut staged: VecDeque<String> = if need_rebuild_track {
-            VecDeque::with_capacity(cookie_vals.len())
-        } else {
-            VecDeque::new()
-        };
-        for raw in cookie_vals {
+        let mut staged_opt: Option<VecDeque<String>> = None;
+        for (raw_idx, raw) in cookie_vals.iter().enumerate() {
             let (h_seen, s_seen, insec, malf, last_v, stripped, rebuilt): CookieHeaderScanResult =
                 scan_inbound_cookie_header(
                     raw,
@@ -568,20 +564,24 @@ impl CookiePrefixGuardEngine {
                 any_stripped = true;
             }
             if need_rebuild_track {
-                match rebuilt {
-                    Some(updated) => {
-                        if !updated.is_empty() {
-                            staged.push_back(updated);
+                if let Some(updated) = rebuilt {
+                    let staged: &mut VecDeque<String> = staged_opt.get_or_insert_with(|| {
+                        let mut dq: VecDeque<String> = VecDeque::with_capacity(cookie_vals.len());
+                        for prev in cookie_vals.iter().take(raw_idx) {
+                            dq.push_back(prev.clone());
                         }
+                        dq
+                    });
+                    if !updated.is_empty() {
+                        staged.push_back(updated);
                     }
-                    None => {
-                        staged.push_back(raw.clone());
-                    }
+                } else if let Some(staged) = staged_opt.as_mut() {
+                    staged.push_back(raw.clone());
                 }
             }
         }
         if any_stripped {
-            rebuilt_values = Some(staged);
+            rebuilt_values = staged_opt;
         }
         if total_host_seen > 0 {
             stripe
@@ -760,7 +760,9 @@ impl CookiePrefixGuardEngine {
         let mut found_set_cookie: bool = false;
         let mut remove_empty_key: Option<String> = None;
         for (key, values) in headers_mut.iter_mut() {
-            if key.len() != SET_COOKIE_HEADER.len() || !key.eq_ignore_ascii_case(SET_COOKIE_HEADER)
+            if key.len() != SET_COOKIE_HEADER.len()
+                || (key.as_str() != SET_COOKIE_HEADER
+                    && !key.eq_ignore_ascii_case(SET_COOKIE_HEADER))
             {
                 continue;
             }

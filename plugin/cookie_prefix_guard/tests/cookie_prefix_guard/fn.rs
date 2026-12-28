@@ -1093,4 +1093,26 @@ fn cookie_prefix_guard_full_branch_edge_cases() {
         ))
         .is_err()
     );
+    let strip_eng: CookiePrefixGuardEngine = CookiePrefixGuardEngine::compile(
+        CookiePrefixGuardConfig::default()
+            .with_inbound_prefix_action(InboundPrefixAction::Strip)
+            .with_assume_secure_transport(false),
+    )
+    .unwrap();
+    let mut multi_cookie_ctx: Context = Context::default();
+    multi_cookie_ctx
+        .get_mut_request()
+        .set_path("/app".to_owned());
+    let mut multi_dq: VecDeque<String> = VecDeque::new();
+    multi_dq.push_back("clean=3".to_owned());
+    multi_dq.push_back("__Host-bad=1; ok=2".to_owned());
+    multi_dq.push_back("clean2=4".to_owned());
+    let _: Option<VecDeque<String>> = multi_cookie_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(COOKIE_HEADER.to_owned(), multi_dq);
+    assert_eq!(
+        strip_eng.apply_request(&mut multi_cookie_ctx),
+        Status::Continue
+    );
 }

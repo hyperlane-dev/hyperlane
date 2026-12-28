@@ -562,6 +562,7 @@ pub(crate) fn mutate_cache_status_slot(
 /// # Returns
 ///
 /// - `(Option<CacheStatusContext>, bool)` - Derived status context (if any) and whether a non-empty upstream `Cache-Status` exists.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn inspect_response_headers_single_pass(
@@ -653,7 +654,7 @@ pub(crate) fn parse_nonneg_i64_ascii(raw: &str) -> Option<i64> {
 /// # Returns
 ///
 /// - `Option<CacheStatusContext>` - Derived RFC 9211 parameters when recognizable headers are present.
-fn derive_status_from_extracted(
+pub(crate) fn derive_status_from_extracted(
     x_cache_raw: Option<&str>,
     age_raw: Option<&str>,
     cc_raw: Option<&str>,
