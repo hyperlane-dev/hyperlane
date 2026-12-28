@@ -356,32 +356,62 @@ pub(crate) fn has_invalid_header_ctl(bytes: &[u8]) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn normalize_forwarded_proto_cow(raw: &str) -> Option<Cow<'static, str>> {
-    let trimmed: &str = raw.trim();
-    let len: usize = trimmed.len();
+    let rb: &[u8] = raw.as_bytes();
+    let trimmed_bytes: &[u8] =
+        if !rb.is_empty() && rb[0] > ASCII_SPACE && rb[rb.len() - 1] > ASCII_SPACE {
+            rb
+        } else {
+            rb.trim_ascii()
+        };
+    let len: usize = trimmed_bytes.len();
     if len == 0 || len > MAX_PROTO_BYTES {
         return None;
     }
-    if len == 5 && trimmed.eq_ignore_ascii_case(SCHEME_HTTPS) {
+    if len == 5
+        && (u32::from_le_bytes([
+            trimmed_bytes[0],
+            trimmed_bytes[1],
+            trimmed_bytes[2],
+            trimmed_bytes[3],
+        ]) | 0x2020_2020)
+            == HTTP_U32_LE
+        && (trimmed_bytes[4] | 0x20) == BYTE_LOWER_S
+    {
         return Some(Cow::Borrowed(SCHEME_HTTPS));
     }
-    if len == 4 && trimmed.eq_ignore_ascii_case(SCHEME_HTTP) {
+    if len == 4
+        && (u32::from_le_bytes([
+            trimmed_bytes[0],
+            trimmed_bytes[1],
+            trimmed_bytes[2],
+            trimmed_bytes[3],
+        ]) | 0x2020_2020)
+            == HTTP_U32_LE
+    {
         return Some(Cow::Borrowed(SCHEME_HTTP));
     }
-    if len == 3 && trimmed.eq_ignore_ascii_case(SCHEME_WSS) {
+    if len == 3
+        && (trimmed_bytes[0] | 0x20) == BYTE_LOWER_W
+        && (trimmed_bytes[1] | 0x20) == BYTE_LOWER_S
+        && (trimmed_bytes[2] | 0x20) == BYTE_LOWER_S
+    {
         return Some(Cow::Borrowed(SCHEME_WSS));
     }
-    if len == 2 && trimmed.eq_ignore_ascii_case(SCHEME_WS) {
+    if len == 2
+        && (trimmed_bytes[0] | 0x20) == BYTE_LOWER_W
+        && (trimmed_bytes[1] | 0x20) == BYTE_LOWER_S
+    {
         return Some(Cow::Borrowed(SCHEME_WS));
     }
-    let bytes: &[u8] = trimmed.as_bytes();
-    if !bytes[0].is_ascii_alphabetic() {
+    if !trimmed_bytes[0].is_ascii_alphabetic() {
         return None;
     }
-    if !bytes.iter().all(|b: &u8| {
+    if !trimmed_bytes.iter().all(|b: &u8| {
         b.is_ascii_alphanumeric() || *b == BYTE_PLUS || *b == BYTE_DASH || *b == BYTE_DOT
     }) {
         return None;
     }
+    let trimmed: &str = unsafe { from_utf8_unchecked(trimmed_bytes) };
     Some(Cow::Owned(trimmed.to_ascii_lowercase()))
 }
 
@@ -445,10 +475,10 @@ pub(crate) fn is_valid_forwarded_host(raw: &str) -> bool {
             // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
             unsafe {
                 let v_case: __m128i = _mm_set1_epi8(BYTE_CASE_BIT as i8);
-                let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
-                let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
-                let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
-                let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+                let v_a_m1: __m128i = _mm_set1_epi8((BYTE_LOWER_A - 1) as i8);
+                let v_z_p1: __m128i = _mm_set1_epi8((BYTE_LOWER_Z + 1) as i8);
+                let v_0_m1: __m128i = _mm_set1_epi8((BYTE_DIGIT_ZERO - 1) as i8);
+                let v_9_p1: __m128i = _mm_set1_epi8((BYTE_DIGIT_NINE + 1) as i8);
                 let v_dash: __m128i = _mm_set1_epi8(BYTE_DASH as i8);
                 let v_dot: __m128i = _mm_set1_epi8(BYTE_DOT as i8);
                 let v_under: __m128i = _mm_set1_epi8(BYTE_UNDERSCORE as i8);
@@ -580,11 +610,16 @@ fn parse_ipv4_with_opt_port(bytes: &[u8]) -> Option<Ipv4Addr> {
 ///
 /// - `Option<IpAddr>` - Canonical IP address, or `None`.
 pub(crate) fn parse_forwarded_for_ip(raw: &str) -> Option<IpAddr> {
-    let trimmed: &str = raw.trim();
-    let bytes: &[u8] = trimmed.as_bytes();
+    let rb: &[u8] = raw.as_bytes();
+    let bytes: &[u8] = if !rb.is_empty() && rb[0] > ASCII_SPACE && rb[rb.len() - 1] > ASCII_SPACE {
+        rb
+    } else {
+        rb.trim_ascii()
+    };
     if bytes.is_empty() || bytes[0] == BYTE_UNDERSCORE {
         return None;
     }
+    let trimmed: &str = unsafe { from_utf8_unchecked(bytes) };
     if bytes[0] == BYTE_LBRACKET {
         let rest: &str = &trimmed[1..];
         let close: usize = rest.find(']')?;
@@ -803,12 +838,11 @@ fn unescape_rfc7239_quoted_cold(bytes: &[u8], quote_start: usize, quote_end: usi
 ///
 /// - `&'a str` - Raw `Forwarded` header value.
 /// - `bool` - When `true`, captures `for_node` and `by_node` slices; when `false`, skips unused node fields.
-/// - `F` - Inlined callback invoked once per valid parsed element in wire order.
+/// - `&mut dyn FnMut(ForwardedElementRef<'a>)` - Callback invoked once per valid parsed element in wire order.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the header line is syntactically valid and yielded at least one element.
-#[inline]
 pub(crate) fn parse_rfc7239_stream<'a>(
     raw: &'a str,
     capture_nodes: bool,
@@ -852,8 +886,14 @@ pub(crate) fn parse_rfc7239_stream<'a>(
             if pos >= len || bytes[pos] != BYTE_EQUALS {
                 return false;
             }
-            let key: &str = raw[key_start..pos].trim();
-            if key.is_empty() {
+            let key_raw: &[u8] = &bytes[key_start..pos];
+            let key_bytes: &[u8] =
+                if !key_raw.is_empty() && key_raw[key_raw.len() - 1] > ASCII_SPACE {
+                    key_raw
+                } else {
+                    key_raw.trim_ascii()
+                };
+            if key_bytes.is_empty() {
                 return false;
             }
             pos += 1;
@@ -899,25 +939,52 @@ pub(crate) fn parse_rfc7239_stream<'a>(
                 } else {
                     pos = len;
                 }
-                Cow::Borrowed(raw[val_start..pos].trim())
+                let vr: &[u8] = &bytes[val_start..pos];
+                let vt: &[u8] = if !vr.is_empty() && vr[vr.len() - 1] > ASCII_SPACE {
+                    vr
+                } else {
+                    vr.trim_ascii()
+                };
+                Cow::Borrowed(unsafe { from_utf8_unchecked(vt) })
             };
             elem_has_param = true;
-            match key.len() {
-                3 if key.eq_ignore_ascii_case(PARAM_FOR) => {
+            match key_bytes.len() {
+                3 if (u32::from_le_bytes([key_bytes[0], key_bytes[1], key_bytes[2], 0])
+                    | 0x0020_2020)
+                    == u32::from_le_bytes(*b"for\0") =>
+                {
                     elem.for_ip = parse_forwarded_for_ip(val.as_ref());
                     if capture_nodes {
                         elem.for_node = Some(val);
                     }
                 }
-                5 if key.eq_ignore_ascii_case(PARAM_PROTO) => {
+                5 if (u32::from_le_bytes([
+                    key_bytes[0],
+                    key_bytes[1],
+                    key_bytes[2],
+                    key_bytes[3],
+                ]) | 0x2020_2020)
+                    == u32::from_le_bytes(*b"prot")
+                    && (key_bytes[4] | 0x20) == BYTE_LOWER_O =>
+                {
                     elem.proto = normalize_forwarded_proto_cow(val.as_ref());
                 }
-                4 if key.eq_ignore_ascii_case(PARAM_HOST) => {
+                4 if (u32::from_le_bytes([
+                    key_bytes[0],
+                    key_bytes[1],
+                    key_bytes[2],
+                    key_bytes[3],
+                ]) | 0x2020_2020)
+                    == u32::from_le_bytes(*b"host") =>
+                {
                     if is_valid_forwarded_host(val.as_ref()) {
                         elem.host = Some(val);
                     }
                 }
-                2 if capture_nodes && key.eq_ignore_ascii_case(PARAM_BY) => {
+                2 if capture_nodes
+                    && (key_bytes[0] | 0x20) == BYTE_LOWER_B
+                    && (key_bytes[1] | 0x20) == BYTE_LOWER_Y =>
+                {
                     elem.by_node = Some(val);
                 }
                 _ => {}
@@ -1216,8 +1283,10 @@ pub(crate) fn update_string_slot_in_place(slot: &mut ArcAnySendSync, val: &str) 
     if let Some(prev) =
         Arc::get_mut(slot).and_then(|u: &mut (dyn Any + Send + Sync)| u.downcast_mut::<String>())
     {
-        prev.clear();
-        prev.push_str(val);
+        if prev.as_str() != val {
+            prev.clear();
+            prev.push_str(val);
+        }
         return;
     }
     *slot = Arc::new(val.to_owned());
@@ -1259,8 +1328,10 @@ pub(crate) fn update_info_slot_in_place(slot: &mut ArcAnySendSync, info: &Forwar
         match src_proto.as_deref() {
             Some(p) => {
                 if let Some(existing) = proto.as_mut() {
-                    existing.clear();
-                    existing.push_str(p);
+                    if existing.as_str() != p {
+                        existing.clear();
+                        existing.push_str(p);
+                    }
                 } else {
                     *proto = Some(p.to_owned());
                 }
@@ -1272,8 +1343,10 @@ pub(crate) fn update_info_slot_in_place(slot: &mut ArcAnySendSync, info: &Forwar
         match src_host.as_deref() {
             Some(h) => {
                 if let Some(existing) = host.as_mut() {
-                    existing.clear();
-                    existing.push_str(h);
+                    if existing.as_str() != h {
+                        existing.clear();
+                        existing.push_str(h);
+                    }
                 } else {
                     *host = Some(h.to_owned());
                 }
@@ -1322,51 +1395,55 @@ pub(crate) fn store_context_attributes_fast(ctx: &mut Context, info: &ForwardedI
     let mut proto_pending: Option<&str> = proto_str;
     let mut host_pending: Option<&str> = host_str;
     let mut done_info: bool = false;
-    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
-        for (k, v) in attrs.iter_mut() {
-            let ks: &str = k.as_str();
+    if !attrs.is_empty() {
+        if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            for (k, v) in attrs.iter_mut() {
+                match k.len() {
+                    21 if k.as_str() == ATTR_MAP_KEY_CLIENT_IP => {
+                        if let Some(ip_val) = ip_pending.take() {
+                            update_string_slot_in_place(v, ip_val);
+                        }
+                    }
+                    24 if k.as_str() == ATTR_MAP_KEY_CLIENT_PROTO => {
+                        if let Some(p_val) = proto_pending.take() {
+                            update_string_slot_in_place(v, p_val);
+                        }
+                    }
+                    23 if k.as_str() == ATTR_MAP_KEY_CLIENT_HOST => {
+                        if let Some(h_val) = host_pending.take() {
+                            update_string_slot_in_place(v, h_val);
+                        }
+                    }
+                    26 if k.as_str() == ATTR_MAP_KEY_FORWARDED_INFO => {
+                        update_info_slot_in_place(v, info);
+                        done_info = true;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
             if let Some(ip_val) = ip_pending
-                && ks == ATTR_MAP_KEY_CLIENT_IP
+                && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_IP)
             {
-                update_string_slot_in_place(v, ip_val);
+                update_string_slot_in_place(slot, ip_val);
                 ip_pending = None;
-            } else if let Some(p_val) = proto_pending
-                && ks == ATTR_MAP_KEY_CLIENT_PROTO
+            }
+            if let Some(p_val) = proto_pending
+                && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_PROTO)
             {
-                update_string_slot_in_place(v, p_val);
+                update_string_slot_in_place(slot, p_val);
                 proto_pending = None;
-            } else if let Some(h_val) = host_pending
-                && ks == ATTR_MAP_KEY_CLIENT_HOST
+            }
+            if let Some(h_val) = host_pending
+                && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_HOST)
             {
-                update_string_slot_in_place(v, h_val);
+                update_string_slot_in_place(slot, h_val);
                 host_pending = None;
-            } else if !done_info && ks == ATTR_MAP_KEY_FORWARDED_INFO {
-                update_info_slot_in_place(v, info);
+            }
+            if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_FORWARDED_INFO) {
+                update_info_slot_in_place(slot, info);
                 done_info = true;
             }
-        }
-    } else {
-        if let Some(ip_val) = ip_pending
-            && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_IP)
-        {
-            update_string_slot_in_place(slot, ip_val);
-            ip_pending = None;
-        }
-        if let Some(p_val) = proto_pending
-            && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_PROTO)
-        {
-            update_string_slot_in_place(slot, p_val);
-            proto_pending = None;
-        }
-        if let Some(h_val) = host_pending
-            && let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_CLIENT_HOST)
-        {
-            update_string_slot_in_place(slot, h_val);
-            host_pending = None;
-        }
-        if let Some(slot) = attrs.get_mut(ATTR_MAP_KEY_FORWARDED_INFO) {
-            update_info_slot_in_place(slot, info);
-            done_info = true;
         }
     }
     if let Some(ip_val) = ip_pending {

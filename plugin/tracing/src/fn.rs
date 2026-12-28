@@ -27,7 +27,7 @@ pub(crate) fn parse_traceparent_hex_into(
         let dst_p: *mut u8 = out_parent.as_mut_ptr().cast::<u8>();
         unsafe {
             let v_0: uint8x16_t = vdupq_n_u8(BYTE_ZERO);
-            let v_a: uint8x16_t = vdupq_n_u8(b'a');
+            let v_a: uint8x16_t = vdupq_n_u8(BYTE_LOWER_A);
             let v_10: uint8x16_t = vdupq_n_u8(10);
             let v_6: uint8x16_t = vdupq_n_u8(6);
             let v_20: uint8x16_t = vdupq_n_u8(0x20);
@@ -61,7 +61,7 @@ pub(crate) fn parse_traceparent_hex_into(
         let dst_p: *mut u8 = out_parent.as_mut_ptr().cast::<u8>();
         unsafe {
             let v_0: __m128i = _mm_set1_epi8(BYTE_ZERO as i8);
-            let v_a: __m128i = _mm_set1_epi8(b'a' as i8);
+            let v_a: __m128i = _mm_set1_epi8(BYTE_LOWER_A as i8);
             let v_20: __m128i = _mm_set1_epi8(0x20);
             let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
             let v_10: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(10));
@@ -203,7 +203,7 @@ pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8; 16]) {
         let mask: __m128i = _mm_set1_epi8(0x0F);
         let v_zero: __m128i = _mm_set1_epi8(BYTE_ZERO as i8);
         let v_nine: __m128i = _mm_set1_epi8(9);
-        let v_adj: __m128i = _mm_set1_epi8((b'a' - BYTE_ZERO - 10) as i8);
+        let v_adj: __m128i = _mm_set1_epi8((BYTE_LOWER_A - BYTE_ZERO - 10) as i8);
         let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
         let lo_n: __m128i = _mm_and_si128(raw, mask);
         let hi_a: __m128i = _mm_add_epi8(
@@ -280,7 +280,7 @@ pub(crate) fn write_hex_u128(hi: u64, lo: u64, dst: &mut [u8; 32]) {
             let mask: __m128i = _mm_set1_epi8(0x0F);
             let v_zero: __m128i = _mm_set1_epi8(BYTE_ZERO as i8);
             let v_nine: __m128i = _mm_set1_epi8(9);
-            let v_adj: __m128i = _mm_set1_epi8((b'a' - BYTE_ZERO - 10) as i8);
+            let v_adj: __m128i = _mm_set1_epi8((BYTE_LOWER_A - BYTE_ZERO - 10) as i8);
             let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
             let lo_n: __m128i = _mm_and_si128(raw, mask);
             let hi_a: __m128i = _mm_add_epi8(
@@ -435,7 +435,16 @@ pub(crate) fn generate_trace_and_span_id_bytes() -> ([u8; 32], [u8; 16]) {
 /// - `Option<([u8; 32], [u8; 16], bool)>` - `(trace_id_bytes, parent_span_id_bytes, sampled)`.
 #[inline]
 pub(crate) fn parse_traceparent_stack(header: &str) -> Option<([u8; 32], [u8; 16], bool)> {
-    let bytes: &[u8; TRACEPARENT_LEN] = header.trim().as_bytes().try_into().ok()?;
+    let raw: &[u8] = header.as_bytes();
+    let trimmed: &[u8] = if raw.len() == TRACEPARENT_LEN
+        && raw[0] > BYTE_SPACE
+        && raw[TRACEPARENT_LEN - 1] > BYTE_SPACE
+    {
+        raw
+    } else {
+        header.trim().as_bytes()
+    };
+    let bytes: &[u8; TRACEPARENT_LEN] = trimmed.try_into().ok()?;
     if bytes[2] != BYTE_DASH || bytes[35] != BYTE_DASH || bytes[52] != BYTE_DASH {
         return None;
     }
@@ -813,7 +822,7 @@ pub(crate) fn is_wire_safe_header_value(value: &str) -> bool {
         let ptr: *const u8 = bytes.as_ptr();
         unsafe {
             let v_sp: uint8x16_t = vdupq_n_u8(0x20);
-            let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
+            let v_tab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
             let v_del: uint8x16_t = vdupq_n_u8(0x7F);
             let mut i: usize = 0;
             while i + 16 < len {
@@ -835,7 +844,7 @@ pub(crate) fn is_wire_safe_header_value(value: &str) -> bool {
         unsafe {
             let v_bias: __m128i = _mm_set1_epi8(i8::MIN);
             let v_lo: __m128i = _mm_set1_epi8(i8::MIN.wrapping_add(0x20));
-            let v_tab: __m128i = _mm_set1_epi8(b'\t' as i8);
+            let v_tab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
             let v_del: __m128i = _mm_set1_epi8(0x7F);
             let mut i: usize = 0;
             while i + 16 < len {
@@ -859,7 +868,80 @@ pub(crate) fn is_wire_safe_header_value(value: &str) -> bool {
     }
     bytes
         .iter()
-        .all(|&b: &u8| (b >= 0x20 || b == b'\t') && b != 0x7F)
+        .all(|&b: &u8| (b >= 0x20 || b == BYTE_TAB) && b != 0x7F)
+}
+
+/// Sets `traceparent` and `x-request-id` on `headers` in a single compact-map pass with buffer reuse.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable response header map.
+/// - `&str` - Guaranteed wire-safe 55-char `traceparent` value.
+/// - `&str` - Correlation `x-request-id` value.
+/// - `bool` - `true` when `req_id` is already validated wire-safe.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_resp_headers_pair_reuse(
+    headers: &mut ResponseHeaders,
+    tp_val: &str,
+    req_val: &str,
+    req_trusted: bool,
+) {
+    let write_req: bool = req_trusted || is_wire_safe_header_value(req_val);
+    if headers.is_empty() {
+        let mut tp_dq: VecDeque<String> = VecDeque::with_capacity(1);
+        tp_dq.push_back(tp_val.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_TRACEPARENT.to_owned(), tp_dq);
+        if write_req {
+            let mut req_dq: VecDeque<String> = VecDeque::with_capacity(1);
+            req_dq.push_back(req_val.to_owned());
+            let _: Option<VecDeque<String>> = headers.insert(X_REQUEST_ID.to_owned(), req_dq);
+        }
+        return;
+    }
+    let mut updated_tp: bool = false;
+    let mut updated_req: bool = !write_req;
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter_mut() {
+            match k.len() {
+                11 if k.as_str() == HEADER_TRACEPARENT => {
+                    vals.truncate(1);
+                    if let Some(first) = vals.front_mut() {
+                        reuse_string(first, tp_val);
+                    } else {
+                        vals.push_back(tp_val.to_owned());
+                    }
+                    updated_tp = true;
+                }
+                12 if write_req && k.as_str() == X_REQUEST_ID => {
+                    vals.truncate(1);
+                    if let Some(first) = vals.front_mut() {
+                        reuse_string(first, req_val);
+                    } else {
+                        vals.push_back(req_val.to_owned());
+                    }
+                    updated_req = true;
+                }
+                _ => {}
+            }
+        }
+    } else {
+        set_resp_header_reuse_trusted(headers, HEADER_TRACEPARENT, tp_val);
+        if write_req {
+            set_resp_header_reuse_trusted(headers, X_REQUEST_ID, req_val);
+        }
+        return;
+    }
+    if !updated_tp {
+        let mut tp_dq: VecDeque<String> = VecDeque::with_capacity(1);
+        tp_dq.push_back(tp_val.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(HEADER_TRACEPARENT.to_owned(), tp_dq);
+    }
+    if !updated_req {
+        let mut req_dq: VecDeque<String> = VecDeque::with_capacity(1);
+        req_dq.push_back(req_val.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(X_REQUEST_ID.to_owned(), req_dq);
+    }
 }
 
 /// Sets a pre-validated wire-safe response header reusing any existing `String` buffer in place.

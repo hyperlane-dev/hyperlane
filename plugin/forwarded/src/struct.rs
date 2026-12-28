@@ -141,6 +141,17 @@ pub(crate) struct ForwardedTelemetryStripe {
     pub(crate) skipped: AtomicU64,
 }
 
+/// Compact zero-allocation RFC 7239 hop used by [`ForwardedEngine::resolve_rfc7239`] without unused node fields.
+#[derive(Default)]
+pub(crate) struct CompactForwardedHop<'a> {
+    /// Parsed canonical IP address extracted from `for`.
+    pub(crate) for_ip: Option<IpAddr>,
+    /// Validated `proto` scheme parameter.
+    pub(crate) proto: Option<Cow<'a, str>>,
+    /// Validated `host` parameter.
+    pub(crate) host: Option<Cow<'a, str>>,
+}
+
 /// Zero-allocation borrowed RFC 7239 element produced by [`parse_rfc7239_stream`].
 #[derive(Default)]
 pub(crate) struct ForwardedElementRef<'a> {

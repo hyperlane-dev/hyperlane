@@ -208,6 +208,19 @@ pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
                 let mut acc0: uint8x16_t = vdupq_n_u8(0);
                 let mut acc1: uint8x16_t = vdupq_n_u8(0);
                 let mut i: usize = 0;
+                if len >= 64 {
+                    let mut acc2: uint8x16_t = vdupq_n_u8(0);
+                    let mut acc3: uint8x16_t = vdupq_n_u8(0);
+                    while i + 64 <= len {
+                        acc0 = vorrq_u8(acc0, vld1q_u8(ptr.add(i)));
+                        acc1 = vorrq_u8(acc1, vld1q_u8(ptr.add(i + 16)));
+                        acc2 = vorrq_u8(acc2, vld1q_u8(ptr.add(i + 32)));
+                        acc3 = vorrq_u8(acc3, vld1q_u8(ptr.add(i + 48)));
+                        i += 64;
+                    }
+                    acc0 = vorrq_u8(acc0, acc2);
+                    acc1 = vorrq_u8(acc1, acc3);
+                }
                 while i + 32 <= len {
                     acc0 = vorrq_u8(acc0, vld1q_u8(ptr.add(i)));
                     acc1 = vorrq_u8(acc1, vld1q_u8(ptr.add(i + 16)));
@@ -230,6 +243,22 @@ pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
                 let mut acc0: __m128i = _mm_set1_epi8(0);
                 let mut acc1: __m128i = _mm_set1_epi8(0);
                 let mut i: usize = 0;
+                if len >= 64 {
+                    let mut acc2: __m128i = _mm_set1_epi8(0);
+                    let mut acc3: __m128i = _mm_set1_epi8(0);
+                    while i + 64 <= len {
+                        acc0 = _mm_or_si128(acc0, _mm_loadu_si128(ptr.add(i).cast::<__m128i>()));
+                        acc1 =
+                            _mm_or_si128(acc1, _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>()));
+                        acc2 =
+                            _mm_or_si128(acc2, _mm_loadu_si128(ptr.add(i + 32).cast::<__m128i>()));
+                        acc3 =
+                            _mm_or_si128(acc3, _mm_loadu_si128(ptr.add(i + 48).cast::<__m128i>()));
+                        i += 64;
+                    }
+                    acc0 = _mm_or_si128(acc0, acc2);
+                    acc1 = _mm_or_si128(acc1, acc3);
+                }
                 while i + 32 <= len {
                     acc0 = _mm_or_si128(acc0, _mm_loadu_si128(ptr.add(i).cast::<__m128i>()));
                     acc1 = _mm_or_si128(acc1, _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>()));
@@ -412,31 +441,31 @@ pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
             WS_EMPTY_TEXT_FRAME_ARC.get_or_init(|| Arc::from(WS_EMPTY_TEXT_FRAME.as_slice())),
         );
     }
-    let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
-    if hdr_len + total_len <= WS_FRAME_STACK_CAP {
+    if total_len <= MAX_FRAME_SIZE {
+        let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
+        let frame_len: usize = hdr_len + total_len;
         let opcode: u8 = if is_ascii_simd(data) || from_utf8(data).is_ok() {
             WS_OPCODE_TEXT
         } else {
             WS_OPCODE_BINARY
         };
-        let mut stack: [MaybeUninit<u8>; WS_FRAME_STACK_CAP] =
-            [MaybeUninit::uninit(); WS_FRAME_STACK_CAP];
-        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-        stack[0].write(WS_FIN_BIT | opcode);
-        if total_len < WS_LEN_SHORT_LIMIT {
-            stack[1].write(total_len as u8);
-        } else {
-            let len_bytes: [u8; 2] = (total_len as u16).to_be_bytes();
-            stack[1].write(WS_LEN_EXT16);
-            stack[2].write(len_bytes[0]);
-            stack[3].write(len_bytes[1]);
+        let mut arc: Arc<[MaybeUninit<u8>]> = Arc::new_uninit_slice(frame_len);
+        // SAFETY: `arc` was just created with strong count 1; every byte in `0..frame_len` is initialized below.
+        unsafe {
+            let slice: &mut [MaybeUninit<u8>] = Arc::get_mut(&mut arc).unwrap_unchecked();
+            let dst: *mut u8 = slice.as_mut_ptr().cast::<u8>();
+            dst.write(WS_FIN_BIT | opcode);
+            if total_len < WS_LEN_SHORT_LIMIT {
+                dst.add(1).write(total_len as u8);
+            } else {
+                let len_bytes: [u8; 2] = (total_len as u16).to_be_bytes();
+                dst.add(1).write(WS_LEN_EXT16);
+                dst.add(2).write(len_bytes[0]);
+                dst.add(3).write(len_bytes[1]);
+            }
+            ptr::copy_nonoverlapping(data.as_ptr(), dst.add(hdr_len), total_len);
+            return arc.assume_init();
         }
-        let end: usize = hdr_len + total_len;
-        let framed: &[u8] = unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), base.add(hdr_len), total_len);
-            from_raw_parts(base.cast_const(), end)
-        };
-        return Arc::from(framed);
     }
     let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
     append_ws_server_frames(data, &mut scratch.buf);

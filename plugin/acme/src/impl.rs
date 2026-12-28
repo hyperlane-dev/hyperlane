@@ -60,15 +60,12 @@ impl HostMatcher {
         let Self { small, set } = self;
         if let Some(hash_set) = set {
             let bytes: &[u8] = host_no_port.as_bytes();
-            let len: usize = bytes.len();
+            if !has_ascii_uppercase(bytes) {
+                return hash_set.contains(host_no_port);
+            }
             let mut stack: [MaybeUninit<u8>; MAX_HOST_LEN] =
                 [const { MaybeUninit::uninit() }; MAX_HOST_LEN];
-            for (i, &b) in bytes.iter().enumerate() {
-                stack[i].write(b.to_ascii_lowercase());
-            }
-            // SAFETY: `extract_safe_host` bounds `len <= MAX_HOST_LEN` and validates UTF-8 ASCII bytes.
-            let lower: &str =
-                unsafe { from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), len)) };
+            let lower: &str = ascii_lowercase_host_stack(bytes, &mut stack);
             return hash_set.contains(lower);
         }
         small
@@ -433,28 +430,30 @@ impl AcmeChallengeStore {
     #[inline(always)]
     pub(crate) fn lookup(&self, token: &str, is_head: bool) -> AcmeLookupHit {
         let Self { inner } = self;
-        let shard_idx: usize = challenge_shard_index(token);
-        let hit: AcmeLookupHit = {
-            let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, AcmeChallengeEntry>> = inner
-                .shards[shard_idx]
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.get(token).map(|entry: &AcmeChallengeEntry| {
-                if let Some(exp) = entry.expires_at
-                    && Instant::now() >= exp
-                {
-                    return Err(());
-                }
-                let wire: Arc<[u8]> = if is_head {
-                    Arc::clone(&entry.wire_head)
-                } else {
-                    Arc::clone(&entry.wire_get)
-                };
-                Ok((Arc::clone(&entry.key_authorization), wire))
-            })
-        };
-        if hit.is_some() {
-            return hit;
+        if inner.count.load(Ordering::Relaxed) > 0 {
+            let shard_idx: usize = challenge_shard_index(token);
+            let hit: AcmeLookupHit = {
+                let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, AcmeChallengeEntry>> =
+                    inner.shards[shard_idx]
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner);
+                guard.get(token).map(|entry: &AcmeChallengeEntry| {
+                    if let Some(exp) = entry.expires_at
+                        && Instant::now() >= exp
+                    {
+                        return Err(());
+                    }
+                    let wire: Arc<[u8]> = if is_head {
+                        Arc::clone(&entry.wire_head)
+                    } else {
+                        Arc::clone(&entry.wire_get)
+                    };
+                    Ok((Arc::clone(&entry.key_authorization), wire))
+                })
+            };
+            if hit.is_some() {
+                return hit;
+            }
         }
         if !inner.has_thumbprint.load(Ordering::Acquire) {
             return None;
@@ -465,13 +464,26 @@ impl AcmeChallengeStore {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         thumb_opt.map(|thumb: Arc<str>| {
-            let mut key_auth: String = String::with_capacity(token.len() + 1 + thumb.len());
-            key_auth.push_str(token);
-            key_auth.push('.');
-            key_auth.push_str(thumb.as_ref());
+            let t_bytes: &[u8] = token.as_bytes();
+            let th_bytes: &[u8] = thumb.as_bytes();
+            let total_len: usize = t_bytes.len() + 1 + th_bytes.len();
+            let mut stack: [MaybeUninit<u8>; STATELESS_KEY_AUTH_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; STATELESS_KEY_AUTH_STACK_CAP];
+            // SAFETY: Both `token` and `thumb` are validated `<= MAX_ACME_TOKEN_LEN` ASCII Base64URL strings.
+            let key_auth_str: &str = unsafe {
+                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                copy_nonoverlapping(t_bytes.as_ptr(), dst, t_bytes.len());
+                dst.add(t_bytes.len()).write(ASCII_DOT_BYTE);
+                copy_nonoverlapping(
+                    th_bytes.as_ptr(),
+                    dst.add(t_bytes.len() + 1),
+                    th_bytes.len(),
+                );
+                from_utf8_unchecked(from_raw_parts(dst.cast_const(), total_len))
+            };
             let wire: Arc<[u8]> =
-                bake_h1_challenge_wire_single(inner.content_type, &key_auth, is_head);
-            Ok((Arc::from(key_auth), wire))
+                bake_h1_challenge_wire_single(inner.content_type, key_auth_str, is_head);
+            Ok((Arc::from(key_auth_str), wire))
         })
     }
 }

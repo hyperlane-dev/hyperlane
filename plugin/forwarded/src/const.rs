@@ -62,18 +62,6 @@ pub(crate) const SPOOFABLE_HEADERS: [&str; 6] = [
     HEADER_X_REAL_IP,
 ];
 
-/// RFC 7239 `for` parameter token.
-pub(crate) const PARAM_FOR: &str = "for";
-
-/// RFC 7239 `proto` parameter token.
-pub(crate) const PARAM_PROTO: &str = "proto";
-
-/// RFC 7239 `host` parameter token.
-pub(crate) const PARAM_HOST: &str = "host";
-
-/// RFC 7239 `by` parameter token.
-pub(crate) const PARAM_BY: &str = "by";
-
 /// Canonical lowercase HTTP scheme token.
 pub(crate) const SCHEME_HTTP: &str = "http";
 
@@ -196,6 +184,36 @@ pub(crate) const BYTE_BACKSLASH: u8 = b'\\';
 
 /// ASCII slash byte (`/`) separating URI path segments.
 pub(crate) const BYTE_SLASH: u8 = b'/';
+
+/// Little-endian 4-byte ASCII constant `"http"` for branchless SWAR protocol validation.
+pub(crate) const HTTP_U32_LE: u32 = u32::from_le_bytes(*b"http");
+
+/// ASCII lowercase `'s'` byte for protocol matching.
+pub(crate) const BYTE_LOWER_S: u8 = b's';
+
+/// ASCII lowercase `'w'` byte for WebSocket protocol matching.
+pub(crate) const BYTE_LOWER_W: u8 = b'w';
+
+/// ASCII lowercase `'o'` byte for RFC 7239 `proto` parameter key matching.
+pub(crate) const BYTE_LOWER_O: u8 = b'o';
+
+/// ASCII lowercase `'b'` byte for RFC 7239 `by` parameter key matching.
+pub(crate) const BYTE_LOWER_B: u8 = b'b';
+
+/// ASCII lowercase `'y'` byte for RFC 7239 `by` parameter key matching.
+pub(crate) const BYTE_LOWER_Y: u8 = b'y';
+
+/// ASCII lowercase `'a'` byte for x86_64 host validation range bounds.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BYTE_LOWER_A: u8 = b'a';
+
+/// ASCII lowercase `'z'` byte for x86_64 host validation range bounds.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BYTE_LOWER_Z: u8 = b'z';
+
+/// ASCII digit `'9'` byte for x86_64 host validation range bounds.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BYTE_DIGIT_NINE: u8 = b'9';
 
 /// ASCII case-folding bit (`0x20`).
 #[cfg(target_arch = "x86_64")]

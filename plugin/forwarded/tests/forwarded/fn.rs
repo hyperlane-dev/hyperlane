@@ -954,5 +954,121 @@ fn test_global_plugin_and_server_hook_end_to_end() {
             "for=1.2.3.4;abc=1;abcd=2;abcde=3;ab=4",
             &mut parsed_out
         ));
+
+        let ka_eng: ForwardedEngine = ForwardedEngine::compile(
+            ForwardedConfig::default().with_trusted_preset(TrustedProxyPreset::PrivateRfc1918),
+        )
+        .unwrap();
+        let mut ka_ctx: Context = make_ctx_with_headers(
+            Method::Get,
+            "/ka",
+            &[(
+                "forwarded",
+                "for=203.0.113.10;proto=https;host=a.example.com",
+            )],
+        );
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(10, 0, 0, 1)), &mut ka_ctx);
+        assert_eq!(
+            ForwardedPlugin::get_client_ip(&ka_ctx).as_deref(),
+            Some("203.0.113.10")
+        );
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(10, 0, 0, 1)), &mut ka_ctx);
+        ka_ctx.get_mut_request().get_mut_headers().clear();
+        let cleared_info: ForwardedInfo = ka_eng.process(None, &mut ka_ctx).unwrap();
+        assert_eq!(cleared_info.get_client_ip(), None);
+        assert!(cleared_info.try_get_proto().is_none());
+        assert!(cleared_info.try_get_host().is_none());
+
+        assert_eq!(
+            normalize_forwarded_proto_cow(" https ").as_deref(),
+            Some("https")
+        );
+        assert_eq!(
+            normalize_forwarded_proto_cow("https ").as_deref(),
+            Some("https")
+        );
+        assert_eq!(
+            normalize_forwarded_proto_cow("httpx").as_deref(),
+            Some("httpx")
+        );
+        assert_eq!(normalize_forwarded_proto_cow("wxx").as_deref(), Some("wxx"));
+        assert_eq!(normalize_forwarded_proto_cow("wsx").as_deref(), Some("wsx"));
+        assert_eq!(normalize_forwarded_proto_cow("wx").as_deref(), Some("wx"));
+        assert!(parse_forwarded_for_ip(" 1.2.3.4 ").is_some());
+        assert!(parse_forwarded_for_ip("1.2.3.4 ").is_some());
+
+        let mut parsed_sp: Vec<ForwardedElement> = Vec::new();
+        assert!(parse_rfc7239_header_into(
+            "for = 1.2.3.4 ; protx=http; bx=1; proto=https ",
+            &mut parsed_sp
+        ));
+
+        let mut ka_diff_ctx: Context = make_ctx_with_headers(
+            Method::Get,
+            "/ka2",
+            &[(
+                "forwarded",
+                "for=203.0.113.10;proto=http;host=a.example.com",
+            )],
+        );
+        ka_diff_ctx
+            .get_mut_attributes()
+            .insert("z".repeat(21), Arc::new(1u8));
+        ka_diff_ctx
+            .get_mut_attributes()
+            .insert("z".repeat(23), Arc::new(1u8));
+        ka_diff_ctx
+            .get_mut_attributes()
+            .insert("z".repeat(24), Arc::new(1u8));
+        ka_diff_ctx
+            .get_mut_attributes()
+            .insert("z".repeat(26), Arc::new(1u8));
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(10, 0, 0, 1)), &mut ka_diff_ctx);
+        ka_diff_ctx.get_mut_request().get_mut_headers().insert(
+            "forwarded".to_owned(),
+            VecDeque::from(["for=203.0.113.11;proto=https;host=b.example.com".to_owned()]),
+        );
+        let updated_info: ForwardedInfo = ka_eng
+            .process(Some(v4(10, 0, 0, 1)), &mut ka_diff_ctx)
+            .unwrap();
+        assert_eq!(updated_info.try_get_proto().as_deref(), Some("https"));
+        assert_eq!(
+            updated_info.try_get_host().as_deref(),
+            Some("b.example.com")
+        );
+
+        let mut host_sp_ctx: Context = make_ctx_with_headers(
+            Method::Get,
+            "/hsp",
+            &[
+                ("x-forwarded-for", "198.51.100.7"),
+                ("x-forwarded-host", " host.example.com "),
+            ],
+        );
+        let hsp_info: ForwardedInfo = ka_eng
+            .process(Some(v4(10, 0, 0, 1)), &mut host_sp_ctx)
+            .unwrap();
+        assert_eq!(hsp_info.try_get_host().as_deref(), Some("host.example.com"));
+        let mut host_tr_ctx: Context = make_ctx_with_headers(
+            Method::Get,
+            "/htr",
+            &[
+                ("x-forwarded-for", "198.51.100.7"),
+                ("x-forwarded-host", "host.example.com "),
+            ],
+        );
+        let htr_info: ForwardedInfo = ka_eng
+            .process(Some(v4(10, 0, 0, 1)), &mut host_tr_ctx)
+            .unwrap();
+        assert_eq!(htr_info.try_get_host().as_deref(), Some("host.example.com"));
+        let mut host_empty_ctx: Context = make_ctx_with_headers(
+            Method::Get,
+            "/hemp",
+            &[
+                ("x-forwarded-for", "198.51.100.7"),
+                ("x-forwarded-host", ""),
+            ],
+        );
+        let _: Option<ForwardedInfo> = ka_eng.process(Some(v4(10, 0, 0, 1)), &mut host_empty_ctx);
     });
 }

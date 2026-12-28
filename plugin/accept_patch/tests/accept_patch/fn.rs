@@ -1354,3 +1354,276 @@ fn test_accept_patch_r80_coverage_edges() {
         Status::Continue
     );
 }
+
+#[test]
+fn test_accept_patch_r99_simd_and_single_pass_coverage() {
+    assert_eq!(extract_media_type_essence_simd(""), "");
+    assert_eq!(extract_media_type_essence_simd("   "), "");
+    assert_eq!(
+        extract_media_type_essence_simd(" application/json "),
+        "application/json"
+    );
+    assert_eq!(
+        extract_media_type_essence_simd("application/json "),
+        "application/json"
+    );
+
+    let long_allowed: [Box<str>; 1] = [Box::from("application/vnd.acme.enterprise-patch+json")];
+    let long_mask: u64 = build_media_type_len_mask(&long_allowed);
+    assert!(content_type_matches_allowed_masked(
+        "APPLICATION/VND.ACME.ENTERPRISE-PATCH+JSON",
+        &long_allowed,
+        long_mask
+    ));
+    assert!(!content_type_matches_allowed_masked(
+        "xpplication/vnd.acme.enterprise-patch+json",
+        &long_allowed,
+        long_mask
+    ));
+    assert!(!content_type_matches_allowed_masked(
+        "application/vnd.acme.enterprise-patch+jsox",
+        &long_allowed,
+        long_mask
+    ));
+
+    let mut resp_empty_dq: Response = Response::default();
+    resp_empty_dq
+        .get_mut_headers()
+        .insert(HEADER_ACCEPT_PATCH.to_owned(), VecDeque::new());
+    resp_empty_dq.get_mut_headers().insert(
+        HEADER_ACCEPT_POST.to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    resp_empty_dq
+        .get_mut_headers()
+        .insert(HEADER_ALLOW.to_owned(), VecDeque::from(["GET".to_owned()]));
+    resp_empty_dq.get_mut_headers().insert(
+        HEADER_X_ACCEPT_PATCH_ACTION.to_owned(),
+        VecDeque::from(["allowed".to_owned()]),
+    );
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_empty_dq,
+            Some("application/json"),
+            Some("application/json"),
+            Some("GET, PATCH"),
+            Some("advertised"),
+            true
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_empty_dq,
+            Some("application/json"),
+            Some("application/json"),
+            Some("GET, PATCH"),
+            Some("advertised"),
+            false
+        ),
+        (false, false)
+    );
+
+    let mut resp_noise: Response = Response::default();
+    resp_noise.set_header("accept-other", "1");
+    resp_noise.set_header("content-type", "1");
+    resp_noise.set_header("x-other-11c", "1");
+    resp_noise.set_header("x-5ch", "1");
+    resp_noise.set_header("x-other-header-21char", "1");
+    assert_eq!(
+        stamp_capability_headers_single_pass(&mut resp_noise, None, None, None, None, false),
+        (false, false)
+    );
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_noise,
+            Some("application/json"),
+            Some("application/json"),
+            Some("GET"),
+            Some("advertised"),
+            false
+        ),
+        (true, true)
+    );
+
+    let mut resp_ci_ap: Response = Response::default();
+    resp_ci_ap.get_mut_headers().insert(
+        "Accept-Patch".to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_ci_ap,
+            Some("application/json"),
+            None,
+            None,
+            None,
+            true
+        ),
+        (true, true)
+    );
+    let mut resp_ci_apost: Response = Response::default();
+    resp_ci_apost
+        .get_mut_headers()
+        .insert("Accept-Post".to_owned(), VecDeque::from(["old".to_owned()]));
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_ci_apost,
+            None,
+            Some("application/json"),
+            None,
+            None,
+            false
+        ),
+        (false, false)
+    );
+    let mut resp_ci_allow: Response = Response::default();
+    resp_ci_allow
+        .get_mut_headers()
+        .insert("Allow".to_owned(), VecDeque::from(["GET".to_owned()]));
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_ci_allow,
+            None,
+            None,
+            Some("GET, PATCH"),
+            None,
+            true
+        ),
+        (true, false)
+    );
+    let mut resp_ci_diag: Response = Response::default();
+    resp_ci_diag.get_mut_headers().insert(
+        "X-Accept-Patch-Action".to_owned(),
+        VecDeque::from(["old".to_owned()]),
+    );
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_ci_diag,
+            None,
+            None,
+            None,
+            Some("advertised"),
+            false
+        ),
+        (false, false)
+    );
+
+    let mut resp_big: Response = Response::default();
+    resp_big.get_mut_headers().reserve(32);
+    for i in 0..20usize {
+        resp_big.set_header(format!("x-pad-{i}"), "1");
+    }
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_big,
+            Some("application/json"),
+            Some("application/json"),
+            Some("GET"),
+            Some("advertised"),
+            false
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        stamp_capability_headers_single_pass(
+            &mut resp_big,
+            Some("application/json"),
+            Some("application/json"),
+            Some("GET"),
+            Some("advertised"),
+            false
+        ),
+        (false, false)
+    );
+
+    let mut empty_ctx_mark: Context = Context::default();
+    assert_eq!(
+        update_summary_for_response(&mut empty_ctx_mark, false, false),
+        AcceptPatchOutcome::Allowed
+    );
+    let mut ctx_mark: Context = make_ctx(Method::Get, "/m", None);
+    ctx_mark.set_attribute("x", 1u8);
+    let same_len_sum: String = "z".repeat(ATTR_SUMMARY_MAP_KEY.len());
+    ctx_mark
+        .get_mut_attributes()
+        .insert(same_len_sum, Arc::new(1u8));
+    assert_eq!(
+        update_summary_for_response(&mut ctx_mark, false, false),
+        AcceptPatchOutcome::Allowed
+    );
+    assert_eq!(
+        update_summary_for_response(&mut ctx_mark, true, false),
+        AcceptPatchOutcome::Allowed
+    );
+    assert_eq!(
+        update_summary_for_response(&mut ctx_mark, false, false),
+        AcceptPatchOutcome::Allowed
+    );
+    ctx_mark
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(7u8));
+    assert_eq!(
+        update_summary_for_response(&mut ctx_mark, false, false),
+        AcceptPatchOutcome::Allowed
+    );
+
+    let diag_eng: AcceptPatchEngine = AcceptPatchEngine::compile(
+        AcceptPatchConfig::default()
+            .with_emit_diagnostic_header(true)
+            .with_excluded_path("/healthz")
+            .with_path_rule(AcceptPatchPathRule::bypass_prefix("/bypass")),
+    )
+    .unwrap();
+    let mut ctx_byp_sum: Context = make_ctx(Method::Get, "/healthz", None);
+    assert_eq!(
+        diag_eng.evaluate_request_sync(&mut ctx_byp_sum),
+        Some(Status::Continue)
+    );
+    ctx_byp_sum.get_mut_response().set_status_code(200);
+    assert_eq!(
+        diag_eng.apply_response_sync(&mut ctx_byp_sum),
+        Status::Continue
+    );
+    let mut ctx_dir_excl: Context = make_ctx(Method::Get, "/healthz", None);
+    ctx_dir_excl.get_mut_response().set_status_code(200);
+    assert_eq!(
+        diag_eng.apply_response_sync(&mut ctx_dir_excl),
+        Status::Continue
+    );
+    let mut ctx_dir_byp: Context = make_ctx(Method::Get, "/bypass/item", None);
+    ctx_dir_byp.get_mut_response().set_status_code(200);
+    assert_eq!(
+        diag_eng.apply_response_sync(&mut ctx_dir_byp),
+        Status::Continue
+    );
+    let no_diag_eng: AcceptPatchEngine = AcceptPatchEngine::compile(
+        AcceptPatchConfig::default()
+            .with_emit_diagnostic_header(false)
+            .with_excluded_path("/healthz")
+            .with_path_rule(AcceptPatchPathRule::bypass_prefix("/bypass")),
+    )
+    .unwrap();
+    let mut ctx_dir_excl2: Context = make_ctx(Method::Get, "/healthz", None);
+    ctx_dir_excl2.get_mut_response().set_status_code(200);
+    assert_eq!(
+        no_diag_eng.apply_response_sync(&mut ctx_dir_excl2),
+        Status::Continue
+    );
+    let mut ctx_byp_sum2: Context = make_ctx(Method::Get, "/healthz", None);
+    assert_eq!(
+        no_diag_eng.evaluate_request_sync(&mut ctx_byp_sum2),
+        Some(Status::Continue)
+    );
+    ctx_byp_sum2.get_mut_response().set_status_code(200);
+    assert_eq!(
+        no_diag_eng.apply_response_sync(&mut ctx_byp_sum2),
+        Status::Continue
+    );
+    let mut ctx_dir_byp2: Context = make_ctx(Method::Get, "/bypass/item", None);
+    ctx_dir_byp2.get_mut_response().set_status_code(200);
+    assert_eq!(
+        no_diag_eng.apply_response_sync(&mut ctx_dir_byp2),
+        Status::Continue
+    );
+}

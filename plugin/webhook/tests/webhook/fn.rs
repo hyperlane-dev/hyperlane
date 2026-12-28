@@ -992,4 +992,92 @@ fn webhook_wave14_large_headers_and_prefix_prefilter_coverage() {
     let short_verifier: WebhookVerifier = WebhookVerifier::new(short_pfx_cfg);
     assert!(short_verifier.match_endpoint("/a/hook").is_some());
     assert!(short_verifier.match_endpoint("/b/hook").is_none());
+
+    assert_eq!(parse_ascii_u64(b"a234567890"), None);
+    assert_eq!(parse_ascii_u64(b"12345678a0"), None);
+    assert_eq!(parse_ascii_u64(b"123456789a"), None);
+
+    let mut ev_ctx: Context = Context::default();
+    let sl_ev_key: String = "z".repeat(ATTR_WEBHOOK_EVENT_MAP_KEY.len());
+    ev_ctx.set_attribute("x", 1u8);
+    ev_ctx.get_mut_attributes().insert(sl_ev_key, Arc::new(1u8));
+    store_webhook_event_ref(&mut ev_ctx, "/wh/a", "sec-1", Some(10), Some("d1"), 5);
+    ev_ctx
+        .get_mut_attributes()
+        .insert(ATTR_WEBHOOK_EVENT_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_webhook_event_ref(&mut ev_ctx, "/wh/a", "sec-1", Some(10), Some("d1"), 5);
+    store_webhook_event_ref(&mut ev_ctx, "/wh/a", "sec-1", Some(10), Some("d1"), 5);
+    store_webhook_event_ref(&mut ev_ctx, "/wh/b", "sec-2", Some(11), Some("d2"), 6);
+    store_webhook_event_ref(&mut ev_ctx, "/wh/b", "sec-2", Some(12), None, 7);
+    store_webhook_event_ref(&mut ev_ctx, "/wh/b", "sec-2", Some(13), Some("d3"), 8);
+    let held_ev: ArcAnySendSync = Arc::clone(
+        ev_ctx
+            .get_attributes()
+            .get(ATTR_WEBHOOK_EVENT_MAP_KEY)
+            .unwrap(),
+    );
+    store_webhook_event_ref(&mut ev_ctx, "/wh/c", "sec-3", Some(14), Some("d4"), 9);
+    drop(held_ev);
+    let mut ev_big: Context = Context::default();
+    for i in 0..20usize {
+        ev_big.set_attribute(format!("wb-{i}"), i);
+    }
+    store_webhook_event_ref(&mut ev_big, "/wh/a", "sec-1", None, None, 1);
+    store_webhook_event_ref(&mut ev_big, "/wh/b", "sec-2", Some(1), Some("d"), 2);
+
+    let digest: [u8; 32] = WebhookVerifier::hmac_sha256(b"key", b"msg");
+    let hex_str: String = WebhookVerifier::encode_hex_32(&digest);
+    let b64_str: String = WebhookVerifier::encode_base64_32(&digest);
+    assert_eq!(
+        WebhookVerifier::decode_hex_32(&format!(" {hex_str} ")),
+        Some(digest)
+    );
+    assert_eq!(
+        WebhookVerifier::decode_hex_32(&format!("{hex_str} ")),
+        Some(digest)
+    );
+    assert_eq!(
+        WebhookVerifier::decode_hex_32(&format!(" {}", &hex_str[..63])),
+        None
+    );
+    assert_eq!(
+        WebhookVerifier::decode_hex_32(&format!("{} ", &hex_str[..63])),
+        None
+    );
+    assert_eq!(WebhookVerifier::decode_hex_32(""), None);
+    assert_eq!(
+        WebhookVerifier::decode_base64_32(&format!(" {b64_str} ")),
+        Some(digest)
+    );
+    assert_eq!(
+        WebhookVerifier::decode_base64_32(&format!("{b64_str} ")),
+        Some(digest)
+    );
+    assert_eq!(WebhookVerifier::decode_base64_32(""), None);
+
+    let stripe_sec: &[u8] = b"whsec_test_secret_1234567890";
+    let stripe_cfg: WebhookConfig =
+        WebhookConfig::default().with_endpoint(WebhookEndpoint::stripe(
+            "/stripe",
+            vec![WebhookSecret::new("s1", stripe_sec.to_vec())],
+        ));
+    let stripe_v: WebhookVerifier = WebhookVerifier::new(stripe_cfg);
+    let ts: u64 = 1_700_000_000;
+    let body: &[u8] = b"{\"ok\":true}";
+    let signed_payload: Vec<u8> = format!("{ts}.{}", from_utf8(body).unwrap()).into_bytes();
+    let stripe_mac: [u8; 32] = WebhookVerifier::hmac_sha256(stripe_sec, &signed_payload);
+    let stripe_hex: String = WebhookVerifier::encode_hex_32(&stripe_mac);
+    let spaced_sig: String = format!(" t = {ts} , t = {ts} , v1 = {stripe_hex} , ");
+    let mut s_hdrs: RequestHeaders = RequestHeaders::default();
+    s_hdrs.insert("stripe-signature".to_owned(), VecDeque::from([spaced_sig]));
+    let s_ep: &CompiledEndpoint = stripe_v.match_endpoint("/stripe/events").unwrap();
+    let s_res: Result<WebhookEvent, WebhookRejectReason> =
+        s_ep.verify_at(&s_hdrs, body, ts, &stripe_v.replay_cache);
+    assert!(s_res.is_ok());
+    let edge_sig: String = format!("=bad,,t=,t={ts} ,v1={stripe_hex}");
+    let mut s_hdrs2: RequestHeaders = RequestHeaders::default();
+    s_hdrs2.insert("stripe-signature".to_owned(), VecDeque::from([edge_sig]));
+    let s_res2: Result<WebhookEvent, WebhookRejectReason> =
+        s_ep.verify_at(&s_hdrs2, body, ts, &stripe_v.replay_cache);
+    assert!(s_res2.is_err());
 }

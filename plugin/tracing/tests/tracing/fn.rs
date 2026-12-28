@@ -827,3 +827,136 @@ fn test_tracing_long_request_id_and_large_header_and_attr_maps() {
     plugin_req_only.start_request_hook(&mut ctx_big_attr);
     plugin_req_only.start_request_hook(&mut ctx_big_attr);
 }
+
+#[test]
+fn test_tracing_r99_coverage_edges() {
+    assert!(
+        parse_traceparent_stack(" 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_some()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 ")
+            .is_some()
+    );
+    assert!(parse_traceparent_stack("").is_none());
+    assert!(
+        parse_traceparent_stack(" 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0 ")
+            .is_none()
+    );
+
+    let mut hdrs_empty: ResponseHeaders = ResponseHeaders::default();
+    set_resp_headers_pair_reuse(&mut hdrs_empty, "tp-a", "bad\r\n", false);
+    assert!(hdrs_empty.contains_key(HEADER_TRACEPARENT));
+    assert!(!hdrs_empty.contains_key(X_REQUEST_ID));
+
+    let mut hdrs_small: ResponseHeaders = ResponseHeaders::default();
+    hdrs_small.insert("x-other-11c".to_owned(), VecDeque::from(["0".to_owned()]));
+    hdrs_small.insert("x-other-12ch".to_owned(), VecDeque::from(["0".to_owned()]));
+    hdrs_small.insert(HEADER_TRACEPARENT.to_owned(), VecDeque::new());
+    hdrs_small.insert(X_REQUEST_ID.to_owned(), VecDeque::new());
+    set_resp_headers_pair_reuse(&mut hdrs_small, "tp-1", "req-1", true);
+    set_resp_headers_pair_reuse(&mut hdrs_small, "tp-2", "req-2", false);
+    set_resp_headers_pair_reuse(&mut hdrs_small, "tp-3", "bad\r\n", false);
+    let mut hdrs_small_miss: ResponseHeaders = ResponseHeaders::default();
+    hdrs_small_miss.insert("x-other".to_owned(), VecDeque::from(["1".to_owned()]));
+    set_resp_headers_pair_reuse(&mut hdrs_small_miss, "tp-m", "bad\r\n", false);
+
+    let mut hdrs_big: ResponseHeaders = ResponseHeaders::default();
+    hdrs_big.reserve(32);
+    for i in 0..20usize {
+        hdrs_big.insert(format!("x-h-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    set_resp_headers_pair_reuse(&mut hdrs_big, "tp-b", "req-b", true);
+    set_resp_headers_pair_reuse(&mut hdrs_big, "tp-b2", "bad\r\n", false);
+
+    set_resp_header_reuse(&mut hdrs_small, "x-unsafe", "bad\r\n");
+    assert!(!hdrs_small.contains_key("x-unsafe"));
+
+    let mut cfg_no_timing: TracingConfig = TracingConfig::default();
+    cfg_no_timing.set_emit_server_timing(false);
+    let plugin_no_timing: TracingPlugin = TracingPlugin {
+        config: cfg_no_timing,
+        exporters: Arc::new(Vec::new()),
+    };
+    let plugin_default: TracingPlugin = TracingPlugin {
+        config: TracingConfig::default(),
+        exporters: Arc::new(Vec::new()),
+    };
+
+    let mut ctx_put_small: Context = Context::default();
+    let _: TraceContext = plugin_default.start_request(&mut ctx_put_small);
+    let held_ts: ArcAnySendSync = Arc::clone(
+        ctx_put_small
+            .get_attributes()
+            .get(ATTR_TRACE_STARTED_AT_MAP_KEY)
+            .unwrap(),
+    );
+    let _: TraceContext = plugin_default.start_request(&mut ctx_put_small);
+    drop(held_ts);
+
+    let mut ctx_put_big: Context = Context::default();
+    for i in 0..20usize {
+        ctx_put_big.set_attribute(format!("pb-{i}"), i);
+    }
+    let _: TraceContext = plugin_default.start_request(&mut ctx_put_big);
+    let _: TraceContext = plugin_default.start_request(&mut ctx_put_big);
+
+    let mut ctx_store_small: Context = Context::default();
+    let sl_ctx_key: String = "z".repeat(ATTR_TRACE_CONTEXT_MAP_KEY.len());
+    let sl_ts_key: String = "z".repeat(ATTR_TRACE_STARTED_AT_MAP_KEY.len());
+    ctx_store_small
+        .get_mut_attributes()
+        .insert(sl_ctx_key, Arc::new(1u8));
+    ctx_store_small
+        .get_mut_attributes()
+        .insert(sl_ts_key, Arc::new(1u8));
+    plugin_default.start_request_hook(&mut ctx_store_small);
+    let held_tc: ArcAnySendSync = Arc::clone(
+        ctx_store_small
+            .get_attributes()
+            .get(ATTR_TRACE_CONTEXT_MAP_KEY)
+            .unwrap(),
+    );
+    let held_st: ArcAnySendSync = Arc::clone(
+        ctx_store_small
+            .get_attributes()
+            .get(ATTR_TRACE_STARTED_AT_MAP_KEY)
+            .unwrap(),
+    );
+    plugin_default.start_request_hook(&mut ctx_store_small);
+    drop(held_tc);
+    drop(held_st);
+    plugin_no_timing.start_request_hook(&mut ctx_store_small);
+
+    let mut ctx_store_big: Context = Context::default();
+    for i in 0..20usize {
+        ctx_store_big.set_attribute(format!("sb-{i}"), i);
+    }
+    plugin_default.start_request_hook(&mut ctx_store_big);
+    plugin_default.start_request_hook(&mut ctx_store_big);
+    plugin_no_timing.start_request_hook(&mut ctx_store_big);
+
+    let mut cfg_bad_lbl: TracingConfig = TracingConfig::default();
+    cfg_bad_lbl
+        .set_emit_traceparent(false)
+        .set_emit_request_id(false)
+        .set_emit_server_timing(true)
+        .set_server_timing_label("bad\r\n".to_owned());
+    let plugin_bad_lbl: TracingPlugin = TracingPlugin {
+        config: cfg_bad_lbl,
+        exporters: Arc::new(Vec::new()),
+    };
+    let mut ctx_bad_lbl: Context = Context::default();
+    plugin_bad_lbl.start_request_hook(&mut ctx_bad_lbl);
+    plugin_bad_lbl.finish_request(&mut ctx_bad_lbl);
+    assert!(
+        ctx_bad_lbl
+            .get_response()
+            .try_get_header_back(SERVER_TIMING)
+            .is_none()
+    );
+}

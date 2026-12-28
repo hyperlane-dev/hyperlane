@@ -118,15 +118,6 @@ pub(crate) const WIRE_504_STACK_CAP: usize = 512;
 /// Maximum decimal digits safe from `u64` multiplication overflow (`18`).
 pub(crate) const FAST_U64_DIGITS_MAX: usize = 18;
 
-/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
-pub(crate) const RECIP_DIV100_MUL: u64 = 0x51EB_851F;
-
-/// Right-shift applied after [`RECIP_DIV100_MUL`] multiplication.
-pub(crate) const RECIP_DIV100_SHIFT: u32 = 37;
-
-/// Upper bound below which 32-bit reciprocal division by `100` is exact.
-pub(crate) const FAST_DIV100_MAX: u64 = u32::MAX as u64;
-
 /// Single-byte RFC 9110 HTTP token lookup table (`1` = valid tchar, `0` = invalid).
 pub(crate) const HTTP_TOKEN_LUT: [u8; 256] = {
     let mut lut: [u8; 256] = [0u8; 256];
@@ -152,6 +143,32 @@ pub(crate) const HTTP_TOKEN_LUT: [u8; 256] = {
         {
             lut[b] = 1;
         }
+        b += 1;
+    }
+    lut
+};
+
+/// Precomputed upper-bound milliseconds (`ceil(bucket_upper_bound_us(b) / 1000)`) for all 64 log2 buckets.
+pub(crate) const BUCKET_UPPER_MS_LUT: [u64; HISTOGRAM_BUCKETS] = {
+    let mut lut: [u64; HISTOGRAM_BUCKETS] = [0u64; HISTOGRAM_BUCKETS];
+    let mut b: usize = 0;
+    while b < HISTOGRAM_BUCKETS {
+        let us: u64 = if b < 2 {
+            b as u64
+        } else {
+            let msb: u32 = (b / 2) as u32;
+            let base: u64 = 1u64 << msb;
+            if (b & 1) == 0 {
+                base + (base >> 1)
+            } else {
+                base << 1
+            }
+        };
+        lut[b] = if us == 0 {
+            0
+        } else {
+            us.saturating_add(999) / 1_000
+        };
         b += 1;
     }
     lut
@@ -189,6 +206,18 @@ pub(crate) const WIRE_COLON_SP: &[u8] = b": ";
 
 /// HTTP/1.1 end-of-headers terminator (`\r\n\r\n`).
 pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// Maximum fixed-point microsecond value eligible for overflow-free `u64` EWMA blending (`2^55`).
+pub(crate) const EWMA_FAST_U64_MAX: u64 = 1u64 << 55;
+
+/// Bitflag indicating the primary adaptive timeout response header was updated in place.
+pub(crate) const PAIR_FOUND_FIRST_BIT: u8 = 1;
+
+/// Bitflag indicating the p99 adaptive response header was updated in place.
+pub(crate) const PAIR_FOUND_SECOND_BIT: u8 = 2;
+
+/// Combined bitmask indicating both adaptive response headers were updated in place.
+pub(crate) const PAIR_FOUND_BOTH_MASK: u8 = PAIR_FOUND_FIRST_BIT | PAIR_FOUND_SECOND_BIT;
 
 /// ASCII space byte (`0x20`).
 pub(crate) const BYTE_SPACE: u8 = b' ';

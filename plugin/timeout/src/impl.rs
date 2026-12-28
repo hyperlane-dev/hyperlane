@@ -209,44 +209,7 @@ impl TimeoutPlugin {
     /// - `Option<u64>` - Parsed positive duration in milliseconds.
     #[inline]
     pub fn parse_timeout_header_ms(raw: &str) -> Option<u64> {
-        let raw_bytes: &[u8] = raw.as_bytes();
-        let bytes: &[u8] = if !raw_bytes.is_empty()
-            && !raw_bytes[0].is_ascii_whitespace()
-            && !raw_bytes[raw_bytes.len() - 1].is_ascii_whitespace()
-        {
-            raw_bytes
-        } else {
-            raw_bytes.trim_ascii()
-        };
-        let len: usize = bytes.len();
-        if len == 0 {
-            return None;
-        }
-        let last: u8 = bytes[len - 1];
-        let ms: u64 = if last.is_ascii_digit() {
-            parse_ascii_u64(bytes)?
-        } else if last == BYTE_LOWER_S {
-            if len >= 2 && bytes[len - 2] == BYTE_LOWER_M {
-                let num: &[u8] = &bytes[..len - 2];
-                let trimmed: &[u8] = if !num.is_empty() && num[num.len() - 1].is_ascii_digit() {
-                    num
-                } else {
-                    num.trim_ascii()
-                };
-                parse_ascii_u64(trimmed)?
-            } else {
-                let num: &[u8] = &bytes[..len - 1];
-                let trimmed: &[u8] = if !num.is_empty() && num[num.len() - 1].is_ascii_digit() {
-                    num
-                } else {
-                    num.trim_ascii()
-                };
-                parse_ascii_u64(trimmed)?.saturating_mul(1000)
-            }
-        } else {
-            return None;
-        };
-        if ms == 0 { None } else { Some(ms) }
+        parse_timeout_header_bytes(raw.as_bytes())
     }
 
     /// Executes `future` bounded by the [`RequestDeadline`] attached to `ctx`.
@@ -287,14 +250,32 @@ impl TimeoutPlugin {
     ///
     /// - `Self` - Compiled plugin.
     pub fn new(config: TimeoutConfig) -> Self {
-        let mut prefix_rules: Vec<(String, u64)> = config
+        let mut normalized: Vec<(String, u64)> = config
             .get_prefix_timeouts()
             .iter()
             .map(|r: &PrefixTimeout| (normalize_prefix(r.get_prefix()), r.get_timeout_ms()))
             .collect();
-        prefix_rules.sort_by_key(|a: &(String, u64)| Reverse(a.0.len()));
+        normalized.sort_by_key(|a: &(String, u64)| Reverse(a.0.len()));
+        let total_arena_bytes: usize = normalized
+            .iter()
+            .map(|(p, _): &(String, u64)| p.len())
+            .sum();
+        let mut arena_vec: Vec<u8> = Vec::with_capacity(total_arena_bytes);
+        let mut prefix_rules: Vec<CompiledPrefixRule> = Vec::with_capacity(normalized.len());
+        for (prefix, timeout_ms) in normalized {
+            let offset: u32 = arena_vec.len() as u32;
+            let len: u32 = prefix.len() as u32;
+            arena_vec.extend_from_slice(prefix.as_bytes());
+            prefix_rules.push(CompiledPrefixRule {
+                offset,
+                len,
+                timeout_ms,
+            });
+        }
+        let prefix_arena: Box<[u8]> = arena_vec.into_boxed_slice();
+        let prefix_rules: Box<[CompiledPrefixRule]> = prefix_rules.into_boxed_slice();
         let (prefix_first_mask, has_root_prefix, min_prefix_len): ([u64; 4], bool, usize) =
-            build_prefix_filter(&prefix_rules);
+            build_prefix_filter(&prefix_arena, &prefix_rules);
         let client_header_lower: String =
             config.get_client_header_name().trim().to_ascii_lowercase();
         let client_header_len: usize = client_header_lower.len();
@@ -305,7 +286,8 @@ impl TimeoutPlugin {
         let expose_remaining_header: bool = config.get_expose_remaining_header();
         Self {
             config,
-            prefix_rules: prefix_rules.into_boxed_slice(),
+            prefix_arena,
+            prefix_rules,
             prefix_first_mask,
             has_root_prefix,
             min_prefix_len,
@@ -363,6 +345,7 @@ impl TimeoutPlugin {
     #[inline]
     pub fn resolve_budget_ms(&self, request: &Request) -> u64 {
         let Self {
+            prefix_arena,
             prefix_rules,
             prefix_first_mask,
             has_root_prefix,
@@ -379,17 +362,18 @@ impl TimeoutPlugin {
         }
         let mut base_ms: u64 = *default_timeout_ms;
         if !prefix_rules.is_empty() {
-            let path: &str = request.get_path();
-            let path_bytes: &[u8] = path.as_bytes();
+            let path_bytes: &[u8] = request.get_path().as_bytes();
             let may_match: bool = *has_root_prefix
                 || (path_bytes.len() >= *min_prefix_len && {
                     let bit: usize = prefix_mix_bit(path_bytes, *min_prefix_len);
                     (prefix_first_mask[bit >> 6] & (1u64 << (bit & 63))) != 0
                 });
             if may_match {
-                for (prefix, ms) in prefix_rules.iter() {
-                    if path_matches_prefix(path, prefix) {
-                        base_ms = *ms;
+                for rule in prefix_rules.iter() {
+                    let start: usize = rule.offset as usize;
+                    let end: usize = start + (rule.len as usize);
+                    if path_matches_prefix_bytes(path_bytes, &prefix_arena[start..end]) {
+                        base_ms = rule.timeout_ms;
                         break;
                     }
                 }
@@ -401,21 +385,19 @@ impl TimeoutPlugin {
         if *honor_client_header {
             let headers: &RequestHeaders = request.get_headers();
             if !headers.is_empty() {
-                let raw_opt: Option<&String> = if headers.len() <= SMALL_MAP_CAP_LIMIT {
+                let raw_opt: Option<&str> = if headers.len() <= SMALL_MAP_CAP_LIMIT {
                     let target_len: usize = *client_header_len;
                     let target: &str = client_header_lower.as_str();
-                    let mut found: Option<&String> = None;
+                    let mut found: Option<&str> = None;
                     for (k, vals) in headers.iter() {
                         if k.len() == target_len && k.as_str() == target {
-                            found = vals.back();
+                            found = vals.back().map(String::as_str);
                             break;
                         }
                     }
                     found
                 } else {
-                    headers
-                        .get(client_header_lower.as_str())
-                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    find_client_header_large_cold(headers, client_header_lower.as_str())
                 };
                 if let Some(raw) = raw_opt
                     && let Some(client_ms) = TimeoutPlugin::parse_timeout_header_ms(raw)
@@ -437,33 +419,22 @@ impl TimeoutPlugin {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn put_deadline(ctx: &mut Context, deadline: RequestDeadline) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if !attrs.is_empty() {
-            if attrs.len() <= SMALL_MAP_CAP_LIMIT {
-                let key_len: usize = ATTR_REQUEST_DEADLINE_MAP_KEY.len();
-                for (k, slot) in attrs.iter_mut() {
-                    if k.len() == key_len && k.as_str() == ATTR_REQUEST_DEADLINE_MAP_KEY {
-                        if let Some(any_mut) = Arc::get_mut(slot)
-                            && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
-                        {
-                            *existing = deadline;
-                            return;
-                        }
-                        *slot = Arc::new(deadline);
+        if !attrs.is_empty() && attrs.len() <= SMALL_MAP_CAP_LIMIT {
+            let key_len: usize = ATTR_REQUEST_DEADLINE_MAP_KEY.len();
+            for (k, slot) in attrs.iter_mut() {
+                if k.len() == key_len && k.as_str() == ATTR_REQUEST_DEADLINE_MAP_KEY {
+                    if let Some(any_mut) = Arc::get_mut(slot)
+                        && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
+                    {
+                        *existing = deadline;
                         return;
                     }
-                }
-            } else if let Some(slot) = attrs.get_mut(ATTR_REQUEST_DEADLINE_MAP_KEY) {
-                if let Some(any_mut) = Arc::get_mut(slot)
-                    && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
-                {
-                    *existing = deadline;
+                    *slot = Arc::new(deadline);
                     return;
                 }
-                *slot = Arc::new(deadline);
-                return;
             }
         }
-        ctx.set_attribute(ATTR_REQUEST_DEADLINE, deadline);
+        insert_deadline_cold(attrs, deadline);
     }
 
     /// Applies timeout error status and body onto `response` when a request deadline has expired.
@@ -486,7 +457,7 @@ impl TimeoutPlugin {
     /// - `&mut Context` - Active request context.
     #[inline(always)]
     pub(crate) fn apply_response_hook(&self, ctx: &mut Context) {
-        let Some(deadline) = find_deadline_ref(ctx) else {
+        let Some(&deadline) = find_deadline_borrowed(ctx) else {
             return;
         };
         let now: Instant = Instant::now();
@@ -505,30 +476,7 @@ impl TimeoutPlugin {
                     .saturating_add(u64::from(rem_dur.subsec_millis()));
                 let mut buf: MaybeUninit<[u8; U64_STACK_BUF_LEN]> = MaybeUninit::uninit();
                 let rem_str: &str = format_u64_decimal_stack(rem_ms, &mut buf);
-                let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-                let vals_opt: Option<&mut VecDeque<String>> =
-                    if headers.len() <= SMALL_MAP_CAP_LIMIT {
-                        let key_len: usize = HEADER_TIMEOUT_REMAINING_MS.len();
-                        let mut found: Option<&mut VecDeque<String>> = None;
-                        for (k, v) in headers.iter_mut() {
-                            if k.len() == key_len && k.as_str() == HEADER_TIMEOUT_REMAINING_MS {
-                                found = Some(v);
-                                break;
-                            }
-                        }
-                        found
-                    } else {
-                        headers.get_mut(HEADER_TIMEOUT_REMAINING_MS)
-                    };
-                if let Some(vals) = vals_opt
-                    && let Some(existing) = vals.back_mut()
-                {
-                    existing.clear();
-                    existing.push_str(rem_str);
-                } else {
-                    ctx.get_mut_response()
-                        .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
-                }
+                set_remaining_header_fast(ctx.get_mut_response().get_mut_headers(), rem_str);
             }
         }
     }

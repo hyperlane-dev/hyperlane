@@ -12,6 +12,7 @@ pub(crate) const ATTR_TRACE_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_context\")";
 
 /// Internal context attribute key for storing request start `Instant` via pooled key buffers.
+#[cfg(test)]
 pub(crate) const ATTR_TRACE_STARTED_AT: &str = "hyperlane_plugin_tracing_started_at";
 
 /// Preformatted internal map key for zero-clone borrowed lookup of request start `Instant`.
@@ -53,6 +54,9 @@ pub(crate) const BYTE_DOT: u8 = b'.';
 
 /// ASCII `'0'` byte used for decimal formatting.
 pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// ASCII space byte (`0x20`) used for fast untrimmed header boundary detection.
+pub(crate) const BYTE_SPACE: u8 = b' ';
 
 /// Maximum map capacity scanned linearly to avoid SipHash overhead on small header/attribute tables.
 pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
@@ -113,6 +117,13 @@ pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 
 /// SplitMix64 second mixing multiplier.
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
+
+/// ASCII lowercase `'a'` byte for SIMD hexadecimal encoding and validation.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_LOWER_A: u8 = b'a';
+
+/// ASCII horizontal tab byte (`0x09`) allowed inside HTTP header values.
+pub(crate) const BYTE_TAB: u8 = b'\t';
 
 /// Stack buffer capacity in bytes for zero-allocation incoming `X-Request-Id` capture.
 pub(crate) const REQ_ID_STACK_CAP: usize = 128;

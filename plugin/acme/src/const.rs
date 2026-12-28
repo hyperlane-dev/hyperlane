@@ -111,6 +111,7 @@ pub(crate) const ASCII_LBRACKET_BYTE: u8 = b'[';
 pub(crate) const ASCII_DIGIT_ZERO: u8 = b'0';
 
 /// ASCII digit `'9'` byte (`0x39`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_DIGIT_NINE: u8 = b'9';
 
 /// ASCII uppercase `'A'` byte (`0x41`).
@@ -120,6 +121,7 @@ pub(crate) const ASCII_UPPER_A: u8 = b'A';
 pub(crate) const ASCII_UPPER_Z: u8 = b'Z';
 
 /// ASCII lowercase `'a'` byte (`0x61`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_LOWER_A: u8 = b'a';
 
 /// ASCII hyphen `'-'` byte (`0x2D`) permitted in Base64URL tokens.
@@ -132,16 +134,64 @@ pub(crate) const ASCII_UNDERSCORE_BYTE: u8 = b'_';
 pub(crate) const ASCII_DOT_BYTE: u8 = b'.';
 
 /// Maximum byte span of ASCII digits (`'9' - '0'`).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_DIGIT_SPAN: u8 = ASCII_DIGIT_NINE - ASCII_DIGIT_ZERO;
 
 /// Maximum byte span of ASCII letters (`'Z' - 'A'`).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_ALPHA_SPAN: u8 = ASCII_UPPER_Z - ASCII_UPPER_A;
 
 /// ASCII bitmask folding uppercase letters into lowercase (`0x20`).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const ASCII_LOWER_BIT: u8 = 0x20;
+
+/// NEON high-nibble bit selector table for RFC 8555 Base64URL (`[A-Za-z0-9_-]`) lookup.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64URL_NIBBLE_HI_NEON: [u8; 16] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON low-nibble bitmask table marking valid Base64URL bytes `[A-Za-z0-9_-]`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64URL_NIBBLE_LO_NEON: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        let ch: u8 = b as u8;
+        if ch.is_ascii_alphanumeric() || ch == ASCII_HYPHEN_BYTE || ch == ASCII_UNDERSCORE_BYTE {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// ASCII closing bracket byte (`']'`) ending an IPv6 literal in a `Host` header.
+pub(crate) const ASCII_RBRACKET_BYTE: u8 = b']';
+
+/// ASCII colon byte (`':'`) separating host and port in a `Host` header.
+pub(crate) const ASCII_COLON_BYTE: u8 = b':';
+
+/// Stack buffer capacity for zero-allocation stateless `<token>.<thumbprint>` assembly (`128 + 1 + 128`).
+pub(crate) const STATELESS_KEY_AUTH_STACK_CAP: usize = MAX_ACME_TOKEN_LEN * 2 + 1;
+
+/// Multiplicative 64-bit mixing constant for O(1) ACME challenge shard dispatch.
+pub(crate) const SHARD_MIX_K: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Zero content-length value string.
 pub(crate) const ZERO_STR: &str = "0";

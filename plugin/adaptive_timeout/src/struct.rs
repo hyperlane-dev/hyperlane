@@ -244,8 +244,8 @@ pub(crate) struct AdaptiveLatencyTracker {
     pub(crate) rolling_window_samples: u64,
     /// Monotonic total completed samples observed.
     pub(crate) total_samples: AtomicU64,
-    /// Rolling sample counter since last halving decay.
-    pub(crate) window_samples: AtomicU64,
+    /// Snapshot of `total_samples` at the previous rolling window halving decay.
+    pub(crate) last_decay_total: AtomicU64,
     /// Fixed-point EWMA latency in microseconds scaled by `<< 8` (`0` before first sample).
     pub(crate) ewma_us_fp: AtomicU64,
     /// Cached target percentile latency in milliseconds for lock-free `O(1)` reads.
@@ -268,32 +268,32 @@ pub(crate) struct CompiledAdaptiveRouteRule {
     pub(crate) tracker: AdaptiveLatencyTracker,
 }
 
-/// Cache-line-aligned atomic telemetry stripe eliminating cross-core false sharing.
+/// Cache-line-aligned atomic telemetry stripe fusing route/outcome and sample/header dimensions into single RMWs.
 #[repr(align(128))]
 #[derive(Default)]
 pub(crate) struct AdaptiveTelemetryStripe {
-    /// Total inspected requests.
-    pub(crate) total_requests: AtomicU64,
     /// Bypassed requests.
     pub(crate) bypassed: AtomicU64,
-    /// Cold-start requests.
-    pub(crate) cold_start_requests: AtomicU64,
-    /// Dynamically adapted requests.
-    pub(crate) adaptive_requests: AtomicU64,
-    /// Client-clamped requests.
-    pub(crate) client_clamped: AtomicU64,
-    /// Recorded response latency samples.
-    pub(crate) samples_recorded: AtomicU64,
+    /// Route-rule matched cold-start requests.
+    pub(crate) route_cold: AtomicU64,
+    /// Route-rule matched adaptive requests.
+    pub(crate) route_adaptive: AtomicU64,
+    /// Route-rule matched client-clamped requests.
+    pub(crate) route_clamped: AtomicU64,
+    /// Global-fallback cold-start requests.
+    pub(crate) global_cold: AtomicU64,
+    /// Global-fallback adaptive requests.
+    pub(crate) global_adaptive: AtomicU64,
+    /// Global-fallback client-clamped requests.
+    pub(crate) global_clamped: AtomicU64,
+    /// Recorded latency samples without response header emission.
+    pub(crate) samples_no_header: AtomicU64,
     /// Enforced `504 Gateway Timeout` responses.
     pub(crate) timeouts_enforced: AtomicU64,
     /// Monitor-only timeout observations.
     pub(crate) monitor_observations: AtomicU64,
-    /// Responses carrying adaptive timeout/p99 headers.
+    /// Responses carrying adaptive timeout/p99 headers (also count as recorded samples).
     pub(crate) headers_emitted: AtomicU64,
-    /// Route rule match hits.
-    pub(crate) route_rule_hits: AtomicU64,
-    /// Global fallback tracker hits.
-    pub(crate) global_fallback_hits: AtomicU64,
 }
 
 /// Pending HTTP/1.1 `504 Gateway Timeout` flush payload stashed between `try_handle_sync` and `handle`.
