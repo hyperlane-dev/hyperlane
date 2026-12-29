@@ -10,18 +10,18 @@ Mandatory architectural, formatting, coverage, verification, and documentation r
 
 - **Root-Cause Redesign Over Patchwork**: Fix architectural, protocol, transport, and performance flaws at their source in core and wire layers rather than layering workarounds in plugins or handlers.
 
-| Layer         | Path           | Architectural Responsibility                                                          |
-| :------------ | :------------- | :------------------------------------------------------------------------------------ |
-| Facade        | `src/`         | Re-exports server core and procedural macros with no protocol or middleware logic.    |
-| Constants     | `constant/`    | Zero-dependency canonical HTTP constants shared across the workspace.                 |
-| Compression   | `compress/`    | Bounded compression codecs and content-encoding negotiation without runtime coupling. |
-| Wire Types    | `type/`        | RFC-compliant HTTP wire types, parsers, builders, and transport primitives.           |
-| HTTP Client   | `request/`     | Standalone sync and async HTTP client without server-core coupling.                   |
-| Server Core   | `core/`        | Multi-protocol async server engine, router, context, OpenAPI metadata, and hooks.     |
-| Proc Macros   | `macros/`      | Routing, lifecycle, middleware, and zero-runtime-overhead OpenAPI procedural macros.  |
-| Developer CLI | `cli/`         | Workspace formatting, project scaffolding, template management, and watch tooling.    |
-| Benchmarks    | `performance/` | Reproducible native and container throughput, latency, and allocation benchmarks.     |
-| Plugin Suite  | `plugin/*/`    | Opt-in, mutually decoupled framework plugins with zero inter-plugin dependencies.     |
+| Layer         | Path          | Architectural Responsibility                                                          |
+| :------------ | :------------ | :------------------------------------------------------------------------------------ |
+| Facade        | `src/`        | Re-exports server core and procedural macros with no protocol or middleware logic.    |
+| Constants     | `constant/`   | Zero-dependency canonical HTTP constants shared across the workspace.                 |
+| Compression   | `compress/`   | Bounded compression codecs and content-encoding negotiation without runtime coupling. |
+| Wire Types    | `type/`       | RFC-compliant HTTP wire types, parsers, builders, and transport primitives.           |
+| HTTP Client   | `request/`    | Standalone sync and async HTTP client without server-core coupling.                   |
+| Server Core   | `core/`       | Multi-protocol async server engine, router, context, OpenAPI metadata, and hooks.     |
+| Proc Macros   | `macros/`     | Routing, lifecycle, middleware, and zero-runtime-overhead OpenAPI procedural macros.  |
+| Developer CLI | `cli/`        | Workspace formatting, project scaffolding, template management, and watch tooling.    |
+| Benchmarks    | `benchmarks/` | Reproducible native and container throughput, latency, and allocation benchmarks.     |
+| Plugin Suite  | `plugin/*/`   | Opt-in, mutually decoupled framework plugins with zero inter-plugin dependencies.     |
 
 ---
 

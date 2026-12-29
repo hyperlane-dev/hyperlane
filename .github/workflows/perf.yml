@@ -1,4 +1,4 @@
-name: performance
+name: benchmarks
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: performance-${{ github.ref }}
+  group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +29,8 @@ jobs:
       PERF_MODES: 'keepalive short'
       PERF_SERVER_CPUS: '1'
       PERF_LOADGEN_CPUS: '1'
-      PERF_RESULTS: ${{ github.workspace }}/performance/results
-      PERF_ROOT: ${{ github.workspace }}/performance
+      PERF_RESULTS: ${{ github.workspace }}/benchmarks/results
+      PERF_ROOT: ${{ github.workspace }}/benchmarks
       PERF_COOLDOWN_SHORT: '20'
     steps:
       - name: checkout
@@ -70,25 +70,25 @@ jobs:
           set -e
           cargo fetch --locked
           cargo fetch --manifest-path "${{ runner.temp }}/baseline/Cargo.toml"
-          cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- instrument .
-          cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build candidate .
-          cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build baseline "${{ runner.temp }}/baseline"
+          cargo run --locked -q -p hyperlane-benchmarks --bin hyperlane-benchmarks -- instrument .
+          cargo run --locked -q -p hyperlane-benchmarks --bin hyperlane-benchmarks -- build candidate .
+          cargo run --locked -q -p hyperlane-benchmarks --bin hyperlane-benchmarks -- build baseline "${{ runner.temp }}/baseline"
 
       - name: measure
         run: |
           set -e
-          cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- bench candidate baseline
+          cargo run --locked -q -p hyperlane-benchmarks --bin hyperlane-benchmarks -- bench candidate baseline
 
       - name: report
         run: |
           set -e
           set -o pipefail
-          cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- report | tee "${{ github.workspace }}/performance/results/report.txt"
+          cargo run --locked -q -p hyperlane-benchmarks --bin hyperlane-benchmarks -- report | tee "${{ github.workspace }}/benchmarks/results/report.txt"
 
       - name: upload the measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: performance-${{ github.run_id }}
-          path: ${{ github.workspace }}/performance/results
+          name: benchmarks-${{ github.run_id }}
+          path: ${{ github.workspace }}/benchmarks/results
           if-no-files-found: warn

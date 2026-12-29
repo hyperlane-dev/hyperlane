@@ -1,0 +1,8 @@
+.git
+**/target
+**/node_modules
+**/.env
+**/.env.*
+benchmarks/certs
+benchmarks/results
+benchmarks/results2

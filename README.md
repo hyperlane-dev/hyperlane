@@ -33,7 +33,7 @@ flowchart LR
     Core --> Wire["http-type · http-constant · http-compress"]
     App --> Plugins["140 Opt-In Plugins\nAccept-Language Redirect · Accept-Patch · ACME · Adaptive Timeout · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bandwidth Limit · Blue-Green · Bot Guard · Bulkhead · Cache · Cache Status · Canary Header · CBOR Codec · Chaos · Clear-Site-Data · Clickjacking Guard · Client Hints · Content Negotiation · Content-Security-Nonce · Content-Type Guard · Cookie Prefix Guard · CORS · Cost Attribution · Cross-Origin Isolation · Cross-Origin-Resource-Policy · CSP · CSRF · Decompression · Dedup · Deprecation · DNS Prefetch Control · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · Geo-Fence · GeoIP · Graceful Drain · GraphQL · GraphQL Depth · gRPC · Header Size Guard · Header Transform · Hedged Request · HSTS · HTTP Digest · HTTP Signatures · i18n · IP Reputation · JSON Depth Guard · JWKS Verifier · Link Canonical · Link Preload · Load Shed · MessagePack Codec · Method Override · MIME Sniff Guard · mTLS Guard · OAuth2 · Open Redirect Guard · OpenAPI · Origin Shield · Path Traversal Guard · Payload Encrypt · Permissions Policy · Priority Hints · Proxy Protocol · Query Limit Guard · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Replay Guard · Reporting API · Request Coalesce · Request ID · Response Digest · Response Mask · Robots · Server-Timing · Shadow · Signed Cookies · Signing · Slowloris Guard · SSE Backpressure · SSRF Guard · Stale-While-Revalidate · Sticky Session · Strict Origin Check · Subresource Integrity · Surrogate Control · Trace Context Bridge · Trailing Slash · TUS · URL Normalize · Validation · Vary Normalize · WAF · WS Rate Limit · X-Robots-Tag ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
-    Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
+    Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-benchmarks"] -.-> Facade
 ```
 
 ---
@@ -143,17 +143,17 @@ All 149 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rus
 
 ### Core, Wire & Tooling Crates (9)
 
-| Crate                                              | Path           | Responsibility                                                                                                             |
-| :------------------------------------------------- | :------------- | :------------------------------------------------------------------------------------------------------------------------- |
-| [`hyperlane`][api]                                 | `src/`         | Facade crate re-exporting `hyperlane-core` and `hyperlane-macros`                                                          |
-| [`hyperlane-core`](./core/README.md)               | `core/`        | Multi-protocol async server (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), radix router, `Context`, `ServerHook`, Linux `io_uring`      |
-| [`hyperlane-macros`](./macros/README.md)           | `macros/`      | Procedural attribute macros (`#[route]`, `#[hyperlane]`, `#[send]`, `#[host]`, `#[referer]`, middleware registration)      |
-| [`http-type`](./type/README.md)                    | `type/`        | RFC 9110/9112 wire parsers/builders, `Request`, `Response`, `Stream`, `Cookie`, `WebSocket`, `Status`, concurrent wrappers |
-| [`http-constant`](./constant/README.md)            | `constant/`    | Zero-dependency canonical HTTP header, method, status, MIME, and protocol constants                                        |
-| [`http-compress`](./compress/README.md)            | `compress/`    | Bounded gzip, deflate, and brotli codecs (`64 MiB` cap) and `Accept-Encoding` negotiation                                  |
-| [`http-request`](./request/README.md)              | `request/`     | Standalone sync & async HTTP/1.1 + HTTP/2 client with connection pooling, TLS resumption, retries, and proxy support       |
-| [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
-| [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
+| Crate                                            | Path          | Responsibility                                                                                                             |
+| :----------------------------------------------- | :------------ | :------------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane`][api]                               | `src/`        | Facade crate re-exporting `hyperlane-core` and `hyperlane-macros`                                                          |
+| [`hyperlane-core`](./core/README.md)             | `core/`       | Multi-protocol async server (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), radix router, `Context`, `ServerHook`, Linux `io_uring`      |
+| [`hyperlane-macros`](./macros/README.md)         | `macros/`     | Procedural attribute macros (`#[route]`, `#[hyperlane]`, `#[send]`, `#[host]`, `#[referer]`, middleware registration)      |
+| [`http-type`](./type/README.md)                  | `type/`       | RFC 9110/9112 wire parsers/builders, `Request`, `Response`, `Stream`, `Cookie`, `WebSocket`, `Status`, concurrent wrappers |
+| [`http-constant`](./constant/README.md)          | `constant/`   | Zero-dependency canonical HTTP header, method, status, MIME, and protocol constants                                        |
+| [`http-compress`](./compress/README.md)          | `compress/`   | Bounded gzip, deflate, and brotli codecs (`64 MiB` cap) and `Accept-Encoding` negotiation                                  |
+| [`http-request`](./request/README.md)            | `request/`    | Standalone sync & async HTTP/1.1 + HTTP/2 client with connection pooling, TLS resumption, retries, and proxy support       |
+| [`hyperlane-cli`](./cli/README.md)               | `cli/`        | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
+| [`hyperlane-benchmarks`](./benchmarks/README.md) | `benchmarks/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
 ### Opt-In Plugin Ecosystem (140)
 
@@ -306,7 +306,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 
 ## Benchmarks
 
-The [performance workflow][perf] runs [`hyperlane-performance`](./performance/README.md) in a CPU-pinned Docker harness comparing baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
+The [benchmarks workflow][perf] runs [`hyperlane-benchmarks`](./benchmarks/README.md) in a CPU-pinned Docker harness comparing baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
 
 ---
 
