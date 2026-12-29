@@ -3,6 +3,6 @@ target
 /logs
 Cargo.lock
 !/Cargo.lock
-performance/results/
-performance/results2/
+benchmarks/results/
+benchmarks/results2/
 .codegraph/

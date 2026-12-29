@@ -1,0 +1,57 @@
+[package]
+name = "hyperlane-benchmarks"
+autobins = false
+autotests = false
+version.workspace = true
+readme = "README.md"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+exclude.workspace = true
+description = "Reproducible multi-protocol benchmark tools for Hyperlane."
+categories = ["development-tools::profiling"]
+publish = true
+
+[features]
+alloc-count = []
+
+[[bin]]
+name = "hyperlane-benchmarks"
+path = "src/main.rs"
+
+[[bin]]
+name = "hyperlane-benchmarks-server"
+path = "src/bin/server/main.rs"
+
+[[bin]]
+name = "hyperlane-benchmarks-control"
+path = "src/bin/control/main.rs"
+
+[[bin]]
+name = "hyperlane-benchmarks-loadgen"
+path = "src/bin/loadgen/main.rs"
+
+[[test]]
+name = "bench_bins"
+path = "tests/bins/main.rs"
+
+[dependencies]
+hyperlane = { workspace = true }
+
+h2 = { workspace = true }
+h3 = { workspace = true }
+http = { workspace = true }
+ring = { workspace = true }
+bytes = { workspace = true }
+quinn = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+rustls = { workspace = true }
+futures = { workspace = true }
+h3-quinn = { workspace = true }
+toml_edit = { workspace = true }
+serde_json = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-webpki = { workspace = true }
+rustls-pki-types = { workspace = true }

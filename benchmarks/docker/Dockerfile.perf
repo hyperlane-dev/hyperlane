@@ -1,0 +1,30 @@
+FROM rust:1.99-bookworm AS base
+
+FROM base AS server
+WORKDIR /src/hyperlane
+COPY . /src/hyperlane/
+RUN cargo build --release --locked -p hyperlane-benchmarks --bin hyperlane-benchmarks-server
+
+FROM base AS loadgen
+WORKDIR /src/hyperlane
+COPY . /src/hyperlane/
+RUN cargo build --release --locked -p hyperlane-benchmarks --bin hyperlane-benchmarks-loadgen
+
+FROM base AS control
+WORKDIR /src/hyperlane
+COPY . /src/hyperlane/
+RUN cargo build --release --locked -p hyperlane-benchmarks --bin hyperlane-benchmarks-control
+
+FROM debian:bookworm-slim AS server-runtime
+COPY --from=server /src/hyperlane/target/release/hyperlane-benchmarks-server /usr/local/bin/hyperlane-benchmarks-server
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/hyperlane-benchmarks-server"]
+
+FROM debian:bookworm-slim AS loadgen-runtime
+COPY --from=loadgen /src/hyperlane/target/release/hyperlane-benchmarks-loadgen /usr/local/bin/hyperlane-benchmarks-loadgen
+ENTRYPOINT ["/usr/local/bin/hyperlane-benchmarks-loadgen"]
+
+FROM debian:bookworm-slim AS control-runtime
+COPY --from=control /src/hyperlane/target/release/hyperlane-benchmarks-control /usr/local/bin/hyperlane-benchmarks-control
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/hyperlane-benchmarks-control"]
